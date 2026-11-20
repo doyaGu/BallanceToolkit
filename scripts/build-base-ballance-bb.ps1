@@ -25,7 +25,7 @@ function Resolve-ToolPath {
         return (Resolve-Path -LiteralPath $RequestedPath).Path
     }
 
-    $defaultPath = Join-Path $RepoRoot "build\tools\nmo.exe"
+    $defaultPath = Join-Path $RepoRoot "build\cli\nmo.exe"
     return (Resolve-Path -LiteralPath $defaultPath).Path
 }
 

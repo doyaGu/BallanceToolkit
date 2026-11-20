@@ -10,12 +10,12 @@ from pathlib import Path
 NMO = Path(
     os.environ.get('NMO_TEST_CLI')
     or Path(__file__).resolve().parents[3]
-    / 'build/tools'
+    / 'build/cli'
     / ('nmo.exe' if os.name == 'nt' else 'nmo')
 )
 
 
-@unittest.skipUnless(NMO.is_file(), 'build/tools/nmo is required')
+@unittest.skipUnless(NMO.is_file(), 'build/cli/nmo is required')
 class MeshExportTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
