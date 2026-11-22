@@ -36,6 +36,7 @@ PARTING = 4.8  # tubes further apart than this, the ball falls between them
 BOX_CLEAR = 2.5  # around a box, the cells the ball would push it in
 # the cells under the ball: those within two cells of it
 SUPPORT = [(di, dj) for di in range(-2, 3) for dj in range(-2, 3) if di * di + dj * dj <= 4]
+SEAM = 2  # the widest gap, in cells, between two floors level with each other that the ball rolls over
 
 Cell = tuple[int, int]
 Point3 = tuple[float, float, float]
@@ -63,9 +64,10 @@ def centre(index: int) -> float:
     return (index + 0.5) * CELL
 
 
-def terrain(scene: list[SceneObject], floors: list[Floor] = ()) -> Terrain:
+def terrain(scene: list[SceneObject], floors: list[Floor] = (), seams: bool = False) -> Terrain:
     """The scene's ground, with floors added (as a level has them once a
-    mechanism has moved): each solid, with nothing under it."""
+    mechanism has moved): each solid, with nothing under it; with seams, the
+    narrow seams between floors filled (_bridge_seams)."""
     floor_triangles, rail_triangles, rail_ways = [], [], []
     for x0, x1, z0, z1, h in floors:
         floor_triangles += [
@@ -86,6 +88,8 @@ def terrain(scene: list[SceneObject], floors: list[Floor] = ()) -> Terrain:
             rail_ways += ways
     on_floors: dict[Cell, list[float]] = defaultdict(list)
     _rasterize(floor_triangles, on_floors)
+    if seams:
+        _bridge_seams(on_floors)
     on_rails: dict[Cell, list[float]] = defaultdict(list)
     tangents: dict[Cell, tuple[float, float]] = {}
     _rasterize(rail_triangles, on_rails, rail_ways, tangents)
@@ -105,6 +109,32 @@ def terrain(scene: list[SceneObject], floors: list[Floor] = ()) -> Terrain:
     layers = _off_walls(layers)
     layers = _held(layers, rails)
     return Terrain(layers, rails, tangents, boxes, marks)
+
+
+def _bridge_seams(cells: dict[Cell, list[float]]) -> None:
+    """Fills the narrow seams between floors (a groove where two pieces meet,
+    steeper than a floor, so missed): a gap of up to SEAM cells along X, Z or
+    a diagonal, with floor on both sides about as high, which the ball, wider
+    than it, rolls straight over."""
+    added: dict[Cell, list[float]] = defaultdict(list)
+    for (i, j), hs in list(cells.items()):
+        for di, dj in ((1, 0), (0, 1), (1, 1), (1, -1)):
+            for h in hs:
+                if any(abs(hh - h) < MERGE for hh in cells.get((i + di, j + dj), [])):
+                    continue
+                for gap in range(1, SEAM + 1):
+                    far = cells.get((i + (gap + 1) * di, j + (gap + 1) * dj), [])
+                    level = [hh for hh in far if abs(hh - h) <= CLIMB * (gap + 1)]
+                    if level:
+                        other = min(level, key=lambda hh: abs(hh - h))
+                        for k in range(1, gap + 1):
+                            here = h + (other - h) * k / (gap + 1)
+                            cell = (i + k * di, j + k * dj)
+                            if not any(abs(hh - here) < MERGE for hh in cells.get(cell, [])):
+                                added[cell].append(here)
+                        break
+    for cell, hs in added.items():
+        cells[cell] = cells.get(cell, []) + hs
 
 
 def _flat(p: list[Point3]) -> bool:
