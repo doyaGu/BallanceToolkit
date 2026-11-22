@@ -48,6 +48,9 @@ HEIGHT = (0.5, 4.5)  # the ball's middle stands this far above the floor it roll
 SWITCH_COST = 15.0  # a trafo taken
 LINK_COST = 10.0  # a link crossed, more than its length
 BALLS = ('Wood', 'Stone', 'Paper')
+OFFSETS = (0.0, 1.5, -1.5)  # crossings tried beside a link, to its left
+ALTERNATIVES = 3  # candidate links kept between two patches
+ALTERNATIVE_APART = 2.5  # cells between their starts
 LIFT_REACH = 14  # cells: how far from a fan the ground it lifts the ball to may be
 LIFT_RISE = (3.0, 45.0)  # how much higher it is
 FLAME_UNDER = 3.7  # a checkpoint stands this far under its reset point
@@ -112,9 +115,10 @@ def links(
     ground: Terrain, parts: Patches, lifts: list[tuple[float, float, float]] = ()
 ) -> list[Link]:
     """The static steps between patches, one a pair of patches (the
-    cheapest), the candidate links across gaps, one a pair (the nearest, a
-    climb counting twice), and the ways up the fans at lifts: from the
-    ground at a fan to each patch above within LIFT_REACH of it."""
+    cheapest), the candidate links across gaps, ALTERNATIVES a pair (the
+    nearest, a climb counting twice, from starts apart), and the ways up
+    the fans at lifts: from the ground at a fan to each patch above within
+    LIFT_REACH of it."""
     big = {p for p, m in enumerate(parts.members) if len(m) >= SMALL}
     static: dict[tuple[int, int], tuple[float, Link]] = {}
     for node, pa in parts.of.items():
@@ -140,8 +144,9 @@ def links(
             for di, dj in ((1, 0), (-1, 0), (0, 1), (0, -1))
         ):
             border.append(node)
-    candidate: dict[tuple[int, int], tuple[float, Link]] = {}
-    for node in border[:: 1 if len(border) < 6000 else 2]:
+    # for each pair of patches, the best link from each border node
+    candidate: dict[tuple[int, int], dict[Node, tuple[float, Link]]] = {}
+    for node in border:
         pa = parts.of[node]
         i, j, _ = node
         h = point(node, ground)[1]
@@ -158,8 +163,9 @@ def links(
                     if not -DROP <= dh <= RISE or (d > REACH and dh >= -FALLING):
                         continue
                     score = d + 2 * max(dh, 0.0)
-                    if (pa, pb) not in candidate or score < candidate[(pa, pb)][0]:
-                        candidate[(pa, pb)] = (score, Link(node, m, False))
+                    best = candidate.setdefault((pa, pb), {})
+                    if node not in best or score < best[node][0]:
+                        best[node] = (score, Link(node, m, False))
     up: dict[tuple[int, int], tuple[float, Link]] = {}
     for fan in lifts:
         base = nearest(ground, fan)
@@ -180,9 +186,20 @@ def links(
                         continue
                     if (pa, pb) not in up or d < up[(pa, pb)][0]:
                         up[(pa, pb)] = (d, Link(base, m, False, top + 3.0))
+    chosen = []
+    for best in candidate.values():
+        # the best few, from starts apart: a way across one side may be
+        # blocked where the other side's is not
+        kept: list[Link] = []
+        for _, link in sorted(best.values(), key=lambda sl: sl[0]):
+            if all(math.dist(link.a[:2], k.a[:2]) >= ALTERNATIVE_APART for k in kept):
+                kept.append(link)
+                if len(kept) == ALTERNATIVES:
+                    break
+        chosen += kept
     return (
         [link for _, link in static.values()]
-        + [link for _, link in candidate.values()]
+        + chosen
         + [link for _, link in up.values()]
     )
 
@@ -192,6 +209,16 @@ class Trial:
     held: bool
     rush: bool
     note: str = ''
+    offset: float = 0.0  # how far the crossing went beside the link, to its left
+
+
+def crossing(link: Link, ground: Terrain, offset: float = 0.0):
+    """The link's ends, moved offset to its left (a way past something that
+    stands on one side of it)."""
+    a, b = point(link.a, ground), point(link.b, ground)
+    d = math.hypot(b[0] - a[0], b[2] - a[2]) or 1.0
+    lx, lz = -(b[2] - a[2]) / d * offset, (b[0] - a[0]) / d * offset
+    return (a[0] + lx, a[1], a[2] + lz), (b[0] + lx, b[1], b[2] + lz)
 
 
 @dataclass
@@ -252,18 +279,19 @@ class Explorer:
             best = here[0]
         return best
 
-    def try_link(self, link: Link, ball: str, sector: int, rush: bool) -> bool:
+    def try_link(
+        self, link: Link, ball: str, sector: int, rush: bool, offset: float = 0.0
+    ) -> bool:
         """The link tried in sector (whose mechanisms are then live): the
         sector's reset point (and the checkpoint before it, which the ball
         then stands on at once) moved to the run-up."""
         s = point(self.spawn_for(link), self.ground)
-        a = point(link.a, self.ground)
-        b = point(link.b, self.ground)
+        a, b = crossing(link, self.ground, offset)
         d = math.hypot(b[0] - a[0], b[2] - a[2]) or 1.0
         past = (b[0] + (b[0] - a[0]) / d * 3, b[2] + (b[2] - a[2]) / d * 3)
         points = [
             SteerPoint(s[0], s[2]),
-            SteerPoint(a[0], a[2], y=link.lift),
+            SteerPoint(a[0], a[2], y=link.lift, hold=-1 if rush and link.lift is None else 0),
             SteerPoint(b[0], b[2], hold=-1 if rush else 0),
             SteerPoint(*past),
         ]
@@ -303,9 +331,10 @@ class Explorer:
         return math.hypot(last[0] - b[0], last[2] - b[2]) < 8 and abs(last[1] - b[1]) < 5
 
     def trial(self, link: Link, ball: str, sector: int) -> Trial:
-        for rush in (False, True):
-            if self.try_link(link, ball, sector, rush):
-                return Trial(True, rush)
+        for offset in OFFSETS:
+            for rush in (False, True):
+                if self.try_link(link, ball, sector, rush, offset):
+                    return Trial(True, rush, offset=offset)
         return Trial(False, False)
 
     def try_all(self, wanted: list[tuple[Link, str]], sector: int) -> None:
@@ -409,9 +438,12 @@ def find_way(
             if how[0] == 'link':
                 link = how[1]
                 trial = explorer.known(link, prev_ball, sector)
-                steps.append(('link', link.a, link.b, prev_ball, bool(trial and trial.rush), link))
+                steps.append((
+                    'link', link.a, link.b, prev_ball, bool(trial and trial.rush), link,
+                    trial.offset if trial else 0.0,
+                ))
             else:
-                steps.append(('trafo', prev_node, how[1], state[1], False, None))
+                steps.append(('trafo', prev_node, how[1], state[1], False, None, 0.0))
             state = (prev_node, prev_ball)
         steps.reverse()
         untried = [
@@ -468,16 +500,17 @@ def route(
             found = simplify(path)
         points.extend(found if not points else found[1:])
 
-    for kind, a, b, after, rush, link in way.steps:
+    for kind, a, b, after, rush, link, offset in way.steps:
         if kind == 'trafo':
             walk(at, b, ball, b)
             at, ball = b, after
             continue
         walk(at, a, after, None)
-        if link.lift is not None:
-            ax, _, az = point(a, ground)
-            points.append(SteerPoint(ax, az, y=link.lift))
-        bx, _, bz = point(b, ground)
+        (ax, _, az), (bx, _, bz) = crossing(link, ground, offset)
+        if link.lift is not None or offset or rush:
+            points.append(
+                SteerPoint(ax, az, y=link.lift, hold=-1 if rush and link.lift is None else 0)
+            )
         points.append(SteerPoint(bx, bz, hold=-1 if rush else 0))
         at, ball = b, after
     walk(at, goal, ball, None)
