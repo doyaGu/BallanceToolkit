@@ -51,6 +51,7 @@ BALLS = ('Wood', 'Stone', 'Paper')
 LIFT_REACH = 14  # cells: how far from a fan the ground it lifts the ball to may be
 LIFT_RISE = (3.0, 45.0)  # how much higher it is
 FLAME_UNDER = 3.7  # a checkpoint stands this far under its reset point
+TRAFO_CLEAR = 4.5  # how far a way keeps from a trafo not to be taken
 
 
 def point(node: Node, ground: Terrain) -> tuple[float, float, float]:
@@ -204,8 +205,16 @@ class Explorer:
     workers: int = 12
     log: Callable[[str], None] = print
     trials: dict[str, dict[str, Trial]] = field(default_factory=dict)
+    # In a world a mechanism has been moved in, links are tried from the
+    # sector's start: lead is the way there (what was done first), ending
+    # at lead_end, with the sector's start ball
+    lead: list[SteerPoint] | None = None
+    lead_end: Node | None = None
+    lead_ball: str | None = None  # the ball at lead_end
+    lead_start: str | None = None  # the ball the sector starts with
 
     def __post_init__(self) -> None:
+        self.clear = clearance(self.ground)
         if self.store.is_file():
             data = json.loads(self.store.read_text(encoding='utf-8'))
             for key, by_ball in data.items():
@@ -267,7 +276,19 @@ class Explorer:
         frames = (
             steer_from(sector) + 120 + int((math.dist(s, a) + d + 3 * rise) / 0.15) + 240
         )
-        out = self.runner.run(points, sector, ball, frames, moves=moves)
+        if self.lead is not None:
+            if ball != self.lead_ball:
+                return False  # from the start, the ball is what the lead makes it
+            path = find_path(self.ground, self.clear, self.lead_end, self.spawn_for(link))
+            walk = simplify(path)[1:] if path else []
+            points = self.lead + walk + points[1:]
+            moves = []
+            length = sum(
+                math.hypot(q.x - p.x, q.z - p.z) for p, q in zip(points, points[1:])
+            )
+            frames = steer_from(sector) + int(length / 0.12) + 600
+        start_ball = self.lead_start if self.lead is not None else ball
+        out = self.runner.run(points, sector, start_ball, frames, moves=moves)
         arrived = None
         for frame, where, _, _ in out.trace:
             if (
@@ -297,8 +318,10 @@ class Explorer:
         for (link, ball), result in zip(wanted, results):
             self.trials.setdefault(link.key, {})[f'{ball}@{sector}'] = result
             a, b = point(link.a, self.ground), point(link.b, self.ground)
+            way = 'up' if link.lift else '->'
             self.log(
-                f'    {ball:5} ({a[0]:.0f},{a[1]:.0f},{a[2]:.0f}) {"up" if link.lift else "->"} ({b[0]:.0f},{b[1]:.0f},{b[2]:.0f}): '
+                f'    {ball:5} ({a[0]:.0f},{a[1]:.0f},{a[2]:.0f}) {way} '
+                f'({b[0]:.0f},{b[1]:.0f},{b[2]:.0f}): '
                 + ('holds' + (' with a run' if result.rush else '') if result.held else 'fails')
             )
         self.save()
@@ -323,6 +346,7 @@ def find_way(
     sector: int,
     rounds: int = 40,
     banned: set[tuple[str, str]] = frozenset(),
+    want_ball: str | None = None,
 ) -> Way | None:
     """The cheapest way from start to goal over links known to hold, trying
     the links it would use as it goes."""
@@ -347,7 +371,7 @@ def find_way(
                 continue
             pa = parts.of[node]
             here = point(node, ground)
-            if pa == goal_patch:
+            if pa == goal_patch and (want_ball is None or b == want_ball):
                 there = point(goal, ground)
                 total = cost + math.dist(here, there)
                 if found is None or total < found[0]:
@@ -422,9 +446,15 @@ def route(
             trafo_points[name] for name, n in trafos.items()
             if n != aim and (keep_ball is None or name.split('_')[2] != keep_ball)
         ]
+        ends = [point(a, ground), point(b, ground)]
         saved = {}
         for x, _, z in avoid:
-            for cell in [c for c in ground.layers if math.hypot(centre(c[0]) - x, centre(c[1]) - z) < 4.5]:
+            if any(math.hypot(e[0] - x, e[2] - z) < TRAFO_CLEAR + 1 for e in ends):
+                continue  # one the way starts or ends on can't be kept clear of
+            for cell in [
+                c for c in ground.layers
+                if math.hypot(centre(c[0]) - x, centre(c[1]) - z) < TRAFO_CLEAR
+            ]:
                 saved[cell] = ground.layers.pop(cell)
         try:
             path = find_path(ground, clear, a, b)
