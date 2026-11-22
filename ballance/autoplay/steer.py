@@ -6,7 +6,8 @@ with frames F only after it has pushed toward it that long; one with an
 object NAME only once that object is within R of WX,WZ (a swing's seat come
 round); at any of them, the autopilot stops the ball.  One whose F is "rush"
 is run at flat out, never braking (a jump's run-up). "precision" follows
-narrow beams slowly with a smaller tracking tolerance. A found path becomes the fewest points
+narrow beams slowly with a smaller tracking tolerance; "push:N" is headed
+for N frames, reached or not, and passed then. A found path becomes the fewest points
 that stay
 within TOLERANCE of it (Ramer-Douglas-Peucker, on X and Z).
 """
@@ -29,15 +30,18 @@ class SteerPoint:
     hold: int = 0  # the frames to keep pushing there; -1: rush to it
     wait: tuple[str, float, float, float] | None = None  # an object, where, within
     precision: bool = False
+    push: int = 0  # frames to head for it, reached or not
 
     def __str__(self) -> str:
         text = f'{self.x:g},{self.z:g}'
-        if self.y is not None or self.hold or self.wait or self.precision:
+        if self.y is not None or self.hold or self.wait or self.precision or self.push:
             text += ',' + (f'{self.y:g}' if self.y is not None else '')
-        if self.hold or self.wait or self.precision:
+        if self.hold or self.wait or self.precision or self.push:
             text += ',' + (
                 'precision'
                 if self.precision
+                else f'push:{self.push}'
+                if self.push
                 else 'rush'
                 if self.hold < 0
                 else f'{self.hold}'
@@ -62,16 +66,21 @@ def parse(text: str) -> list[SteerPoint]:
             else None
         )
         precision = len(fields) > 3 and fields[3] == 'precision'
+        push = (
+            int(fields[3][5:]) if len(fields) > 3 and fields[3].startswith('push:') else 0
+        )
         hold = (
             0
-            if precision
+            if precision or push
             else -1
             if len(fields) > 3 and fields[3] == 'rush'
             else int(fields[3])
             if len(fields) > 3 and fields[3]
             else 0
         )
-        points.append(SteerPoint(float(fields[0]), float(fields[1]), y, hold, wait, precision))
+        points.append(
+            SteerPoint(float(fields[0]), float(fields[1]), y, hold, wait, precision, push)
+        )
     return points
 
 
