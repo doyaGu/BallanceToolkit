@@ -36,7 +36,10 @@ PARTING = 4.8  # tubes further apart than this, the ball falls between them
 BOX_CLEAR = 2.5  # around a box, the cells the ball would push it in
 # the cells under the ball: those within two cells of it
 SUPPORT = [(di, dj) for di in range(-2, 3) for dj in range(-2, 3) if di * di + dj * dj <= 4]
-SEAM = 2  # the widest gap, in cells, between two floors level with each other that the ball rolls over
+BODY = (0.3, 3.5)  # above the floor it rolls on, the height the ball takes up
+SAMPLE = 0.5  # how closely a solid's faces are sampled
+GAP = 0.6  # heights of a solid in a cell further apart than this have room between
+SEAM = 2  # the widest gap, in cells, between level floors that the ball rolls over
 
 Cell = tuple[int, int]
 Point3 = tuple[float, float, float]
@@ -64,10 +67,23 @@ def centre(index: int) -> float:
     return (index + 0.5) * CELL
 
 
-def terrain(scene: list[SceneObject], floors: list[Floor] = (), seams: bool = False) -> Terrain:
+def terrain(
+    scene: list[SceneObject],
+    floors: list[Floor] = (),
+    seams: bool = False,
+    headroom: float | None = None,
+    solids: list[SceneObject] = (),
+    shoved: list[SceneObject] = (),
+) -> Terrain:
     """The scene's ground, with floors added (as a level has them once a
     mechanism has moved): each solid, with nothing under it; with seams, the
-    narrow seams between floors filled (_bridge_seams)."""
+    narrow seams between floors filled (_bridge_seams); with headroom, a
+    floor with another less than that above it left out (the ball doesn't
+    fit under a stone, a box or a low plank); and a floor where one of solids
+    stands in the ball's way above it left out (what the ball runs into, not
+    only their tops), and the floor within the ball's radius of it; and
+    where one of shoved stands, only that floor (what the ball shoves aside
+    as it passes may be brushed against)."""
     floor_triangles, rail_triangles, rail_ways = [], [], []
     for x0, x1, z0, z1, h in floors:
         floor_triangles += [
@@ -104,11 +120,66 @@ def terrain(scene: list[SceneObject], floors: list[Floor] = (), seams: bool = Fa
         for x0, x1, z0, z1, h in floors:
             if x0 <= centre(cell[0]) <= x1 and z0 <= centre(cell[1]) <= z1:
                 merged = [m for m in merged if m > h - MERGE]
+        if headroom is not None:
+            merged = [
+                m for n, m in enumerate(merged)
+                if n + 1 == len(merged) or merged[n + 1] - m >= headroom
+            ]
         layers[cell] = merged
+    if solids or shoved:
+        spans = _solid_spans(solids)
+        for cell, span in _solid_spans(shoved, grow=False).items():
+            spans[cell] += span
+        for cell, hs in layers.items():
+            span = spans.get(cell)
+            if span:
+                layers[cell] = [
+                    h for h in hs
+                    if not any(lo < h + BODY[1] and hi > h + BODY[0] for lo, hi in span)
+                ]
     rails = set(on_rails)
     layers = _off_walls(layers)
     layers = _held(layers, rails)
     return Terrain(layers, rails, tangents, boxes, marks)
+
+
+def _solid_spans(
+    solids: list[SceneObject], grow: bool = True
+) -> dict[Cell, list[tuple[float, float]]]:
+    """For each solid, the heights it takes up in each cell it covers, its
+    faces sampled every SAMPLE (upright ones too, which cover no area) and
+    the heights in a cell split where they part by more than GAP (a bar
+    overhead, a post beside: the room between is free); with grow, in the
+    cells within the ball's RADIUS of those too."""
+    spans: dict[Cell, list[tuple[float, float]]] = defaultdict(list)
+    reach = math.ceil(RADIUS / CELL) if grow else 0
+    near = [
+        (di, dj)
+        for di in range(-reach, reach + 1)
+        for dj in range(-reach, reach + 1)
+        if math.hypot(di, dj) * CELL <= RADIUS
+    ]
+    for obj in solids:
+        heights: dict[Cell, list[float]] = defaultdict(list)
+        for t in obj.triangles:
+            a, b, c = t.points
+            n = max(1, math.ceil(max(math.dist(a, b), math.dist(b, c), math.dist(c, a)) / SAMPLE))
+            for u in range(n + 1):
+                for v in range(n + 1 - u):
+                    w = n - u - v
+                    p = [(a[i] * u + b[i] * v + c[i] * w) / n for i in range(3)]
+                    heights[(math.floor(p[0] / CELL), math.floor(p[2] / CELL))].append(p[1])
+        for (i, j), ys in heights.items():
+            ys.sort()
+            parts = [[ys[0], ys[0]]]
+            for y in ys[1:]:
+                if y - parts[-1][1] > GAP:
+                    parts.append([y, y])
+                else:
+                    parts[-1][1] = y
+            for di, dj in near:
+                spans[(i + di, j + dj)] += [(lo, hi) for lo, hi in parts]
+    return spans
 
 
 def _bridge_seams(cells: dict[Cell, list[float]]) -> None:
