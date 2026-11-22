@@ -27,8 +27,8 @@ from .steer import SteerPoint, format_points
 
 SENT = re.compile(r'^\[(\d+)\]\s+Send Message#\d+ sends "([^"]+)" to All_Gameplay')
 CHECKPOINT, FINISH, BALL_OFF = 'Checkpoint reached', 'Level_Finish', 'Ball Off'
-STILL = 0.02  # the ball moves less than this in a frame: it stands still
-STUCK = 240  # frames standing still, at the end of a run: stuck
+STUCK = 240  # frames within STUCK_REACH of where it ended, at the end of a run: stuck
+STUCK_REACH = 1.0
 
 
 @dataclass
@@ -196,9 +196,7 @@ def read(folder: Path, sector: int, frames: int, start: int) -> Outcome:
     if end is None and len(outcome.trace) > STUCK:
         last = outcome.trace[-1]
         still = len(outcome.trace) - 1
-        while still > 0 and math.dist(outcome.trace[still - 1][1], last[1]) < STILL * (
-            len(outcome.trace) - still
-        ):
+        while still > 0 and math.dist(outcome.trace[still - 1][1], last[1]) < STUCK_REACH:
             still -= 1
         if last[0] - outcome.trace[still][0] >= STUCK:
             outcome.stuck = (outcome.trace[still][0], outcome.trace[still][1], last[2])
