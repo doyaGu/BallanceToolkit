@@ -206,7 +206,7 @@ class Plan:
         op = {
             'op': 'add_behavior_link',
             'parent_id': parent,
-            **self.ref('from', source),
+            **({'from_io_id': source} if isinstance(source, int) else self.ref('from', source)),
             **self.ref('to', target),
         }
         if delay:
@@ -295,8 +295,25 @@ def send(plan: Plan, script: int, level: int, message: str, to: str, name: str) 
     return node
 
 
+def script_entry(
+    plan: Plan, script: int, entry: int | None, name: str = 'Start'
+) -> tuple[int, str] | int:
+    """The script's first input, which a script starts at: the one the
+    project manifest gave it (entry), or one added when it has none."""
+    if entry is not None:
+        return entry
+    return plan.add({'op': 'add_io', 'behavior_id': script, 'kind': 'input', 'name': name}), 'io'
+
+
 def start_script(
-    plan: Plan, script: int, level: int, camera: int, loading_manager: int, sector: int, ball: str
+    plan: Plan,
+    script: int,
+    level: int,
+    camera: int,
+    loading_manager: int,
+    sector: int,
+    ball: str,
+    entry: int | None = None,
 ) -> None:
     """Test Start: the main files, the level built and started.
 
@@ -307,10 +324,7 @@ def start_script(
     by the harness, 1.5 s apart; the last the ball reaches itself, standing
     on it.  (The game has two checkpoint objects, moved on to the next
     checkpoint in turn, so none is left waiting where the ball never goes.)"""
-    start = (
-        plan.add({'op': 'add_io', 'behavior_id': script, 'kind': 'input', 'name': 'Start'}),
-        'io',
-    )
+    start = script_entry(plan, script, entry)
     load = plan.node(
         script,
         EXECUTE_SCRIPT,
@@ -373,13 +387,12 @@ def start_script(
         )
 
 
-def loading_manager_script(plan: Plan, script: int, loading_parameter: int) -> None:
+def loading_manager_script(
+    plan: Plan, script: int, loading_parameter: int, entry: int | None = None
+) -> None:
     """Loading_Manager: the rows Loading_Parameter names loaded, and their
     <name>_Init scripts started where a row asks."""
-    start = (
-        plan.add({'op': 'add_io', 'behavior_id': script, 'kind': 'input', 'name': 'Start'}),
-        'io',
-    )
+    start = script_entry(plan, script, entry)
     row = plan.node(script, GET_ROW, 'Get Loading Parameter', {'Row Index': 0})
     plan.value((row, 'target'), f'object:{loading_parameter}')
     # Get Row gives a row's cells on outputs of their types, one a column
@@ -458,12 +471,10 @@ def _probe_script(
     physics_name,
     delay_frames=0,
     velocity=None,
+    first_input=None,
 ):
     """Place one sphere and apply a world-space impulse through native physics."""
-    entry = (
-        plan.add({'op': 'add_io', 'behavior_id': script, 'kind': 'input', 'name': 'In'}),
-        'io',
-    )
+    entry = script_entry(plan, script, first_input, 'In')
     delay = plan.node(
         script,
         DELAYER,
@@ -619,6 +630,12 @@ def write(
         )
         current = filled
 
+        def first_input(script: int) -> int | None:
+            inputs = json.loads(run('-f', 'json', 'behavior', 'show', str(script), str(current)))[
+                'data'
+            ].get('inputs', [])
+            return inputs[0]['id'] if inputs else None
+
         plan = Plan()
         start_script(
             plan,
@@ -628,8 +645,14 @@ def write(
             ids['Loading_Manager'],
             sector,
             ball,
+            first_input(ids['Test Start']),
         )
-        loading_manager_script(plan, ids['Loading_Manager'], ids['Loading_Parameter'])
+        loading_manager_script(
+            plan,
+            ids['Loading_Manager'],
+            ids['Loading_Parameter'],
+            first_input(ids['Loading_Manager']),
+        )
         if probe_position is not None:
             _probe_script(
                 plan,
@@ -641,6 +664,7 @@ def write(
                 'Probe Ball Physics',
                 probe_delay_frames,
                 probe_velocity,
+                first_input(ids['Probe Spawn']),
             )
             if probe_rehearsal_position is not None:
                 _probe_script(
@@ -651,6 +675,7 @@ def write(
                     probe_rehearsal_position,
                     probe_physics,
                     'Rehearsal Ball Physics',
+                    first_input=first_input(ids['Probe Rehearsal']),
                 )
         scripted = work / 'scripted.cmo'
         (work / 'plan.json').write_text(
