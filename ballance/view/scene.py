@@ -34,7 +34,14 @@ def load(source: Path, nmo: Nmo, hidden: bool = False) -> list[SceneObject]:
     return [obj for obj in scene if obj.name not in LEFT_OUT]
 
 
-def load_level(path: Path, nmo: Nmo, hidden: bool = False) -> list[SceneObject]:
+def level_objects(path: Path, nmo: Nmo) -> list[dict]:
+    """Every 3D object of a level file, hidden or not, with or without a
+    mesh: name, mesh, world matrix, visible and groups (read once, then kept
+    in the cache)."""
+    return json.loads((_cached(path, nmo) / 'objects.json').read_text(encoding='utf-8'))
+
+
+def _cached(path: Path, nmo: Nmo) -> Path:
     cache = (
         Path(tempfile.gettempdir())
         / 'ballance_map_view'
@@ -60,6 +67,11 @@ def load_level(path: Path, nmo: Nmo, hidden: bool = False) -> list[SceneObject]:
                 }
             )
         (cache / 'objects.json').write_text(json.dumps(objects), encoding='utf-8')
+    return cache
+
+
+def load_level(path: Path, nmo: Nmo, hidden: bool = False) -> list[SceneObject]:
+    cache = _cached(path, nmo)
     objects = json.loads((cache / 'objects.json').read_text(encoding='utf-8'))
     meshes = {}
     for obj_path in (cache / 'meshes').glob('*.obj'):
