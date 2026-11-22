@@ -32,7 +32,7 @@ from ..verify.play import steer_from
 from ..view import scene as scenes
 from .actions import Action, Actions
 from .explore import Explorer, Link, Patches, find_way, links, patches, point, route
-from .modules import NO_GROUND, fans, ground_parts, placed
+from .modules import NO_GROUND, PUSHABLE, fans, ground_parts, placed
 from .runner import Outcome, Runner
 from .search import nearest
 from .steer import SteerPoint
@@ -42,6 +42,7 @@ START_BALLS = {13: 'Stone'}  # Levelinit's AllLevel: every other level starts wi
 ATTEMPTS = 10
 NEAR_LINK = 15.0  # a failure this near a link's end is that link's
 TAKE_OUT = 3.5  # the ground taken out round a place the ball keeps failing at
+NEAR_AIM = 6.0  # a point the ball keeps failing to get to this near is that place
 OFF_GROUND = 30  # cells: how far from the balloon its ground may be
 SECTOR_FRAMES = 12000
 HEADROOM = 4.5  # a floor this little under another the ball can't roll on
@@ -51,7 +52,15 @@ PAIRED = 4  # the nearest this many are pushed in pairs too
 AFTER_ACTIONS = 4  # repairs on the way after pushes
 PUSH_AGAIN = 1  # a push short of what it did when tried is made again, this often
 TOOK = 0.8  # short: its parts went less than this of as far
+FLAT = 1.5  # a part no higher than this is ground only
 SLID = 1.0  # a part a push moves this far sideways, and not up or down, slides aside
+
+
+def tall(obj) -> bool:
+    """A part that stands up, more than FLAT high (a frame, a stone, a box),
+    which the ball runs into; a flatter one (a plate, a groove) it rolls on."""
+    ys = [p[1] for t in obj.triangles for p in t.points]
+    return bool(ys) and max(ys) - min(ys) > FLAT
 
 
 @dataclass
@@ -130,10 +139,14 @@ class LevelExplorer:
         path = game / '3D Entities' / 'Level' / f'Level_{level:02d}.NMO'
         self.path = path
         self.base = scenes.load(path, nmo, hidden=True)
-        self.solid = ground_parts(path, game, nmo)
-        self.scene = self.base + self.solid
+        self.parts_placed = ground_parts(path, game, nmo)
+        self.solid = [o for o in self.parts_placed if tall(o)]
+        self.scene = self.base + self.parts_placed
         self.lifts = [f.at for f in fans(path, nmo)]
-        self.ground: Terrain = terrain(self.scene, seams=True, headroom=HEADROOM, solids=self.solid)
+        self.ground: Terrain = terrain(
+            self.scene, seams=True, headroom=HEADROOM, solids=self.solid,
+            fine=self.parts_placed,
+        )
         self.runner = Runner(nmo, game, level, work)
         self.parts: Patches = patches(self.ground)
         self.links: list[Link] = links(self.ground, self.parts, self.lifts)
@@ -170,10 +183,14 @@ class LevelExplorer:
         key = frozenset((k, tuple(round(v, 1) for v in d)) for k, d in moved.items())
         if key not in self.worlds:
             parts = ground_parts(self.path, self.game, self.nmo, moved)
-            solid = [o for o in parts if tuple(o.name.split(':', 1)) not in self.soft]
+            solid = [
+                o for o in parts if tuple(o.name.split(':', 1)) not in self.soft and tall(o)
+            ]
             shoved = [o for o in parts if tuple(o.name.split(':', 1)) in self.soft]
             ground = terrain(
-                self.base + solid, seams=True, headroom=HEADROOM, solids=solid, shoved=shoved
+                self.base + [o for o in parts if tuple(o.name.split(':', 1)) not in self.soft],
+                seams=True, headroom=HEADROOM, solids=solid, shoved=shoved,
+                fine=[o for o in parts if tuple(o.name.split(':', 1)) not in self.soft],
             )
             parts = patches(ground)
             found = links(ground, parts, self.lifts)
@@ -274,6 +291,7 @@ class LevelExplorer:
             if at_mechanism_stop and out.stuck and any(
                 math.hypot(p.at[0] - where[0], p.at[2] - where[2]) < AT_MECHANISM
                 for p in self.mechanisms(k)
+                if p.kind not in PUSHABLE  # a box or a loose ball it shoves aside
             ):
                 result.attempts.append(f'stuck at a mechanism: {out}')
                 self.log('  stuck at a mechanism')
@@ -283,10 +301,17 @@ class LevelExplorer:
                 rushes.append((points[index].x, points[index].z))
                 self.log(f'  a run at point {index}')
                 continue
-            self.log(f'  taking the ground out at ({where[0]:.0f},{where[1]:.0f},{where[2]:.0f})')
+            # the ground it could not get onto: the point it was heading for,
+            # when near, else where it stands
+            out_at = where
+            if index < len(points):
+                aim = points[index]
+                if math.hypot(aim.x - where[0], aim.z - where[2]) < NEAR_AIM:
+                    out_at = (aim.x, where[1], aim.z)
+            self.log(f'  taking the ground out at ({out_at[0]:.0f},{out_at[2]:.0f})')
             for cell in [
                 c for c in w.ground.layers
-                if math.hypot(c[0] + 0.5 - where[0], c[1] + 0.5 - where[2]) < TAKE_OUT
+                if math.hypot(c[0] + 0.5 - out_at[0], c[1] + 0.5 - out_at[2]) < TAKE_OUT
             ]:
                 del w.ground.layers[cell]
             self.remake(w)
