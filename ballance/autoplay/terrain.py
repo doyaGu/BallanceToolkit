@@ -74,6 +74,7 @@ def terrain(
     headroom: float | None = None,
     solids: list[SceneObject] = (),
     shoved: list[SceneObject] = (),
+    fine: list[SceneObject] = (),
 ) -> Terrain:
     """The scene's ground, with floors added (as a level has them once a
     mechanism has moved): each solid, with nothing under it; with seams, the
@@ -83,7 +84,9 @@ def terrain(
     stands in the ball's way above it left out (what the ball runs into, not
     only their tops), and the floor within the ball's radius of it; and
     where one of shoved stands, only that floor (what the ball shoves aside
-    as it passes may be brushed against)."""
+    as it passes may be brushed against); and the floors of fine sampled
+    finely, so a strip narrower than a cell (a filler between rails) is not
+    missed."""
     floor_triangles, rail_triangles, rail_ways = [], [], []
     for x0, x1, z0, z1, h in floors:
         floor_triangles += [
@@ -104,6 +107,12 @@ def terrain(
             rail_ways += ways
     on_floors: dict[Cell, list[float]] = defaultdict(list)
     _rasterize(floor_triangles, on_floors)
+    for obj in fine:
+        for t in obj.triangles:
+            if _flat(t.points):
+                for cell, h in _samples(t.points):
+                    if not any(abs(hh - h) < MERGE for hh in on_floors[cell]):
+                        on_floors[cell].append(h)
     if seams:
         _bridge_seams(on_floors)
     on_rails: dict[Cell, list[float]] = defaultdict(list)
@@ -141,6 +150,19 @@ def terrain(
     layers = _off_walls(layers)
     layers = _held(layers, rails)
     return Terrain(layers, rails, tangents, boxes, marks)
+
+
+def _samples(points) -> list[tuple[Cell, float]]:
+    """A triangle's points every SAMPLE, by the cell each falls in."""
+    a, b, c = points
+    n = max(1, math.ceil(max(math.dist(a, b), math.dist(b, c), math.dist(c, a)) / SAMPLE))
+    found = []
+    for u in range(n + 1):
+        for v in range(n + 1 - u):
+            w = n - u - v
+            p = [(a[i] * u + b[i] * v + c[i] * w) / n for i in range(3)]
+            found.append(((math.floor(p[0] / CELL), math.floor(p[2] / CELL)), p[1]))
+    return found
 
 
 def _solid_spans(
