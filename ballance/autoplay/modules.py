@@ -1,6 +1,7 @@
 """The mechanisms of an original level, where the game puts them.
 
-A level holds only a placeholder for each mechanism (P_Modul_NN_MM, hidden);
+A level holds only a placeholder for each mechanism (P_Modul_NN_MM, hidden),
+each box (P_Box_MM) and each loose ball (P_Ball_Paper_MM, ...);
 Levelinit copies the module's template from 3D Entities/PH over it, the
 template's objects placed by the placeholder's world matrix.  Here the
 templates' parts are placed the same way, as scene objects the terrain can
@@ -19,9 +20,11 @@ from ..core.nmo import Nmo, place, turn
 from ..core.obj import Triangle
 from ..view.scene import SceneObject, level_objects, load_level
 
-PLACEHOLDER = re.compile(r'^(P_Modul_\d+)_\d+$')
+PLACEHOLDER = re.compile(r'^(P_Modul_\d+|P_Box|P_Ball_(?:Paper|Wood|Stone))_\d+$')
+# mechanisms, and the boxes and loose balls to push
 FAN = 'P_Modul_18'
 NO_GROUND = {FAN, 'P_Modul_26'}  # the fan's air and the sack on its rope
+PUSHABLE = {'P_Box', 'P_Ball_Paper', 'P_Ball_Wood', 'P_Ball_Stone'}
 
 
 @dataclass
@@ -50,22 +53,38 @@ def placed(level: Path, nmo: Nmo) -> list[Placed]:
     return found
 
 
-def ground_parts(level: Path, game: Path, nmo: Nmo) -> list[SceneObject]:
-    """The mechanisms' parts the ball may roll on, placed, as floors."""
+def ground_parts(
+    level: Path,
+    game: Path,
+    nmo: Nmo,
+    moved: dict[tuple[str, str], tuple] | None = None,
+    pushables: bool = False,
+) -> list[SceneObject]:
+    """The mechanisms' parts the ball may roll on, placed, as floors; a part
+    in moved ((placeholder, part) -> (dx, dy, dz)) where it went; with
+    pushables, the boxes and loose balls too (which the ball shoves aside
+    as it rolls, so they are no ground and no wall to it)."""
+    moved = moved or {}
     templates: dict[str, list[SceneObject]] = {}
     parts = []
     for p in placed(level, nmo):
-        if p.kind in NO_GROUND:
+        if p.kind in NO_GROUND or (not pushables and p.kind in PUSHABLE):
             continue
         if p.kind not in templates:
             path = game / '3D Entities' / 'PH' / f'{p.kind}.nmo'
             templates[p.kind] = load_level(path, nmo, hidden=True) if path.is_file() else []
         m = p.matrix
         for obj in templates[p.kind]:
+            dx, dy, dz = moved.get((p.name, obj.name), (0.0, 0.0, 0.0))
+
+            def at(q, m=m, dx=dx, dy=dy, dz=dz):
+                x, y, z = place(m, q)
+                return (x + dx, y + dy, z + dz)
+
             triangles = [
                 Triangle(
                     t.material,
-                    [place(m, q) for q in t.points],
+                    [at(q) for q in t.points],
                     t.uvs,
                     [turn(m, n) for n in t.normals] if t.normals else t.normals,
                 )
@@ -76,7 +95,7 @@ def ground_parts(level: Path, game: Path, nmo: Nmo) -> list[SceneObject]:
                     f'{p.name}:{obj.name}',
                     ['Phys_Floors', 'Mechanism', p.kind],
                     triangles,
-                    place(m, obj.at),
+                    at(obj.at),
                 )
             )
     return parts
