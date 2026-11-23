@@ -57,6 +57,21 @@ class Outcome:
     def ball(self) -> str:
         return self.trace[-1][3] if self.trace else ''
 
+    @property
+    def kind(self) -> str:
+        """The ball it ended with, as the explorer names balls ('Wood')."""
+        return self.ball.replace('Ball_', '')
+
+    @property
+    def failure(self) -> tuple[tuple[float, float, float], int]:
+        """Where it went wrong and the point the ball was heading for: its
+        first fall, else where it got stuck, else where it ended."""
+        if self.falls:
+            return self.falls[0][1], self.falls[0][2]
+        if self.stuck:
+            return self.stuck[1], self.stuck[2]
+        return self.trace[-1][1], self.furthest
+
     def __str__(self) -> str:
         parts = [f'sector {self.sector}']
         if self.finished is not None:

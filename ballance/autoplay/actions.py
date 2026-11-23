@@ -20,9 +20,8 @@ from pathlib import Path
 
 from ..core.nmo import Nmo, place
 from ..verify.play import steer_from
-from ..view.scene import load_level
-from .explore import FLAME_UNDER, SPAWN_LIFT, Node, point
-from .modules import NO_GROUND, Placed
+from .explore import Node, point, spawn_moves
+from .modules import NO_GROUND, Placed, template
 from .runner import Runner
 from .search import nearest
 from .steer import SteerPoint
@@ -61,16 +60,6 @@ class Action:
             SteerPoint(a[0], a[2]),
             SteerPoint(self.through[0], self.through[1], push=PUSH),
         ]
-
-    @property
-    def end(self) -> tuple[float, float, float]:
-        """Where the ball is after it, about."""
-        return (self.through[0], self.approach[1], self.through[1])
-
-
-def template(game: Path, nmo: Nmo, kind: str):
-    path = game / '3D Entities' / 'PH' / f'{kind}.nmo'
-    return load_level(path, nmo, hidden=True) if path.is_file() else []
 
 
 def is_copy_of(name: str, part: str) -> bool:
@@ -209,10 +198,7 @@ class Actions:
         def attempt(job: tuple) -> Action | None:
             part, side, ball, spawn, approach, through = job
             action = Action(p.name, part, side, ball, spawn, approach, through, {})
-            moves = [(f'PR_Resetpoint_{sector:02d}', spawn[0], spawn[1] + SPAWN_LIFT, spawn[2])]
-            if sector > 1:
-                moves.append((f'PC_TwoFlames_{sector - 1:02d}', spawn[0],
-                              spawn[1] + SPAWN_LIFT - FLAME_UNDER, spawn[2]))
+            moves = spawn_moves(sector, spawn)
             points = [SteerPoint(spawn[0], spawn[2]), *action.points()]
             name = f'act_{p.name}_{part}_{side}_{ball}'
             self.runner.run(points, sector, ball, steer_from(sector) + 700, name=name, moves=moves)

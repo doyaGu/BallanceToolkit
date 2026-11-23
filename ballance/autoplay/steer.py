@@ -84,6 +84,11 @@ def parse(text: str) -> list[SteerPoint]:
     return points
 
 
+def path_length(points: list[SteerPoint]) -> float:
+    """How far it is along points, on X and Z."""
+    return sum(math.hypot(q.x - p.x, q.z - p.z) for p, q in zip(points, points[1:]))
+
+
 def format_points(points: list[SteerPoint]) -> str:
     return ';'.join(str(p) for p in points)
 

@@ -39,6 +39,17 @@ class Placed:
         return (self.matrix[12], self.matrix[13], self.matrix[14])
 
 
+_templates: dict[tuple[Path, str], list[SceneObject]] = {}
+
+
+def template(game: Path, nmo: Nmo, kind: str) -> list[SceneObject]:
+    """The parts of a mechanism's template (3D Entities/PH), loaded once."""
+    if (game, kind) not in _templates:
+        path = game / '3D Entities' / 'PH' / f'{kind}.nmo'
+        _templates[(game, kind)] = load_level(path, nmo, hidden=True) if path.is_file() else []
+    return _templates[(game, kind)]
+
+
 def placed(level: Path, nmo: Nmo) -> list[Placed]:
     """The level's mechanism placeholders."""
     found = []
@@ -65,16 +76,12 @@ def ground_parts(
     pushables, the boxes and loose balls too (which the ball shoves aside
     as it rolls, so they are no ground and no wall to it)."""
     moved = moved or {}
-    templates: dict[str, list[SceneObject]] = {}
     parts = []
     for p in placed(level, nmo):
         if p.kind in NO_GROUND or (not pushables and p.kind in PUSHABLE):
             continue
-        if p.kind not in templates:
-            path = game / '3D Entities' / 'PH' / f'{p.kind}.nmo'
-            templates[p.kind] = load_level(path, nmo, hidden=True) if path.is_file() else []
         m = p.matrix
-        for obj in templates[p.kind]:
+        for obj in template(game, nmo, p.kind):
             dx, dy, dz = moved.get((p.name, obj.name), (0.0, 0.0, 0.0))
 
             def at(q, m=m, dx=dx, dy=dy, dz=dz):

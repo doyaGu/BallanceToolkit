@@ -27,11 +27,12 @@ from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import NamedTuple
 
 from ..verify.play import steer_from
 from .runner import Runner
 from .search import clearance, find_path, nearest, neighbours
-from .steer import SteerPoint, simplify
+from .steer import SteerPoint, path_length, simplify
 from .terrain import CELL, CLIMB, Terrain, centre
 
 Node = tuple[int, int, int]
@@ -60,6 +61,17 @@ TRAFO_CLEAR = 4.5  # how far a way keeps from a trafo not to be taken
 def point(node: Node, ground: Terrain) -> tuple[float, float, float]:
     i, j, k = node
     return (centre(i), ground.layers[(i, j)][k], centre(j))
+
+
+def spawn_moves(sector: int, at: tuple[float, float, float]) -> list[tuple]:
+    """The moves that make sector's ball start at at (on the floor there):
+    its reset point above it, and the checkpoint before it, which the ball
+    then stands on at once, under that."""
+    x, y, z = at
+    moves = [(f'PR_Resetpoint_{sector:02d}', x, y + SPAWN_LIFT, z)]
+    if sector > 1:
+        moves.append((f'PC_TwoFlames_{sector - 1:02d}', x, y + SPAWN_LIFT - FLAME_UNDER, z))
+    return moves
 
 
 @dataclass
@@ -251,6 +263,16 @@ class Explorer:
         data = {k: {b: t.__dict__ for b, t in v.items()} for k, v in self.trials.items()}
         self.store.write_text(json.dumps(data, indent=0), encoding='utf-8')
 
+    def follow(self, points: list[SteerPoint], end: Node, ball: str, start_ball: str) -> None:
+        """Try links from the sector's start along points (ending at end
+        with ball, the sector started with start_ball); none: from the
+        links' own run-ups."""
+        if not points:
+            self.lead = None
+            return
+        self.lead, self.lead_end = list(points), end
+        self.lead_ball, self.lead_start = ball, start_ball
+
     def known(self, link: Link, ball: str, sector: int) -> Trial | None:
         if link.static:
             return Trial(True, False, 'static')
@@ -283,8 +305,7 @@ class Explorer:
         self, link: Link, ball: str, sector: int, rush: bool, offset: float = 0.0
     ) -> bool:
         """The link tried in sector (whose mechanisms are then live): the
-        sector's reset point (and the checkpoint before it, which the ball
-        then stands on at once) moved to the run-up."""
+        sector's start moved to the run-up, or after the lead."""
         s = point(self.spawn_for(link), self.ground)
         a, b = crossing(link, self.ground, offset)
         d = math.hypot(b[0] - a[0], b[2] - a[2]) or 1.0
@@ -295,11 +316,7 @@ class Explorer:
             SteerPoint(b[0], b[2], hold=-1 if rush else 0),
             SteerPoint(*past),
         ]
-        moves = [(f'PR_Resetpoint_{sector:02d}', s[0], s[1] + SPAWN_LIFT, s[2])]
-        if sector > 1:
-            moves.append(
-                (f'PC_TwoFlames_{sector - 1:02d}', s[0], s[1] + SPAWN_LIFT - FLAME_UNDER, s[2])
-            )
+        moves = spawn_moves(sector, s)
         rise = (link.lift - a[1]) if link.lift is not None else 0.0
         frames = (
             steer_from(sector) + 120 + int((math.dist(s, a) + d + 3 * rise) / 0.15) + 240
@@ -311,10 +328,7 @@ class Explorer:
             walk = simplify(path)[1:] if path else []
             points = self.lead + walk + points[1:]
             moves = []
-            length = sum(
-                math.hypot(q.x - p.x, q.z - p.z) for p, q in zip(points, points[1:])
-            )
-            frames = steer_from(sector) + int(length / 0.12) + 600
+            frames = steer_from(sector) + int(path_length(points) / 0.12) + 600
         start_ball = self.lead_start if self.lead is not None else ball
         out = self.runner.run(points, sector, start_ball, frames, moves=moves)
         arrived = None
@@ -338,7 +352,7 @@ class Explorer:
         return Trial(False, False)
 
     def try_all(self, wanted: list[tuple[Link, str]], sector: int) -> None:
-        wanted = [(l, b) for l, b in wanted if self.known(l, b, sector) is None]
+        wanted = [(link, b) for link, b in wanted if self.known(link, b, sector) is None]
         if not wanted:
             return
         self.log(f'  trying {len(wanted)} links')
@@ -356,12 +370,27 @@ class Explorer:
         self.save()
 
 
+class Step(NamedTuple):
+    """A link crossed or a trafo taken."""
+
+    kind: str  # 'link' or 'trafo'
+    a: Node  # from
+    b: Node  # to
+    ball: str  # the ball the link is crossed with, or the trafo turns it into
+    rush: bool = False  # crossed with a run
+    link: Link | None = None
+    offset: float = 0.0  # crossed this far to the link's left
+
+    def __str__(self) -> str:
+        marks = ('!' if self.rush else '') + ('^' if self.link and self.link.lift else '')
+        return f'{self.kind[0]}{marks}:{self.ball}'
+
+
 @dataclass
 class Way:
-    """A way through a sector: the steps in turn, each a link crossed or a
-    trafo taken, with the ball after it."""
+    """A way through a sector: the steps in turn."""
 
-    steps: list[tuple]  # kind ('link' or 'trafo'), from, to, ball after, rush, the link
+    steps: list[Step]
     cost: float
 
 
@@ -438,18 +467,18 @@ def find_way(
             if how[0] == 'link':
                 link = how[1]
                 trial = explorer.known(link, prev_ball, sector)
-                steps.append((
+                steps.append(Step(
                     'link', link.a, link.b, prev_ball, bool(trial and trial.rush), link,
                     trial.offset if trial else 0.0,
                 ))
             else:
-                steps.append(('trafo', prev_node, how[1], state[1], False, None, 0.0))
+                steps.append(Step('trafo', prev_node, how[1], state[1]))
             state = (prev_node, prev_ball)
         steps.reverse()
         untried = [
-            (s[5], s[3])
+            (s.link, s.ball)
             for s in steps
-            if s[0] == 'link' and explorer.known(s[5], s[3], sector) is None
+            if s.kind == 'link' and explorer.known(s.link, s.ball, sector) is None
         ]
         if not untried:
             return Way(steps, found[0])

@@ -32,10 +32,10 @@ from ..verify.play import steer_from
 from ..view import scene as scenes
 from .actions import Action, Actions
 from .explore import Explorer, Link, Patches, find_way, links, patches, point, route
-from .modules import NO_GROUND, PUSHABLE, fans, ground_parts, placed
+from .modules import NO_GROUND, PUSHABLE, Placed, fans, ground_parts, placed
 from .runner import Outcome, Runner
 from .search import nearest
-from .steer import SteerPoint
+from .steer import SteerPoint, path_length
 from .terrain import Terrain, terrain
 
 START_BALLS = {13: 'Stone'}  # Levelinit's AllLevel: every other level starts with wood
@@ -76,44 +76,35 @@ class World:
     def node(self, at, reach: int = 3):
         return nearest(self.ground, at, reach)
 
+    def reachable(self, start) -> set[int]:
+        """The patches that can be got to from start's over all links, the
+        untried ones taken to hold."""
+        out: dict[int, list[int]] = {}
+        for link in self.links:
+            out.setdefault(self.parts.of[link.a], []).append(self.parts.of[link.b])
+        seen = {self.parts.of[start]}
+        queue = deque(seen)
+        while queue:
+            for nxt in out.get(queue.popleft(), []):
+                if nxt not in seen:
+                    seen.add(nxt)
+                    queue.append(nxt)
+        return seen
+
     def frontier(self, start, toward) -> tuple[float, float, float] | None:
-        """The ground nearest toward that can be got to from start over all
-        links (the untried ones taken to hold): where a way runs out."""
+        """The ground nearest toward that can be got to from start: where a
+        way runs out."""
         if start is None:
             return None
-        out: dict[int, list[int]] = {}
-        for link in self.links:
-            out.setdefault(self.parts.of[link.a], []).append(self.parts.of[link.b])
-        seen = {self.parts.of[start]}
-        queue = deque(seen)
-        while queue:
-            for nxt in out.get(queue.popleft(), []):
-                if nxt not in seen:
-                    seen.add(nxt)
-                    queue.append(nxt)
-        best = min(
-            (n for p in seen for n in self.parts.members[p]),
-            key=lambda n: math.hypot(point(n, self.ground)[0] - toward[0],
-                                     point(n, self.ground)[2] - toward[2]),
+        return min(
+            (point(n, self.ground) for p in self.reachable(start) for n in self.parts.members[p]),
+            key=lambda q: math.hypot(q[0] - toward[0], q[2] - toward[2]),
         )
-        return point(best, self.ground)
 
     def reaches(self, start, goal) -> bool:
-        """Whether goal's patch can be got to from start's over all links,
-        the untried ones taken to hold."""
         if start is None or goal is None:
             return False
-        out: dict[int, list[int]] = {}
-        for link in self.links:
-            out.setdefault(self.parts.of[link.a], []).append(self.parts.of[link.b])
-        seen = {self.parts.of[start]}
-        queue = deque(seen)
-        while queue:
-            for nxt in out.get(queue.popleft(), []):
-                if nxt not in seen:
-                    seen.add(nxt)
-                    queue.append(nxt)
-        return self.parts.of[goal] in seen
+        return self.parts.of[goal] in self.reachable(start)
 
 
 @dataclass
@@ -139,6 +130,7 @@ class LevelExplorer:
         path = game / '3D Entities' / 'Level' / f'Level_{level:02d}.NMO'
         self.path = path
         self.base = scenes.load(path, nmo, hidden=True)
+        self.placed = placed(path, nmo)
         self.parts_placed = ground_parts(path, game, nmo)
         self.solid = [o for o in self.parts_placed if tall(o)]
         self.scene = self.base + self.parts_placed
@@ -182,15 +174,12 @@ class LevelExplorer:
     def world(self, moved: dict) -> World:
         key = frozenset((k, tuple(round(v, 1) for v in d)) for k, d in moved.items())
         if key not in self.worlds:
-            parts = ground_parts(self.path, self.game, self.nmo, moved)
-            solid = [
-                o for o in parts if tuple(o.name.split(':', 1)) not in self.soft and tall(o)
-            ]
-            shoved = [o for o in parts if tuple(o.name.split(':', 1)) in self.soft]
+            firm, shoved = [], []
+            for o in ground_parts(self.path, self.game, self.nmo, moved):
+                (shoved if tuple(o.name.split(':', 1)) in self.soft else firm).append(o)
             ground = terrain(
-                self.base + [o for o in parts if tuple(o.name.split(':', 1)) not in self.soft],
-                seams=True, headroom=HEADROOM, solids=solid, shoved=shoved,
-                fine=[o for o in parts if tuple(o.name.split(':', 1)) not in self.soft],
+                self.base + firm, seams=True, headroom=HEADROOM,
+                solids=[o for o in firm if tall(o)], shoved=shoved, fine=firm,
             )
             parts = patches(ground)
             found = links(ground, parts, self.lifts)
@@ -241,7 +230,7 @@ class LevelExplorer:
             if at is None or goal is None:
                 result.attempts.append('start or goal off the ground')
                 return False
-            self.lead(w, lead, at, now, start_ball, 1 if lead else 0)
+            w.explorer.follow(lead, at, now, start_ball)
             trafos = self.trafos(w.ground)
             way = find_way(w.explorer, w.links, at, goal, now, trafos, k, banned=banned)
             if way is None:
@@ -258,35 +247,28 @@ class LevelExplorer:
                         p.hold = -1
             out = self.runner.run(points, k, start_ball, SECTOR_FRAMES, name=f'{name}{attempt}')
             result.outcome = out
-            summary = ' '.join(
-                f"{s[0][0]}{'!' if s[4] else ''}{'^' if s[5] is not None and s[5].lift else ''}"
-                f':{s[3]}'
-                for s in way.steps
-            )
+            summary = ' '.join(str(s) for s in way.steps)
             result.attempts.append(f'{len(way.steps)} steps [{summary}]: {out}')
             self.log(f'  attempt {attempt}: {result.attempts[-1]}')
             if out.done:
                 return True
             if not out.trace:
                 return False
-            where = (
-                out.falls[0][1] if out.falls else out.stuck[1] if out.stuck else out.trace[-1][1]
-            )
+            where, index = out.failure
             result.failed_at = where
-            index = out.falls[0][2] if out.falls else out.stuck[2] if out.stuck else out.furthest
             if index < len(lead):
                 result.attempts.append('failed before the way began')
                 return False
             near = [
-                (min(math.dist(point(s[1], w.ground), where),
-                     math.dist(point(s[2], w.ground), where)), s)
-                for s in way.steps if s[0] == 'link' and not s[5].static
+                (min(math.dist(point(s.a, w.ground), where),
+                     math.dist(point(s.b, w.ground), where)), s)
+                for s in way.steps if s.kind == 'link' and not s.link.static
             ]
             near = [n for n in near if n[0] < NEAR_LINK]
             if near:
                 _, s = min(near, key=lambda n: n[0])
-                banned.add((s[5].key, s[3]))
-                self.log(f'  banning the link at {point(s[1], w.ground)} for {s[3]}')
+                banned.add((s.link.key, s.ball))
+                self.log(f'  banning the link at {point(s.a, w.ground)} for {s.ball}')
                 continue
             if at_mechanism_stop and out.stuck and any(
                 math.hypot(p.at[0] - where[0], p.at[2] - where[2]) < AT_MECHANISM
@@ -333,8 +315,8 @@ class LevelExplorer:
                 if acted.passed:
                     result = acted
             results.append(result)
-            if result.passed and result.outcome.ball:
-                ball = result.outcome.ball.replace('Ball_', '')
+            if result.passed and result.outcome.kind:
+                ball = result.outcome.kind
             if not result.passed:
                 last = result.attempts[-1] if result.attempts else ''
                 self.log(f'  sector {k} not passed: {last}')
@@ -398,7 +380,7 @@ class LevelExplorer:
         for i, a in enumerate(seq):
             for again in range(PUSH_AGAIN + 1):
                 w = self.world(moved)
-                self.lead(w, points, at, now, ball, 1 if points else 0)
+                w.explorer.follow(points, at, now, ball)
                 target = w.node(a.spawn)
                 trafos = self.trafos(w.ground)
                 way = find_way(w.explorer, w.links, at, target, now, trafos, k, want_ball=a.ball)
@@ -407,14 +389,13 @@ class LevelExplorer:
                 segment = route(w.explorer, way, at, target, trafos, now)
                 points += segment if not points else segment[1:]
                 points += a.points()
-                length = sum(math.hypot(q.x - p.x, q.z - p.z) for p, q in zip(points, points[1:]))
-                frames = steer_from(k) + int(length / 0.1) + 120 * len(points) // 10 + 900
+                frames = steer_from(k) + int(path_length(points) / 0.1) + 12 * len(points) + 900
                 run = f'{name}_push{i + 1}' + (f'_{again}' if again else '')
                 out = self.runner.run(points, k, ball, frames, name=run)
                 if not out.trace or out.falls:
                     return f'push {i + 1} lost the ball: {out}'
                 moved = self.observe(self.runner.work / run / 'run.log', k)
-                now = out.ball.replace('Ball_', '') or now
+                now = out.kind or now
                 at = self.world(moved).node(out.trace[-1][1])
                 if at is None:
                     return f'push {i + 1} left the ball off the ground'
@@ -441,15 +422,5 @@ class LevelExplorer:
         where the level puts them."""
         return self.actions.moves(log, self.mechanisms(k), k)
 
-    def mechanisms(self, k: int) -> list:
-        return [
-            p for p in placed(self.path, self.nmo) if p.sector == k and p.kind not in NO_GROUND
-        ]
-
-    @staticmethod
-    def lead(w: World, points, at, now: str, start_ball: str, index: int) -> None:
-        if index == 0:
-            w.explorer.lead = None
-            return
-        w.explorer.lead, w.explorer.lead_end = list(points), at
-        w.explorer.lead_ball, w.explorer.lead_start = now, start_ball
+    def mechanisms(self, k: int) -> list[Placed]:
+        return [p for p in self.placed if p.sector == k and p.kind not in NO_GROUND]
