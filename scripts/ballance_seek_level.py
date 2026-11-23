@@ -5,20 +5,26 @@
 
 Each sector's way is sought from the state the last ended in (autoplay.seek).
 The commands found are written to WORK/route.ctl and played once more in a
-new game, to check they come to the same end.  To watch them, give the file
-to `nmo behavior run --control --window --delta 16.666666` on its stdin (the
-command is printed).
+new game, to check they come to the same end.  A whole route already in WORK
+that arrives no later is kept instead; --refine N goes over the route N
+times frame by frame (autoplay.refine), --route does so to the one in WORK.
+To watch them, give the file to `nmo behavior run --control --window --delta
+16.666666` on its stdin (the command is printed).
 """
 
 from __future__ import annotations
 
 import argparse
+import json
 import sys
 import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+from ballance.autoplay.level import START_BALLS  # noqa: E402
+from ballance.autoplay.refine import Refiner  # noqa: E402
+from ballance.autoplay.sim import Sim  # noqa: E402
 from ballance.autoplay.solve import Solver  # noqa: E402
 from ballance.core.nmo import Nmo, add_nmo_argument  # noqa: E402
 from ballance.verify import harness  # noqa: E402
@@ -37,28 +43,74 @@ def main() -> int:
     parser.add_argument('--on', action='store_true', help='Past a sector with no way, try the next')
     parser.add_argument('--quick', action='store_true', help='Keep each way as first found')
     parser.add_argument('--again', type=int, default=1, help='Times each sector is sought')
+    parser.add_argument('--refine', type=int, default=0, help='Times the way is refined by frames')
+    parser.add_argument('--route', action='store_true', help='Refine the route WORK already has')
     add_nmo_argument(parser)
     args = parser.parse_args()
     nmo = Nmo(args.nmo)
     began = time.time()
-    solver = Solver(nmo, args.game, args.level, args.work, book=args.book)
-    solution = solver.solve(
-        args.tries, args.first, args.last, args.on, not args.quick, not args.quick,
-        not args.quick, args.again,
-    )
-    route = args.work / 'route.ctl'
-    route.write_text('\n'.join(solution.commands() + ['step 300 0']) + '\n', encoding='utf-8')
-    passed = [leg.sector for leg in solution.legs]
-    print(
-        f'level {args.level}: sectors {passed} of {len(solver.goals)}, '
-        f'{"finished" if solution.finished else "not finished"} at frame {solution.frame}, '
-        f'{time.time() - began:.0f} s'
-    )
-    if not solution.legs or solution.missed:
-        return 1
-    state = solver.replay(solution, args.first)
-    same = state.frame == solution.frame and state.finished == solution.finished
-    print(f'played again: frame {state.frame}, {"the same" if same else "NOT the same"}')
+    route, best = args.work / 'route.ctl', args.work / 'best.json'
+
+    def arrived(frame: int) -> None:
+        """Notes the frame the route in WORK arrives at: one to beat."""
+        best.write_text(json.dumps({'level': args.level, 'frame': frame}), encoding='utf-8')
+
+    ball = START_BALLS.get(args.level, 'Wood')
+
+    def start(trace=None):
+        return Sim.start(
+            nmo, args.game, args.level, args.work / 'refine', args.first, ball, trace=trace
+        )
+
+    if args.route:
+        probe = start()
+        opening = list(probe.opening)
+        probe.close()
+        commands = [c for c in route.read_text(encoding='utf-8').split('\n') if c]
+        commands = commands[len(opening):-1]  # without the opening and the wait at the end
+        ok = True
+    else:
+        solver = Solver(nmo, args.game, args.level, args.work, book=args.book)
+        solution = solver.solve(
+            args.tries, args.first, args.last, args.on, not args.quick, not args.quick,
+            not args.quick, args.again,
+        )
+        opening, commands = solution.opening, solution.commands()[len(solution.opening):]
+        passed = [leg.sector for leg in solution.legs]
+        print(
+            f'level {args.level}: sectors {passed} of {len(solver.goals)}, '
+            f'{"finished" if solution.finished else "not finished"} at frame {solution.frame}, '
+            f'{time.time() - began:.0f} s'
+        )
+        if not solution.legs or solution.missed:
+            return 1
+        state = solver.replay(solution, args.first)
+        ok = state.frame == solution.frame and state.finished == solution.finished
+        print(f'played again: frame {state.frame}, {"the same" if ok else "NOT the same"}')
+        ok = ok and (solution.finished or bool(args.last))
+        # the route WORK has is kept if it is a whole one that arrives no later
+        kept = json.loads(best.read_text(encoding='utf-8')) if best.is_file() else {}
+        whole = solution.finished and args.first == 1
+        if whole and kept.get('level') == args.level and kept.get('frame', 1 << 30) <= state.frame:
+            print(f'kept the route already here: it arrives at frame {kept["frame"]}')
+            commands = [c for c in route.read_text(encoding='utf-8').split('\n') if c]
+            commands = commands[len(opening):-1]
+        else:
+            route.write_text(
+                '\n'.join(opening + commands + ['step 300 0']) + '\n', encoding='utf-8'
+            )
+            if whole:
+                arrived(state.frame)
+    for n in range(args.refine):
+        began = time.time()
+        refined, frame = Refiner(start, commands, args.work).run()
+        if frame is None or refined == commands:
+            break
+        commands = refined
+        route.write_text('\n'.join(opening + commands + ['step 300 0']) + '\n', encoding='utf-8')
+        if args.first == 1:
+            arrived(frame)
+        print(f'refined {n + 1}: arrives at frame {frame}, {time.time() - began:.0f} s')
     base = harness.ensure(nmo, args.first)
     print(
         f'watch: cd {args.game} && NMO_DATA_DIR={harness.DATA_DIR} {nmo.executable} behavior run '
@@ -66,7 +118,7 @@ def main() -> int:
         f'--path {args.game} --observe Ball_Wood --steer-object {BALLS} {base} '
         f'< {route} > /dev/null'
     )
-    return 0 if same and (solution.finished or args.last) else 1
+    return 0 if ok else 1
 
 
 if __name__ == '__main__':

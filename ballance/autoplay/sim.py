@@ -49,6 +49,19 @@ class State:
         return (self.velocity[0] ** 2 + self.velocity[2] ** 2) ** 0.5
 
 
+@dataclass(frozen=True)
+class Probe:
+    """Where holding keys and steering on left a copy of the game."""
+
+    keys: int
+    frame: int
+    deaths: int
+    checkpoints: int
+    finished: bool
+    at: Point3
+    speed: float
+
+
 def _state(line: str) -> State:
     doc = json.loads(line)
     play, ball = doc['gameplay'], doc.get('ball')
@@ -80,10 +93,13 @@ class Sim:
 
     @classmethod
     def start(
-        cls, nmo: Nmo, game: Path, level: int, work: Path, sector: int = 1, ball: str = 'Wood'
+        cls, nmo: Nmo, game: Path, level: int, work: Path, sector: int = 1, ball: str = 'Wood',
+        trace: Path | None = None,
     ) -> Sim:
         """The level's sector begun with ball, at the first frame the ball
-        takes keys; what the game writes goes to work."""
+        takes keys; what the game writes goes to work.  With trace, every
+        movable body's place is written there each frame (--physics-log),
+        complete once the game is closed."""
         source = game / '3D Entities' / 'Level' / f'Level_{level:02d}.NMO'
         work.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(source, work / 'Level_01.NMO')
@@ -94,7 +110,8 @@ class Sim:
             [
                 nmo.executable, 'behavior', 'run', '--control', '--physics', 'ivp',
                 '--write', str(work), '--path', str(game), '--observe', 'Ball_Wood',
-                '--steer-object', BALLS, str(base),
+                '--steer-object', BALLS,
+                *(['--physics-log', str(trace)] if trace else []), str(base),
             ],
             cwd=game, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL, text=True, env=env,
@@ -139,6 +156,26 @@ class Sim:
     def run(self, command: str) -> State:
         self.send(command)
         return self.receive()
+
+    def probe(self, hold: int, after: int, keys: tuple[int, ...], points: str) -> list[Probe]:
+        """What each of keys comes to, held for hold frames in a copy of the
+        game that then steers on through points for up to after: one Probe
+        for each, in their order.  The game itself stays where it is."""
+        self.stdin.write(f'probe {hold} {after} {",".join(str(k) for k in keys)} {points}\n')
+        self.stdin.flush()
+        found: list[Probe | None] = [None] * len(keys)
+        while True:
+            line = self.stdout.readline()
+            if not line:
+                raise RuntimeError('the game ended')
+            doc = json.loads(line)
+            if 'probe' not in doc:
+                self.state = _state(line)
+                return [p for p in found if p is not None]
+            found[doc['probe']] = Probe(
+                keys[doc['probe']], doc['frame'], doc['deaths'], doc['checkpoints'],
+                doc['finished'], tuple(doc['at']), doc['speed'],
+            )
 
     def fork(self) -> Sim:
         """A copy of the game as it waits now."""
