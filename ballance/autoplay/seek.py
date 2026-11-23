@@ -25,7 +25,9 @@ root to it are the way, and play again to the very same frames.
 Only so many copies wait at once; a state whose copy was let go is made
 again from its nearest waiting ancestor by its commands.
 
-A way found is then made shorter (shorten): stretches of it are run in one
+A way found is a way to beat (race): the search goes on with frames as
+what counts, flat out along the guide's way, keeping the quickest way that
+arrives.  It can be made shorter still (shorten): stretches of it are run in one
 go along the guide's way, plainly and flat out, and kept where the whole
 still arrives, sooner.  How sure it is, is counted by playing it a little
 off (sure).
@@ -39,7 +41,7 @@ import random
 from collections.abc import Callable
 from dataclasses import dataclass, field
 
-from .guide import Guide
+from .guide import BALL_UP, Guide
 from .sim import DOWN, LEFT, RIGHT, UP, Sim, State
 from .steer import SteerPoint, format_points, simplify
 
@@ -53,7 +55,7 @@ LIVE = 320  # copies of the game waiting at once
 TURN = 4  # states gone on from in a turn
 SLOWEST = 0.1  # units a frame: the least the ball is taken to make on a way
 SPARE = 120  # frames more than that a try may take
-TAIL = 6.0  # cells past where a try ends that it heads for, not to slow there
+TAIL = 45.0  # cells of the way past where a try ends that it is given, to see the road by
 MOVED = 1.0  # a body this far off where it began has been moved
 GONE = 15.0  # one this far under it has fallen off
 RESTLESS = 0.3  # a body moving this far with the ball still moves by itself
@@ -64,6 +66,19 @@ PUSH_NEAR = 22.0  # bodies this near are pushed at
 PUSH_FROM = 6.0  # from this far off
 PUSH_FRAMES = 90
 DEATH_BLAME, STALL_BLAME = 8.0, 4.0
+ON_LINE = 1.0  # ground this near a straight line's height is under it
+BESIDE_LINE = 1.5  # and this near, a cell to each side
+FAR_LINE = 40  # points of a way a straight line may pass
+SPEEDS = 0.2  # units a frame: the bands of speed states are told apart by, racing
+RACE_PACE = 5.0  # frames a unit of the guide's cost counts for, racing: twice what it needs
+RACE_FASTEST = 0.6  # units a frame: more than the ball makes over any stretch
+RACE_AGAIN = 20.0  # frames a state costs more each time it is gone on from, racing
+SEED_NEAR = 3.0  # a state this near one of the way found is given what that one did
+RACE_BETTER = 3  # frames fewer that take a cell from its state, racing
+RACE = (  # the options of a state's first turn, racing: label, cells, how
+    ('rush 16', 16, {'rush': True}), ('rush 32', 32, {'rush': True}),
+    ('rush 64', 64, {'rush': True}), ('go 32', 32, {}),
+)
 SKIPS = (2, 3, 5, 8)  # steps of a way replaced by one, when it is made shorter
 OFF_WAY = 6.0  # a state this far off the guide's way is not one it leads to
 AT_ONCE = 48  # ways tried side by side
@@ -89,6 +104,7 @@ class Node:
     sim: Sim | None
     version: int = -1  # the guide's, when asked
     rounds: int = 0  # times gone on from
+    spent: bool = False  # nothing more to try from it
     held: bool = True  # still its cell's state
     done: bool = False  # at the goal
 
@@ -119,6 +135,8 @@ class Seeker:
     root_sim: Sim
     log: Callable[[str], None] = print
     seed: int = 1
+    bodies: dict | None = None  # the sector's bodies where they begin, if the root has not all yet
+    greed: float = GREED  # how much what is left counts beside the frames so far
     tries: int = 0
     frames: int = 0
     nodes: dict[tuple, Node] = field(default_factory=dict)
@@ -127,7 +145,9 @@ class Seeker:
         self.random = random.Random(self.seed)
         first = self.root_sim.state
         self.guide.start_from(first.at, first.ball)
-        self.began = dict(first.bodies or {})
+        self.began = dict(self.bodies or first.bodies or {})
+        self.late = set(self.began) - set(first.bodies or {})  # not there yet at the root
+        self.racing, self.best, self.seeded = False, None, []
         self.restless = self._restless()
         self.root = self._node(None, 'start', (), first, self.root_sim)
         self.nodes[self.root.key] = self.root
@@ -155,20 +175,31 @@ class Seeker:
             if body in self.restless or name.startswith('Ball_'):
                 continue
             now = (state.bodies or {}).get(body)
+            if now is None and body in self.late:
+                continue  # not put there yet
             if now is None or now[1][1] < at[1] - GONE:
                 found.append((body, None))
             elif math.dist(now[1], at) > MOVED:
                 found.append((body, tuple(round(v / 2.0) for v in now[1])))
         return frozenset(found)
 
-    def _node(self, parent, label, commands, state: State, sim: Sim) -> Node:
-        key = (
+    def _cell(self, state: State) -> tuple:
+        return (
             math.floor(state.at[0] / CELL[0]),
             math.floor(state.at[1] / CELL[1]),
             math.floor(state.at[2] / CELL[0]),
             state.ball,
             self.moved(state),
         )
+
+    def _key(self, state: State) -> tuple:
+        """A state's cell; racing, with how fast the ball is, since the
+        sooner of two there is not the better if it is the slower."""
+        cell = self._cell(state)
+        return (*cell, min(2, int(state.speed / SPEEDS))) if self.racing else cell
+
+    def _node(self, parent, label, commands, state: State, sim: Sim) -> Node:
+        key = self._key(state)
         node = Node(parent, label, tuple(commands), state, key, 0.0, sim)
         self._ask(node)
         return node
@@ -179,11 +210,10 @@ class Seeker:
 
     def worth(self, node: Node) -> float:
         """Less is better: frames so far, what is left, and the turns it has had."""
-        return (
-            node.state.frame - self.root.state.frame
-            + GREED * FRAMES_A_CELL * node.left
-            + AGAIN * node.rounds
-        )
+        so_far = node.state.frame - self.root.state.frame
+        if self.racing:
+            return so_far + RACE_PACE * self.greed / GREED * node.left + RACE_AGAIN * node.rounds
+        return so_far + self.greed * FRAMES_A_CELL * node.left + AGAIN * node.rounds
 
     def _push(self, node: Node) -> None:
         self.pushed += 1
@@ -203,9 +233,11 @@ class Seeker:
 
     def guided(
         self, state: State, cells: float, rush: bool = False, aside: float = 0.0,
-        stop: bool = False,
+        stop: bool = False, pace: float = 1.0,
     ) -> tuple[str, float] | None:
-        """The command rolling the ball cells along the guide's way."""
+        """The command rolling the ball cells along the guide's way: flat out
+        (rush), to a side, to a stop there, or at pace times the speeds it
+        is steered at."""
         way = self.guide.ahead(state.at, state.ball, cells + TAIL)
         if len(way) < 2:
             return None
@@ -215,24 +247,58 @@ class Seeker:
             if gone >= cells:
                 cut = n
                 break
-        points = simplify([state.at] + way[1 : cut + 1])[1:]
+        on = (state.at[0], state.at[1] - BALL_UP, state.at[2])
+        points = simplify([on] + self.straight(on, way[1 : cut + 1]))[1:]
         if aside:
             dx, dz = points[-1].x - state.at[0], points[-1].z - state.at[2]
             length = math.hypot(dx, dz) or 1.0
             for p in points:
                 p.x, p.z = p.x - dz / length * aside, p.z + dx / length * aside
-        ends = cut == len(way) - 1 and gone < cells + TAIL
-        if ends:
-            # the way's end is the goal: on to where the goal itself is
-            points.append(SteerPoint(self.guide.goal[0], self.guide.goal[2]))
-        elif not stop:
-            points.append(SteerPoint(way[-1][0], way[-1][2]))
+        # the road on from there, for it to see: it ends as it comes to these
+        ahead = [] if stop else simplify([way[cut]] + self.straight(way[cut], way[cut + 1 :]))[1:]
+        if gone < cells or len(way) - 1 == cut or math.dist(way[-1], self.guide.goal) < 3.0:
+            # the way ends at the goal: on to where the goal itself is
+            ahead.append(SteerPoint(self.guide.goal[0], self.guide.goal[2]))
+            if cut == len(way) - 1:
+                points, ahead = points + ahead, []
         if rush:
-            for p in points:
+            for p in points + ahead:
                 p.hold = -1
         frames = int(gone / SLOWEST) + SPARE
-        passing = not ends and not stop
-        return f'steer {frames} {int(passing)} {format_points(points)}', gone
+        points += ahead
+        paced = f'pace={pace:g} ' if pace != 1.0 else ''
+        return f'steer {frames} {len(ahead)} {paced}{format_points(points)}', gone
+
+    def clear(self, a: Point3, b: Point3) -> bool:
+        """Whether the straight from a to b (places on the ground) runs over
+        ground all the way, a cell clear of its edges."""
+        layers = self.guide.ground.layers
+        steps = max(1, math.ceil(math.hypot(b[0] - a[0], b[2] - a[2]) / 0.5))
+        for n in range(1, steps):
+            t = n / steps
+            x, z, h = a[0] + (b[0] - a[0]) * t, a[2] + (b[2] - a[2]) * t, a[1] + (b[1] - a[1]) * t
+            i, j = math.floor(x), math.floor(z)
+            if not any(abs(hh - h) <= ON_LINE for hh in layers.get((i, j), [])):
+                return False
+            for di, dj in ((1, 0), (-1, 0), (0, 1), (0, -1)):
+                if not any(abs(hh - h) <= BESIDE_LINE for hh in layers.get((i + di, j + dj), [])):
+                    return False
+        return True
+
+    def straight(self, at: Point3, way: list[Point3]) -> list[Point3]:
+        """From a place on the ground, the way's points with those left out
+        that a straight line over clear ground passes: fewer bends to slow
+        down for, and less far."""
+        kept, last, n = [], at, 0
+        while n < len(way):
+            far = n
+            for m in range(min(len(way) - 1, n + FAR_LINE), n, -1):
+                if self.clear(last, way[m]):
+                    far = m
+                    break
+            kept.append(way[far])
+            last, n = way[far], far + 1
+        return kept
 
     def run_up(self, state: State, back: float, cells: float) -> tuple[str, str, float] | None:
         """Back from the way ahead, to a stop, and then along it flat out:
@@ -281,6 +347,25 @@ class Seeker:
         guide's way followed, and, for an option along it, its family and
         the kind of step it has to get past."""
         state, turn, found = node.state, node.rounds, []
+        if self.racing:
+            # flat out along the way first; then, a turn later each, what any state is given
+            if turn == 0:
+                for label, cells, how in RACE:
+                    made = self.guided(state, cells, **how)
+                    if made:
+                        found.append((label, (made[0],), made[1], '', ()))
+                return found
+            turn -= 1
+            if turn == 0:
+                # what the way found did from where it was near here, with this ball and world
+                near = [
+                    (math.dist(a.state.at, state.at), n) for n, (a, _) in enumerate(self.seeded)
+                    if a.state.ball == state.ball and math.dist(a.state.at, state.at) < SEED_NEAR
+                    and self.moved(a.state) == self.moved(state)
+                ]
+                if near:
+                    before = self.seeded[min(near)[1]][1]
+                    found.append((f'as before: {before.label}', before.commands, 0.0, '', ()))
 
         def guided(label, cells, family='', **how):
             made = self.guided(state, cells, **how)
@@ -339,7 +424,10 @@ class Seeker:
         return node.sim
 
     def _let_go(self) -> None:
-        live = [n for n in self.nodes.values() if n.sim is not None and n is not self.root]
+        live = [
+            n for n in self.nodes.values()
+            if n.sim is not None and n is not self.root and n is not self.best
+        ]
         if len(live) <= LIVE:
             return
         live.sort(key=self.worth)
@@ -351,7 +439,9 @@ class Seeker:
         taken = []
         while self.queue and len(taken) < TURN:
             worth, _, node = heapq.heappop(self.queue)
-            if not node.held or node in taken:
+            if not node.held or node.spent or node in taken:
+                continue
+            if self.racing and self._hopeless(node):
                 continue
             if node.version != self.guide.version:
                 self._ask(node)
@@ -366,6 +456,8 @@ class Seeker:
         state, parent = attempt.sim.state, attempt.parent
         self.frames += state.frame - parent.state.frame
         was = parent.state
+        if self.racing:
+            return self._end_race(attempt)
 
         def learn(failed: float, got_on: bool) -> None:
             if attempt.way:
@@ -400,6 +492,95 @@ class Seeker:
         self.nodes[node.key] = node
         return node
 
+    def _hopeless(self, node: Node) -> bool:
+        """Racing: it could not be at the goal sooner than the best is, going
+        straight there at the fastest the ball goes.  (What the guide has
+        left for it is no bound: its costs are more than distances.)"""
+        least = math.dist(node.state.at, self.guide.goal) / RACE_FASTEST
+        return node.state.frame + least >= self.best.state.frame
+
+    def _end_race(self, attempt: Try) -> Node | None:
+        state, was = attempt.sim.state, attempt.parent.state
+
+        def learn(failed: float) -> None:
+            if attempt.way:
+                self.guide.learn(was.at, was.ball, attempt.way + TAIL, state.at, failed)
+
+        if state.deaths > self.root.state.deaths:
+            learn(DEATH_BLAME)
+            attempt.sim.close()
+            return None
+        node = self._node(attempt.parent, attempt.label, attempt.commands, state, attempt.sim)
+        learn(STALL_BLAME if node.key == attempt.parent.key else 0.0)
+        if self._arrived(state):
+            if state.frame < self.best.state.frame:
+                if self.best.sim is not None and self.best.key not in self.nodes:
+                    self.best.sim.close()
+                self.best, node.done = node, True
+            else:
+                attempt.sim.close()
+            return None
+        holder = self.nodes.get(node.key)
+        if self._hopeless(node) or (
+            holder is not None
+            and (holder.state.frame <= state.frame + RACE_BETTER or holder is self.root)
+        ):
+            attempt.sim.close()
+            return None
+        if holder is not None:
+            holder.held = False
+            if holder.sim is not None:
+                holder.sim.close()
+                holder.sim = None
+        self.nodes[node.key] = node
+        return node
+
+    def race(self, goal: Node, tries: int) -> Node:
+        """The quickest way to the goal that tries more find, the way
+        already found to beat.  The search starts again from the root with
+        frames as what counts: a cell is told apart by the ball's speed
+        too, states are taken by the frames so far and what is left, and one
+        that could not beat the best is dropped.  From each, the guide's way is
+        run flat out first, near and far, and then what any state is given;
+        and where the way found did something of its own (keys, a push, a
+        wait), the same is tried again from the state that comes there
+        sooner."""
+        way, node = [], goal
+        while node is not None:
+            way.insert(0, node)
+            node = node.parent
+        self.seeded = list(zip(way, way[1:]))
+        self.racing, self.best = True, goal
+        for node in self.nodes.values():  # the first search's games, but the way's
+            if node.sim is not None and node not in way and node is not self.root:
+                node.sim.close()
+                node.sim = None
+        self.nodes, self.queue = {}, []
+        root = self.root
+        root.key, root.rounds, root.held, root.spent = self._key(root.state), 0, True, False
+        self._ask(root)
+        self.nodes[root.key] = root
+        self._push(root)
+        self.seek(self.tries + tries)
+        self.racing = False
+        base = self.root.state.frame
+        self.log(
+            f'    race: {len(self.nodes)} states, nearest '
+            f'{min(n.left for n in self.nodes.values()):.0f} left; best '
+            f'{self.best.state.frame - base} (the way found: {goal.state.frame - base})'
+        )
+        for near in (200, 50):
+            close = [n for n in self.nodes.values() if n.left < near]
+            old = [n for n in way if self.guide.remaining(n.state.at, n.state.ball) < near]
+            if close and old:
+                self.log(
+                    f'    race: under {near} left, soonest at frame '
+                    f'{min(n.state.frame for n in close) - base} '
+                    f'(the way found: {min(n.state.frame for n in old) - base}), '
+                    f'{len(close)} states, spent {sum(n.spent for n in close)}'
+                )
+        return self.best
+
     def seek(self, tries: int = 20000) -> Node | None:
         """Goes on till a try reaches the goal, or tries are spent."""
         turn = 0
@@ -411,6 +592,7 @@ class Seeker:
                 options = self.options(node)
                 node.rounds += 1
                 if not options:
+                    node.spent = self.racing
                     continue
                 sim = self.sim_of(node)
                 for label, given, way, family, ahead in options:
@@ -449,7 +631,7 @@ class Seeker:
                             reached = node
                 running = waiting
             for node in taken:
-                if node.held:
+                if node.held and not node.spent:
                     self._push(node)
             if reached is not None:
                 return reached

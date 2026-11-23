@@ -6,8 +6,7 @@ holds as bodies that can move are not, and the ways of a sector (guide) take
 them as things in the way and things to ride, each by its kind.  The
 game starts at the first sector; each sector's way is sought from the state
 the last one ended in (seek), with a Guide to that sector's checkpoint, or
-to the balloon at the end.  Between sectors the ball is stopped at the
-checkpoint while the game swaps the sectors.
+to the balloon at the end; the ball rolls on through each checkpoint.
 
 What the tries teach is kept in a book, by kind (book): given a file, it
 goes on from level to level.
@@ -35,7 +34,10 @@ from .sim import Sim, State
 from .space import ground, ground_with
 
 SWAP = 100  # frames a checkpoint takes to swap the sectors
-STOP = 150  # frames given the ball to stop at a checkpoint
+RACE_TRIES = 1500  # tries, at least, a way found is raced against with
+GREEDS = (2.5, 1.8, 3.5, 1.4, 5.0)  # the weights a sector is sought again with, in turn
+RACES = 2  # times it is raced against, each time the quicker way
+RACE_GAIN = 15  # frames a race must gain for another to be run
 SURE_OF = 12  # plays a little off a way is tried with
 SAME_PART = 3.0  # a body this near a part of its name is that part
 
@@ -49,7 +51,8 @@ class Leg:
     frames: int
     tries: int
     seconds: float
-    found: int = 0  # frames of the way as first found, before it was made shorter
+    found: int = 0  # frames of the way as first found
+    raced: int = 0  # and as the race left it, before it was made shorter
     sure: int | None = None  # of SURE_OF plays a little off, how many still arrived
 
 
@@ -113,22 +116,73 @@ class Solver:
 
     def solve(
         self, tries: int = 20000, first: int = 1, last: int | None = None, on: bool = False,
-        shorten: bool = True, sure: bool = True,
+        shorten: bool = True, sure: bool = True, race: bool = True, again_times: int = 1,
     ) -> Solution:
         """Seeks sectors first to last (the level's end), each with up to
         tries; stops at the first with no way found, or, with on, goes on
         with the next in a new game begun there (to try every sector: what
-        it comes to is no way through the level).  A way found is made
-        shorter (shorten) and played a little off SURE_OF times (sure)."""
+        it comes to is no way through the level).  A way found is raced
+        against for a quicker one (race), made shorter (shorten) and played a
+        little off SURE_OF times (sure); with again_times, each sector is
+        sought that often, with other weights, and its quickest way kept."""
         ball = START_BALLS.get(self.level, 'Wood')
         sim = Sim.start(self.nmo, self.game, self.level, self.work, first, ball)
         solution = Solution(self.level, list(sim.opening))
         for sector in range(first, (last or len(self.goals)) + 1):
             began = time.time()
-            seeker = Seeker(self.guide(sector, sim.state), sim, self.log)
-            self.log(f'== sector {sector} as {sim.state.ball}: {seeker.root.left:.0f} to go')
-            node = seeker.seek(tries)
-            self.book.save()
+            there = self._bodies(sim)
+            # the search is tried again with other weights, and the quickest way kept: where a
+            # frame's difference sends the ball another way, no one search is the best
+            seeker, node, leg = None, None, None
+            for again in range(max(1, again_times)):
+                tried = Seeker(
+                    self.guide(sector, there), sim, self.log, bodies=there.bodies,
+                    seed=again + 1, greed=GREEDS[again % len(GREEDS)],
+                )
+                if again == 0:
+                    self.log(f'== sector {sector} as {sim.state.ball}: {tried.root.left:.0f} to go')
+                came = tried.seek(tries)
+                self.book.save()
+                if came is None:
+                    if seeker is None:
+                        seeker = tried
+                    else:
+                        tried.close()
+                    continue
+                found = came.state.frame - sim.state.frame
+                if race:
+                    # raced against again and again, the quicker way the next to beat
+                    budget = max(RACE_TRIES, tried.tries * 3 // 2)
+                    for _ in range(RACES):
+                        quicker = tried.race(came, budget)
+                        gained = came.state.frame - quicker.state.frame
+                        came = quicker
+                        if gained < RACE_GAIN:
+                            break
+                raced = came.state.frame - sim.state.frame
+                if shorten:
+                    tried.close()
+                    came = tried.shorten(came)
+                self.log(
+                    f'  try {again + 1}: {came.state.frame - sim.state.frame} frames '
+                    f'(found: {found}, raced: {raced}); {tried.tries} tries'
+                )
+                if node is None or came.state.frame < node.state.frame:
+                    if node is not None:
+                        seeker.close()
+                        if node.sim is not None:
+                            node.sim.close()
+                    elif seeker is not None:
+                        seeker.close()
+                    seeker, node = tried, came
+                    leg = Leg(
+                        sector, sim.state.ball, commands(node), labels(node),
+                        node.state.frame - sim.state.frame, tried.tries, 0.0, found, raced,
+                    )
+                else:
+                    tried.close()
+                    if came.sim is not None:
+                        came.sim.close()
             if node is None:
                 near = min(seeker.nodes.values(), key=lambda n: n.left)
                 at, guide = near.state.at, seeker.guide
@@ -149,41 +203,32 @@ class Solver:
                 sim.close()
                 sim = Sim.start(self.nmo, self.game, self.level, self.work, sector + 1, held)
                 continue
-            found = node.state.frame - sim.state.frame
-            if shorten:
-                seeker.close()
-                node = seeker.shorten(node)
-            leg = Leg(
-                sector, sim.state.ball, commands(node), labels(node),
-                node.state.frame - sim.state.frame, seeker.tries, 0.0, found,
-                seeker.sure(node) if sure else None,
-            )
+            leg.sure = seeker.sure(node) if sure else None
             seeker.close(node)
             sim.close()
             sim = node.sim
             solution.finished = sim.state.finished
-            if not solution.finished:
-                leg.commands += self._rest(sim, sector)
             leg.seconds = time.time() - began
             solution.legs.append(leg)
             solution.frame = sim.state.frame
             self.log(
-                f'  {leg.frames} frames (found: {leg.found}) in {len(leg.labels)} steps; '
+                f'  {leg.frames} frames (found: {leg.found}, raced: {leg.raced}) in '
+                f'{len(leg.labels)} steps; '
                 f'{leg.tries} tries, {leg.seconds:.1f} s'
                 + (f'; sure {leg.sure} of {SURE_OF}' if leg.sure is not None else '')
             )
         sim.close()
         return solution
 
-    def _rest(self, sim: Sim, sector: int) -> list[str]:
-        """Stops the ball at the checkpoint it reached till the sectors are swapped."""
-        at, until = self.ground.marks[self.goals[sector - 1]], sim.state.frame + SWAP
-        given = [f'steer {STOP} 0 {at[0]:g},{at[2]:g}']
-        sim.run(given[0])
-        while sim.state.frame < until:
-            given.append(f'step {until - sim.state.frame} 0')
-            sim.run(given[-1])
-        return given
+    def _bodies(self, sim: Sim) -> State:
+        """A state with the sector's bodies as they begin: the game puts them
+        there a while after the checkpoint before, so a copy of it is run on."""
+        ahead, until = sim.fork(), sim.state.frame + SWAP
+        while ahead.state.frame < until and not ahead.state.finished:
+            ahead.step(until - ahead.state.frame, 0)
+        state = ahead.state
+        ahead.close()
+        return state
 
     def replay(self, solution: Solution, first: int = 1) -> State:
         """The state a new game comes to, given the solution's commands."""

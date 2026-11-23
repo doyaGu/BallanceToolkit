@@ -36,13 +36,15 @@ def main() -> int:
     parser.add_argument('--book', type=Path, help='What tries taught, kept across levels')
     parser.add_argument('--on', action='store_true', help='Past a sector with no way, try the next')
     parser.add_argument('--quick', action='store_true', help='Keep each way as first found')
+    parser.add_argument('--again', type=int, default=1, help='Times each sector is sought')
     add_nmo_argument(parser)
     args = parser.parse_args()
     nmo = Nmo(args.nmo)
     began = time.time()
     solver = Solver(nmo, args.game, args.level, args.work, book=args.book)
     solution = solver.solve(
-        args.tries, args.first, args.last, args.on, not args.quick, not args.quick
+        args.tries, args.first, args.last, args.on, not args.quick, not args.quick,
+        not args.quick, args.again,
     )
     route = args.work / 'route.ctl'
     route.write_text('\n'.join(solution.commands() + ['step 300 0']) + '\n', encoding='utf-8')
