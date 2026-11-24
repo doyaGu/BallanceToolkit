@@ -36,6 +36,7 @@ import copy
 import heapq
 import math
 from collections import defaultdict, deque
+from collections.abc import Iterator
 
 import numpy as np
 
@@ -78,6 +79,11 @@ BY_PART = 12.0  # a break this near a part that moves is crossed by it
 PUSH_COST = 10.0  # a step where a part that moves stands in the way
 TALL_BLOCKER = 6.0  # height over the covered ground, beyond ordinary pushable obstacles
 BLOCKED_LAUNCH_COST = 4000.0  # a tall body may need a heavier ball to move it
+RUN_UP_REACH = 26  # cells on either side of a valley to look for crests
+RUN_UP_DROP = 3.0  # a valley deep enough to give the ball speed
+RUN_UP_RISE = 1.3  # how much higher the far crest may be
+STONE_GRADE = 0.36  # beyond this, a stone ball needs a run-up
+STONE_CLIMB_COST = 400.0
 BALL_UP = 2.0  # the ball's middle above the floor it rolls on
 OFF_GROUND = (12, 3.0)  # cells a ball off the ground counts from a node within; a cell's cost
 BLAME_STEPS = 4  # the steps ahead of a failure that are blamed for it
@@ -119,6 +125,7 @@ class Ways:
         of, and those on one (space.ground_with), by the part's name; loose:
         those parts, kind and place."""
         self.ground, self.loose = ground, list(loose)
+        self.momentum = False
         self.in_way, self.on_top = dict(in_way or {}), dict(on_top or {})
         self.dead: set[Node] = set()  # nodes on parts no longer there
         self.switch: dict[Node, str] = {}
@@ -192,6 +199,69 @@ class Ways:
         if self.kinds[self.width[step]] == ('roll', 'beam'):
             return cost * BEAM_COST, self.width[step]  # a ball keeps on a ridge only now and then
         return cost, self.width[step]
+
+    def with_momentum(self) -> Ways | None:
+        """An alternative guide that approaches steep slopes with a run-up."""
+        runs = list(self._runs())
+        if not runs:
+            return None
+        new = copy.copy(self)
+        new.momentum = True
+        new.kinds, new._kinds = list(self.kinds), dict(self._kinds)
+        run = new.kind(('momentum',))
+        steep = new.kind(('steep roll',))
+        beams = {node for node, kind in self.width.items() if self.kinds[kind] == ('roll', 'beam')}
+        new.back = defaultdict(list)
+        for node, edges in self.back.items():
+            if node in beams:
+                continue
+            h = self.place(node)[1]
+            new.back[node] = [
+                (prior, cost, steep if self.kinds[kind][0] == 'roll'
+                 and h - self.place(prior)[1] > STONE_GRADE else kind)
+                for prior, cost, kind in edges if prior not in beams
+            ]
+        for a, b, length in runs:
+            new.back[b].append((a, length, run))
+            new.back[a].append((b, length, run))
+        return new
+
+    def _runs(self) -> Iterator[tuple[Node, Node, float]]:
+        """Straight rolls from crest to crest across supported ground."""
+        for axis in (0, 1):
+            strips = defaultdict(list)
+            for cell, heights in self.ground.layers.items():
+                if len(heights) == 1 and (*cell, 0) not in self.in_way:
+                    strips[cell[1 - axis]].append((cell[axis], heights[0]))
+            for across, strip in strips.items():
+                strip.sort()
+                for i in range(1, len(strip) - 1):
+                    _, low = strip[i]
+                    if not strip[i - 1][1] > low <= strip[i + 1][1]:
+                        continue
+                    first = last = i
+                    while first > max(0, i - RUN_UP_REACH):
+                        x, h = strip[first]
+                        before, higher = strip[first - 1]
+                        if x - before != 1 or abs(h - higher) > MOST_RISE:
+                            break
+                        first -= 1
+                    while last < min(len(strip) - 1, i + RUN_UP_REACH):
+                        x, h = strip[last]
+                        after, higher = strip[last + 1]
+                        if after - x != 1 or abs(h - higher) > MOST_RISE:
+                            break
+                        last += 1
+                    if first == i or last == i:
+                        continue
+                    a, ha = max(strip[first:i], key=lambda point: point[1])
+                    b, hb = max(strip[i + 1:last + 1], key=lambda point: point[1])
+                    if min(ha, hb) - low <= RUN_UP_DROP or abs(ha - hb) >= RUN_UP_RISE:
+                        continue
+                    if axis == 0:
+                        yield (a, across, 0), (b, across, 0), (b - a) * CELL
+                    else:
+                        yield (across, a, 0), (across, b, 0), (b - a) * CELL
 
     def with_parts(self, gone: set[str], come: list[tuple[str, np.ndarray]]) -> Ways:
         """These ways with parts elsewhere than they began: gone, the names
@@ -455,6 +525,8 @@ class Guide:
         price = {
             ball: [
                 (BLOCKED_LAUNCH_COST if kind[0] == 'blocked launch' and ball != 'Stone' else 0.0)
+                + (STONE_CLIMB_COST if self.ways.momentum and ball == 'Stone'
+                   and kind[0] in ('climb', 'steep roll') else 0.0)
                 + self.book.price(
                     ball, kind,
                     self.flight_doubt * max(0.0, kind[1] - TOP_SPEED[ball])

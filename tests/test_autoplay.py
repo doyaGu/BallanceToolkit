@@ -125,6 +125,19 @@ class GuideTests(unittest.TestCase):
         kinds = {guide.ways.kinds[kind] for _, _, _, kind in guide.steps(start, 'Stone', 120.0)}
         self.assertIn(('blocked launch', 'MovablePlank'), kinds)
 
+    def test_momentum_route_crosses_a_valley_with_continuous_support(self):
+        heights = (4, 4, 3.2, 2.4, 1.6, 0.8, 0, 0.8, 1.6, 2.4, 3.2, 4, 4)
+        terrain = ground(*((i, i + 1, 0, 5, h) for i, h in enumerate(heights)))
+        ways = Ways(terrain).with_momentum()
+        self.assertIsNotNone(ways)
+        guide = Guide(ways, (12.5, 4.0, 2.5))
+        steps = guide.steps((0.5, 6.0, 2.5), 'Stone', 30.0)
+        self.assertIn(('momentum',), {ways.kinds[kind] for _, _, _, kind in steps})
+
+        for j in range(5):
+            del terrain.layers[(6, j)]
+        self.assertIsNone(Ways(terrain).with_momentum())
+
 
 class SearchTests(unittest.TestCase):
     def test_idle_sampling_detects_delayed_plate_motion(self):

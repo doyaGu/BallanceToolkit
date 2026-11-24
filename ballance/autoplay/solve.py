@@ -317,11 +317,12 @@ class Solver:
                 )
 
     def _seeker(
-        self, sector: int, there: State, sim: Sim, n: int, *, retry: bool = False,
+        self, sector: int, there: State, sim: Sim, n: int, *,
+        retry: bool = False, guide: Guide | None = None,
     ) -> Seeker:
         """The n-th search of a sector (from 0), each with a seed and weights of its own."""
         return Seeker(
-            self.guide(sector, there, retry=retry), sim, self.log,
+            guide or self.guide(sector, there, retry=retry), sim, self.log,
             bodies=there.bodies, seed=n + 1,
             greed=GREEDS[n % len(GREEDS)], turns=there.turns, parts=self.loose(there),
         )
@@ -334,6 +335,9 @@ class Solver:
         Return the first successful search and any commands it ran before
         searching. If none arrives, return the regular search that got nearest.
         """
+        run = self._try_momentum(sector, there, sim, min(tries, RETRY_TRIES))
+        if run is not None:
+            return run
         seekers = [self._seeker(sector, there, sim, n) for n in range(seeds)]
         selected = None
         try:
@@ -358,6 +362,29 @@ class Solver:
             for seeker in seekers:
                 if seeker is not selected:
                     seeker.close()
+
+    def _try_momentum(self, sector: int, there: State, sim: Sim, tries: int) -> _Attempt | None:
+        """Try a route with room to gain speed before steep climbs."""
+        if sim.state.ball != 'Stone' or tries <= 0:
+            return None
+        ways = self.ways(there).with_momentum()
+        if ways is None:
+            return None
+        guide = Guide(ways, self.ground.marks[self.goals[sector - 1]])
+        seeker = self._seeker(sector, there, sim, 0, guide=guide)
+        attempt = _Attempt(seeker)
+        try:
+            if not any(
+                ways.kinds[kind] == ('momentum',)
+                for _, _, _, kind in guide.steps(sim.state.at, sim.state.ball, math.inf)
+            ):
+                return None
+            self.log(f'== sector {sector} as {sim.state.ball}: looking for a run-up')
+            attempt.goal = seeker.seek(tries)
+            return attempt if attempt.goal is not None else None
+        finally:
+            if attempt.goal is None:
+                attempt.close()
 
     @staticmethod
     def _seek_in_turn(seekers: list[Seeker], tries: int) -> tuple[Seeker | None, Node | None]:
