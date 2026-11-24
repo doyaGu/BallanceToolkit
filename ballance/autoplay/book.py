@@ -19,7 +19,9 @@ DEAREST = 400.0  # the most a kind of step is made to cost
 TRUST = 2.0  # wins a kind is given before any is seen
 MOST = 20000  # a count that gets here is halved, with its other
 # how often an option of each family gets on, before any is seen
-FAMILIES = {'go': 0.6, 'rush': 0.4, 'aside': 0.3, 'stop': 0.25, 'runup': 0.3}
+FAMILIES = {
+    'go': 0.6, 'rush': 0.4, 'aside': 0.3, 'stop': 0.25, 'runup': 0.3, 'careful': 0.35,
+}
 
 
 def _name(*parts) -> str:

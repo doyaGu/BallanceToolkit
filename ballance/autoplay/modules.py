@@ -17,14 +17,15 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from ..core.nmo import Nmo, place, turn
-from ..core.obj import Triangle
-from ..view.scene import SceneObject, level_objects, load_level
+from ..core.obj import Triangle, read_obj
+from ..view.scene import SceneObject, _cached, level_objects, load_level
 
 PLACEHOLDER = re.compile(r'^(P_Modul_\d+|P_Box|P_Ball_(?:Paper|Wood|Stone))_\d+$')
 # mechanisms, and the boxes and loose balls to push
 FAN = 'P_Modul_18'
 NO_GROUND = {FAN, 'P_Modul_26'}  # the fan's air and the sack on its rope
 PUSHABLE = {'P_Box', 'P_Ball_Paper', 'P_Ball_Wood', 'P_Ball_Stone'}
+COLLISION = re.compile(r'_Coll?\d*_')  # a mesh the physics collides with, not one drawn
 
 
 @dataclass
@@ -46,8 +47,71 @@ def template(game: Path, nmo: Nmo, kind: str) -> list[SceneObject]:
     """The parts of a mechanism's template (3D Entities/PH), loaded once."""
     if (game, kind) not in _templates:
         path = game / '3D Entities' / 'PH' / f'{kind}.nmo'
-        _templates[(game, kind)] = load_level(path, nmo, hidden=True) if path.is_file() else []
+        parts = load_level(path, nmo, hidden=True) if path.is_file() else []
+        _templates[(game, kind)] = _colliding(path, nmo, parts) if parts else parts
     return _templates[(game, kind)]
+
+
+def _box(points) -> tuple[list[float], list[float]]:
+    return (
+        [min(p[k] for p in points) for k in range(3)],
+        [max(p[k] for p in points) for k in range(3)],
+    )
+
+
+def _colliding(path: Path, nmo: Nmo, parts: list[SceneObject]) -> list[SceneObject]:
+    """The parts as the physics has them: where a template has collision
+    meshes of its own (the convex pieces a body is physicalized with, drawn
+    nowhere), a part is those of them that lie in its mesh's room, placed as
+    it is, in place of the mesh drawn.  A plank with a cut-out target is a
+    plank to roll on."""
+    cache = _cached(path, nmo)
+    meshes = {}
+    for obj_path in (cache / 'meshes').glob('*.obj'):
+        found = re.search(r'_(\d+)\.obj$', obj_path.name)
+        if found:
+            meshes[int(found.group(1))] = obj_path
+    objects = {o['name']: o for o in level_objects(path, nmo)}
+    drawn = {int(o['mesh']) for o in objects.values() if o.get('mesh')}
+    pieces = [
+        (number, read_obj(file)) for number, file in sorted(meshes.items())
+        if number not in drawn and COLLISION.search(file.name)
+    ]
+    if not pieces:
+        return parts
+    rooms = {}  # by mesh drawn: parts drawn with one mesh are given the same pieces
+    for part in parts:
+        o = objects.get(part.name)
+        if o and o.get('mesh') and int(o['mesh']) in meshes and int(o['mesh']) not in rooms:
+            mesh = int(o['mesh'])
+            rooms[mesh] = _box([p for t in read_obj(meshes[mesh]) for p in t.points])
+    given: dict[int, list] = {}
+    for _, triangles in pieces:
+        low, high = _box([p for t in triangles for p in t.points])
+        best, most = None, 0.0
+        for name, (a, b) in rooms.items():
+            shared = 1.0
+            for k in range(3):
+                shared *= max(0.0, min(high[k], b[k]) - max(low[k], a[k]))
+            if shared > most:
+                best, most = name, shared
+        if best is not None:
+            given.setdefault(best, []).extend(triangles)
+    found = []
+    for part in parts:
+        o = objects.get(part.name) or {}
+        mesh = int(o['mesh']) if o.get('mesh') else None
+        if mesh not in given:
+            found.append(part)
+            continue
+        m = o['matrix']
+        triangles = [
+            Triangle(t.material, [place(m, p) for p in t.points], t.uvs,
+                     [turn(m, n) for n in t.normals] if t.normals else t.normals)
+            for t in given[mesh]
+        ]
+        found.append(SceneObject(part.name, part.groups, triangles, part.at))
+    return found
 
 
 def placed(level: Path, nmo: Nmo) -> list[Placed]:

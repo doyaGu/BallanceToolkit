@@ -43,6 +43,10 @@ def main() -> int:
     parser.add_argument('--on', action='store_true', help='Past a sector with no way, try the next')
     parser.add_argument('--quick', action='store_true', help='Keep each way as first found')
     parser.add_argument('--again', type=int, default=1, help='Times each sector is sought')
+    parser.add_argument(
+        '--seeds', type=int, default=1,
+        help='Searches of a sector gone on with in turn, the first to arrive kept',
+    )
     parser.add_argument('--refine', type=int, default=0, help='Times the way is refined by frames')
     parser.add_argument('--route', action='store_true', help='Refine the route WORK already has')
     add_nmo_argument(parser)
@@ -73,7 +77,7 @@ def main() -> int:
         solution = solver.solve(
             tries=args.tries, first=args.first, last=args.last, on=args.on,
             shorten=not args.quick, sure=not args.quick, race=not args.quick,
-            again_times=args.again,
+            again_times=args.again, seeds=args.seeds,
         )
         opening, commands = solution.opening, solution.commands()[len(solution.opening):]
         passed = [leg.sector for leg in solution.legs]

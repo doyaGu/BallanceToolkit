@@ -43,6 +43,7 @@ class State:
     velocity: Point3  # a frame's move
     bodies: dict[int, tuple[str, Point3]] | None  # the movable physical bodies, by id
     next: int | None  # the point a steer command was heading for when it ended
+    turns: dict[int, tuple] | None = None  # the bodies' axes, three rows of three (bodies 2)
 
     @property
     def speed(self) -> float:
@@ -78,6 +79,10 @@ def _state(line: str) -> State:
             None if bodies is None else {b[0]: (b[1], (b[2], b[3], b[4])) for b in bodies}
         ),
         next=doc['steer']['next'] if 'steer' in doc else None,
+        turns=(
+            {b[0]: tuple(b[5:14]) for b in bodies}
+            if bodies and len(bodies[0]) >= 14 else None
+        ),
     )
 
 
@@ -117,7 +122,7 @@ class Sim:
             stderr=subprocess.DEVNULL, text=True, env=env,
         )
         sim = cls(process.stdin, process.stdout, work, process)
-        sim.opening = ['bodies 1']
+        sim.opening = ['bodies 2']
         while sim.state.frame < steer_from(sector):  # the harness's own checkpoints end a step
             sim.opening.append(f'step {steer_from(sector) - sim.state.frame} 0')
             sim.run(sim.opening[-1])

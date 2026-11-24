@@ -32,6 +32,7 @@ tells its tries); till then the blame waits.
 
 from __future__ import annotations
 
+import copy
 import heapq
 import math
 from collections import defaultdict, deque
@@ -40,24 +41,31 @@ import numpy as np
 
 from .book import Book
 from .search import CLIMB, Node, nearest, neighbours
+from .space import SAME, room, tops
 from .terrain import CELL, Terrain, centre
 
 Point3 = tuple[float, float, float]
 BALLS = ('Wood', 'Stone', 'Paper')
 GRAVITY = 0.018  # a frame, a frame: how the ball falls (measured)
 EASY = 0.3  # units a frame: a speed the ball has anywhere
-FASTEST = 0.75  # the most it is taken to fly off an edge at
+FASTEST = 0.75  # the most it is taken to fly off an edge at, by any ball
 # and by each: flat out on level ground a wood or stone ball comes to about 0.55 a frame and
 # paper to 0.45 (measured); a little more is left for a run down a slope to an edge
 TOP_SPEED = {'Wood': 0.6, 'Stone': 0.6, 'Paper': 0.5}
 DOUBT = 200.0  # losses taken before any is seen, a unit a frame a flight asks beyond TOP_SPEED
+RUN_DOWN = 0.35  # more than FASTEST a flight may need, where a run down to it gives the rest
+RUN_UP = 25  # cells behind an edge looked along for ground falling to it, a run down to it
+ROLLING = 5.0 / 7.0  # of what a ball loses in height, the part that is speed (a solid ball)
 SAG = 1.0  # a ball this far under an edge as it comes to it still gets on
 FLIGHT = 36  # cells: the furthest a flight is followed
 RAYS = 16  # the directions flights are followed in
 FLIGHT_COST = 6.0  # a flight, more than its length
 OVERHEAD = 6.0  # ground this much higher than a flight's start is over it, not in its way
+CLEAR = 0.5  # ground this much over a flight's curve is in its way
 SPEED_COST = 80.0  # a unit a frame faster than EASY it needs
 LEVEL = 1.0  # ground this near in height beside a node goes on from it
+BEAM_COST = 4.0  # a step along a ridge, times its length: taken where nothing else goes
+MOST_RISE = 1.4  # the most a roll climbs from one cell to the next
 LIFT_REACH = 14  # cells: how far from a fan the ground it lifts the ball to may be
 LIFT_RISE = (3.0, 45.0)  # how much higher it is
 LIFT_COST = 20.0
@@ -71,11 +79,22 @@ PUSH_COST = 10.0  # a step where a part that moves stands in the way
 BALL_UP = 2.0  # the ball's middle above the floor it rolls on
 OFF_GROUND = (12, 3.0)  # cells a ball off the ground counts from a node within; a cell's cost
 BLAME_STEPS = 4  # the steps ahead of a failure that are blamed for it
+PLACE = (6.0, 4.0)  # a place tries are counted at: across, and up
+PLACE_COST = 15.0  # cells a try lost at a place is worth, to a step into it
+PLACE_TRUST = 1.0  # wins a place is given before any is seen
+PLACE_DEAREST = 450.0  # the most a step into a place is made to cost
 SETTLE_AT = 60.0  # blame enough to work the costs out again
-SETTLE_TRIES = 160  # tries of the search between two workings out of the costs
+SETTLE_TRIES = 160  # tries of the search between two workings out of the costs, at least
+SETTLE_PART = 25  # and this part of the tries so far
 WIDE = (1.3, 150.0)  # costs are worked out as far as the start's, times this and more
 FALLS = (1, 2, 5, 10, 20, 40)  # the bands falls are told apart by
 NOWHERE = 1e6  # the cost from where no way is known, before how far off the goal is
+
+
+def part_kind(name: str) -> str:
+    """The kind a part is of, from its name: without the placeholder before
+    it and the number after it (the plates of a bridge are of one kind)."""
+    return name.split(':')[-1].rstrip('0123456789_')
 
 
 def _band(value: float, bands: tuple) -> float:
@@ -95,10 +114,11 @@ class Ways:
         loose: list[tuple[str, Point3]] = (),
     ) -> None:
         """in_way and on_top: the nodes a part that moves stands in the way
-        of, and those on one (space.ground_with), by the part's kind; loose:
+        of, and those on one (space.ground_with), by the part's name; loose:
         those parts, kind and place."""
         self.ground, self.loose = ground, list(loose)
-        in_way, on_top = in_way or {}, on_top or {}
+        self.in_way, self.on_top = dict(in_way or {}), dict(on_top or {})
+        self.dead: set[Node] = set()  # nodes on parts no longer there
         self.switch: dict[Node, str] = {}
         for name, at in (trafos or {}).items():
             kind = name.split('_')[2]
@@ -112,37 +132,136 @@ class Ways:
         self.back: dict[Node, list[tuple[Node, float, int]]] = defaultdict(list)
         self.lifts: dict[Node, list[tuple[Node, float, int]]] = defaultdict(list)
         layers = ground.layers
-        width: dict[Node, int] = {}
+        self.width: dict[Node, int] = {}
         for (i, j), heights in layers.items():
-            for k, h in enumerate(heights):
-                level = sum(
-                    any(abs(hh - h) <= LEVEL for hh in layers.get((i + di, j + dj), []))
-                    for di in (-1, 0, 1) for dj in (-1, 0, 1) if di or dj
-                )
-                width[(i, j, k)] = self.kind(
-                    ('roll', 'open' if level == 8 else 'edge' if level >= 5 else 'narrow')
-                )
+            for k in range(len(heights)):
+                self.width[(i, j, k)] = self._wide((i, j, k))
         for (i, j), heights in layers.items():
             for k, h in enumerate(heights):
                 for step, cost in neighbours(ground, (i, j, k)):
                     rise = layers[step[:2]][step[2]] - h
-                    if step in in_way:
-                        kind, cost = self.kind(('push', in_way[step])), cost + PUSH_COST
-                    elif step in on_top:
-                        kind = self.kind(('ride', on_top[step]))
-                    elif rise > CLIMB:
-                        kind = self.kind(('climb', min(3, math.ceil(rise))))
-                    elif rise < -CLIMB:
-                        kind = self.kind(('fall', _band(-rise, FALLS)))
-                    else:
-                        kind = width[step]
-                    self.back[step].append(((i, j, k), cost, kind))
+                    if rise > MOST_RISE:
+                        # where a ball can rest, a step it can take is a slope; a height this
+                        # much over the cell beside is another floor (a rail's next turn, a ledge)
+                        continue
+                    self.back[step].append(((i, j, k), *self._step(step, rise, cost)))
         self.rim: set[Node] = set()
+        self.flights: list[tuple[Node, Node]] = []
         for node, step, cost, speed, fall in self._flights():
             kind = self.kind(('flight', math.ceil(speed * 10) / 10, _band(fall, FALLS)))
             self.back[step].append((node, cost, kind))
+            self.flights.append((node, step))
         for fan in fans:
             self._lift(fan)
+
+    def _wide(self, node: Node) -> int:
+        """The kind of a roll onto a node: by how much ground is level round it."""
+        layers, (i, j, k) = self.ground.layers, node
+        h = layers[(i, j)][k]
+        level = sum(
+            any(abs(hh - h) <= LEVEL for hh in layers.get((i + di, j + dj), []))
+            for di in (-1, 0, 1) for dj in (-1, 0, 1) if di or dj
+        )
+        if (i, j, h) in self.ground.rails:
+            return self.kind(('roll', 'beam'))  # along a ridge: it holds only on the line
+        return self.kind(('roll', 'open' if level == 8 else 'edge' if level >= 5 else 'narrow'))
+
+    def _step(self, step: Node, rise: float, cost: float) -> tuple[float, int]:
+        """The cost and the kind of a step onto a node beside, rising so."""
+        if step in self.in_way:
+            return cost + PUSH_COST, self.kind(('push', part_kind(self.in_way[step])))
+        if step in self.on_top:
+            return cost, self.kind(('ride', part_kind(self.on_top[step])))
+        if rise > CLIMB:
+            return cost, self.kind(('climb', min(3, math.ceil(rise))))
+        if rise < -CLIMB:
+            return cost, self.kind(('fall', _band(-rise, FALLS)))
+        if self.kinds[self.width[step]] == ('roll', 'beam'):
+            return cost * BEAM_COST, self.width[step]  # a ball keeps on a ridge only now and then
+        return cost, self.width[step]
+
+    def with_parts(self, gone: set[str], come: list[tuple[str, np.ndarray]]) -> Ways:
+        """These ways with parts elsewhere than they began: gone, the names
+        of those no longer there (what was on them is on nothing, what they
+        stood in the way of is open); come, name and triangles of each where
+        it lies now (its faces that hold the ball are ground to ride, joined
+        to the ground beside them).  Flights are left as they were."""
+        new = copy.copy(self)
+        ground, layers = self.ground, dict(self.ground.layers)
+        new.ground = Terrain(layers, ground.rails, ground.tangents, ground.boxes, ground.marks)
+        new.back = defaultdict(list, self.back)  # each node's list shared till it is changed
+        new.in_way = {n: part for n, part in self.in_way.items() if part not in gone}
+        new.on_top = {n: part for n, part in self.on_top.items() if part not in gone}
+        new.width = dict(self.width)
+        new.dead = self.dead | {n for n, part in self.on_top.items() if part in gone}
+        for node in new.dead:
+            new.back[node] = []
+        for node, part in self.in_way.items():
+            if part in gone:
+                new.back[node] = [
+                    (prior, cost - PUSH_COST, self.width[node])
+                    if self.kinds[kind][0] == 'push' else (prior, cost, kind)
+                    for prior, cost, kind in self.back.get(node, [])
+                ]
+        fresh: set[Node] = set()
+        for _, triangles in come:
+            # ground the part lies on now, or over too low for the ball, is ground no more
+            for cell, (under, top) in room(triangles).items():
+                for k, h in enumerate(layers.get(cell, [])):
+                    if under - 0.1 < h < top - SAME:
+                        new.dead.add((*cell, k))
+                        new.back[(*cell, k)] = []
+        for name, triangles in come:
+            for cell, h in tops(triangles):
+                heights = layers.get(cell, [])
+                if any(
+                    abs(h - other) < SAME and (*cell, k) not in new.dead
+                    for k, other in enumerate(heights)
+                ):
+                    continue
+                layers[cell] = heights + [h]
+                new.on_top[(*cell, len(heights))] = name
+                fresh.add((*cell, len(heights)))
+        about = set(fresh)
+        for i, j, _ in fresh:
+            new.width[(i, j, _)] = new._wide((i, j, _))
+            for di in (-1, 0, 1):
+                for dj in (-1, 0, 1):
+                    about.update(
+                        (i + di, j + dj, k) for k in range(len(layers.get((i + di, j + dj), [])))
+                    )
+        own: set[Node] = set()
+        for node in about - new.dead:
+            h = layers[node[:2]][node[2]]
+            for step, cost in neighbours(new.ground, node):
+                rise = layers[step[:2]][step[2]] - h
+                if step in new.dead or rise > MOST_RISE or not (node in fresh or step in fresh):
+                    continue
+                if step not in own:
+                    own.add(step)
+                    new.back[step] = list(new.back.get(step, []))
+                new.back[step].append((node, *new._step(step, rise, cost)))
+        # a flight over where a part now lies higher than it set out from is stopped by it
+        if fresh:
+            lain = {(i, j): layers[(i, j)][k] for i, j, k in fresh}
+            stopped: dict[Node, set[Node]] = defaultdict(set)
+            for node, step in self.flights:
+                a, b = self.place(node), self.place(step)
+                n = max(2, int(math.dist((a[0], a[2]), (b[0], b[2])) / (CELL / 2)))
+                for t in range(1, n):
+                    x, z = a[0] + (b[0] - a[0]) * t / n, a[2] + (b[2] - a[2]) * t / n
+                    h = lain.get((math.floor(x / CELL), math.floor(z / CELL)))
+                    if h is not None and a[1] + 0.5 < h < a[1] + OVERHEAD:
+                        stopped[step].add(node)
+                        break
+            for step, nodes in stopped.items():
+                new.back[step] = [
+                    s for s in new.back.get(step, [])
+                    if not (s[0] in nodes and new.kinds[s[2]][0] == 'flight')
+                ]
+            new.flights = [f for f in self.flights if f[0] not in stopped.get(f[1], ())]
+        new.fresh = fresh
+        return new
 
     def unknown(self, a: Point3, b: Point3) -> int:
         """The kind of a break crossed somehow from a to b: by the part that
@@ -214,12 +333,33 @@ class Ways:
                 fall = h[part, None, None, None] - there
                 time = np.sqrt(2.0 * (np.maximum(fall, 0.0) + SAG) / GRAVITY)
                 speed = reach[None, None, :, None] / time
-                # ground standing higher than where it left, and not far overhead, is in its way
-                wall = ((fall < -0.5) & (fall > -OVERHEAD)).any(axis=3)
-                clear = ~np.logical_or.accumulate(wall, axis=2)[:, :, :, None]
+                # ground in its way: the ball falls along a curve, as the square of how far it
+                # has got, and what stands higher than it is by then, on the way, stops it
+                # (ground higher than where it left, any; a wall level with it, a deep fall)
+                over = np.where(fall > -OVERHEAD, -fall, -np.inf).max(axis=3)  # node, ray, reach
+                room = np.where(over > CLEAR, -np.inf, (CLEAR - over) / reach**2)
+                room = np.minimum.accumulate(room, axis=2)
+                deepest = np.full(room.shape, np.inf)
+                deepest[:, :, 1:] = room[:, :, :-1] * reach[1:] ** 2
+                clear = fall <= deepest[:, :, :, None]
                 lands = (
-                    (fall > -0.5) & (speed <= FASTEST) & clear & open_[part][:, :, None, None]
+                    (fall > -0.5) & (speed <= FASTEST + RUN_DOWN) & clear
+                    & open_[part][:, :, None, None]
                 )
+                # behind it, against the ray, ground on from it and higher: a run down to the edge
+                # gives speed of its own, and the flight asks the ball for only the rest
+                back = np.arange(1, RUN_UP + 1)
+                bi = np.floor(
+                    (x[part, None, None] - back[None, None, :] * dx[None, :, None]) / CELL
+                ).astype(np.int64)
+                bj = np.floor(
+                    (z[part, None, None] - back[None, None, :] * dz[None, :, None]) / CELL
+                ).astype(np.int64)
+                rise = table[rows(bi, bj)] - h[part, None, None, None]  # node, ray, back, layer
+                rise = np.where((rise > -LEVEL) & (rise < RUN_UP), rise, np.inf).min(axis=3)
+                on = np.logical_and.accumulate(np.isfinite(rise), axis=2)
+                drop = np.where(on, rise, 0.0).max(axis=2)  # node, ray
+                given = 2.0 * GRAVITY * ROLLING * np.maximum(drop, 0.0)
                 # in a cell, the highest it can come down on; along a ray, the first two cells
                 top = np.where(lands, there, -np.inf).max(axis=3)
                 layer = np.where(lands, there, -np.inf).argmax(axis=3)
@@ -230,6 +370,7 @@ class Ways:
                     c = hit[a, b]
                     f = h[part][a] - top[a, b, c]
                     v = reach[c] / np.sqrt(2.0 * (np.maximum(f, 0.0) + SAG) / GRAVITY)
+                    v = np.sqrt(np.maximum(v * v - given[a, b], 0.0))  # what the ball must add
                     cost = reach[c] * CELL + FLIGHT_COST + SPEED_COST * np.maximum(0.0, v - EASY)
                     r = row[a, b, c]
                     for n, rr, kk, cc, vv, ff in zip(part[a], r, layer[a, b, c], cost, v, f):
@@ -282,6 +423,11 @@ class Guide:
         self.unknown: dict[Node, list[tuple[Node, float, int]]] = defaultdict(list)  # breaks
         self.via: dict[tuple[Node, str], int] = {}  # the kind of each state's step toward the goal
         self.extra: dict[tuple[Node, Node, str], float] = defaultdict(float)
+        # what tries came to at each place, with each ball: got past, lost.  A kind of step
+        # that fails is dearer everywhere; a place that fails is dearer whatever the step
+        # into it, so that the way is taken round it, or with another ball
+        self.places: dict[tuple, list[int]] = {}
+        self._spots: dict[Node, tuple] = {}
         self.cost: dict[tuple[Node, str], float] = {}
         self.toward: dict[tuple[Node, str], tuple[Node, str]] = {}
         self.stale, self.blamed, self.version = True, 0.0, 0
@@ -307,6 +453,13 @@ class Guide:
         self.settled = self.tries
         if self.goal_node is None:
             return
+        hard = {}
+        for (spot, ball), (wins, losses) in self.places.items():
+            if losses:
+                hard[(spot, ball)] = min(
+                    PLACE_DEAREST, PLACE_COST * losses / (wins + PLACE_TRUST)
+                )
+        spot_of, dead = self.spot, self.ways.dead
         queue = []
         for ball in BALLS:
             kind = self.switch.get(self.goal_node)
@@ -328,18 +481,24 @@ class Guide:
             if node in self.switch and self.switch[node] != ball:
                 continue
             steps, crossed = self.back.get(node, []), self.unknown.get(node, [])
+            into = spot_of(node) if hard else None
             for before in came_as:
                 switched = SWITCH_COST if before != ball else 0.0
+                entered = hard.get((into, before), 0.0) if hard else 0.0
                 lifted = self.lifts.get(node, []) if before == 'Paper' else []
                 dear = price[before]
                 for source in (steps, lifted, crossed):
                     for prior, length, kind in source:
                         if prior in self.switch and self.switch[prior] != before:
                             continue  # it is never there as that ball
+                        if prior in dead:
+                            continue
                         total = (
                             cost + length + switched + dear[kind]
                             + self.extra.get((prior, node, before), 0.0)
                         )
+                        if entered and spot_of(prior) != into:
+                            total += entered
                         if total < self.cost.get((prior, before), math.inf):
                             self.cost[(prior, before)] = total
                             self.toward[(prior, before)] = (node, ball)
@@ -402,6 +561,17 @@ class Guide:
             self.unknown[v].append((u, cost, self.ways.unknown(self.place(u), self.place(v))))
             onward[u].append((v, False))
             self.stale = True
+
+    def spot(self, node: Node) -> tuple:
+        """The place a node is in."""
+        found = self._spots.get(node)
+        if found is None:
+            at = self.place(node)
+            found = self._spots[node] = (
+                math.floor(at[0] / PLACE[0]), math.floor(at[1] / PLACE[1]),
+                math.floor(at[2] / PLACE[0]),
+            )
+        return found
 
     def node(self, at: Point3, reach: int = 3) -> Node | None:
         """The node the ball at a place is on, or nearest."""
@@ -497,21 +667,26 @@ class Guide:
                 self.place(steps[n][0])[0] - ended[0], self.place(steps[n][0])[2] - ended[2]
             ),
         )
-        if not failed:
-            for _, _, with_, kind in steps[:near]:
-                self.book.step(with_, self.ways.kinds[kind], True)
-            return
-        for _, _, with_, kind in steps[: max(0, near - 1)]:
+        passed = steps[:near] if not failed else steps[: max(0, near - 1)]
+        for _, _, with_, kind in passed:
             self.book.step(with_, self.ways.kinds[kind], True)
+        for spot, with_ in {(self.spot(step), with_) for _, step, with_, _ in passed}:
+            self.places.setdefault((spot, with_), [0, 0])[0] += 1
+        if not failed:
+            return
         about = steps[max(0, near - 1) : near + BLAME_STEPS - 1]
         # of the steps about where it failed, the first that is more than a roll
         at_fault = next(
             (s for s in about if self.ways.kinds[s[3]][0] != 'roll'), about[min(1, len(about) - 1)]
         )
         self.book.step(at_fault[2], self.ways.kinds[at_fault[3]], False)
+        self.places.setdefault((self.spot(at_fault[1]), at_fault[2]), [0, 0])[1] += 1
         for node, step, with_, _ in about:
             self.extra[(node, step, with_)] += failed
         self.blamed += failed
-        if self.blamed >= SETTLE_AT and self.tries - self.settled >= SETTLE_TRIES:
+        # (the longer the search has gone on, the further apart: a long one learns slowly)
+        if self.blamed >= SETTLE_AT and self.tries - self.settled >= max(
+            SETTLE_TRIES, self.tries // SETTLE_PART
+        ):
             self.stale, self.blamed = True, 0.0
             self.version += 1

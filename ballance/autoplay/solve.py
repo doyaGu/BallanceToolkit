@@ -27,8 +27,9 @@ from pathlib import Path
 
 from ..core.nmo import Nmo
 from ..view import scene as scenes
+from ..view.scene import SceneObject
 from .book import Book
-from .guide import Guide, Ways
+from .guide import Guide, Ways, part_kind
 from .level import START_BALLS
 from .modules import fans, ground_parts
 from .seek import Node, Seeker, commands, labels
@@ -41,7 +42,8 @@ RACE_TRIES = 1500  # tries, at least, a way found is raced against with
 GREEDS = (2.5, 1.8, 3.5, 1.4, 5.0)  # the weights a sector is sought again with, in turn
 RACES = 2  # times it is raced against, each time the quicker way
 RACE_GAIN = 15  # frames a race must gain for another to be run
-RETRY_TRIES = 1200  # try a settled entry before spending the rest of the budget
+PORTFOLIO = 400  # tries a search of a sector goes on with before the next has its turn
+RETRY_TRIES = 3 * PORTFOLIO  # try a settled entry before spending the rest of the budget
 SURE_OF = 12  # plays a little off a way is tried with
 SAME_PART = 3.0  # a body this near a part of its name is that part
 
@@ -123,25 +125,31 @@ class Solver:
             n for n in names if n.startswith('PE_Balloon_')
         ][:1]
 
-    def ways(self, state: State) -> Ways:
-        """The ways of the level as a state has it: the parts the game holds
-        as bodies that can move are no ground, but things in the way and
-        things to ride (a part is a body's when it has its name and place)."""
-        loose = []
-        for name, at in (state.bodies or {}).values():
+    def loose(self, state: State) -> dict[int, SceneObject]:
+        """The parts the game holds as bodies that can move, by body: a part
+        is a body's when it has its name and place."""
+        found = {}
+        for body, (name, at) in (state.bodies or {}).items():
             near = [
                 p for p in self.parts
                 if name.startswith(p.name.split(':')[-1]) and math.dist(p.at, at) < SAME_PART
             ]
             if near:
-                loose.append(min(near, key=lambda p: math.dist(p.at, at)))
+                found[body] = min(near, key=lambda p: math.dist(p.at, at))
+        return found
+
+    def ways(self, state: State) -> Ways:
+        """The ways of the level as a state has it: the parts the game holds
+        as bodies that can move are no ground, but things in the way and
+        things to ride (a part is a body's when it has its name and place)."""
+        loose = list(self.loose(state).values())
         key = frozenset(p.name for p in loose)
         if key not in self._ways:
             fixed = [p for p in self.parts if p.name not in key]
             terrain, in_way, on_top = ground_with(self.scene, fixed, loose)
             self._ways[key] = Ways(
                 terrain, self.fans, self.trafos, in_way, on_top,
-                [(p.name.split(':')[-1], p.at) for p in loose],
+                [(part_kind(p.name), p.at) for p in loose],
             )
         return self._ways[key]
 
@@ -155,6 +163,7 @@ class Solver:
     def solve(
         self, tries: int = 20000, first: int = 1, last: int | None = None, on: bool = False,
         shorten: bool = True, sure: bool = True, race: bool = True, again_times: int = 1,
+        seeds: int = 1,
     ) -> Solution:
         """Seeks sectors first to last (the level's end), each with up to
         tries; stops at the first with no way found, or, with on, goes on
@@ -163,8 +172,9 @@ class Solver:
         against for a quicker one (race), made shorter (shorten) and played a
         little off SURE_OF times (sure); with again_times, each sector is
         sought that often, with other weights, and its quickest way kept.
-        A short retry from a settled checkpoint is tried before the
-        regular search spends its full budget."""
+        With seeds, the first attempt runs that many searches in turn (up to
+        tries each) and keeps the first to arrive. A short retry from a settled
+        checkpoint is tried before the regular searches spend their full budget."""
         ball = START_BALLS.get(self.level, 'Wood')
         sim = Sim.start(self.nmo, self.game, self.level, self.work, first, ball)
         solution = Solution(self.level, list(sim.opening))
@@ -173,7 +183,7 @@ class Solver:
             for sector in range(first, end + 1):
                 at_checkpoint = bool(solution.legs and solution.legs[-1].sector == sector - 1)
                 found = self._find_leg(
-                    sector, sim, at_checkpoint, tries=tries,
+                    sector, sim, at_checkpoint, tries=tries, seeds=seeds,
                     again_times=again_times, shorten=shorten, sure=sure, race=race,
                 )
                 if found is None:
@@ -196,7 +206,7 @@ class Solver:
 
     def _find_leg(
         self, sector: int, sim: Sim, at_checkpoint: bool, *,
-        tries: int, again_times: int, shorten: bool, sure: bool, race: bool,
+        tries: int, seeds: int, again_times: int, shorten: bool, sure: bool, race: bool,
     ) -> tuple[Leg, Sim] | None:
         """Choose a way through one sector and return the game at its goal."""
         began = time.time()
@@ -205,10 +215,15 @@ class Solver:
         failure: Seeker | None = None
         try:
             for again in range(max(1, again_times)):
-                attempt = self._search_sector(
-                    sector, there, sim, tries, again, at_checkpoint and again == 0,
-                )
+                if again == 0:
+                    attempt = self._portfolio(
+                        sector, there, sim, tries, max(1, seeds), at_checkpoint,
+                    )
+                else:
+                    attempt = _Attempt(self._seeker(sector, there, sim, seeds + again))
                 try:
+                    if again:
+                        attempt.goal = attempt.seeker.seek(tries)
                     self.book.save()
                     if attempt.goal is None:
                         if failure is None:
@@ -288,40 +303,72 @@ class Solver:
             f'({x:.0f}, {y:.0f}, {z:.0f}) as {near.state.ball}, before '
             + ' '.join('/'.join(str(p) for p in kind) for kind in ahead[:5])
         )
-
-
-
+        for ball in sorted({node.state.ball for node in nearest}):
+            for node in [n for n in nearest if n.state.ball == ball][:2]:
+                x, y, z = node.state.at
+                marks = [
+                    name for name, place in self.ground.marks.items()
+                    if math.dist(place, node.state.at) < 8.0
+                ]
+                self.log(
+                    f'    {node.left:.0f} left at ({x:.0f}, {y:.0f}, {z:.0f}) as '
+                    f'{ball or "none"}, speed {node.state.speed:.2f}, by "{node.label}", '
+                    f'turns {node.rounds}: {node.came}; near {marks}'
+                )
 
     def _seeker(
         self, sector: int, there: State, sim: Sim, n: int, *, retry: bool = False,
     ) -> Seeker:
         """The n-th search of a sector (from 0), each with a seed and weights of its own."""
         return Seeker(
-            self.guide(sector, there, retry=retry), sim, self.log, bodies=there.bodies,
-            seed=n + 1, greed=GREEDS[n % len(GREEDS)],
+            self.guide(sector, there, retry=retry), sim, self.log,
+            bodies=there.bodies, seed=n + 1,
+            greed=GREEDS[n % len(GREEDS)], turns=there.turns, parts=self.loose(there),
         )
 
-    def _search_sector(
-        self, sector: int, there: State, sim: Sim, tries: int, n: int, at_checkpoint: bool,
+    def _portfolio(
+        self, sector: int, there: State, sim: Sim, tries: int, seeds: int, at_checkpoint: bool,
     ) -> _Attempt:
-        seeker = self._seeker(sector, there, sim, n)
-        attempt = _Attempt(seeker)
+        """Try regular searches in turn, with a settled retry if they stall.
+
+        Return the first successful search and any commands it ran before
+        searching. If none arrives, return the regular search that got nearest.
+        """
+        seekers = [self._seeker(sector, there, sim, n) for n in range(seeds)]
+        selected = None
         try:
-            if n == 0:
-                self.log(f'== sector {sector} as {sim.state.ball}: {seeker.root.left:.0f} to go')
+            self.log(f'== sector {sector} as {sim.state.ball}: {seekers[0].root.left:.0f} to go')
             first_budget = min(tries, RETRY_TRIES) if at_checkpoint else tries
-            attempt.goal = seeker.seek(first_budget)
-            if attempt.goal is None and at_checkpoint:
-                # Keep the queue but release its live copies while trying the settled entry.
-                seeker.close()
+            winner, goal = self._seek_in_turn(seekers, first_budget)
+            if winner is None and at_checkpoint:
+                # Keep the queues but release their live copies while trying the settled entry.
+                for seeker in seekers:
+                    seeker.close()
                 retry = self._retry_checkpoint(sector, sim, first_budget)
                 if retry is not None:
                     return retry
-                attempt.goal = seeker.seek(tries)
-            return attempt
-        except BaseException:
-            attempt.close()
-            raise
+                winner, goal = self._seek_in_turn(seekers, tries)
+            if winner is None:
+                winner = min(seekers, key=lambda k: min(n.left for n in k.nodes.values()))
+            if seeds > 1:
+                self.log(f'  of {seeds} searches, seed {winner.seed}: {winner.tries} tries')
+            selected = winner
+            return _Attempt(winner, goal)
+        finally:
+            for seeker in seekers:
+                if seeker is not selected:
+                    seeker.close()
+
+    @staticmethod
+    def _seek_in_turn(seekers: list[Seeker], tries: int) -> tuple[Seeker | None, Node | None]:
+        while True:
+            going = [k for k in seekers if k.tries < tries and k.queue]
+            if not going:
+                return None, None
+            for seeker in going:
+                came = seeker.seek(min(tries, seeker.tries + PORTFOLIO))
+                if came is not None:
+                    return seeker, came
 
     def _retry_checkpoint(
         self, sector: int, sim: Sim, tries: int,

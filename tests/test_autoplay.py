@@ -6,8 +6,11 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+import numpy as np
+
 from ballance.autoplay.book import Book
-from ballance.autoplay.guide import NOWHERE, SETTLE_TRIES, Guide, Ways
+from ballance.autoplay.guide import NOWHERE, SETTLE_TRIES, Guide, Ways, part_kind
+from ballance.autoplay.space import _holding
 from ballance.autoplay.steer import format_points, parse
 from ballance.autoplay.terrain import Terrain
 
@@ -52,7 +55,7 @@ class GuideTests(unittest.TestCase):
 
     def test_a_kind_of_step_that_fails_costs_more_everywhere(self):
         # two gaps alike, far apart: failing at one makes the other dearer too
-        terrain = ground((0, 10, 0, 4, 0), (16, 40, 0, 4, 0), (46, 56, 0, 4, 0))
+        terrain = ground((0, 10, 0, 4, 0), (15, 40, 0, 4, 0), (45, 56, 0, 4, 0))
         book = Book()
         first = Guide(terrain, (54.5, 0.0, 1.5), book=book)
         before = first.remaining((30.5, 2.0, 1.5), 'Wood')
@@ -64,10 +67,22 @@ class GuideTests(unittest.TestCase):
         self.assertGreater(later.remaining((30.5, 2.0, 1.5), 'Wood'), before + 20)
         self.assertEqual(later.remaining((30.5, 2.0, 1.5), 'Stone'), before)
 
+    def test_a_leap_faster_than_a_ball_goes_is_doubted_unless_a_run_down_gives_it(self):
+        # a gap of eight on the level: more than a ball's own speed carries it over
+        level = Guide(ground((0, 10, 0, 4, 0), (18, 28, 0, 4, 0)), (26.5, 0.0, 1.5))
+        # the same gap at the foot of a slope down to it
+        slope = ground((0, 10, 0, 4, 0), (18, 28, 0, 4, 0))
+        for i in range(0, 10):
+            for j in range(0, 4):
+                slope.layers[(i, j)] = [float(10 - i)]
+        guide = Guide(slope, (26.5, 0.0, 1.5))
+        self.assertLess(guide.remaining((1.5, 11.0, 1.5), 'Wood'), 80)
+        self.assertGreater(level.remaining((1.5, 2.0, 1.5), 'Wood'), 200)
+
     def test_a_retry_can_relax_flight_doubt_without_forgetting_failures(self):
-        terrain = ground((0, 10, 0, 4, 0), (16, 26, 0, 4, 0))
+        terrain = ground((0, 10, 0, 4, 0), (18, 28, 0, 4, 0))
         ways = Ways(terrain)
-        goal, start = (24.5, 0.0, 1.5), (1.5, 2.0, 1.5)
+        goal, start = (26.5, 0.0, 1.5), (1.5, 2.0, 1.5)
         normal = Guide(ways, goal)
         book = Book()
         relaxed = Guide(ways, goal, book=book, flight_doubt=0.0)
@@ -91,6 +106,46 @@ class GuideTests(unittest.TestCase):
         self.assertLess(guide.remaining((1.5, 2.0, 1.5), 'Wood'), 60)
         self.assertGreater(guide.remaining((20.5, 2.0, 1.5), 'Wood'), 0)
         self.assertIn(((27, 1, 0), 'Stone'), guide.cost)
+
+
+class GroundTests(unittest.TestCase):
+    def test_a_ridge_is_kept_as_a_beam_and_a_skirt_is_not(self):
+        layers, faces = {}, {}
+        for j in range(0, 12):  # a rail by itself, level, nothing either side of it
+            layers[(5, j)], faces[(5, j)] = [5.0], [0.0]
+        for i in range(20, 26):  # a floor, and the rests just off its edge, falling away
+            for j in range(0, 6):
+                layers[(i, j)], faces[(i, j)] = [0.0], [1.0]
+            layers[(i, 6)], faces[(i, 6)] = [-0.6], [0.0]
+        beams = set()
+        kept = _holding(layers, faces, beams)
+        self.assertIn((5, 6), kept)
+        self.assertIn((5, 6, 5.0), beams)
+        self.assertNotIn((22, 6), kept)
+        self.assertIn((22, 3), kept)
+        self.assertFalse(any(b[0] >= 20 for b in beams))
+
+
+class PartTests(unittest.TestCase):
+    def test_a_part_lying_over_a_gap_is_a_way_across_it(self):
+        terrain = ground((0, 10, 0, 4, 0), (22, 32, 0, 4, 0))
+        ways = Ways(terrain)
+        goal, start = (30.5, 0.0, 1.5), (1.5, 2.0, 1.5)
+        self.assertGreater(Guide(ways, goal).remaining(start, 'Wood'), NOWHERE)
+        plank = np.array([
+            [(9.0, 0.0, 0.0), (23.0, 0.0, 0.0), (23.0, 0.0, 4.0)],
+            [(9.0, 0.0, 0.0), (23.0, 0.0, 4.0), (9.0, 0.0, 4.0)],
+        ])
+        name = 'P_Modul_25_01:P_Modul_25_Bridge'
+        laid = ways.with_parts({name}, [(name, plank)])
+        guide = Guide(laid, goal)
+        self.assertLess(guide.remaining(start, 'Wood'), 60)
+        kinds = {laid.kinds[kind] for _, _, _, kind in guide.steps(start, 'Wood', 60)}
+        self.assertIn(('ride', 'P_Modul_25_Bridge'), kinds)
+        self.assertEqual(Guide(ways, goal).remaining(start, 'Wood') > NOWHERE, True)
+
+    def test_parts_of_one_kind_are_told_by_their_kind(self):
+        self.assertEqual(part_kind('P_Modul_29_01:P_Modul_29_Platte07'), 'P_Modul_29_Platte')
 
 
 if __name__ == '__main__':

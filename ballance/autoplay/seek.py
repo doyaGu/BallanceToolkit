@@ -12,7 +12,9 @@ ahead, near and far; then the same run flat out, to a side, or with a run
 up from further back, and a stop;
 then plain keys and pushes at the bodies near; then waiting; then at random.
 A state is given the plainer options first and the others only as it is come
-back to, so open ground costs a few tries and a hard place gets many.
+back to, so open ground costs a few tries and a hard place gets many; and
+the states of one place share its turns, so a place that has kept the ball
+gives each new state there the next options, not the plain ones again.
 
 A try that loses the ball, or gets nowhere new, is blamed on the guide's
 steps there, so the guess moves off what does not work; and every try along
@@ -39,7 +41,9 @@ import heapq
 import math
 import random
 from collections.abc import Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
+
+import numpy as np
 
 from .guide import BALL_UP, Guide
 from .sim import DOWN, LEFT, RIGHT, UP, Sim, State
@@ -50,6 +54,7 @@ CELL = (2.0, 2.5)  # a cell of states: across, and up
 FRAMES_A_CELL = 4.0  # frames the ball takes over a unit of the guide's cost
 GREED = 2.5  # how much what is left counts beside the frames so far
 AGAIN = 120.0  # frames a state costs more each time it is gone on from
+LOST = 40.0  # and for each try from it that lost the ball, were they all to
 BETTER = 10  # frames fewer that take a cell from the state holding it
 LIVE = 320  # copies of the game waiting at once
 TURN = 4  # states gone on from in a turn
@@ -57,11 +62,20 @@ SLOWEST = 0.1  # units a frame: the least the ball is taken to make on a way
 SPARE = 120  # frames more than that a try may take
 TAIL = 45.0  # cells of the way past where a try ends that it is given, to see the road by
 MOVED = 1.0  # a body this far off where it began has been moved
+TURNED = 0.35  # one where it began, an axis of it this far off, has been turned (20 degrees)
+STIR = (0.1, 0.02)  # a part changing this much in position or angle is still moving
+WANDERS = 6  # places a body found moved by itself may be at, and not move by itself
+GUIDES = 16  # guides kept for parts lying elsewhere than they began (the least used go)
 GONE = 15.0  # one this far under it has fallen off
 RESTLESS = 0.3  # a body moving this far with the ball still moves by itself
 SUPPORT = (-1.0, 5.0)  # the ball's middle is this far above ground it is on
 SETTLE = 30  # frames at a time a ball in the air or changing is waited for
+IN_TRAFO = (2.2, -1.0, 7.0)  # a ball this near a trafo, this far over it, is being changed
 SETTLES = 12
+SPOT = (8.0, 5.0)  # a spot of states: across, and up
+SPOT_TURNS = 3  # turns had in a spot that count as one more for each state there
+RUN_BACK = (20.0, 40.0, 65.0, 100.0)  # how far back the way it came the ball is taken for a run
+RUN_ON = 16.0  # and how far past where it stood it runs
 PUSH_NEAR = 22.0  # bodies this near are pushed at
 PUSH_FROM = 6.0  # from this far off
 PUSH_FRAMES = 90
@@ -89,6 +103,7 @@ ALONG = (  # the options along the guide's way: family, cells, how
     ('aside', 8, {'aside': 1.5}), ('aside', 8, {'aside': -1.5}),
     ('stop', 6, {'stop': True}),
     ('runup', 16, {'back': 10.0}),
+    ('careful', 8, {'careful': True}), ('careful', 16, {'careful': True}),
 )
 KEYS = (UP, DOWN, LEFT, RIGHT, UP | LEFT, UP | RIGHT, DOWN | LEFT, DOWN | RIGHT)
 
@@ -105,6 +120,8 @@ class Node:
     version: int = -1  # the guide's, when asked
     rounds: int = 0  # times gone on from
     spent: bool = False  # nothing more to try from it
+    came: dict = field(default_factory=dict)  # what its tries came to: outcome, how many
+    guide: Guide | None = None  # the one for the world as it is here
     held: bool = True  # still its cell's state
     done: bool = False  # at the goal
 
@@ -127,6 +144,7 @@ class Try:
     way: float = 0.0  # cells of the guide's way it follows; 0: none
     family: str = ''  # of an option along the way: go, rush, aside, stop
     ahead: tuple = ()  # the kind of step it had to get past
+    last: State | None = None  # the state its last answer before this one left
 
 
 @dataclass
@@ -137,6 +155,8 @@ class Seeker:
     seed: int = 1
     bodies: dict | None = None  # the sector's bodies where they begin, if the root has not all yet
     greed: float = GREED  # how much what is left counts beside the frames so far
+    turns: dict | None = None  # those bodies' axes there
+    parts: dict | None = None  # the level's parts those bodies are, by body
     tries: int = 0
     frames: int = 0
     nodes: dict[tuple, Node] = field(default_factory=dict)
@@ -146,8 +166,25 @@ class Seeker:
         first = self.root_sim.state
         self.guide.start_from(first.at, first.ball)
         self.began = dict(self.bodies or first.bodies or {})
+        self.began_turns = dict(self.turns or first.turns or {})
+        # the guide is for the world as the sector begins; where the ball has left a part
+        # lying elsewhere (a plank pushed over a gap, a box in a pit), another is worked out
+        self.base, self.guide.lies = self.guide, frozenset()
+        self.guides: dict[frozenset, Guide] = {frozenset(): self.guide}
+        self.parts = {
+            body: part for body, part in (self.parts or {}).items()
+            if 'P_Ball_' not in part.name
+        }
         self.late = set(self.began) - set(first.bodies or {})  # not there yet at the root
         self.racing, self.best, self.seeded = False, None, []
+        self.spots: dict[tuple, int] = {}  # turns had by the states of each spot
+        self.trafos = [
+            (name.split('_')[2], at) for name, at in self.guide.ground.marks.items()
+            if name.startswith('P_Trafo_')
+        ]
+        self.corners: dict[int, np.ndarray | None] = {}
+        self.built = 0  # guides worked out for other arrangements
+        self.wandered: dict[int, set] = {}  # where bodies were found having moved by themselves
         self.restless = self._restless()
         self.root = self._node(None, 'start', (), first, self.root_sim)
         self.nodes[self.root.key] = self.root
@@ -181,7 +218,87 @@ class Seeker:
                 found.append((body, None))
             elif math.dist(now[1], at) > MOVED:
                 found.append((body, tuple(round(v / 2.0) for v in now[1])))
+            else:
+                # where it was, but turned (a plank on its hinge): the room it takes up now,
+                # coarsely (a wheel a quarter turn on takes up the same, and is as it was)
+                was, axes = self.began_turns.get(body), (state.turns or {}).get(body)
+                if was and axes and max(abs(a - b) for a, b in zip(was, axes)) > TURNED:
+                    corners = self._corners(body)
+                    if corners is None:
+                        found.append((body, tuple(round(v * 2.0) for v in axes)))
+                        continue
+                    there = corners @ np.array(axes).reshape(3, 3) + np.array(now[1])
+                    box = tuple(
+                        round(float(v) / 2.0) for v in (*there.min(axis=0), *there.max(axis=0))
+                    )
+                    if box != self._began_box(body):
+                        found.append((body, box))
         return frozenset(found)
+
+    def _corners(self, body: int) -> np.ndarray | None:
+        """The corners of the box a part fills, in the part's own axes."""
+        if body not in self.corners:
+            part, was = self.parts.get(body), self.began_turns.get(body)
+            if part is None or not was:
+                self.corners[body] = None
+            else:
+                points = np.array([p for t in part.triangles for p in t.points], dtype=np.float64)
+                own = (points - np.array(self.began[body][1])) @ np.linalg.inv(
+                    np.array(was).reshape(3, 3)
+                )
+                low, high = own.min(axis=0), own.max(axis=0)
+                self.corners[body] = np.array(
+                    [[x, y, z] for x in (low[0], high[0]) for y in (low[1], high[1])
+                     for z in (low[2], high[2])]
+                )
+        return self.corners[body]
+
+    def _began_box(self, body: int) -> tuple:
+        there = self._corners(body) @ np.array(self.began_turns[body]).reshape(3, 3) + np.array(
+            self.began[body][1]
+        )
+        return tuple(round(float(v) / 2.0) for v in (*there.min(axis=0), *there.max(axis=0)))
+
+    def lies(self, moved: frozenset) -> frozenset:
+        """Of what has been moved, the parts of the level: what a guide is for."""
+        return frozenset(m for m in moved if m[0] in self.parts and m[1] is not None)
+
+    def _lying(self, body: int, state: State) -> np.ndarray:
+        """A part's triangles where its body is now."""
+        points = np.array([t.points for t in self.parts[body].triangles], dtype=np.float64)
+        at, now = np.array(self.began[body][1]), np.array(state.bodies[body][1])
+        was, axes = self.began_turns.get(body), (state.turns or {}).get(body)
+        if not was or not axes:
+            return points + (now - at)
+        turn = np.linalg.inv(np.array(was).reshape(3, 3)) @ np.array(axes).reshape(3, 3)
+        return (points - at) @ turn + now
+
+    def _fit(self, node: Node) -> bool:
+        """Gives a state the guide for the world as it is there, worked out if
+        none is kept for it; says whether it has another now."""
+        lies = self.lies(node.key[4])
+        if lies == node.guide.lies:
+            return False
+        guide = self.guides.pop(lies, None)
+        if guide is None:
+            if len(self.guides) > GUIDES:
+                # the one used longest ago goes (the world as the sector begins stays)
+                old = next(k for k in self.guides if k)
+                del self.guides[old]
+            come = [
+                (self.parts[body].name, self._lying(body, node.state))
+                for body, _ in lies if body in (node.state.bodies or {})
+            ]
+            ways = self.base.ways.with_parts({self.parts[body].name for body, _ in lies}, come)
+            guide = Guide(
+                ways, self.base.goal, book=self.base.book, flight_doubt=self.base.flight_doubt,
+            )
+            guide.places, guide.lies, guide.tries = self.base.places, lies, self.tries
+            guide.start_from(self.root.state.at, self.root.state.ball)
+            self.built += 1
+        self.guides[lies] = guide  # the last used, last
+        node.guide, node.version = guide, -1
+        return True
 
     def _cell(self, state: State) -> tuple:
         return (
@@ -190,6 +307,13 @@ class Seeker:
             math.floor(state.at[2] / CELL[0]),
             state.ball,
             self.moved(state),
+        )
+
+    def _spot(self, state: State) -> tuple:
+        """The place a state is at, more widely than its cell."""
+        return (
+            math.floor(state.at[0] / SPOT[0]), math.floor(state.at[1] / SPOT[1]),
+            math.floor(state.at[2] / SPOT[0]), state.ball, self.moved(state),
         )
 
     def _key(self, state: State) -> tuple:
@@ -201,19 +325,35 @@ class Seeker:
     def _node(self, parent, label, commands, state: State, sim: Sim) -> Node:
         key = self._key(state)
         node = Node(parent, label, tuple(commands), state, key, 0.0, sim)
+        node.guide = self.guides.get(self.lies(key[4])) or (parent.guide if parent else self.base)
         self._ask(node)
         return node
 
+    def becoming(self, state: State) -> str:
+        """The ball a state will go on with: in a trafo of another kind, held
+        up there while it is changed, that kind already."""
+        for kind, at in self.trafos:
+            if (
+                kind != state.ball
+                and math.hypot(at[0] - state.at[0], at[2] - state.at[2]) < IN_TRAFO[0]
+                and IN_TRAFO[1] < state.at[1] - at[1] < IN_TRAFO[2]
+            ):
+                return kind
+        return state.ball
+
     def _ask(self, node: Node) -> None:
-        node.left = self.guide.remaining(node.state.at, node.state.ball)
-        node.version = self.guide.version
+        node.left = node.guide.remaining(node.state.at, self.becoming(node.state))
+        node.version = node.guide.version
 
     def worth(self, node: Node) -> float:
         """Less is better: frames so far, what is left, and the turns it has had."""
         so_far = node.state.frame - self.root.state.frame
         if self.racing:
             return so_far + RACE_PACE * self.greed / GREED * node.left + RACE_AGAIN * node.rounds
-        return so_far + self.greed * FRAMES_A_CELL * node.left + AGAIN * node.rounds
+        # a state whose tries are lost, all or most, is one the ball is as good as lost in
+        lost, all_ = node.came.get('lost', 0), sum(node.came.values())
+        doomed = LOST * lost * lost / all_ if all_ else 0.0
+        return so_far + self.greed * FRAMES_A_CELL * node.left + AGAIN * node.rounds + doomed
 
     def _push(self, node: Node) -> None:
         self.pushed += 1
@@ -233,11 +373,12 @@ class Seeker:
 
     def guided(
         self, state: State, cells: float, rush: bool = False, aside: float = 0.0,
-        stop: bool = False, pace: float = 1.0,
+        stop: bool = False, pace: float = 1.0, careful: bool = False,
     ) -> tuple[str, float] | None:
         """The command rolling the ball cells along the guide's way: flat out
-        (rush), to a side, to a stop there, or at pace times the speeds it
-        is steered at."""
+        (rush), to a side, to a stop there, at pace times the speeds it is
+        steered at, or slowly and held to the line (careful: for an edge, a
+        beam, a way through something)."""
         way = self.guide.ahead(state.at, state.ball, cells + TAIL)
         if len(way) < 2:
             return None
@@ -264,7 +405,10 @@ class Seeker:
         if rush:
             for p in points + ahead:
                 p.hold = -1
-        frames = int(gone / SLOWEST) + SPARE
+        if careful:
+            for p in points + ahead:
+                p.precision = True
+        frames = int(gone / (SLOWEST / 2 if careful else SLOWEST)) + SPARE
         points += ahead
         paced = f'pace={pace:g} ' if pace != 1.0 else ''
         return f'steer {frames} {len(ahead)} {paced}{format_points(points)}', gone
@@ -315,6 +459,25 @@ class Seeker:
         frames = int(back / SLOWEST) + SPARE
         return f'steer {frames} 0 {behind[0]:.2f},{behind[2]:.2f}', ahead[0], ahead[1]
 
+    def run_back(self, node: Node, back: float) -> tuple[str, str] | None:
+        """Back the way the ball came, as far as back, to a stop, and from
+        there along the guide's way flat out: speed for what it could not
+        climb or leap from where it stood."""
+        places, gone, last = [], 0.0, node
+        while last.parent is not None and gone < back:
+            gone += math.dist(last.state.at, last.parent.state.at)
+            last = last.parent
+            places.append(last.state.at)
+        if gone < back / 2:
+            return None
+        # (back through a trafo it came out of, the ball stays what it is)
+        ahead = self.guided(replace(last.state, ball=node.state.ball), gone + RUN_ON, rush=True)
+        if ahead is None:
+            return None
+        points = [SteerPoint(p[0], p[2]) for p in places]
+        frames = int(gone / SLOWEST) + SPARE
+        return f'steer {frames} 0 {format_points(points)}', ahead[0]
+
     def pushes(self, state: State) -> list[tuple[str, str]]:
         """Runs at the bodies near, from each side that has ground to run from."""
         found = []
@@ -347,6 +510,13 @@ class Seeker:
         guide's way followed, and, for an option along it, its family and
         the kind of step it has to get past."""
         state, turn, found = node.state, node.rounds, []
+        self.guide = node.guide
+        if not self.racing:
+            # a place worked at without getting on is a hard one: its states are given at
+            # once what its others have come to, turn after turn, not the plain options again
+            spot = self._spot(state)
+            turn += self.spots.get(spot, 0) // SPOT_TURNS
+            self.spots[spot] = self.spots.get(spot, 0) + 1
         if self.racing:
             # flat out along the way first; then, a turn later each, what any state is given
             if turn == 0:
@@ -374,7 +544,7 @@ class Seeker:
                 found.append((label, (made[0],), made[1], family, ahead))
 
         if turn in (0, 1):
-            # along the way: first the three that have got on most, before such a step
+            # along the way: first the four that have got on most, before such a step
             book = self.guide.book
             ranked = sorted(
                 ALONG,
@@ -382,7 +552,7 @@ class Seeker:
                     state.ball, self.guide.ahead_kind(state.at, state.ball, o[1]), o[0]
                 ),
             )
-            for family, cells, how in ranked[:3] if turn == 0 else ranked[3:]:
+            for family, cells, how in ranked[:4] if turn == 0 else ranked[4:]:
                 if family == 'runup':
                     made = self.run_up(state, how['back'], cells)
                     if made:
@@ -400,6 +570,11 @@ class Seeker:
                 found += [(label, (command,), 0.0, '', ()) for label, command in self.pushes(state)]
             else:
                 found += [(f'wait {n}', (f'step {n} 0',), 0.0, '', ()) for n in (60, 150)]
+            # a run from further back each time: what a climb or a leap asks for is speed
+            for back in RUN_BACK[:2] if turn == 2 else RUN_BACK[2:]:
+                made = self.run_back(node, back)
+                if made:
+                    found.append((f'run back {back:g}', made, 0.0, '', ()))
         else:
             for _ in range(6):
                 cells = self.random.uniform(4, 40)
@@ -407,6 +582,10 @@ class Seeker:
                 rush = self.random.random() < 0.4
                 guided(f'go {cells:.0f} aside {aside:+.1f}{" rush" if rush else ""}', cells,
                        rush=rush, aside=aside)
+            back = self.random.uniform(15.0, 120.0)
+            made = self.run_back(node, back)
+            if made:
+                found.append((f'run back {back:.0f}', made, 0.0, '', ()))
             for _ in range(6):
                 keys, frames = self.random.choice(KEYS), self.random.randint(10, 90)
                 found.append((f'keys {keys} {frames}', (f'step {frames} {keys}',), 0.0, '', ()))
@@ -443,7 +622,8 @@ class Seeker:
                 continue
             if self.racing and self._hopeless(node):
                 continue
-            if node.version != self.guide.version:
+            self._fit(node)
+            if node.version != node.guide.version:
                 self._ask(node)
             if self.worth(node) > worth + 1e-6:
                 self._push(node)  # the guide thinks less of it now
@@ -455,21 +635,23 @@ class Seeker:
         """What a finished try comes to: a node if it holds a cell now."""
         state, parent = attempt.sim.state, attempt.parent
         self.frames += state.frame - parent.state.frame
-        was = parent.state
+        was, self.guide = parent.state, parent.guide
         if self.racing:
             return self._end_race(attempt)
 
-        def learn(failed: float, got_on: bool) -> None:
+        def learn(failed: float, got_on: bool, outcome: str) -> None:
+            parent.came[outcome] = parent.came.get(outcome, 0) + 1
             if attempt.way:
                 self.guide.learn(was.at, was.ball, attempt.way + TAIL, state.at, failed)
             if attempt.family:
                 self.guide.book.option(was.ball, attempt.ahead, attempt.family, got_on)
 
         if state.deaths > self.root.state.deaths:
-            learn(DEATH_BLAME, False)
+            learn(DEATH_BLAME, False, 'lost')
             attempt.sim.close()
             return None
         node = self._node(parent, attempt.label, attempt.commands, state, attempt.sim)
+        self._by_itself(parent, node)
         node.done = state.checkpoints > self.root.state.checkpoints or state.finished
         holder = self.nodes.get(node.key)
         if holder is None:
@@ -480,10 +662,11 @@ class Seeker:
             keeps = holder.state.frame <= state.frame + (0 if node.done else BETTER)
         if keeps or holder is self.root:
             stalled = node.key == parent.key
-            learn(STALL_BLAME if stalled else 0.0, not stalled)
+            outcome = 'stayed' if stalled else 'no sooner'
+            learn(STALL_BLAME if stalled else 0.0, not stalled, outcome)
             attempt.sim.close()
             return None
-        learn(0.0, True)
+        learn(0.0, True, 'new')
         if holder is not None:
             holder.held = False
             if holder.sim is not None and holder is not self.root:
@@ -491,6 +674,36 @@ class Seeker:
                 holder.sim = None
         self.nodes[node.key] = node
         return node
+
+    def _stirring(self, before: State, after: State) -> bool:
+        """Whether a part of the level still moves (a plank falling, a bridge
+        swinging): a state is not taken till they have come to rest."""
+        for body in self.parts:
+            if body in self.restless:
+                continue
+            a, b = (before.bodies or {}).get(body), (after.bodies or {}).get(body)
+            if a is None or b is None:
+                continue
+            if math.dist(a[1], b[1]) > STIR[0]:
+                return True
+            ta, tb = (before.turns or {}).get(body), (after.turns or {}).get(body)
+            if ta and tb and max(abs(x - y) for x, y in zip(ta, tb)) > STIR[1]:
+                return True
+        return False
+
+    def _by_itself(self, parent: Node, node: Node) -> None:
+        """Notes the bodies that moved with the ball nowhere near them, and
+        how they were found: one that keeps coming to rest elsewhere moves by
+        itself (arms that turn once woken), and where it is tells no state
+        from another; one that comes to a few (a plank that falls once woken)
+        is part of the world the ball has made."""
+        for body, there in node.key[4] - parent.key[4]:
+            at = self.began[body][1]
+            if min(math.dist(at, parent.state.at), math.dist(at, node.state.at)) > PUSH_NEAR:
+                seen = self.wandered.setdefault(body, set())
+                seen.add(there)
+                if len(seen) > WANDERS:
+                    self.restless.add(body)
 
     def _hopeless(self, node: Node) -> bool:
         """Racing: it could not be at the goal sooner than the best is, going
@@ -569,7 +782,7 @@ class Seeker:
         )
         for near in (200, 50):
             close = [n for n in self.nodes.values() if n.left < near]
-            old = [n for n in way if self.guide.remaining(n.state.at, n.state.ball) < near]
+            old = [n for n in way if n.left < near]
             if close and old:
                 self.log(
                     f'    race: under {near} left, soonest at frame '
@@ -603,17 +816,23 @@ class Seeker:
                         Try(node, label, list(given), copy, way=way, family=family, ahead=ahead)
                     )
             self.tries += len(running)
-            self.guide.tries = self.tries
+            for guide in self.guides.values():
+                guide.tries = self.tries
             reached = None
             while running:
                 waiting = []
                 for attempt in running:
                     state = attempt.sim.receive()
+                    self.guide = attempt.parent.guide
                     alive = state.deaths == self.root.state.deaths
                     arrived = state.checkpoints > self.root.state.checkpoints or state.finished
-                    unsettled = not state.ball or (
-                        not self.supported(state.at) and state.velocity[1] < -0.02
+                    unsettled = (
+                        not state.ball
+                        or self.becoming(state) != state.ball
+                        or (not self.supported(state.at) and state.velocity[1] < -0.02)
+                        or self._stirring(attempt.last or attempt.parent.state, state)
                     )
+                    attempt.last = state
                     if alive and not arrived and unsettled and attempt.settles < SETTLES:
                         attempt.settles += 1
                         attempt.commands.append(f'step {SETTLE} 0')
@@ -672,6 +891,7 @@ class Seeker:
             tried = []
             for i, sim in enumerate(sims):
                 state = sim.state
+                self.guide = self.guides.get(self.lies(self.moved(state)), self.base)
                 way = self.guide.ahead(state.at, state.ball, 400.0)
                 along = [0.0]
                 for a, b in zip(way, way[1:]):

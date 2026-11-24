@@ -3,17 +3,18 @@
 One rule stands for floors, rails, walls and headroom alike.  Every triangle
 the ball collides with shuts its middle out of a span of heights in each
 column near it: from where the ball touches the triangle from below to where
-it rests on it from above.  A column's spans, joined where they overlap, are
-solid to the ball; the top of each is a height its middle can rest at.  So a
+it rests on it from above.  A column's spans, joined where they overlap (by
+more than a little: the game lets a ball squeeze under a rail it just
+touches), are solid to the ball; the top of each is a height its middle can rest at.  So a
 floor holds it a radius up; between a rail's two tubes it rests in the
 trough they make; within a radius of a wall the floor's height is shut out;
 under a low plank there is no room; and none of it is told apart by kind.
 
 Not every rest holds.  Past a floor's edge, or on one tube alone, the ball
 rests only on its way down.  A rest holds if it is on a face flat enough to
-stand on, or a trough (nothing beside it lower), or runs down into one, or
-runs down a long way (a slope): the skirts that run down a few cells to
-nothing are left out.
+stand on, or cradled (across it one side stands higher, the other no lower:
+a trough), or runs down into one, or runs down a long way (a slope): the
+skirts that run down a few cells to nothing are left out.
 
 The ground is given as a Terrain: each cell's heights are those of a floor
 the ball would stand on to be there (its middle, less its radius).
@@ -29,15 +30,24 @@ from ..game.catalog import MARKERS, element_kind
 from ..view.scene import SceneObject
 from .terrain import CELL, Terrain
 
-RADIUS = 2.0  # the ball's
+RADIUS = 1.98  # the ball's (it rests 1.976 over a floor in the game)
+SQUEEZE = 0.35  # spans that overlap by less than this leave the ball room: it gets through
 FLAT = 0.77  # a face's upward part: flatter than this (40 degrees) the ball stands on it
 NEAR = (-1.5, 1.2)  # a rest beside is the same ground within this of the height
 SLIDE = 0.2  # lower than this beside it, and a ball not on a flat face rolls there
 FLOW = 10  # cells a ball is followed downhill
+SIDE = 0.15  # higher than this beside it, a side stands over a rest
+CRADLE = 0.3  # and the other side is no lower than this under it, for it to be cradled
 CHUNK = 2_000_000  # triangle and column pairs worked at once
 APART = 1e5  # more than any two heights differ
 SAME = 0.4  # rests this near in height, with and without a part, are the same rest
 STEPS = [(-1, -1), (-1, 0), (-1, 1), (0, -1), (0, 1), (1, -1), (1, 0), (1, 1)]
+# for each of the first four steps (each the other way from its opposite, the last four
+# backwards), the one across it: (-1,-1) and (-1,1), (-1,0) and (0,-1), and so on
+ACROSS = [STEPS.index((-dj, di)) for di, dj in STEPS[:4]]
+ALONG = 1.0  # a rest beside this near in height goes on along a ridge
+RAILS = 'Phys_FloorRails'
+WALL = 4.0  # a rest beside this much higher, or less, stands as a wall by one
 
 
 def _rest(tri: np.ndarray, x: np.ndarray, z: np.ndarray, r: float):
@@ -85,10 +95,14 @@ def _rest(tri: np.ndarray, x: np.ndarray, z: np.ndarray, r: float):
     return best, facing
 
 
-def rests(triangles: np.ndarray, radius: float = RADIUS, cell: float = CELL):
+def rests(
+    triangles: np.ndarray, radius: float = RADIUS, cell: float = CELL,
+    rail: np.ndarray | None = None,
+):
     """Every height the ball's middle can rest at, over the middles of the
     cells: arrays of cell i, cell j, height, and the upward part of the face
-    rested on (0: an edge or a corner)."""
+    rested on (0: an edge or a corner; -1, with rail saying which triangles
+    are a rail's, the top of a rail alone)."""
     lo, hi = triangles.min(axis=1), triangles.max(axis=1)
     i0 = np.ceil((lo[:, 0] - radius) / cell - 0.5).astype(np.int64)
     i1 = np.floor((hi[:, 0] + radius) / cell - 0.5).astype(np.int64)
@@ -113,20 +127,26 @@ def rests(triangles: np.ndarray, radius: float = RADIUS, cell: float = CELL):
         top, facing = _rest(tri, x, z, radius)
         under = -_rest(tri * mirror, x, z, radius)[0]
         touched = np.isfinite(top) & np.isfinite(under)
-        found.append((i[touched], j[touched], under[touched], top[touched], facing[touched]))
+        railed = rail[which] if rail is not None else np.zeros(len(which), bool)
+        found.append(
+            (i[touched], j[touched], under[touched], top[touched], facing[touched],
+             railed[touched])
+        )
         first = last
     if not found:
         return (np.zeros(0, np.int64),) * 2 + (np.zeros(0),) * 2
-    i, j, under, top, facing = (np.concatenate(part) for part in zip(*found))
+    i, j, under, top, facing, railed = (np.concatenate(part) for part in zip(*found))
     # the spans of each column joined where they overlap: the top of each run is a rest
     _, column = np.unique(np.stack([i, j]), axis=1, return_inverse=True)
     column = column.reshape(-1)
     order = np.lexsort((under, column))
-    i, j, under, top, facing, column = (v[order] for v in (i, j, under, top, facing, column))
+    i, j, under, top, facing, railed, column = (
+        v[order] for v in (i, j, under, top, facing, railed, column)
+    )
     lift = column * APART
     reach = np.maximum.accumulate(top + lift)
     begins = np.ones(len(top), bool)
-    begins[1:] = under[1:] + lift[1:] > reach[:-1] + 1e-6
+    begins[1:] = under[1:] + lift[1:] > reach[:-1] - SQUEEZE
     run = np.cumsum(begins) - 1
     ends_run = np.ones(len(top), bool)
     ends_run[:-1] = begins[1:]
@@ -134,6 +154,9 @@ def rests(triangles: np.ndarray, radius: float = RADIUS, cell: float = CELL):
     on = np.zeros(len(height))
     highest = top >= height[run] - 1e-3
     np.maximum.at(on, run[highest], facing[highest])
+    alone = np.ones(len(height), bool)  # all that is highest there is a rail's
+    np.logical_and.at(alone, run[highest], railed[highest])
+    on = np.where(alone & (rail is not None), -1.0, on)
     return i[ends_run], j[ends_run], height, on
 
 
@@ -142,24 +165,27 @@ def ground(
 ) -> Terrain:
     """The ground of a level: what the ball collides with in scene (its Phys
     groups) and the mechanisms' parts, as the heights that hold a ball."""
-    marks, points = {}, []
+    marks, points, rail = {}, [], []
     for obj in scene:
         if obj.name.startswith(tuple(MARKERS)) or element_kind(obj.name):
             marks[obj.name] = obj.at
         if any(g.startswith('Phys_') for g in obj.groups):
             points += [t.points for t in obj.triangles]
+            rail += [RAILS in obj.groups] * len(obj.triangles)
     for obj in parts:
         points += [t.points for t in obj.triangles]
+        rail += [False] * len(obj.triangles)
     if not points:
         return Terrain({}, set(), {}, set(), marks)
-    i, j, height, on = rests(np.array(points, dtype=np.float64), radius)
+    i, j, height, on = rests(np.array(points, dtype=np.float64), radius, rail=np.array(rail))
     layers: dict[tuple[int, int], list[float]] = {}
     faces: dict[tuple[int, int], list[float]] = {}
     for n in np.lexsort((height, j, i)):
         cell = (int(i[n]), int(j[n]))
         layers.setdefault(cell, []).append(float(height[n]) - radius)
         faces.setdefault(cell, []).append(float(on[n]))
-    return Terrain(_holding(layers, faces), set(), {}, set(), marks)
+    beams: set = set()
+    return Terrain(_holding(layers, faces, beams), beams, {}, set(), marks)
 
 
 def ground_with(
@@ -170,7 +196,7 @@ def ground_with(
     what the game says can), told apart from what stays (fixed).  The ground
     is what is there with the loose parts away, and their tops as they
     stand.  Returns it, the nodes a loose part stands in the way of (node:
-    the part's kind) and the nodes that are on one."""
+    the part's name) and the nodes that are on one."""
     bare, full = ground(scene, fixed, radius), ground(scene, list(fixed) + list(loose), radius)
     boxes = []
     for obj in loose:
@@ -178,7 +204,7 @@ def ground_with(
         if points:
             low = [min(p[k] for p in points) for k in range(3)]
             high = [max(p[k] for p in points) for k in range(3)]
-            boxes.append((low, high, obj.name.split(':')[-1]))
+            boxes.append((low, high, obj.name))
 
     def part(cell, h) -> str | None:
         x, z, best = (cell[0] + 0.5) * CELL, (cell[1] + 0.5) * CELL, None
@@ -209,7 +235,7 @@ def ground_with(
                     in_way.append((cell, h, name))
     for heights in layers.values():
         heights.sort()
-    merged = Terrain(layers, set(), {}, set(), bare.marks)
+    merged = Terrain(layers, bare.rails | full.rails, {}, set(), bare.marks)
     return (
         merged,
         {(*cell, layers[cell].index(h)): name for cell, h, name in in_way},
@@ -217,20 +243,67 @@ def ground_with(
     )
 
 
-def _holding(layers: dict, faces: dict) -> dict:
-    """The rests that hold a ball: on a flat face, in a trough, or running
-    down into one or further than FLOW cells."""
+def tops(triangles: np.ndarray, radius: float = RADIUS) -> list[tuple[tuple[int, int], float]]:
+    """Where a part by itself holds the ball on a face of its own, as it
+    lies now: each cell, and the height of the face under the ball."""
+    i, j, height, on = rests(triangles, radius)
+    return [
+        ((int(a), int(b)), float(h) - radius)
+        for a, b, h, flat in zip(i, j, height, on) if flat >= FLAT
+    ]
+
+
+def room(
+    triangles: np.ndarray, radius: float = RADIUS,
+) -> dict[tuple[int, int], tuple[float, float]]:
+    """What a part by itself takes up, by cell: the highest the ball's middle
+    can be under it and the lowest it can rest on it (each less the radius,
+    as heights of ground are)."""
+    lo, hi = triangles.min(axis=1), triangles.max(axis=1)
+    taken: dict[tuple[int, int], tuple[float, float]] = {}
+    i0 = np.ceil((lo[:, 0] - radius) / CELL - 0.5).astype(np.int64)
+    i1 = np.floor((hi[:, 0] + radius) / CELL - 0.5).astype(np.int64)
+    j0 = np.ceil((lo[:, 2] - radius) / CELL - 0.5).astype(np.int64)
+    j1 = np.floor((hi[:, 2] + radius) / CELL - 0.5).astype(np.int64)
+    mirror = np.array([1.0, -1.0, 1.0])
+    for i in range(int(i0.min()), int(i1.max()) + 1):
+        for j in range(int(j0.min()), int(j1.max()) + 1):
+            near = (i0 <= i) & (i <= i1) & (j0 <= j) & (j <= j1)
+            if not near.any():
+                continue
+            tri = triangles[near]
+            x, z = np.full(len(tri), (i + 0.5) * CELL), np.full(len(tri), (j + 0.5) * CELL)
+            top = _rest(tri, x, z, radius)[0]
+            under = -_rest(tri * mirror, x, z, radius)[0]
+            ok = np.isfinite(top) & np.isfinite(under)
+            if ok.any():
+                taken[(i, j)] = (float(under[ok].min()) - radius, float(top[ok].max()) - radius)
+    return taken
+
+
+def _holding(layers: dict, faces: dict, beams: set | None = None) -> dict:
+    """The rests that hold a ball: on a flat face, cradled, or running down
+    into one or further than FLOW cells; and the tops of ridges (a rail by
+    itself, a wall's top), which hold a ball only as long as it keeps on the
+    line: those are kept too, and put in beams as (i, j, height)."""
 
     def beside(cell, h):
-        """The rests round one, each direction's nearest in height."""
+        """The rests round one, each direction's nearest in height; where
+        there is none near, a wall if something stands higher within the
+        ball's height (no rest, but no void either), else None."""
         for di, dj in STEPS:
             other = (cell[0] + di, cell[1] + dj)
+            heights = layers.get(other, [])
             near = [
                 (abs(hh - h), k, hh)
-                for k, hh in enumerate(layers.get(other, []))
-                if NEAR[0] <= hh - h <= NEAR[1]
+                for k, hh in enumerate(heights) if NEAR[0] <= hh - h <= NEAR[1]
             ]
-            yield (other, *min(near)[1:]) if near else None
+            if near:
+                yield (other, *min(near)[1:])
+            elif any(NEAR[1] < hh - h <= WALL for hh in heights):
+                yield (other, None, h + WALL)
+            else:
+                yield None
 
     holds: dict[tuple, bool] = {}
 
@@ -245,14 +318,38 @@ def _holding(layers: dict, faces: dict) -> dict:
                 holds[node] = True
                 break
             round_it = list(beside(cell, h))
+            on_rail = faces[cell][k] < 0  # a rail holds a ball between two, or along its top
+            # cradled: across some line through it, one side stands higher and the other no
+            # lower (a rail's trough, banked or climbing as it may be; not a floor's skirt,
+            # which is level along the edge and falls away across it)
+            if any(
+                a is not None and b is not None and a[2] > h + SIDE and b[2] >= h - CRADLE
+                for a, b in zip(round_it, round_it[::-1])
+            ):
+                holds[node] = True
+                break
+            # a ridge: level along a line through it, and falling away on both sides across
+            if any(
+                a is not None and b is not None and abs(a[2] - h) <= ALONG
+                and abs(b[2] - h) <= ALONG
+                and all(
+                    c is None or c[1] is None or c[2] < h - SLIDE  # (a wall beside a rail's
+                    for c in (round_it[x], round_it[7 - x])        # top stands clear of it)
+                )
+                for a, b, x in zip(round_it[:4], round_it[::-1][:4], ACROSS)
+            ):
+                holds[node] = True
+                if beams is not None:
+                    beams.add((*cell, h))
+                break
+            if on_rail:
+                holds[node] = False  # on a rail's flank, not between two: it rolls off
+                break
             lower = [b for b in round_it if b is not None and b[2] < h - SLIDE]
             if not lower:
-                # the lowest here: a trough, unless it tips toward where there is nothing
-                tips = any(
-                    a is None and b is not None and b[2] > h + SLIDE
-                    for a, b in zip(round_it, round_it[::-1])
-                )
-                holds[node] = not tips and sum(b is not None for b in round_it) >= 2
+                # nowhere lower to roll to: with ground all round it stays (a slot between two
+                # plates, a seam); with none on a side it is the end of a floor's skirt
+                holds[node] = None not in round_it
                 break
             trail.append(node)
             other, k2, _ = min(lower, key=lambda b: b[2])
