@@ -76,6 +76,8 @@ UNKNOWN_COST = (40.0, 3.0, 6.0)  # a break crossed somehow: at least, a cell, a 
 BREAKS = 24  # the most breaks crossed so
 BY_PART = 12.0  # a break this near a part that moves is crossed by it
 PUSH_COST = 10.0  # a step where a part that moves stands in the way
+TALL_BLOCKER = 6.0  # height over the covered ground, beyond ordinary pushable obstacles
+BLOCKED_LAUNCH_COST = 4000.0  # a tall body may need a heavier ball to move it
 BALL_UP = 2.0  # the ball's middle above the floor it rolls on
 OFF_GROUND = (12, 3.0)  # cells a ball off the ground counts from a node within; a cell's cost
 BLAME_STEPS = 4  # the steps ahead of a failure that are blamed for it
@@ -147,8 +149,19 @@ class Ways:
                     self.back[step].append(((i, j, k), *self._step(step, rise, cost)))
         self.rim: set[Node] = set()
         self.flights: list[tuple[Node, Node]] = []
+        covered = {}
+        for node, part in self.in_way.items():
+            covered[part] = max(covered.get(part, -math.inf), self.place(node)[1])
+        blockers = {
+            part for node, part in self.on_top.items()
+            if self.place(node)[1] - covered.get(part, math.inf) >= TALL_BLOCKER
+        }
         for node, step, cost, speed, fall in self._flights():
-            kind = self.kind(('flight', math.ceil(speed * 10) / 10, _band(fall, FALLS)))
+            part = self.in_way.get(node) or self.on_top.get(node)
+            if part in blockers:
+                kind = self.kind(('blocked launch', part_kind(part)))
+            else:
+                kind = self.kind(('flight', math.ceil(speed * 10) / 10, _band(fall, FALLS)))
             self.back[step].append((node, cost, kind))
             self.flights.append((node, step))
         for fan in fans:
@@ -257,7 +270,7 @@ class Ways:
             for step, nodes in stopped.items():
                 new.back[step] = [
                     s for s in new.back.get(step, [])
-                    if not (s[0] in nodes and new.kinds[s[2]][0] == 'flight')
+                    if not (s[0] in nodes and new.kinds[s[2]][0] in ('flight', 'blocked launch'))
                 ]
             new.flights = [f for f in self.flights if f[0] not in stopped.get(f[1], ())]
         new.fresh = fresh
@@ -441,7 +454,8 @@ class Guide:
         # gives it the speed (a slope, a pusher) is not known here, but a win shows it
         price = {
             ball: [
-                self.book.price(
+                (BLOCKED_LAUNCH_COST if kind[0] == 'blocked launch' and ball != 'Stone' else 0.0)
+                + self.book.price(
                     ball, kind,
                     self.flight_doubt * max(0.0, kind[1] - TOP_SPEED[ball])
                     if kind[0] == 'flight' else 0.0,

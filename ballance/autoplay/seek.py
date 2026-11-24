@@ -68,6 +68,7 @@ WANDERS = 6  # places a body found moved by itself may be at, and not move by it
 GUIDES = 16  # guides kept for parts lying elsewhere than they began (the least used go)
 GONE = 15.0  # one this far under it has fallen off
 RESTLESS = 0.3  # a body moving this far with the ball still moves by itself
+IDLE_FRAMES = 600  # include mechanisms that wake after the sector starts
 SUPPORT = (-1.0, 5.0)  # the ball's middle is this far above ground it is on
 SETTLE = 30  # frames at a time a ball in the air or changing is waited for
 IN_TRAFO = (2.2, -1.0, 7.0)  # a ball this near a trafo, this far over it, is being changed
@@ -197,7 +198,7 @@ class Seeker:
     def _restless(self) -> set[int]:
         """The bodies that move with the ball left alone."""
         sim, moving = self.root_sim.fork(), set()
-        for _ in range(6):
+        for _ in range(IDLE_FRAMES // 60):
             state = sim.step(60, 0)
             for body, (_, at) in (state.bodies or {}).items():
                 if body in self.began and math.dist(at, self.began[body][1]) > RESTLESS:

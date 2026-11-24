@@ -3,6 +3,7 @@
 import sys
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
@@ -10,6 +11,7 @@ import numpy as np
 
 from ballance.autoplay.book import Book
 from ballance.autoplay.guide import NOWHERE, SETTLE_TRIES, Guide, Ways, part_kind
+from ballance.autoplay.seek import Seeker
 from ballance.autoplay.space import _holding
 from ballance.autoplay.steer import format_points, parse
 from ballance.autoplay.terrain import Terrain
@@ -106,6 +108,42 @@ class GuideTests(unittest.TestCase):
         self.assertLess(guide.remaining((1.5, 2.0, 1.5), 'Wood'), 60)
         self.assertGreater(guide.remaining((20.5, 2.0, 1.5), 'Wood'), 0)
         self.assertIn(((27, 1, 0), 'Stone'), guide.cost)
+
+    def test_light_balls_go_around_an_obstructed_launch(self):
+        terrain = ground(
+            (0, 10, 0, 4, 0), (18, 30, 0, 4, 0), (0, 4, 4, 60, 0),
+            (0, 30, 60, 64, 0), (26, 30, 4, 60, 0),
+        )
+        name = 'MovablePlank'
+        blocked = {(i, j, 0): name for i in (8, 9) for j in range(4)}
+        terrain.layers[(9, 1)].append(8.0)
+        ways = Ways(terrain, in_way=blocked, on_top={(9, 1, 1): name})
+        guide = Guide(ways, (28.5, 0.0, 1.5), flight_doubt=0.0)
+        start = (2.5, 2.0, 1.5)
+
+        self.assertTrue(any(p[2] > 55 for p in guide.ahead(start, 'Paper', 120.0)))
+        kinds = {guide.ways.kinds[kind] for _, _, _, kind in guide.steps(start, 'Stone', 120.0)}
+        self.assertIn(('blocked launch', 'MovablePlank'), kinds)
+
+
+class SearchTests(unittest.TestCase):
+    def test_idle_sampling_detects_delayed_plate_motion(self):
+        class IdleGame:
+            frame = 0
+
+            def step(self, frames, keys):
+                self.frame += frames
+                height = -2.0 if self.frame >= 480 else 0.0
+                return SimpleNamespace(bodies={1: ('Plate', (0.0, height, 0.0))})
+
+            def close(self):
+                pass
+
+        seeker = SimpleNamespace(
+            root_sim=SimpleNamespace(fork=IdleGame),
+            began={1: ('Plate', (0.0, 0.0, 0.0))},
+        )
+        self.assertEqual(Seeker._restless(seeker), {1})
 
 
 class GroundTests(unittest.TestCase):
