@@ -72,6 +72,36 @@ class Solution:
     def commands(self) -> list[str]:
         return self.opening + [c for leg in self.legs for c in leg.commands]
 
+    def matches_replay(self, state: State) -> bool:
+        return (
+            state.frame == self.frame and state.finished == self.finished and state.deaths == 0
+        )
+
+
+@dataclass
+class _Attempt:
+    """A sector search, including the game and commands for a settled start."""
+
+    seeker: Seeker
+    goal: Node | None = None
+    approach: list[str] = field(default_factory=list)
+    checkpoint: Sim | None = None
+
+    def close(self) -> None:
+        self.seeker.close()
+        if self.goal is not None and self.goal.sim is not None:
+            self.goal.sim.close()
+            self.goal.sim = None
+        if self.checkpoint is not None:
+            self.checkpoint.close()
+            self.checkpoint = None
+
+    def take_game(self) -> Sim:
+        """Hand the goal's game to the next sector before closing this attempt."""
+        assert self.goal is not None and self.goal.sim is not None
+        game, self.goal.sim = self.goal.sim, None
+        return game
+
 
 class Solver:
     def __init__(
@@ -138,95 +168,129 @@ class Solver:
         ball = START_BALLS.get(self.level, 'Wood')
         sim = Sim.start(self.nmo, self.game, self.level, self.work, first, ball)
         solution = Solution(self.level, list(sim.opening))
-        for sector in range(first, (last or len(self.goals)) + 1):
-            began = time.time()
-            there = self._bodies(sim)
-            # the search is tried again with other weights, and the quickest way kept: where a
-            # frame's difference sends the ball another way, no one search is the best
-            seeker, node, leg = None, None, None
-            at_checkpoint = bool(solution.legs and solution.legs[-1].sector == sector - 1)
+        end = last or len(self.goals)
+        try:
+            for sector in range(first, end + 1):
+                at_checkpoint = bool(solution.legs and solution.legs[-1].sector == sector - 1)
+                found = self._find_leg(
+                    sector, sim, at_checkpoint, tries=tries,
+                    again_times=again_times, shorten=shorten, sure=sure, race=race,
+                )
+                if found is None:
+                    solution.missed.append(sector)
+                    if not on or sector == end:
+                        break
+                    held = sim.state.ball or ball
+                    sim.close()
+                    sim = Sim.start(self.nmo, self.game, self.level, self.work, sector + 1, held)
+                    continue
+                leg, next_game = found
+                sim.close()
+                sim = next_game
+                solution.legs.append(leg)
+                solution.finished = sim.state.finished
+                solution.frame = sim.state.frame
+        finally:
+            sim.close()
+        return solution
+
+    def _find_leg(
+        self, sector: int, sim: Sim, at_checkpoint: bool, *,
+        tries: int, again_times: int, shorten: bool, sure: bool, race: bool,
+    ) -> tuple[Leg, Sim] | None:
+        """Choose a way through one sector and return the game at its goal."""
+        began = time.time()
+        there = self._bodies(sim)
+        best: tuple[_Attempt, Leg] | None = None
+        failure: Seeker | None = None
+        try:
             for again in range(max(1, again_times)):
-                tried, came, approach = self._search_sector(
+                attempt = self._search_sector(
                     sector, there, sim, tries, again, at_checkpoint and again == 0,
                 )
-                self.book.save()
-                if came is None:
-                    if seeker is None:
-                        seeker = tried
-                    else:
-                        tried.close()
-                    continue
-                found = came.state.frame - sim.state.frame
-                if race:
-                    # raced against again and again, the quicker way the next to beat
-                    budget = max(RACE_TRIES, tried.tries * 3 // 2)
-                    for _ in range(RACES):
-                        quicker = tried.race(came, budget)
-                        gained = came.state.frame - quicker.state.frame
-                        came = quicker
-                        if gained < RACE_GAIN:
-                            break
-                raced = came.state.frame - sim.state.frame
-                if shorten:
-                    tried.close()
-                    came = tried.shorten(came)
-                self.log(
-                    f'  try {again + 1}: {came.state.frame - sim.state.frame} frames '
-                    f'(found: {found}, raced: {raced}); {tried.tries} tries'
-                )
-                if node is None or came.state.frame < node.state.frame:
-                    if node is not None:
-                        self._release(seeker, sim)
-                        if node.sim is not None:
-                            node.sim.close()
-                    elif seeker is not None:
-                        seeker.close()
-                    seeker, node = tried, came
-                    leg = Leg(
-                        sector, sim.state.ball, approach + commands(node),
-                        (['settle at checkpoint'] if approach else []) + labels(node),
-                        node.state.frame - sim.state.frame, tried.tries, 0.0, found, raced,
+                try:
+                    self.book.save()
+                    if attempt.goal is None:
+                        if failure is None:
+                            failure = attempt.seeker
+                        continue
+                    leg = self._make_leg(
+                        sector, sim.state, attempt, race=race, shorten=shorten,
                     )
-                else:
-                    self._release(tried, sim)
-                    if came.sim is not None:
-                        came.sim.close()
-            if node is None:
-                near = min(seeker.nodes.values(), key=lambda n: n.left)
-                at, guide = near.state.at, seeker.guide
-                ahead = []
-                for _, _, _, kind in guide.steps(at, near.state.ball, 40.0):
-                    if guide.ways.kinds[kind] not in ahead[-1:]:
-                        ahead.append(guide.ways.kinds[kind])
-                self.log(
-                    f'  no way in {seeker.tries} tries: nearest {near.left:.0f} left at '
-                    f'({at[0]:.0f}, {at[1]:.0f}, {at[2]:.0f}) as {near.state.ball}, before '
-                    + ' '.join('/'.join(str(p) for p in kind) for kind in ahead[:5])
-                )
-                seeker.close()
-                solution.missed.append(sector)
-                if not on or sector == (last or len(self.goals)):
-                    break
-                held = sim.state.ball or ball
-                sim.close()
-                sim = Sim.start(self.nmo, self.game, self.level, self.work, sector + 1, held)
-                continue
-            leg.sure = seeker.sure(node) if sure else None
-            self._release(seeker, sim, node)
-            sim.close()
-            sim = node.sim
-            solution.finished = sim.state.finished
+                    self.log(
+                        f'  try {again + 1}: {leg.frames} frames '
+                        f'(found: {leg.found}, raced: {leg.raced}); {leg.tries} tries'
+                    )
+                    if best is None or leg.frames < best[1].frames:
+                        if best is not None:
+                            best[0].close()
+                        best = attempt, leg
+                finally:
+                    if best is None or attempt is not best[0]:
+                        attempt.close()
+            if best is None:
+                assert failure is not None
+                self._report_failure(failure)
+                return None
+            attempt, leg = best
+            if sure:
+                assert attempt.goal is not None
+                leg.sure = attempt.seeker.sure(attempt.goal, SURE_OF)
             leg.seconds = time.time() - began
-            solution.legs.append(leg)
-            solution.frame = sim.state.frame
             self.log(
                 f'  {leg.frames} frames (found: {leg.found}, raced: {leg.raced}) in '
                 f'{len(leg.labels)} steps; '
                 f'{leg.tries} tries, {leg.seconds:.1f} s'
                 + (f'; sure {leg.sure} of {SURE_OF}' if leg.sure is not None else '')
             )
-        sim.close()
-        return solution
+            return leg, attempt.take_game()
+        finally:
+            if best is not None:
+                best[0].close()
+
+    def _make_leg(
+        self, sector: int, start: State, attempt: _Attempt, *, race: bool, shorten: bool,
+    ) -> Leg:
+        seeker, goal = attempt.seeker, attempt.goal
+        assert goal is not None
+        found = goal.state.frame - start.frame
+        if race:
+            budget = max(RACE_TRIES, seeker.tries * 3 // 2)
+            for _ in range(RACES):
+                before = goal.state.frame
+                attempt.goal = goal = seeker.race(goal, budget)
+                if before - goal.state.frame < RACE_GAIN:
+                    break
+        raced = goal.state.frame - start.frame
+        if shorten:
+            seeker.close()
+            shorter = seeker.shorten(goal)
+            if goal.sim is not None:
+                goal.sim.close()
+                goal.sim = None
+            attempt.goal = goal = shorter
+        return Leg(
+            sector, start.ball, attempt.approach + commands(goal),
+            (['settle at checkpoint'] if attempt.approach else []) + labels(goal),
+            goal.state.frame - start.frame, seeker.tries, 0.0, found, raced,
+        )
+
+    def _report_failure(self, seeker: Seeker) -> None:
+        nearest = sorted(seeker.nodes.values(), key=lambda node: node.left)
+        near, guide = nearest[0], seeker.guide
+        x, y, z = near.state.at
+        ahead = []
+        for _, _, _, kind in guide.steps(near.state.at, near.state.ball, 40.0):
+            if guide.ways.kinds[kind] not in ahead[-1:]:
+                ahead.append(guide.ways.kinds[kind])
+        self.log(
+            f'  no way in {seeker.tries} tries: nearest {near.left:.0f} left at '
+            f'({x:.0f}, {y:.0f}, {z:.0f}) as {near.state.ball}, before '
+            + ' '.join('/'.join(str(p) for p in kind) for kind in ahead[:5])
+        )
+
+
+
 
     def _seeker(
         self, sector: int, there: State, sim: Sim, n: int, *, retry: bool = False,
@@ -239,76 +303,79 @@ class Solver:
 
     def _search_sector(
         self, sector: int, there: State, sim: Sim, tries: int, n: int, at_checkpoint: bool,
-    ) -> tuple[Seeker, Node | None, list[str]]:
+    ) -> _Attempt:
         seeker = self._seeker(sector, there, sim, n)
-        if n == 0:
-            self.log(f'== sector {sector} as {sim.state.ball}: {seeker.root.left:.0f} to go')
-        first_budget = min(tries, RETRY_TRIES) if at_checkpoint else tries
-        goal = seeker.seek(first_budget)
-        if goal is None and at_checkpoint:
-            # Keep the queue but release its live copies while trying the settled entry.
-            seeker.close()
-            retry = self._retry_checkpoint(sector, sim, first_budget)
-            if retry is not None:
-                return retry
-            goal = seeker.seek(tries)
-        return seeker, goal, []
+        attempt = _Attempt(seeker)
+        try:
+            if n == 0:
+                self.log(f'== sector {sector} as {sim.state.ball}: {seeker.root.left:.0f} to go')
+            first_budget = min(tries, RETRY_TRIES) if at_checkpoint else tries
+            attempt.goal = seeker.seek(first_budget)
+            if attempt.goal is None and at_checkpoint:
+                # Keep the queue but release its live copies while trying the settled entry.
+                seeker.close()
+                retry = self._retry_checkpoint(sector, sim, first_budget)
+                if retry is not None:
+                    return retry
+                attempt.goal = seeker.seek(tries)
+            return attempt
+        except BaseException:
+            attempt.close()
+            raise
 
     def _retry_checkpoint(
         self, sector: int, sim: Sim, tries: int,
-    ) -> tuple[Seeker, Node, list[str]] | None:
+    ) -> _Attempt | None:
         """Branch from the checkpoint and keep the approach only if the sector is solved."""
         x, _, z = self.ground.marks[self.goals[sector - 2]]
         approach = [f'steer {STOP} 0 {x:g},{z:g}']
-        settled, before = sim.fork(), sim.state
-        retry, came = None, None
-        try:
-            state = settled.run(approach[0])
-            until = before.frame + SWAP
-            if state.deaths == before.deaths and state.checkpoints == before.checkpoints and (
-                state.frame < until and not state.finished
-            ):
-                approach.append(f'step {until - state.frame} 0')
-                state = settled.run(approach[-1])
-            if (
+        before, settled = sim.state, sim.fork()
+        attempt = None
+
+        def moved_on() -> bool:
+            state = settled.state
+            return (
                 state.deaths != before.deaths or state.checkpoints != before.checkpoints
-                or state.finished or not state.ball
-            ):
+                or state.finished
+            )
+
+        try:
+            settled.run(approach[0])
+            wait = before.frame + SWAP - settled.state.frame
+            if wait > 0 and not moved_on():
+                approach.append(f'step {wait} 0')
+                settled.run(approach[-1])
+            if moved_on() or not settled.state.ball:
                 return None
             self.log('  retry from the settled checkpoint without the estimated flight penalty')
-            retry = self._seeker(sector, self._bodies(settled), settled, 0, retry=True)
-            came = retry.seek(tries)
-            if came is not None:
-                return retry, came, approach
-            return None
+            seeker = self._seeker(sector, self._bodies(settled), settled, 0, retry=True)
+            attempt = _Attempt(seeker, approach=approach, checkpoint=settled)
+            attempt.goal = seeker.seek(tries)
+            return attempt if attempt.goal is not None else None
         finally:
-            if came is None:
-                if retry is not None:
-                    retry.close()
+            if attempt is None:
                 settled.close()
-
-    @staticmethod
-    def _release(seeker: Seeker, sim: Sim, keep: Node | None = None) -> None:
-        seeker.close(keep)
-        if seeker.root_sim is not sim:
-            seeker.root_sim.close()
+            elif attempt.goal is None:
+                attempt.close()
 
     def _bodies(self, sim: Sim) -> State:
         """A state with the sector's bodies as they begin: the game puts them
         there a while after the checkpoint before, so a copy of it is run on."""
         ahead, until = sim.fork(), sim.state.frame + SWAP
-        while ahead.state.frame < until and not ahead.state.finished:
-            ahead.step(until - ahead.state.frame, 0)
-        state = ahead.state
-        ahead.close()
-        return state
+        try:
+            while ahead.state.frame < until and not ahead.state.finished:
+                ahead.step(until - ahead.state.frame, 0)
+            return ahead.state
+        finally:
+            ahead.close()
 
     def replay(self, solution: Solution, first: int = 1) -> State:
         """The state a new game comes to, given the solution's commands."""
         ball = START_BALLS.get(self.level, 'Wood')
         sim = Sim.start(self.nmo, self.game, self.level, self.work / 'replay', first, ball)
-        for command in solution.commands()[len(sim.opening):]:
-            sim.run(command)
-        state = sim.state
-        sim.close()
-        return state
+        try:
+            for command in solution.commands()[len(sim.opening):]:
+                sim.run(command)
+            return sim.state
+        finally:
+            sim.close()

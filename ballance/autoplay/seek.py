@@ -514,8 +514,9 @@ class Seeker:
         learn(STALL_BLAME if node.key == attempt.parent.key else 0.0)
         if self._arrived(state):
             if state.frame < self.best.state.frame:
-                if self.best.sim is not None and self.best.key not in self.nodes:
+                if self.best.sim is not None and self.nodes.get(self.best.key) is not self.best:
                     self.best.sim.close()
+                    self.best.sim = None
                 self.best, node.done = node, True
             else:
                 attempt.sim.close()
@@ -551,10 +552,7 @@ class Seeker:
             node = node.parent
         self.seeded = list(zip(way, way[1:]))
         self.racing, self.best = True, goal
-        for node in self.nodes.values():  # the first search's games, but the way's
-            if node.sim is not None and node not in way and node is not self.root:
-                node.sim.close()
-                node.sim = None
+        self.close(keep=goal)
         self.nodes, self.queue = {}, []
         root = self.root
         root.key, root.rounds, root.held, root.spent = self._key(root.state), 0, True, False
