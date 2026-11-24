@@ -7,7 +7,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from ballance.autoplay.book import Book
-from ballance.autoplay.guide import NOWHERE, SETTLE_TRIES, Guide
+from ballance.autoplay.guide import NOWHERE, SETTLE_TRIES, Guide, Ways
 from ballance.autoplay.steer import format_points, parse
 from ballance.autoplay.terrain import Terrain
 
@@ -33,9 +33,9 @@ def ground(*floors):
 
 class GuideTests(unittest.TestCase):
     def test_leaps_a_gap_and_goes_round_once_the_leap_is_blamed(self):
-        # two floors with a gap of six between them, and a long way round it
+        # two floors with a gap of five between them, and a long way round it
         terrain = ground(
-            (0, 10, 0, 4, 0), (16, 26, 0, 4, 0), (0, 4, 4, 30, 0), (0, 26, 30, 34, 0),
+            (0, 10, 0, 4, 0), (15, 26, 0, 4, 0), (0, 4, 4, 30, 0), (0, 26, 30, 34, 0),
             (22, 26, 4, 30, 0),
         )
         guide = Guide(terrain, (24.5, 0.0, 1.5))
@@ -63,6 +63,21 @@ class GuideTests(unittest.TestCase):
         later = Guide(terrain, (54.5, 0.0, 1.5), book=book)
         self.assertGreater(later.remaining((30.5, 2.0, 1.5), 'Wood'), before + 20)
         self.assertEqual(later.remaining((30.5, 2.0, 1.5), 'Stone'), before)
+
+    def test_a_retry_can_relax_flight_doubt_without_forgetting_failures(self):
+        terrain = ground((0, 10, 0, 4, 0), (16, 26, 0, 4, 0))
+        ways = Ways(terrain)
+        goal, start = (24.5, 0.0, 1.5), (1.5, 2.0, 1.5)
+        normal = Guide(ways, goal)
+        book = Book()
+        relaxed = Guide(ways, goal, book=book, flight_doubt=0.0)
+        before = relaxed.remaining(start, 'Wood')
+        self.assertLess(before, normal.remaining(start, 'Wood'))
+        for kind in ways.kinds:
+            if kind[0] == 'flight':
+                book.step('Wood', kind, won=False)
+        again = Guide(ways, goal, book=book, flight_doubt=0.0)
+        self.assertGreater(again.remaining(start, 'Wood'), before)
 
     def test_no_way_known_is_further_than_any_way(self):
         guide = Guide(ground((0, 4, 0, 4, 0), (60, 64, 0, 4, 0)), (62.5, 0.0, 1.5))

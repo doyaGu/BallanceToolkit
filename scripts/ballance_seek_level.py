@@ -36,7 +36,7 @@ def main() -> int:
     parser.add_argument('level', type=int)
     parser.add_argument('--game', type=Path, required=True, help='The Ballance folder')
     parser.add_argument('--work', type=Path, required=True, help='Where the game writes')
-    parser.add_argument('--tries', type=int, default=20000, help='Most tries a sector')
+    parser.add_argument('--tries', type=int, default=20000, help='Most tries per sector search')
     parser.add_argument('--first', type=int, default=1, help='The sector to start at')
     parser.add_argument('--last', type=int, help='The sector to end with')
     parser.add_argument('--book', type=Path, help='What tries taught, kept across levels')
@@ -85,9 +85,16 @@ def main() -> int:
         if not solution.legs or solution.missed:
             return 1
         state = solver.replay(solution, args.first)
-        ok = state.frame == solution.frame and state.finished == solution.finished
-        print(f'played again: frame {state.frame}, {"the same" if ok else "NOT the same"}')
-        ok = ok and (solution.finished or bool(args.last))
+        ok = (
+            state.frame == solution.frame and state.finished == solution.finished
+            and state.deaths == 0
+        )
+        print(
+            f'played again: frame {state.frame}, {state.deaths} deaths, '
+            f'{"the same" if ok else "NOT the same"}'
+        )
+        if not ok or not (solution.finished or args.last):
+            return 1
         # the route WORK has is kept if it is a whole one that arrives no later
         kept = json.loads(best.read_text(encoding='utf-8')) if best.is_file() else {}
         whole = solution.finished and args.first == 1

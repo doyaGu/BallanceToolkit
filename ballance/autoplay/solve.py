@@ -6,7 +6,9 @@ holds as bodies that can move are not, and the ways of a sector (guide) take
 them as things in the way and things to ride, each by its kind.  The
 game starts at the first sector; each sector's way is sought from the state
 the last one ended in (seek), with a Guide to that sector's checkpoint, or
-to the balloon at the end; the ball rolls on through each checkpoint.
+to the balloon at the end. The ball rolls on through each checkpoint. If a
+sector is hard to find, a retry settles at the checkpoint first and leaves
+the estimated flight-speed penalty out of its guide.
 
 What the tries teach is kept in a book, by kind (book): given a file, it
 goes on from level to level.
@@ -29,15 +31,17 @@ from .book import Book
 from .guide import Guide, Ways
 from .level import START_BALLS
 from .modules import fans, ground_parts
-from .seek import Seeker, commands, labels
+from .seek import Node, Seeker, commands, labels
 from .sim import Sim, State
 from .space import ground, ground_with
 
 SWAP = 100  # frames a checkpoint takes to swap the sectors
+STOP = 150  # frames allowed to stop at a checkpoint
 RACE_TRIES = 1500  # tries, at least, a way found is raced against with
 GREEDS = (2.5, 1.8, 3.5, 1.4, 5.0)  # the weights a sector is sought again with, in turn
 RACES = 2  # times it is raced against, each time the quicker way
 RACE_GAIN = 15  # frames a race must gain for another to be run
+RETRY_TRIES = 1200  # try a settled entry before spending the rest of the budget
 SURE_OF = 12  # plays a little off a way is tried with
 SAME_PART = 3.0  # a body this near a part of its name is that part
 
@@ -111,8 +115,12 @@ class Solver:
             )
         return self._ways[key]
 
-    def guide(self, sector: int, state: State) -> Guide:
-        return Guide(self.ways(state), self.ground.marks[self.goals[sector - 1]], book=self.book)
+    def guide(self, sector: int, state: State, *, retry: bool = False) -> Guide:
+        ways, goal = self.ways(state), self.ground.marks[self.goals[sector - 1]]
+        if retry:
+            # Try a fresh guide while the original search keeps its accumulated evidence.
+            return Guide(ways, goal, flight_doubt=0.0)
+        return Guide(ways, goal, book=self.book)
 
     def solve(
         self, tries: int = 20000, first: int = 1, last: int | None = None, on: bool = False,
@@ -124,7 +132,9 @@ class Solver:
         it comes to is no way through the level).  A way found is raced
         against for a quicker one (race), made shorter (shorten) and played a
         little off SURE_OF times (sure); with again_times, each sector is
-        sought that often, with other weights, and its quickest way kept."""
+        sought that often, with other weights, and its quickest way kept.
+        A short retry from a settled checkpoint is tried before the
+        regular search spends its full budget."""
         ball = START_BALLS.get(self.level, 'Wood')
         sim = Sim.start(self.nmo, self.game, self.level, self.work, first, ball)
         solution = Solution(self.level, list(sim.opening))
@@ -134,14 +144,11 @@ class Solver:
             # the search is tried again with other weights, and the quickest way kept: where a
             # frame's difference sends the ball another way, no one search is the best
             seeker, node, leg = None, None, None
+            at_checkpoint = bool(solution.legs and solution.legs[-1].sector == sector - 1)
             for again in range(max(1, again_times)):
-                tried = Seeker(
-                    self.guide(sector, there), sim, self.log, bodies=there.bodies,
-                    seed=again + 1, greed=GREEDS[again % len(GREEDS)],
+                tried, came, approach = self._search_sector(
+                    sector, there, sim, tries, again, at_checkpoint and again == 0,
                 )
-                if again == 0:
-                    self.log(f'== sector {sector} as {sim.state.ball}: {tried.root.left:.0f} to go')
-                came = tried.seek(tries)
                 self.book.save()
                 if came is None:
                     if seeker is None:
@@ -169,18 +176,19 @@ class Solver:
                 )
                 if node is None or came.state.frame < node.state.frame:
                     if node is not None:
-                        seeker.close()
+                        self._release(seeker, sim)
                         if node.sim is not None:
                             node.sim.close()
                     elif seeker is not None:
                         seeker.close()
                     seeker, node = tried, came
                     leg = Leg(
-                        sector, sim.state.ball, commands(node), labels(node),
+                        sector, sim.state.ball, approach + commands(node),
+                        (['settle at checkpoint'] if approach else []) + labels(node),
                         node.state.frame - sim.state.frame, tried.tries, 0.0, found, raced,
                     )
                 else:
-                    tried.close()
+                    self._release(tried, sim)
                     if came.sim is not None:
                         came.sim.close()
             if node is None:
@@ -204,7 +212,7 @@ class Solver:
                 sim = Sim.start(self.nmo, self.game, self.level, self.work, sector + 1, held)
                 continue
             leg.sure = seeker.sure(node) if sure else None
-            seeker.close(node)
+            self._release(seeker, sim, node)
             sim.close()
             sim = node.sim
             solution.finished = sim.state.finished
@@ -219,6 +227,71 @@ class Solver:
             )
         sim.close()
         return solution
+
+    def _seeker(
+        self, sector: int, there: State, sim: Sim, n: int, *, retry: bool = False,
+    ) -> Seeker:
+        """The n-th search of a sector (from 0), each with a seed and weights of its own."""
+        return Seeker(
+            self.guide(sector, there, retry=retry), sim, self.log, bodies=there.bodies,
+            seed=n + 1, greed=GREEDS[n % len(GREEDS)],
+        )
+
+    def _search_sector(
+        self, sector: int, there: State, sim: Sim, tries: int, n: int, at_checkpoint: bool,
+    ) -> tuple[Seeker, Node | None, list[str]]:
+        seeker = self._seeker(sector, there, sim, n)
+        if n == 0:
+            self.log(f'== sector {sector} as {sim.state.ball}: {seeker.root.left:.0f} to go')
+        first_budget = min(tries, RETRY_TRIES) if at_checkpoint else tries
+        goal = seeker.seek(first_budget)
+        if goal is None and at_checkpoint:
+            # Keep the queue but release its live copies while trying the settled entry.
+            seeker.close()
+            retry = self._retry_checkpoint(sector, sim, first_budget)
+            if retry is not None:
+                return retry
+            goal = seeker.seek(tries)
+        return seeker, goal, []
+
+    def _retry_checkpoint(
+        self, sector: int, sim: Sim, tries: int,
+    ) -> tuple[Seeker, Node, list[str]] | None:
+        """Branch from the checkpoint and keep the approach only if the sector is solved."""
+        x, _, z = self.ground.marks[self.goals[sector - 2]]
+        approach = [f'steer {STOP} 0 {x:g},{z:g}']
+        settled, before = sim.fork(), sim.state
+        retry, came = None, None
+        try:
+            state = settled.run(approach[0])
+            until = before.frame + SWAP
+            if state.deaths == before.deaths and state.checkpoints == before.checkpoints and (
+                state.frame < until and not state.finished
+            ):
+                approach.append(f'step {until - state.frame} 0')
+                state = settled.run(approach[-1])
+            if (
+                state.deaths != before.deaths or state.checkpoints != before.checkpoints
+                or state.finished or not state.ball
+            ):
+                return None
+            self.log('  retry from the settled checkpoint without the estimated flight penalty')
+            retry = self._seeker(sector, self._bodies(settled), settled, 0, retry=True)
+            came = retry.seek(tries)
+            if came is not None:
+                return retry, came, approach
+            return None
+        finally:
+            if came is None:
+                if retry is not None:
+                    retry.close()
+                settled.close()
+
+    @staticmethod
+    def _release(seeker: Seeker, sim: Sim, keep: Node | None = None) -> None:
+        seeker.close(keep)
+        if seeker.root_sim is not sim:
+            seeker.root_sim.close()
 
     def _bodies(self, sim: Sim) -> State:
         """A state with the sector's bodies as they begin: the game puts them

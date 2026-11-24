@@ -47,17 +47,18 @@ class Book:
         if count[not won] >= MOST:  # both halved: the older counts fade
             count[0], count[1] = count[0] // 2, count[1] // 2
 
-    def _odds(self, ball: str, kind: tuple) -> float:
+    def _odds(self, ball: str, kind: tuple, doubt: float = 0.0) -> float:
         wins, losses = self.steps.get(_name(ball, *kind), (0, 0))
-        return losses / (wins + TRUST)
+        return (losses + doubt) / (wins + TRUST)
 
-    def price(self, ball: str, kind: tuple) -> float:
+    def price(self, ball: str, kind: tuple, doubt: float = 0.0) -> float:
         """What a step of a kind costs more for having failed: the tries it
         is expected to take beyond what a roll on open ground takes (a try
         fails there too, now and then, for what comes after), each worth
-        TRY_COST."""
+        TRY_COST.  doubt: losses it is taken to have had before any is seen
+        (a step thought hard), which wins wear away."""
         plain = self._odds(ball, ('roll', 'open'))
-        return min(DEAREST, TRY_COST * max(0.0, self._odds(ball, kind) - plain))
+        return min(DEAREST, TRY_COST * max(0.0, self._odds(ball, kind, doubt) - plain))
 
     def option(self, ball: str, ahead: tuple, family: str, won: bool) -> None:
         count = self.options.setdefault(_name(ball, *ahead, family), [0, 0])

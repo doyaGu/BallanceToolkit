@@ -47,6 +47,10 @@ BALLS = ('Wood', 'Stone', 'Paper')
 GRAVITY = 0.018  # a frame, a frame: how the ball falls (measured)
 EASY = 0.3  # units a frame: a speed the ball has anywhere
 FASTEST = 0.75  # the most it is taken to fly off an edge at
+# and by each: flat out on level ground a wood or stone ball comes to about 0.55 a frame and
+# paper to 0.45 (measured); a little more is left for a run down a slope to an edge
+TOP_SPEED = {'Wood': 0.6, 'Stone': 0.6, 'Paper': 0.5}
+DOUBT = 200.0  # losses taken before any is seen, a unit a frame a flight asks beyond TOP_SPEED
 SAG = 1.0  # a ball this far under an edge as it comes to it still gets on
 FLIGHT = 36  # cells: the furthest a flight is followed
 RAYS = 16  # the directions flights are followed in
@@ -266,9 +270,12 @@ class Guide:
         fans: list[Point3] = (),
         trafos: dict[str, Point3] | None = None,
         book: Book | None = None,
+        *,
+        flight_doubt: float = DOUBT,
     ) -> None:
         self.ways = ways if isinstance(ways, Ways) else Ways(ways, fans, trafos)
         self.book = book or Book()
+        self.flight_doubt = flight_doubt
         self.ground, self.goal = self.ways.ground, goal
         self.switch, self.back, self.lifts = self.ways.switch, self.ways.back, self.ways.lifts
         self.goal_node = nearest(self.ground, goal, 30)
@@ -284,8 +291,18 @@ class Guide:
     def _settle(self) -> None:
         """The costs to the goal, from it backwards."""
         self.cost, self.toward, self.via, self.stale = {}, {}, {}, False
+        # a flight faster than the ball goes by itself is doubted, by how much faster: what
+        # gives it the speed (a slope, a pusher) is not known here, but a win shows it
         price = {
-            ball: [self.book.price(ball, kind) for kind in self.ways.kinds] for ball in BALLS
+            ball: [
+                self.book.price(
+                    ball, kind,
+                    self.flight_doubt * max(0.0, kind[1] - TOP_SPEED[ball])
+                    if kind[0] == 'flight' else 0.0,
+                )
+                for kind in self.ways.kinds
+            ]
+            for ball in BALLS
         }
         self.settled = self.tries
         if self.goal_node is None:
