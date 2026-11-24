@@ -39,6 +39,7 @@ from .space import ground, ground_with
 SWAP = 100  # frames a checkpoint takes to swap the sectors
 STOP = 150  # frames allowed to stop at a checkpoint
 RACE_TRIES = 1500  # tries, at least, a way found is raced against with
+MAX_RACE_TRIES = 4500  # keep the time spent shortening a proven route bounded
 GREEDS = (2.5, 1.8, 3.5, 1.4, 5.0)  # the weights a sector is sought again with, in turn
 RACES = 2  # times it is raced against, each time the quicker way
 RACE_GAIN = 15  # frames a race must gain for another to be run
@@ -270,7 +271,7 @@ class Solver:
         assert goal is not None
         found = goal.state.frame - start.frame
         if race:
-            budget = max(RACE_TRIES, seeker.tries * 3 // 2)
+            budget = min(MAX_RACE_TRIES, max(RACE_TRIES, seeker.tries * 3 // 2))
             for _ in range(RACES):
                 before = goal.state.frame
                 attempt.goal = goal = seeker.race(goal, budget)
