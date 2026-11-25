@@ -1,21 +1,19 @@
 """A way made quicker frame by frame, along the road it already takes.
 
 The way's own path is the road.  Where the way rolls the ball along it by
-steering, the steering is replaced by keys chosen every HOLD frames: each of
-the nine ways to hold the arrow keys is tried in copies of the game, which
-then steer on along the road for AFTER frames (flat out, at a pace that
-slows for bends, and as the way itself steered there), and the keys whose
-copy gets furthest along the road without losing the ball are held.  So the keys held
-are never worse than the steering they are followed by would have done from
-there, and mostly better: the ball keeps the speed a bend ahead allows, not
-less.
+steering, the steering is replaced by pure orthogonal arrow keys chosen every
+HOLD frames: each of the nine arrow-key combinations is probed in copies of the
+game that then roll out along the road (flat out, paced for bends, precision
+micro-steer, and the original route's outer-line steer waypoints).  A multi-step
+beam keeps diverse live trajectories in parallel (fastest line alongside tighter
+centerline lines) so multi-step corner setups survive without falling into
+greedy traps.
 
-A stretch is taken only if the whole way still arrives with it, sooner: the
-commands after it are played from where it ends.  Since those expect the
-ball as the stretch used to leave it, the keys may hand back to the
-stretch's own last commands before its end.  Else it is kept as it was;
-and what the way does that is no plain steering (a push, a wait, keys of its
-own) is never touched.
+When beam width >= 2 and no push commands are present, Refiner first attempts
+sector-chained continuous beam driving (`drive_sectors` / `drive`) with local
+hazard bridging across narrow rails or steep spirals, falling back to
+stretch-by-stretch beam refinement with lockstep handoff evaluation, seam
+micro-bridges, checkpoint rollback recovery, and sub-stretch bisection.
 """
 
 from __future__ import annotations
@@ -23,23 +21,53 @@ from __future__ import annotations
 import csv
 import math
 from collections.abc import Callable
+from dataclasses import dataclass, replace
 from pathlib import Path
 
-from .sim import DOWN, LEFT, RIGHT, UP, Sim
-from .steer import SteerPoint, format_points, simplify
+from .sim import DOWN, LEFT, RIGHT, UP, Probe, Sim
+from .steer import SteerPoint, format_points, parse as parse_points, simplify
 
 Point3 = tuple[float, float, float]
 HOLD = 8  # frames keys are held for between choices
-AFTER = 100  # frames a copy steers on for, to see what the keys come to
+MAX_STEP_HOLD = 12  # refined step lengths recognized as plain rolling
+MAX_IDLE_ABSORB = 60  # grounded idle settle frames absorbed between plain commands
+AFTER = 90  # max frames a copy steers on for, to see what the keys come to
+MIN_AFTER = 48  # floor on lookahead rollout near stretch ends
 KEYS = (0, UP, DOWN, LEFT, RIGHT, UP | LEFT, UP | RIGHT, DOWN | LEFT, DOWN | RIGHT)
 APART = 2.0  # units between the road's points
 SEE = 90.0  # units of the road a copy is given to steer on along
 AHEAD = 4.0  # and how far ahead of the ball it starts
-PACE = 1.5  # the pace of the copies that slow for the road's bends
-HAND = 15.0  # points of the road before a stretch's end where its last command may take over
+PACE = 1.7  # aggressive pace of the copies that slow for the road's bends
+SAFE_PACE = 1.0  # fallback pace when fast probes struggle or during recovery
+BEAM = 2  # default parallel beam trajectories maintained through each stretch
+HAND = 18.0  # points of the road before a stretch's end where handoffs are tried
+HANDOFF_EVERY = 3  # choices between repeated handoff attempts in the seam zone
+SEAM_ZONE = 24.0  # units before a stretch's end where seam alignment activates
+SEAM_POS_WEIGHT = 0.6  # road-point penalty per unit off centerline / exit pose
+SEAM_VEL_WEIGHT = 6.0  # road-point penalty per unit/frame exit velocity mismatch
+BRIDGE_NEAR = 18.0  # units from exit pose within which seam micro-bridges are tried
+BACKUPS = 6  # sliding checkpoint forks kept inside a stretch for rollback recovery
+BACKUP_EVERY = 4  # choices between checkpoints
+MAX_ROLLBACKS = 4  # conservative rewinds allowed per stretch
+RECOVER_STEPS = 10  # conservative choices after a rollback
+STALL_STEPS = 12  # choices without road progress before triggering rollback
 BALLS = ('Ball_Wood', 'Ball_Stone', 'Ball_Paper')
 LEAST = 60  # frames: a stretch shorter than this is left as it is
-NEAR = 9.0  # units: a stretch ends this near where it ended before
+SPLIT_AT = 320  # frames: failed multi-command stretches longer than this split in two
+MAX_SPLIT_DEPTH = 2  # recursion cap for sub-stretch splitting
+NEAR = 12.0  # units: a stretch ends this near where it ended before for direct handoff
+
+
+@dataclass
+class _Branch:
+    """One live beam trajectory inside a stretch."""
+
+    sim: Sim
+    keys: list[str]
+    k: float
+    best_k: float
+    stalled: int = 0
+    steps_since_handoff: int = HANDOFF_EVERY
 
 
 def places(trace: Path) -> dict[int, Point3]:
@@ -59,7 +87,51 @@ def road(where: dict[int, Point3], first: int, last: int) -> list[Point3]:
         at = where.get(frame)
         if at is not None and (not points or math.dist(at, points[-1]) >= APART):
             points.append(at)
+    # Remove short backtracking loops so refiner probes don't get pulled backward.
+    if len(points) > 6:
+        cleaned: list[Point3] = []
+        i = 0
+        while i < len(points):
+            cleaned.append(points[i])
+            jump = None
+            for j in range(min(len(points) - 1, i + 25), i + 2, -1):
+                if abs(points[i][1] - points[j][1]) < 1.5 and math.dist(points[i], points[j]) < 3.5:
+                    jump = j
+                    break
+            i = jump if jump is not None else i + 1
+        return cleaned
     return points
+
+
+def along_with_offset(
+    road_: list[Point3], at: Point3, hint: float, far: bool = False,
+) -> tuple[float, float]:
+    """Progress along road_ and weighted distance off the road centerline."""
+    low = max(0, int(hint) - 4)
+    high = len(road_) if far else min(len(road_), int(hint) + 60)
+
+    def off(a: Point3, b: Point3) -> float:
+        return math.dist((a[0], a[1] * 1.5, a[2]), (b[0], b[1] * 1.5, b[2]))
+
+    n = min(range(low, high), key=lambda idx: off(at, road_[idx]))
+    best = (off(at, road_[n]), float(n))
+    for a in (n - 1, n):
+        if a < 0 or a + 1 >= len(road_):
+            continue
+        p, q = road_[a], road_[a + 1]
+        d = [q[c] - p[c] for c in range(3)]
+        length = sum(v * v for v in d) or 1.0
+        t = max(0.0, min(1.0, sum((at[c] - p[c]) * d[c] for c in range(3)) / length))
+        foot = tuple(p[c] + d[c] * t for c in range(3))
+        best = min(best, (off(at, foot), a + t))
+    return best[1], best[0]
+
+
+def along(road_: list[Point3], at: Point3, hint: float, far: bool = False) -> float:
+    """How far along a road a place is, in points of it and parts of a
+    point: looking on from where it was (hint), a little way or, far, all
+    the way."""
+    return along_with_offset(road_, at, hint, far)[0]
 
 
 def plain(command: str) -> bool:
@@ -67,171 +139,1260 @@ def plain(command: str) -> bool:
     or keys this module chose."""
     words = command.split()
     if words[0] == 'step':
-        return words[1] == str(HOLD) and words[2] != '0'
+        return words[2] != '0' and 1 <= int(words[1]) <= MAX_STEP_HOLD
     return words[0] == 'steer' and words[2] != '0' and 'push' not in command
+
+
+def idle_settle(command: str) -> bool:
+    """Short no-key settle step that may be absorbed between plain rolling commands."""
+    words = command.split()
+    return words[0] == 'step' and words[2] == '0' and 1 <= int(words[1]) <= MAX_IDLE_ABSORB
+
+
+def find_stretches(
+    commands: list[str], absorbable: list[bool] | None = None,
+) -> dict[int, int]:
+    """Group consecutive plain commands, absorbing grounded idle settles between them."""
+    flags = [plain(cmd) for cmd in commands]
+    if absorbable is not None:
+        # Absorb grounded idle settles that sit directly between plain rolling commands.
+        for i, ok in enumerate(absorbable):
+            if ok and not flags[i] and i > 0 and i + 1 < len(commands):
+                if flags[i - 1] and flags[i + 1]:
+                    flags[i] = True
+    stretches: dict[int, int] = {}
+    n = 0
+    while n < len(commands):
+        m = n
+        while m < len(commands) and flags[m]:
+            m += 1
+        if m > n:
+            stretches[n] = m
+        n = max(m, n + 1)
+    return stretches
 
 
 class Refiner:
     def __init__(
         self, start: Callable[..., Sim], commands: list[str], work: Path,
-        log: Callable[[str], None] = print,
+        log: Callable[[str], None] = print, hold: int = HOLD, beam: int = BEAM,
+        guide_commands: list[str] | None = None,
     ) -> None:
         """start(trace=None) begins the game the commands are for; the
         commands are those after the ones start gives itself."""
         self.start, self.commands, self.work, self.log = start, list(commands), work, log
+        self.hold = hold
+        self.beam = max(1, beam)
+        self.guide_commands = list(guide_commands) if guide_commands is not None else None
         self.probes = 0
+        self.road: list[Point3] = []
+        self.steer_guides: list[tuple[float, float, list[SteerPoint]]] = []
+        self.cmd_spans: list[tuple[float, float, str]] = []
 
     def _along(self, at: Point3, hint: float, far: bool = False) -> float:
-        """How far along the road a place is, in points of it and parts of a
-        point: looking on from where it was (hint), a little way or, far,
-        all the way."""
-        road, low = self.road, max(0, int(hint) - 4)
-        high = len(road) if far else min(len(road), int(hint) + 60)
+        return along(self.road, at, hint, far)
 
-        def off(a: Point3, b: Point3) -> float:
-            return math.dist((a[0], a[1] * 0.5, a[2]), (b[0], b[1] * 0.5, b[2]))
+    def _along_offset(self, at: Point3, hint: float, far: bool = False) -> tuple[float, float]:
+        return along_with_offset(self.road, at, hint, far)
 
-        n = min(range(low, high), key=lambda n: off(at, road[n]))
-        best = (off(at, road[n]), float(n))
-        for a in (n - 1, n):
-            if a < 0 or a + 1 >= len(road):
+    def _road_y(self, prog: float) -> float:
+        if not self.road:
+            return 0.0
+        idx = max(0, min(len(self.road) - 1, int(prog)))
+        nxt = min(len(self.road) - 1, idx + 1)
+        frac = max(0.0, min(1.0, prog - idx))
+        return self.road[idx][1] * (1.0 - frac) + self.road[nxt][1] * frac
+
+    def _build_steer_guides(self, spans: list[tuple[Point3, Point3, str]]) -> None:
+        """Index forward-moving original steer command waypoints along self.road."""
+        self.steer_guides = []
+        self.cmd_spans = []
+        if not self.road:
+            return
+        cursor = 0.0
+        for start_at, end_at, cmd in spans:
+            k_start = self._along(start_at, cursor)
+            k_end = self._along(end_at, k_start)
+            self.cmd_spans.append((k_start, k_end, cmd))
+            if k_end > cursor:
+                cursor = k_end
+            if not cmd.startswith('steer ') or k_end <= k_start + 0.5:
                 continue
-            p, q = road[a], road[a + 1]
-            d = [q[c] - p[c] for c in range(3)]
-            length = sum(v * v for v in d) or 1.0
-            t = max(0.0, min(1.0, sum((at[c] - p[c]) * d[c] for c in range(3)) / length))
-            foot = tuple(p[c] + d[c] * t for c in range(3))
-            best = min(best, (off(at, foot), a + t))
-        return best[1]
+            parts = cmd.split(' ', 3)
+            if len(parts) < 4:
+                continue
+            body = parts[3].strip()
+            if body.startswith('pace='):
+                _, _, body = body.partition(' ')
+                body = body.strip()
+            if not body:
+                continue
+            try:
+                pts = parse_points(body)
+            except (ValueError, IndexError):
+                continue
+            if pts:
+                self.steer_guides.append((k_start, k_end, pts))
 
-    def _seen(self, k: float, rush: bool) -> str:
+    def _orig_seen(self, k: float) -> str | None:
+        """Proven waypoints from the original steer route covering road point k and ahead."""
+        if not self.steer_guides or not self.road:
+            return None
+        start_idx = None
+        for idx, (k_b, k_a, _) in enumerate(self.steer_guides):
+            if k_a > k + 0.5 and k_b <= k + 18.0:
+                start_idx = idx
+                break
+        if start_idx is None:
+            return None
+        low = max(0, int(k) - 12)
+        high = min(len(self.road), int(k) + 80)
+        window = self.road[low:high]
+
+        def pt_k(pt: SteerPoint) -> float:
+            best_i = min(
+                range(len(window)),
+                key=lambda i: (window[i][0] - pt.x) ** 2 + (window[i][2] - pt.z) ** 2,
+            )
+            return float(low + best_i)
+
+        stitched: list[SteerPoint] = []
+        last_pt: SteerPoint | None = None
+        for g_idx in range(start_idx, min(len(self.steer_guides), start_idx + 3)):
+            _, _, pts = self.steer_guides[g_idx]
+            if g_idx == start_idx:
+                # Start from the first waypoint ahead of the ball so steer never turns back.
+                ahead_from = 0
+                for j, pt in enumerate(pts):
+                    if pt_k(pt) >= k + 1.5:
+                        ahead_from = j
+                        break
+                else:
+                    ahead_from = max(0, len(pts) - 1)
+                pts = pts[ahead_from:]
+            for pt in pts:
+                if last_pt is not None and math.hypot(pt.x - last_pt.x, pt.z - last_pt.z) < 0.8:
+                    continue
+                # Avoid stopping mid-rollout on a temporary non-rush checkpoint waypoint.
+                stitched.append(pt)
+                last_pt = pt
+                if len(stitched) >= 24:
+                    break
+            if len(stitched) >= 24:
+                break
+        return format_points(stitched) if stitched else None
+
+    def _bridge_candidates(
+        self, snap_k: float, fail_k: float, pass_target: float,
+    ) -> list[list[str]]:
+        """Build diverse short command sequences crossing [snap_k -> fail_k + 16]."""
+        end_k = float(len(self.road) - 1)
+        lo = min(len(self.road) - 1, max(0, int(snap_k) + 2))
+        hi = min(len(self.road), int(fail_k) + 16)
+        seg = self.road[lo:hi]
+        if len(seg) < 2:
+            return []
+        pts_base = simplify(seg)
+        if not pts_base:
+            return []
+        reach = min(2, max(1, len(pts_base) - 1))
+        candidates: list[list[str]] = []
+
+        # 1) Proven original steer waypoints sliced up to fail_k + 16.
+        orig = self._orig_seen(snap_k)
+        if orig:
+            orig_pts = parse_points(orig)
+            low = max(0, int(snap_k) - 6)
+            high = min(len(self.road), int(fail_k) + 28)
+            window = self.road[low:high]
+            sliced: list[SteerPoint] = []
+            for pt in orig_pts:
+                best_i = min(
+                    range(len(window)),
+                    key=lambda i: (window[i][0] - pt.x) ** 2 + (window[i][2] - pt.z) ** 2,
+                )
+                sliced.append(pt)
+                if float(low + best_i) >= min(end_k, fail_k + 12.0) and len(sliced) >= 2:
+                    break
+            if sliced:
+                r_orig = min(1, max(0, len(sliced) - 1))
+                candidates.append([f'steer 420 {r_orig} {format_points(sliced)}'])
+                prec_orig = [replace(p, precision=True, hold=0) for p in sliced]
+                candidates.append([f'steer 520 {r_orig} {format_points(prec_orig)}'])
+
+        # 2) Road-derived rush, fast-paced, paced, and precision bridges.
+        rush_pts = [replace(p, hold=-1, precision=False) for p in pts_base]
+        pace_pts = [replace(p, hold=0, precision=False) for p in pts_base]
+        prec_pts = [replace(p, hold=0, precision=True) for p in pts_base]
+        candidates.append([f'steer 340 {reach} {format_points(rush_pts)}'])
+        candidates.append([f'steer 380 {reach} pace=1.35 {format_points(pace_pts)}'])
+        candidates.append([f'steer 400 {reach} pace=0.95 {format_points(pace_pts)}'])
+        candidates.append([f'steer 480 {reach} {format_points(prec_pts)}'])
+
+        # 3) On steep uphill spirals, add a longer precision/paced bridge past the hairpin.
+        climb_end = min(len(self.road) - 1, int(fail_k) + 24)
+        if self.road[climb_end][1] - self.road[min(len(self.road) - 1, int(snap_k))][1] > 4.0:
+            long_pts = simplify(self.road[lo : climb_end + 1])
+            if len(long_pts) >= 2:
+                long_pace = format_points([replace(p, hold=0, precision=False) for p in long_pts])
+                long_prec = format_points([replace(p, hold=0, precision=True) for p in long_pts])
+                candidates.append([f'steer 600 1 pace=1.0 {long_pace}'])
+                candidates.append([f'steer 660 1 {long_prec}'])
+
+        # 4) Proven local baseline command slice covering [snap_k -> fail_k + 12].
+        if self.cmd_spans:
+            start_ci = next(
+                (
+                    ci for ci, (ks, ke, _) in enumerate(self.cmd_spans)
+                    if ke > snap_k + 0.5 and ks <= snap_k + 10.0
+                ),
+                None,
+            )
+            if start_ci is not None:
+                def slice_from(idx0: int) -> list[str]:
+                    seq_out: list[str] = []
+                    steer_cnt = 0
+                    for ci in range(idx0, min(len(self.cmd_spans), idx0 + 60)):
+                        _, ke, cmd = self.cmd_spans[ci]
+                        seq_out.append(cmd)
+                        if cmd.startswith('steer '):
+                            steer_cnt += 1
+                        if ke >= pass_target + 2.0 or steer_cnt >= 4:
+                            break
+                    return seq_out
+
+                seq = slice_from(start_ci)
+                if seq:
+                    candidates.append(seq)
+                if start_ci + 1 < len(self.cmd_spans):
+                    seq2 = slice_from(start_ci + 1)
+                    if seq2 and seq2 != seq:
+                        candidates.append(seq2)
+        return candidates
+
+    def _eval_bridges(
+        self, sim: Sim, candidates: list[list[str]], snap_k: float,
+        pass_target: float, deaths: int,
+    ) -> tuple[Sim, list[str], float] | None:
+        """Evaluate bridge sequences in parallel lockstep and return the fastest valid crossing."""
+        end_k = float(len(self.road) - 1)
+        active: list[tuple[Sim, list[str], int]] = []
+        winner: tuple[tuple[int, float, int], Sim, list[str], float] | None = None
+        try:
+            for seq in candidates:
+                active.append((sim.fork(), seq, 0))
+            while active:
+                for cp, seq, pos in active:
+                    cp.send(seq[pos])
+                next_active: list[tuple[Sim, list[str], int]] = []
+                for cp, seq, pos in active:
+                    st = cp.receive()
+                    if st.deaths != deaths:
+                        cp.close()
+                        continue
+                    if st.finished:
+                        key = (0, -end_k, st.frame)
+                        if winner is None or key < winner[0]:
+                            if winner is not None:
+                                winner[1].close()
+                            winner = (key, cp, seq[: pos + 1], end_k)
+                        else:
+                            cp.close()
+                        continue
+                    if pos + 1 < len(seq):
+                        next_active.append((cp, seq, pos + 1))
+                        continue
+                    if not st.ball:
+                        cp.close()
+                        continue
+                    prog, off = self._along_offset(st.at, snap_k)
+                    drop = self._road_y(prog) - st.at[1]
+                    if prog >= pass_target and drop <= 2.2 and off <= 3.2:
+                        frames_used = max(1, st.frame - sim.state.frame)
+                        key = (1, frames_used / max(1.0, prog - snap_k), st.frame)
+                        if winner is None or key < winner[0]:
+                            if winner is not None:
+                                winner[1].close()
+                            winner = (key, cp, seq, prog)
+                        else:
+                            cp.close()
+                    else:
+                        cp.close()
+                active = next_active
+            return (winner[1], winner[2], winner[3]) if winner is not None else None
+        finally:
+            for cp, _, _ in active:
+                cp.close()
+
+    def _bridge_hazard(
+        self, sim: Sim, snap_k: float, fail_k: float, deaths: int,
+    ) -> tuple[Sim, list[str], float] | None:
+        """Cross a stubborn local hazard [snap_k -> fail_k + 16] with short steer/step commands."""
+        if not self.road:
+            return None
+        end_k = float(len(self.road) - 1)
+        pass_target = min(end_k - 1.0, max(snap_k + 4.0, fail_k + 4.0))
+        candidates = self._bridge_candidates(snap_k, fail_k, pass_target)
+        if not candidates:
+            return None
+        return self._eval_bridges(sim, candidates, snap_k, pass_target, deaths)
+
+    def _seen(
+        self, k: float, rush: bool, pace: float = PACE, precision: bool = False,
+    ) -> str:
         """The road ahead of its point k, as a copy is given it to steer on:
-        flat out, or at a pace that slows for its bends."""
+        flat out, paced for bends, or precision micro-steer for tight rails."""
         first = min(len(self.road) - 1, int(k) + 1 + int(AHEAD / APART))
         ahead = self.road[first : first + int(SEE / APART)]
         points = simplify(ahead) if len(ahead) > 1 else [SteerPoint(ahead[0][0], ahead[0][2])]
+        if precision:
+            for point in points:
+                point.precision = True
+            return format_points(points)
         for point in points:
             point.hold = -1 if rush else 0
-        return ('' if rush else f'pace={PACE:g} ') + format_points(points)
+        return ('' if rush else f'pace={pace:g} ') + format_points(points)
+
+    def _seam_road(self, end_k: float, target_at: Point3, rush: bool) -> str:
+        """Short guide road pulling probes through the stretch's exit point and on."""
+        beyond_start = min(len(self.road) - 1, int(end_k) + 1)
+        beyond = self.road[beyond_start : beyond_start + int(36.0 / APART)]
+        pts = [SteerPoint(target_at[0], target_at[2])]
+        if len(beyond) > 1:
+            pts.extend(simplify([target_at] + beyond)[1:])
+        elif beyond:
+            pts.append(SteerPoint(beyond[0][0], beyond[0][2]))
+        for point in pts:
+            point.hold = -1 if rush else 0
+        return ('' if rush else f'pace={SAFE_PACE:g} ') + format_points(pts)
+
+    def _score_probe(
+        self, probe: Probe, k: float, end_k: float, target_at: Point3,
+        target_vel: Point3, last: bool, conservative: bool, speed_cap: float = 0.42,
+    ) -> tuple[bool, float, float]:
+        if probe.finished:
+            return (True, float(-probe.frame), probe.speed)
+        prog, off = self._along_offset(probe.at, k)
+        drop = max(0.0, self._road_y(prog) - probe.at[1] - 2.5)
+        excess_off = max(0.0, off - 3.0)
+        if conservative:
+            speed_excess = max(0.0, probe.speed - speed_cap)
+            return (False, prog - 0.8 * off - 12.0 * drop - 8.0 * speed_excess, -off)
+        if not last and end_k - k <= SEAM_ZONE / APART:
+            # Never penalize fast probes for rolling cleanly past target_at along the
+            # continuing road; only score exit pose/velocity when ending near the seam,
+            # and otherwise keep lateral deviation small along the continuing road.
+            near_seam = abs(prog - end_k) <= 4.0
+            pos_err = math.dist(probe.at, target_at) if near_seam else off
+            has_vel = near_seam and (
+                any(abs(v) > 1e-6 for v in probe.velocity)
+                or any(abs(v) > 1e-6 for v in target_vel)
+            )
+            vel_err = math.dist(probe.velocity, target_vel) if has_vel else 0.0
+            score = prog - (SEAM_POS_WEIGHT * pos_err + SEAM_VEL_WEIGHT * vel_err + 12.0 * drop)
+            return (False, score, -pos_err)
+        return (False, prog - 1.5 * excess_off - 12.0 * drop, probe.speed)
+
+    def _arrives_many(self, sim: Sim, tails: list[list[str]]) -> list[int | None]:
+        """Evaluate multiple continuation command lists in parallel copies.
+
+        Steps one command per round across active copies so neither stdin nor
+        stdout FIFO buffers can ever fill and deadlock on long routes, and
+        stops early as soon as a copy finishes or loses the ball.
+        """
+        if not tails:
+            return []
+        results: list[int | None] = [None] * len(tails)
+        active: list[tuple[int, Sim, list[str], int, int]] = []
+        try:
+            for idx, tail in enumerate(tails):
+                if not tail:
+                    if sim.state.finished:
+                        results[idx] = sim.state.frame
+                    continue
+                copy = sim.fork()
+                active.append((idx, copy, tail, 0, copy.state.deaths))
+            while active:
+                for _, copy, tail, pos, _ in active:
+                    copy.send(tail[pos])
+                next_active: list[tuple[int, Sim, list[str], int, int]] = []
+                for idx, copy, tail, pos, deaths in active:
+                    state = copy.receive()
+                    if state.deaths != deaths:
+                        copy.close()
+                        continue
+                    if state.finished:
+                        results[idx] = state.frame
+                        copy.close()
+                        continue
+                    if pos + 1 < len(tail):
+                        next_active.append((idx, copy, tail, pos + 1, deaths))
+                    else:
+                        copy.close()
+                active = next_active
+            return results
+        finally:
+            for _, copy, _, _, _ in active:
+                copy.close()
 
     def _arrives(self, sim: Sim, rest: list[str]) -> int | None:
         """The frame a copy of the game finishes the way at, given the rest
         of its commands; None if it loses the ball or does not finish."""
-        copy = sim.fork()
-        deaths = copy.state.deaths
-        for command in rest:
-            copy.send(command)
-        frame = None
-        for _ in rest:
-            state = copy.receive()
-            if frame is None and state.deaths == deaths and state.finished:
-                frame = state.frame
-            if state.deaths != deaths and frame is None:
-                frame = -1
-        copy.close()
-        return frame if frame is not None and frame >= 0 else None
+        res = self._arrives_many(sim, [rest])
+        return res[0] if res else None
+
+    def _seam_bridges(
+        self, at: Point3, end_k: float, target_at: Point3, rest: list[str],
+    ) -> list[list[str]]:
+        """Candidate 1-command micro-bridges reconnecting a faster exit into rest."""
+        dist = math.dist(at, target_at)
+        if dist > BRIDGE_NEAR or not rest:
+            return []
+        frames = max(60, min(260, int(dist / 0.12) + 80))
+        beyond_idx = min(len(self.road) - 1, int(end_k) + int(10.0 / APART))
+        beyond = self.road[beyond_idx] if beyond_idx > int(end_k) else None
+        bridges: list[list[str]] = []
+        tx, tz = target_at[0], target_at[2]
+        if beyond is not None and math.hypot(beyond[0] - tx, beyond[2] - tz) > 2.0:
+            bx, bz = beyond[0], beyond[2]
+            bridges.append([f'steer {frames} 1 {tx:.2f},{tz:.2f};{bx:.2f},{bz:.2f}'])
+            bridges.append([f'steer {frames} 1 {tx:.2f},{tz:.2f},,rush;{bx:.2f},{bz:.2f},,rush'])
+        bridges.append([f'steer {frames + 40} 0 {tx:.2f},{tz:.2f}'])
+        return bridges
+
+    def _pick_beam_candidates(
+        self, scored: list[tuple[tuple[bool, float, float], float, int, int, Probe]],
+    ) -> list[tuple[int, int, Probe]]:
+        """Choose up to self.beam diverse (branch_idx, key_mask, probe) transitions."""
+        if not scored:
+            return []
+        ranked = sorted(scored, key=lambda item: item[0], reverse=True)
+        chosen: list[tuple[int, int, Probe]] = []
+        seen_pairs: set[tuple[int, int]] = set()
+        seen_keys: set[int] = set()
+        # Slot 0: overall best score (fastest progress).
+        _, _, b0, k0, p0 = ranked[0]
+        chosen.append((b0, k0, p0))
+        seen_pairs.add((b0, k0))
+        seen_keys.add(k0)
+        if self.beam == 1:
+            return chosen
+        # Remaining slots: prefer centerline-disciplined or action-diverse runners-up
+        # so multi-step corner entries survive alongside the greedy fast branch.
+        by_line = sorted(
+            ranked[1:],
+            key=lambda item: (item[0][0], item[0][1] - 0.45 * item[1], item[0][2]),
+            reverse=True,
+        )
+        for _, _, bi, ki, pi in by_line:
+            if len(chosen) >= self.beam:
+                break
+            if (bi, ki) in seen_pairs:
+                continue
+            if ki in seen_keys and any(
+                (b2, k2) not in seen_pairs and k2 not in seen_keys
+                for _, _, b2, k2, _ in by_line
+            ):
+                continue
+            chosen.append((bi, ki, pi))
+            seen_pairs.add((bi, ki))
+            seen_keys.add(ki)
+        return chosen
+
+    @staticmethod
+    def _advance_beam(
+        branches: list[_Branch], picks: list[tuple[int, int, Probe]],
+        step_hold: int, *, bump_handoff: bool = False,
+    ) -> list[_Branch]:
+        """Fork extra beam children before mutating any parent sim, then send step commands."""
+        last_use: dict[int, int] = {}
+        for idx_p, (bi, _, _) in enumerate(picks):
+            last_use[bi] = idx_p
+        staged: list[tuple[Sim, int, _Branch]] = []
+        for idx_p, (bi, key_mask, _) in enumerate(picks):
+            parent = branches[bi]
+            child_sim = parent.sim if last_use[bi] == idx_p else parent.sim.fork()
+            staged.append((child_sim, key_mask, parent))
+        for bi, branch in enumerate(branches):
+            if bi not in last_use:
+                branch.sim.close()
+        next_branches: list[_Branch] = []
+        for child_sim, key_mask, parent in staged:
+            child_sim.send_step(step_hold, key_mask)
+            next_branches.append(_Branch(
+                child_sim,
+                parent.keys + [f'step {step_hold} {key_mask}'],
+                parent.k,
+                parent.best_k,
+                parent.stalled,
+                parent.steps_since_handoff + 1 if bump_handoff else parent.steps_since_handoff,
+            ))
+        return next_branches
+
+    def _score_branch_probes(
+        self, bi: int, branch: _Branch, tries: list[Probe], end_k: float,
+        target_at: Point3, target_vel: Point3, last: bool, conservative: bool, *,
+        speed_cap: float = 0.42, max_drop: float | None = None,
+    ) -> list[tuple[tuple[bool, float, float], float, int, int, Probe]]:
+        """Deduplicate probes by key mask for one branch, keeping each key's best score."""
+        best_by_key: dict[int, tuple[tuple[bool, float, float], float, Probe]] = {}
+        for p in tries:
+            prog_p, off = self._along_offset(p.at, branch.k)
+            if max_drop is not None and not p.finished and self._road_y(prog_p) - p.at[1] > max_drop:
+                continue
+            sc = self._score_probe(
+                p, branch.k, end_k, target_at, target_vel, last, conservative,
+                speed_cap=speed_cap,
+            )
+            prev_best = best_by_key.get(p.keys)
+            if prev_best is None or sc > prev_best[0]:
+                best_by_key[p.keys] = (sc, off, p)
+        return [
+            (sc, off, bi, key_mask, p)
+            for key_mask, (sc, off, p) in best_by_key.items()
+        ]
+
+    def _drive_roads(self, k: float, conservative: bool) -> tuple[list[str], str | None]:
+        """Select rollout guide roads for continuous beam driving at road point k."""
+        orig_road = self._orig_seen(k)
+        if conservative:
+            roads = [
+                self._seen(k, False, pace=SAFE_PACE),
+                self._seen(k, False, precision=True),
+            ]
+            if orig_road is not None:
+                roads.insert(0, orig_road)
+            return roads, orig_road
+        roads = [self._seen(k, True)]
+        if orig_road is not None:
+            roads.append(orig_road)
+            if 'precision' in orig_road:
+                roads.append(self._seen(k, False))
+        else:
+            roads.append(self._seen(k, False))
+        return roads, orig_road
+
+    def _drive_leg(
+        self, start_sim: Sim, best: int, *, beam: int, hold: int,
+        target_cp: int | None = None, start_k: float | None = None,
+        quiet: bool = False,
+    ) -> tuple[Sim | None, list[str], int] | None:
+        """Drive continuously from start_sim until target_cp (or finished) with beam search.
+
+        Takes ownership of start_sim and closes it unless returned as the live winning Sim.
+        Returns (live_sim_or_None, commands, arrival_frame) if strictly faster than best.
+        """
+        width = max(2, beam)
+        step_hold = hold
+        if not self.road:
+            start_sim.close()
+            return None
+        deaths = start_sim.state.deaths
+        k0 = start_k if start_k is not None else self._along(start_sim.state.at, 0.0, far=True)
+        branches: list[_Branch] = [_Branch(start_sim, [], k0, k0)]
+        backups: list[tuple[Sim, list[str], float, int]] = []
+        banned: dict[int, set[int]] = {}
+        hazard_hits: dict[int, int] = {}
+        max_backups = 28
+        max_rollbacks = 25  # per sector (resets whenever a new checkpoint is reached)
+        backup_gap = 5.0  # road points (~10 units) between healthy milestone backups
+        stall_limit = max(STALL_STEPS, int(96 / max(1, step_hold)))
+        recover_steps = max(RECOVER_STEPS, int(80 / max(1, step_hold)))
+        last_backup_k = k0 - backup_gap
+        furthest_k = k0
+        best_cp = start_sim.state.checkpoints
+        rollbacks = 0
+        total_rollbacks = 0
+        bridges_used = 0
+        recover = 0
+        found: tuple[int, list[str], Sim | None] | None = None
+        end_k = float(len(self.road) - 1)
+        zero_vel = (0.0, 0.0, 0.0)
+        end_at = self.road[-1]
+        saved_beam = self.beam
+        self.beam = width
+
+        def leg_reached(st) -> bool:
+            if target_cp is None:
+                return st.finished
+            return st.checkpoints >= target_cp or st.finished
+
+        def record_win(win_sim: Sim, win_keys: list[str]) -> None:
+            nonlocal found
+            limit = found[0] if found is not None else best
+            if win_sim.state.frame < limit:
+                if found is not None and found[2] is not None:
+                    found[2].close()
+                keep = win_sim if target_cp is not None and not win_sim.state.finished else None
+                if keep is None:
+                    win_sim.close()
+                found = (win_sim.state.frame, list(win_keys), keep)
+            else:
+                win_sim.close()
+
+        def do_rollback(fail_k: float) -> bool:
+            nonlocal branches, last_backup_k, rollbacks, total_rollbacks, bridges_used, recover, furthest_k
+            if not backups or rollbacks >= max_rollbacks:
+                return False
+            bucket = int(fail_k // 8.0)
+            hits = hazard_hits.get(bucket, 0) + 1
+            hazard_hits[bucket] = hits
+            for b in branches:
+                b.sim.close()
+            branches = []
+            rollbacks += 1
+            total_rollbacks += 1
+            if hits >= 2:
+                # Try bridging the local hazard from before the entrance (10..18 points back)
+                # first, falling back to right at the edge (2..0 points back) for chained climbs.
+                tried_idx: set[int] = set()
+                for rewind_dist in (10.0, 18.0, 2.0, 0.0):
+                    cand_idx = None
+                    for idx in range(len(backups) - 1, -1, -1):
+                        if backups[idx][2] <= fail_k - rewind_dist + 1e-6:
+                            cand_idx = idx
+                            break
+                    if cand_idx is None:
+                        cand_idx = 0
+                    if cand_idx in tried_idx:
+                        continue
+                    tried_idx.add(cand_idx)
+                    snap_sim, snap_keys, snap_k, _ = backups[cand_idx]
+                    bridged = self._bridge_hazard(snap_sim, snap_k, fail_k, deaths)
+                    if bridged is not None:
+                        win_sim, win_cmds, win_k = bridged
+                        for old_sim, _, _, _ in backups[cand_idx:]:
+                            old_sim.close()
+                        del backups[cand_idx:]
+                        new_keys = snap_keys + win_cmds
+                        bridges_used += 1
+                        if leg_reached(win_sim.state):
+                            record_win(win_sim, new_keys)
+                            return False
+                        furthest_k = max(furthest_k, win_k)
+                        # Anchor a backup right after the bridge so later rollbacks don't
+                        # undo a successful hazard crossing.
+                        backups.append((win_sim.fork(), list(new_keys), win_k, 0))
+                        while len(backups) > max_backups:
+                            backups.pop(0)[0].close()
+                        branches = [_Branch(win_sim, new_keys, win_k, win_k)]
+                        last_backup_k = win_k
+                        recover = 0
+                        return True
+            snap_sim, snap_keys, snap_k, bad_key = backups.pop()
+            banned.setdefault(len(snap_keys), set()).add(bad_key)
+            branches = [_Branch(snap_sim, snap_keys, snap_k, snap_k)]
+            last_backup_k = snap_k
+            recover = recover_steps
+            return True
+
+        try:
+            while branches:
+                lead = max(branches, key=lambda b: b.k)
+                if lead.sim.state.frame >= (found[0] if found else best) - step_hold:
+                    break
+                scored: list[tuple[tuple[bool, float, float], float, int, int, Probe]] = []
+                for bi, branch in enumerate(branches):
+                    if not branch.sim.state.ball:
+                        # Hidden inside a trafo animation: hold 0 cleanly.
+                        p_wait = Probe(
+                            0, branch.sim.state.frame + step_hold, deaths,
+                            branch.sim.state.checkpoints, False, branch.sim.state.at, 0.0,
+                        )
+                        scored.append(((False, branch.k, 0.0), 0.0, bi, 0, p_wait))
+                        continue
+                    conservative = recover > 0
+                    roads, orig_road = self._drive_roads(branch.k, conservative)
+                    step_ban = banned.get(len(branch.keys), ())
+                    cand_keys = tuple(mask for mask in KEYS if mask not in step_ban) or KEYS
+                    drive_after = 120
+                    tries = [
+                        p for road_ in roads
+                        for p in branch.sim.probe(step_hold, drive_after, cand_keys, road_)
+                        if p.deaths == deaths
+                    ]
+                    if not conservative:
+                        on_track = sum(
+                            1 for p in tries
+                            if p.finished or self._road_y(self._along(p.at, branch.k)) - p.at[1] <= 4.0
+                        )
+                        if on_track < 3:
+                            fallback_roads = [
+                                self._seen(branch.k, False, pace=SAFE_PACE),
+                                self._seen(branch.k, False, precision=True),
+                            ]
+                            if orig_road is not None:
+                                fallback_roads.insert(0, self._seen(branch.k, False))
+                            tries.extend(
+                                p for road_ in fallback_roads
+                                for p in branch.sim.probe(step_hold, drive_after, cand_keys, road_)
+                                if p.deaths == deaths
+                            )
+                    self.probes += 1
+                    scored.extend(self._score_branch_probes(
+                        bi, branch, tries, end_k, end_at, zero_vel, True, conservative,
+                        speed_cap=0.38, max_drop=4.5,
+                    ))
+
+                if not scored:
+                    if not do_rollback(lead.k):
+                        break
+                    continue
+
+                picks = self._pick_beam_candidates(scored)
+                lead_bi, lead_key, _ = picks[0]
+                lead_parent = branches[lead_bi]
+                lead_prog, lead_off = (
+                    self._along_offset(lead_parent.sim.state.at, lead_parent.k)
+                    if lead_parent.sim.state.ball else (lead_parent.k, 0.0)
+                )
+                lead_drop = (
+                    max(0.0, self._road_y(lead_prog) - lead_parent.sim.state.at[1])
+                    if lead_parent.sim.state.ball else 0.0
+                )
+                if (
+                    lead_parent.sim.state.ball
+                    and lead_parent.stalled == 0
+                    and lead_off <= 3.0
+                    and lead_drop <= 2.0
+                    and lead_parent.k >= last_backup_k + backup_gap
+                    and len(lead_parent.keys) not in banned
+                ):
+                    backups.append((
+                        lead_parent.sim.fork(), list(lead_parent.keys),
+                        lead_parent.k, lead_key,
+                    ))
+                    last_backup_k = lead_parent.k
+                    while len(backups) > max_backups:
+                        backups.pop(0)[0].close()
+
+                next_branches = self._advance_beam(branches, picks, step_hold)
+
+                if recover > 0:
+                    recover -= 1
+
+                surviving: list[_Branch] = []
+                fail_k = lead_parent.k
+                for branch in next_branches:
+                    state = branch.sim.receive()
+                    if state.deaths != deaths:
+                        fail_k = max(fail_k, branch.k)
+                        branch.sim.close()
+                        continue
+                    if leg_reached(state):
+                        record_win(branch.sim, branch.keys)
+                        continue
+                    if state.ball:
+                        new_k, new_off = self._along_offset(state.at, branch.k)
+                        if self._road_y(new_k) - state.at[1] > 4.5:
+                            fail_k = max(fail_k, new_k)
+                            branch.sim.close()
+                            continue
+                        branch.k = new_k
+                        if state.checkpoints > best_cp:
+                            best_cp = state.checkpoints
+                            rollbacks = 0
+                        if branch.k > furthest_k:
+                            furthest_k = branch.k
+                        if branch.k > branch.best_k + 0.35 and new_off <= 4.5:
+                            branch.best_k, branch.stalled = branch.k, 0
+                        else:
+                            branch.stalled += 1
+                    if branch.stalled >= stall_limit:
+                        fail_k = max(fail_k, branch.k)
+                        branch.sim.close()
+                        continue
+                    surviving.append(branch)
+                branches = surviving
+                if found is not None:
+                    break
+                if not branches:
+                    if not do_rollback(fail_k):
+                        break
+            if found is not None:
+                if not quiet:
+                    self.log(
+                        f'  continuous beam drive (hold={step_hold}, beam={width}): '
+                        f'arrives at {found[0]} (saved {best - found[0]} frames, '
+                        f'{total_rollbacks} rollbacks, {bridges_used} bridges)'
+                    )
+                return found[2], found[1], found[0]
+            if not quiet:
+                self.log(
+                    f'  continuous beam drive (hold={step_hold}, beam={width}): '
+                    f'did not beat {best} (reached {furthest_k:.0f} of {end_k:.0f} points, '
+                    f'{total_rollbacks} rollbacks, {bridges_used} bridges)'
+                )
+            return None
+        finally:
+            self.beam = saved_beam
+            for b in branches:
+                b.sim.close()
+            for snap_sim, _, _, _ in backups:
+                snap_sim.close()
+
+    def drive(
+        self, best: int, *, beam: int | None = None, hold: int | None = None,
+    ) -> tuple[list[str], int] | None:
+        """Drive continuously from spawn to finish along self.road with beam search.
+
+        Eliminates mid-sector handoffs to brittle steer commands so speed gains
+        compound seamlessly across the entire route using pure orthogonal keys.
+        Returns (commands, finish_frame) if it finishes strictly faster than best.
+        """
+        width = max(2, beam if beam is not None else max(3, self.beam))
+        step_hold = hold if hold is not None else self.hold
+        if not self.road:
+            return None
+        res = self._drive_leg(self.start(), best, beam=width, hold=step_hold)
+        if res is None:
+            return None
+        _, cmds, frame = res
+        return cmds, frame
+
+    def drive_sectors(
+        self, best: int, cp_frames: list[int], *,
+        beam: int | None = None, hold: int | None = None,
+        cp_splits: list[int] | None = None,
+        cp_positions: list[Point3] | None = None,
+    ) -> tuple[list[str], int] | None:
+        """Chain continuous beam drive sector-by-sector across checkpoint boundaries.
+
+        Tests a small portfolio of (hold, beam) widths on each sector starting from
+        the exact live exit state of the previous sector's winner, keeping the
+        fastest sector trajectory (including the incumbent sector when starting from
+        the same state) so gains never cancel across sectors.
+        """
+        if not self.road or not cp_frames:
+            return self.drive(best, beam=beam, hold=hold)
+        width = max(2, beam if beam is not None else max(3, self.beam))
+        step_hold = hold if hold is not None else self.hold
+        cur_sim: Sim | None = self.start()
+        try:
+            first_frame = cur_sim.state.frame
+            first_at = cur_sim.state.at
+            cur_k = self._along(cur_sim.state.at, 0.0, far=True)
+            acc_cmds: list[str] = []
+            leg_targets: list[int | None] = list(range(1, len(cp_frames) + 1)) + [None]
+            leg_starts = [first_frame] + list(cp_frames)
+            leg_ends = list(cp_frames) + [best]
+            leg_start_at = [first_at] + (list(cp_positions) if cp_positions else [])
+            leg_incumbent: list[list[str]] = []
+            if cp_splits and len(cp_splits) == len(cp_frames):
+                prev_i = 0
+                for split_i in cp_splits:
+                    leg_incumbent.append(self.commands[prev_i:split_i])
+                    prev_i = split_i
+                leg_incumbent.append(self.commands[prev_i:])
+            if step_hold >= 8:
+                configs = [(8, width), (8, width + 1), (6, width)]
+            else:
+                configs = [(step_hold, width), (step_hold, width + 1), (6, width + 1)]
+            seen_cfg: list[tuple[int, int]] = []
+            for cfg in configs:
+                if cfg not in seen_cfg:
+                    seen_cfg.append(cfg)
+            improved_any = False
+            for idx, target_cp in enumerate(leg_targets):
+                base_dur = max(120, leg_ends[idx] - leg_starts[idx])
+                leg_limit = best if target_cp is None else (cur_sim.state.frame + base_dur + 180)
+                leg_win: tuple[Sim | None, list[str], int, str] | None = None
+                # When re-refining from an identical sector start state, seed with the
+                # incumbent sector trajectory so Pass 2 can never regress a winning sector.
+                if (
+                    idx < len(leg_incumbent)
+                    and idx < len(leg_start_at)
+                    and cur_sim.state.frame == leg_starts[idx]
+                    and math.dist(cur_sim.state.at, leg_start_at[idx]) < 0.05
+                ):
+                    inc_cmds = leg_incumbent[idx]
+                    inc_sim = cur_sim.fork()
+                    ok = True
+                    for icmd in inc_cmds:
+                        st = inc_sim.run(icmd)
+                        if st.deaths != cur_sim.state.deaths:
+                            ok = False
+                            break
+                        if target_cp is None and st.finished:
+                            break
+                        if target_cp is not None and (st.checkpoints >= target_cp or st.finished):
+                            break
+                    reached_ok = ok and (
+                        inc_sim.state.finished
+                        if target_cp is None
+                        else (inc_sim.state.checkpoints >= target_cp or inc_sim.state.finished)
+                    )
+                    if reached_ok:
+                        inc_frame = inc_sim.state.frame
+                        keep_sim = None if (target_cp is None or inc_sim.state.finished) else inc_sim
+                        if keep_sim is None:
+                            inc_sim.close()
+                        leg_win = (keep_sim, list(inc_cmds), inc_frame, 'kept')
+                        leg_limit = min(leg_limit, inc_frame)
+                    else:
+                        inc_sim.close()
+                for cand_hold, cand_beam in seen_cfg:
+                    res = self._drive_leg(
+                        cur_sim.fork(), leg_limit,
+                        beam=cand_beam, hold=cand_hold,
+                        target_cp=target_cp, start_k=cur_k, quiet=True,
+                    )
+                    if res is not None:
+                        w_sim, w_cmds, w_frame = res
+                        if leg_win is not None and leg_win[0] is not None:
+                            leg_win[0].close()
+                        leg_win = (w_sim, w_cmds, w_frame, f'hold={cand_hold}, beam={cand_beam}')
+                        leg_limit = w_frame
+                        improved_any = True
+                if leg_win is None:
+                    self.log(f'  sector-chained beam drive: stalled on sector {idx + 1}')
+                    return None
+                w_sim, w_cmds, w_frame, tag = leg_win
+                took = w_frame - cur_sim.state.frame
+                self.log(
+                    f'  sector {idx + 1} beam drive ({tag}): '
+                    f'{took} frames (base {base_dur}, total {w_frame})'
+                )
+                cur_sim.close()
+                cur_sim = w_sim
+                acc_cmds.extend(w_cmds)
+                if cur_sim is None:
+                    # Finished!
+                    if w_frame < best and improved_any:
+                        self.log(
+                            f'  sector-chained beam drive: arrives at {w_frame} '
+                            f'(saved {best - w_frame} frames)'
+                        )
+                        return acc_cmds, w_frame
+                    return None
+                cur_k = self._along(cur_sim.state.at, cur_k, far=True)
+            return None
+        finally:
+            if cur_sim is not None:
+                cur_sim.close()
+
+    def _trace_route(
+        self,
+    ) -> tuple[int | None, list[bool], list[int], list[int], list[Point3]]:
+        """Replay self.commands once to build self.road, steer guides, and checkpoint metadata."""
+        trace = self.work / 'refine.csv'
+        sim = self.start(trace=trace)
+        first, absorbable, spans = sim.state.frame, [], []
+        cp_frames: list[int] = []
+        cp_splits: list[int] = []
+        cp_positions: list[Point3] = []
+        for idx_cmd, command in enumerate(self.commands):
+            before = sim.state
+            after = sim.run(command)
+            spans.append((before.at, after.at, command))
+            if after.checkpoints > before.checkpoints:
+                cp_frames.append(after.frame)
+                cp_splits.append(idx_cmd + 1)
+                cp_positions.append(after.at)
+            absorbable.append(
+                idle_settle(command)
+                and bool(before.ball) and before.ball == after.ball
+                and before.checkpoints == after.checkpoints
+                and before.deaths == after.deaths
+                and not after.finished
+            )
+        best, ended = (sim.state.frame if sim.state.finished else None), sim.state.frame
+        sim.close()
+        if best is None:
+            return None, absorbable, cp_frames, cp_splits, cp_positions
+        self.road = road(places(trace), first, ended)
+        self._build_steer_guides(spans)
+        if (
+            self.guide_commands is not None
+            and len(self.steer_guides) * 2 < sum(
+                1 for c in self.guide_commands if c.startswith('steer ')
+            )
+        ):
+            # Preserve proven outer-line steer guides across multi-pass refinement
+            # after Pass 1 has replaced most steer commands with step commands.
+            gsim = self.start()
+            try:
+                gspans = []
+                for gcmd in self.guide_commands:
+                    gb = gsim.state
+                    ga = gsim.run(gcmd)
+                    gspans.append((gb.at, ga.at, gcmd))
+                saved_spans = self.cmd_spans
+                self._build_steer_guides(gspans)
+                self.cmd_spans = saved_spans
+            finally:
+                gsim.close()
+        return best, absorbable, cp_frames, cp_splits, cp_positions
 
     def run(self) -> tuple[list[str], int | None]:
         """The commands with their stretches of plain steering made quicker
         where the way still arrives, sooner; and the frame it arrives at
         (None if the way given does not arrive)."""
-        trace = self.work / 'refine.csv'
-        sim = self.start(trace=trace)
-        first, after = sim.state.frame, []
-        for command in self.commands:
-            after.append(sim.run(command).frame)
-        best, ended = (sim.state.frame if sim.state.finished else None), sim.state.frame
-        sim.close()
+        best, absorbable, cp_frames, cp_splits, cp_positions = self._trace_route()
         if best is None:
             return self.commands, None
-        self.road = road(places(trace), first, ended)
-        # the stretches: from command, to command (not included)
-        stretches: dict[int, int] = {}
-        n = 0
-        while n < len(self.commands):
-            m = n
-            while m < len(self.commands) and plain(self.commands[m]):
-                m += 1
-            if m > n:
-                stretches[n] = m
-            n = max(m, n + 1)
+        if self.beam >= 2 and not any('push' in cmd for cmd in self.commands):
+            driven = (
+                self.drive_sectors(
+                    best, cp_frames, cp_splits=cp_splits, cp_positions=cp_positions,
+                )
+                if cp_frames
+                else self.drive(best)
+            )
+            if driven is None and cp_frames:
+                driven = self.drive(best)
+            if driven is not None:
+                return driven
+            if sum(c.startswith('step ') for c in self.commands) > len(self.commands) // 2:
+                return self.commands, best
+        return self._refine_stretches(absorbable, best)
+
+    def _refine_stretches(self, absorbable: list[bool], best: int) -> tuple[list[str], int]:
+        """Fallback stretch-by-stretch beam refinement with seam handoffs and bisection."""
+        stretches = find_stretches(self.commands, absorbable)
         sim = self.start()
         out: list[str] = []
         k, n, gained = 0.0, 0, 0
-        while n < len(self.commands):
-            if n not in stretches:
-                sim.run(self.commands[n])
-                out.append(self.commands[n])
-                n += 1
-                continue
-            m = stretches[n]
-            was, rest = self.commands[n:m], self.commands[m:]
-            # the stretch as it is, in a copy: how long it takes, and where each command ends
-            as_is, ends = sim.fork(), []
+        pending: list[tuple[int, int, int]] = []
+        while n < len(self.commands) or pending:
+            if not pending:
+                if n not in stretches:
+                    sim.run(self.commands[n])
+                    out.append(self.commands[n])
+                    n += 1
+                    continue
+                pending.append((n, stretches[n], 0))
+                n = stretches[n]
+            seg_start, seg_end, depth = pending.pop(0)
+            was, rest = self.commands[seg_start:seg_end], self.commands[seg_end:]
+            as_is, ends, cmd_frames = sim.fork(), [], []
+            seg_began = sim.state.frame
             for command in was:
-                ends.append(self._along(as_is.run(command).at, ends[-1] if ends else k, far=True))
-            took, last = as_is.state.frame - sim.state.frame, as_is.state.finished
-            k = self._along(sim.state.at, k)
+                st = as_is.run(command)
+                ends.append(self._along(st.at, ends[-1] if ends else k, far=True))
+                cmd_frames.append(st.frame - seg_began)
+            took, last = as_is.state.frame - seg_began, as_is.state.finished
+            target_at, target_vel = as_is.state.at, as_is.state.velocity
+            k0 = k = self._along(sim.state.at, k)
             began, deaths = sim.state.frame, sim.state.deaths
             start = sim.fork() if took >= LEAST else None
-            # where the keys may hand back to the stretch's own last commands, which end as the
-            # way's next command expects: (how far along, the first command handed back to)
-            hands = [(max(ends[-2] if len(was) > 1 else k, ends[-1] - HAND), len(was) - 1)]
+            hand_indices = [len(was) - 1]
             if len(was) > 2:
-                hands.insert(0, (ends[-3], len(was) - 2))
-            keys, found = [], None  # found: frame the way arrives at, keys, command handed to
+                hand_indices.insert(0, len(was) - 2)
+            hand_start = max(
+                ends[hand_indices[0] - 1] if hand_indices[0] > 0 else k0,
+                ends[-1] - HAND,
+            )
+            found: tuple[int, list[str], list[str]] | None = None
             why, handed = 'ran out of frames', []
-            while start is not None and sim.state.frame - began < took - HOLD:
-                at = next((q for q, e in enumerate(ends) if e > k + 1), len(was) - 1)
-                roads = [self._seen(k, True), self._seen(k, False)]
-                if was[at].startswith('steer'):
-                    roads.append(was[at].split(' ', 3)[3])  # as the way itself steered here
-                tries = [
-                    p for road_ in roads for p in sim.probe(HOLD, AFTER, KEYS, road_)
-                    if p.deaths == deaths
-                ]
-                self.probes += 1
-                if not tries:
-                    why = 'every choice lost the ball'
-                    break
-                pick = max(
-                    tries,
-                    key=lambda p: (
-                        p.finished, -p.frame if p.finished else self._along(p.at, k), p.speed
-                    ),
-                )
-                state = sim.step(HOLD, pick.keys)
-                keys.append(f'step {HOLD} {pick.keys}')
-                if state.deaths != deaths:
-                    break
-                k = self._along(state.at, k)
-                if state.finished:
-                    if state.frame < (found[0] if found else best):
-                        found = (state.frame, list(keys), len(was))
-                    break
-                at_end = not last and k >= ends[-1] - 0.5
-                while hands and (k >= hands[0][0] or at_end):
-                    _, back = hands.pop(0)
-                    arrives = self._arrives(sim, was[back:] + rest)
-                    handed.append(arrives)
+            backups: list[tuple[Sim, list[str], float, int]] = []
+            banned: dict[int, set[int]] = {}
+            rollbacks = 0
+            recover = 0
+            branches: list[_Branch] = [_Branch(sim, [], k, k)]
+            last_k = k
+            last_steps = 0
+
+            def try_handoff(branch: _Branch, at_end: bool, extra_backs: list[int] | None = None) -> None:
+                nonlocal found
+                tails: list[list[str]] = []
+                tail_parts: list[list[str]] = []
+                seen_tails: set[tuple[str, ...]] = set()
+
+                def add_tail(prefix: list[str]) -> None:
+                    sig = tuple(prefix)
+                    if sig in seen_tails:
+                        return
+                    seen_tails.add(sig)
+                    tail_parts.append(prefix)
+                    tails.append(prefix + rest)
+
+                for back in hand_indices:
+                    if (
+                        at_end
+                        or branch.k >= (ends[back - 1] if back > 0 else k0) - 2.0
+                        or branch.k >= ends[-1] - HAND
+                    ):
+                        add_tail(was[back:])
+                for back in (extra_backs or ()):
+                    if 0 < back < len(was):
+                        add_tail(was[back:])
+                if math.dist(branch.sim.state.at, target_at) < NEAR:
+                    add_tail([])
+                for bridge in self._seam_bridges(branch.sim.state.at, ends[-1], target_at, rest):
+                    add_tail(bridge)
+                if not tails:
+                    return
+                results = self._arrives_many(branch.sim, tails)
+                handed.extend(results)
+                for arrives, prefix in zip(results, tail_parts):
                     if arrives is not None and arrives < (found[0] if found else best):
-                        found = (arrives, list(keys), back)
-                if at_end:
-                    if math.dist(state.at, as_is.state.at) < NEAR:
-                        arrives = self._arrives(sim, rest)
-                        handed.append(arrives)
-                        if arrives is not None and arrives < (found[0] if found else best):
-                            found = (arrives, list(keys), len(was))
-                    why = 'reached its end'
-                    break
-            sim.close()
+                        found = (arrives, list(branch.keys), prefix)
+
+            def close_branches(items: list[_Branch]) -> None:
+                for b in items:
+                    b.sim.close()
+
+            def rollback(reason: str) -> bool:
+                nonlocal branches, rollbacks, recover, why
+                if not backups or rollbacks >= MAX_ROLLBACKS:
+                    why = reason
+                    return False
+                snap_sim, snap_keys, snap_k, bad_key = backups.pop()
+                banned.setdefault(len(snap_keys), set()).add(bad_key)
+                close_branches(branches)
+                branches = [_Branch(snap_sim, snap_keys, snap_k, snap_k)]
+                rollbacks += 1
+                recover = RECOVER_STEPS
+                return True
+
+            try:
+                while start is not None and branches:
+                    lead = max(branches, key=lambda b: b.k)
+                    last_k = max(last_k, lead.k)
+                    last_steps = len(lead.keys)
+                    if lead.sim.state.frame - began >= took - self.hold:
+                        break
+                    conservative = recover > 0
+                    # Score all 9 keys across every active beam branch.
+                    scored: list[tuple[tuple[bool, float, float], float, int, int, Probe]] = []
+                    for bi, branch in enumerate(branches):
+                        at = next((q for q, e in enumerate(ends) if e > branch.k + 1), len(was) - 1)
+                        in_seam = not last and ends[-1] - branch.k <= SEAM_ZONE / APART
+                        after = min(
+                            AFTER,
+                            max(MIN_AFTER, int(max(0.0, ends[-1] - branch.k) * APART / 0.25) + 24),
+                        ) if not last else AFTER
+                        if conservative:
+                            roads = [self._seen(branch.k, False, pace=SAFE_PACE)]
+                        else:
+                            roads = [self._seen(branch.k, True), self._seen(branch.k, False)]
+                        if in_seam:
+                            roads.append(self._seam_road(ends[-1], target_at, rush=True))
+                        if was[at].startswith('steer') and not (conservative and 'rush' in was[at]):
+                            roads.append(was[at].split(' ', 3)[3])
+                        step_ban = banned.get(len(branch.keys), ())
+                        cand_keys = tuple(mask for mask in KEYS if mask not in step_ban) or KEYS
+                        tries = [
+                            p for road_ in roads
+                            for p in branch.sim.probe(self.hold, after, cand_keys, road_)
+                            if p.deaths == deaths
+                        ]
+                        if len(tries) < 3 and not conservative:
+                            tries.extend(
+                                p for p in branch.sim.probe(
+                                    self.hold, after, cand_keys,
+                                    self._seen(branch.k, False, pace=SAFE_PACE),
+                                )
+                                if p.deaths == deaths
+                            )
+                        self.probes += 1
+                        scored.extend(self._score_branch_probes(
+                            bi, branch, tries, ends[-1], target_at, target_vel, last, conservative,
+                        ))
+
+                    if not scored:
+                        at = next((q for q, e in enumerate(ends) if e > lead.k + 1), len(was) - 1)
+                        if at > 0 and lead.sim.state.frame - began < cmd_frames[at - 1] - self.hold:
+                            try_handoff(lead, False, extra_backs=[at])
+                        if rollback('every choice lost the ball'):
+                            continue
+                        break
+
+                    picks = self._pick_beam_candidates(scored)
+                    # Save a periodic rollback checkpoint from the lead pick's parent.
+                    lead_bi, lead_key, _ = picks[0]
+                    lead_parent = branches[lead_bi]
+                    if len(lead_parent.keys) % BACKUP_EVERY == 0:
+                        backups.append((
+                            lead_parent.sim.fork(), list(lead_parent.keys),
+                            lead_parent.k, lead_key,
+                        ))
+                        while len(backups) > BACKUPS:
+                            backups.pop(0)[0].close()
+
+                    next_branches = self._advance_beam(
+                        branches, picks, self.hold, bump_handoff=True,
+                    )
+
+                    if recover > 0:
+                        recover -= 1
+
+                    surviving: list[_Branch] = []
+                    finished_early = False
+                    reached_end = False
+                    for branch in next_branches:
+                        state = branch.sim.receive()
+                        if state.deaths != deaths:
+                            branch.sim.close()
+                            continue
+                        branch.k = self._along(state.at, branch.k)
+                        if branch.k > branch.best_k + 0.5:
+                            branch.best_k, branch.stalled = branch.k, 0
+                        else:
+                            branch.stalled += 1
+                        if state.finished:
+                            if state.frame < (found[0] if found else best):
+                                found = (state.frame, list(branch.keys), [])
+                            finished_early = True
+                            branch.sim.close()
+                            continue
+                        at_end = not last and (
+                            branch.k >= ends[-1] - 0.5
+                            or math.dist(state.at, target_at) < 4.0
+                        )
+                        if not last and (
+                            at_end
+                            or (branch.k >= hand_start and branch.steps_since_handoff >= HANDOFF_EVERY)
+                        ):
+                            try_handoff(branch, at_end)
+                            branch.steps_since_handoff = 0
+                        if at_end:
+                            reached_end = True
+                            branch.sim.close()
+                            continue
+                        if branch.stalled >= STALL_STEPS:
+                            branch.sim.close()
+                            continue
+                        surviving.append(branch)
+
+                    branches = surviving
+                    if finished_early:
+                        break
+                    if not branches:
+                        if reached_end:
+                            why = 'reached its end'
+                            break
+                        if rollback('lost the ball'):
+                            continue
+                        break
+            finally:
+                close_branches(branches)
+                branches = []
+                for snap_sim, _, _, _ in backups:
+                    snap_sim.close()
+                backups.clear()
+
+            if found is None and depth < MAX_SPLIT_DEPTH and took >= SPLIT_AT and len(was) >= 2:
+                half = took / 2.0
+                mid = min(
+                    range(1, len(was)),
+                    key=lambda idx: abs(cmd_frames[idx - 1] - half),
+                )
+                as_is.close()
+                assert start is not None
+                sim = start
+                k = k0
+                pending.insert(0, (seg_start + mid, seg_end, depth + 1))
+                pending.insert(0, (seg_start, seg_start + mid, depth + 1))
+                continue
             if found is None:
                 sim, taken = as_is, was
                 if start is not None:
                     start.close()
             else:
                 as_is.close()
-                sim, taken = start, found[1] + was[found[2]:]
+                sim, taken = start, found[1] + found[2]
                 for command in taken:
                     sim.run(command)
                 gained += best - found[0]
@@ -241,13 +1402,12 @@ class Refiner:
                     f'    stretch of {took} frames from {began}: '
                     + (
                         f'{sim.state.frame - began} now' if found else
-                        f'kept ({why} at {k - ends[0]:.0f} of {ends[-1] - ends[0]:.0f} points, '
-                        f'{len(keys) * HOLD} frames; handed back: {handed})'
+                        f'kept ({why} at {last_k - k0:.0f} of {ends[-1] - k0:.0f} points, '
+                        f'{last_steps * self.hold} frames; handed back: {handed})'
                     )
                 )
             out += taken
             k = self._along(sim.state.at, k, far=True)
-            n = m
         sim.close()
         self.log(f'  refined: {gained} frames gained with {self.probes} choices; arrives at {best}')
         return out, best

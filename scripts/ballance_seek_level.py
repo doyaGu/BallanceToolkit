@@ -48,6 +48,7 @@ def main() -> int:
         help='Searches of a sector gone on with in turn, the first to arrive kept',
     )
     parser.add_argument('--refine', type=int, default=0, help='Times the way is refined by frames')
+    parser.add_argument('--beam', type=int, default=2, help='Beam width for frame-by-frame refiner')
     parser.add_argument('--route', action='store_true', help='Refine the route WORK already has')
     add_nmo_argument(parser)
     args = parser.parse_args()
@@ -109,16 +110,21 @@ def main() -> int:
             )
             if whole:
                 arrived(state.frame)
+    guide_commands = list(commands)
     for n in range(args.refine):
         began = time.time()
-        refined, frame = Refiner(start, commands, args.work).run()
+        hold = 8 if n == 0 else 4
+        refined, frame = Refiner(
+            start, commands, args.work, hold=hold, beam=args.beam,
+            guide_commands=guide_commands if n > 0 else None,
+        ).run()
         if frame is None or refined == commands:
             break
         commands = refined
         route.write_text('\n'.join(opening + commands + ['step 300 0']) + '\n', encoding='utf-8')
         if args.first == 1:
             arrived(frame)
-        print(f'refined {n + 1}: arrives at frame {frame}, {time.time() - began:.0f} s')
+        print(f'refined {n + 1} (hold={hold}, beam={args.beam}): arrives at frame {frame}, {time.time() - began:.0f} s')
     base = harness.ensure(nmo, args.first)
     print(
         f'watch: cd {args.game} && NMO_DATA_DIR={harness.DATA_DIR} {nmo.executable} behavior run '
