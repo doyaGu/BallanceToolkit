@@ -30,7 +30,7 @@ from ..core.nmo import Nmo
 from ..view import scene as scenes
 from ..view.scene import SceneObject
 from .book import Book
-from .guide import BALL_UP, DOUBT, GRADE_LIMITS, MOST_RISE, Guide, Ways, part_kind
+from .guide import BALL_UP, DOUBT, EASY, GRADE_LIMITS, MOST_RISE, NOWHERE, Guide, Ways, part_kind
 from .level import START_BALLS
 from .modules import bridge_switches, fan_fields, ground_parts, pushers, stack_axes
 from .search import nearest, neighbours
@@ -118,6 +118,16 @@ class _Attempt:
         return game
 
 
+@dataclass(frozen=True, slots=True)
+class _MechanismSearch:
+    part: str
+    kind: str
+    ways: Ways
+    actions: list[Objective]
+    limit: int
+    flight_doubt: float = DOUBT
+
+
 class _GroundBook(Book):
     """After a mechanism moves, favour supported routes over estimated shortcuts."""
 
@@ -150,6 +160,7 @@ class Solver:
         self.trafos = {n: at for n, at in marks.items() if n.startswith('P_Trafo_')}
         self._ways: dict[frozenset, Ways] = {}
         self._regular_ways: dict[frozenset, Ways] = {}
+        self._idle_cache: dict[tuple, tuple[set[int], dict]] = {}
         self._terrain_search = True
         names = sorted(marks)
         self.goals = [n for n in names if n.startswith('PC_TwoFlames_')] + [
@@ -232,23 +243,10 @@ class Solver:
             self._terrain_search = first <= end and self._needs_material_change(first, sim)
             for sector in range(first, end + 1):
                 at_checkpoint = bool(solution.legs and solution.legs[-1].sector == sector - 1)
-                terrain_search = self._terrain_search
-                preferred = terrain_search
-                if terrain_search and at_checkpoint and self._prefer_regular(sector, sim):
-                    preferred = False
-                    self.log('  prefer regular terrain guidance for this sector')
-                for mode in (preferred, not preferred):
-                    self._terrain_search = mode
-                    if mode != preferred:
-                        self.log('  retry with slope and mechanism guidance' if mode else
-                                 '  retry with regular terrain guidance')
-                    found = self._find_leg(
-                        sector, sim, at_checkpoint, tries=tries, seeds=seeds,
-                        again_times=again_times, shorten=shorten, sure=sure, race=race,
-                    )
-                    if found is not None:
-                        break
-                self._terrain_search = terrain_search or self._terrain_search
+                found = self._find_leg(
+                    sector, sim, at_checkpoint, tries=tries, seeds=seeds,
+                    again_times=again_times, shorten=shorten, sure=sure, race=race,
+                )
                 if found is None:
                     solution.missed.append(sector)
                     if not on or sector == end:
@@ -284,6 +282,32 @@ class Solver:
         tries: int, seeds: int, again_times: int, shorten: bool, sure: bool, race: bool,
     ) -> tuple[Leg, Sim] | None:
         """Choose a way through one sector and return the game at its goal."""
+        terrain_search = self._terrain_search
+        preferred = terrain_search
+        if terrain_search and at_checkpoint and self._prefer_regular(sector, sim):
+            preferred = False
+            self.log('  prefer regular terrain guidance for this sector')
+        try:
+            for mode in (preferred, not preferred):
+                self._terrain_search = mode
+                if mode != preferred:
+                    self.log('  retry with slope and mechanism guidance' if mode else
+                             '  retry with regular terrain guidance')
+                found = self._search_leg(
+                    sector, sim, at_checkpoint, tries=tries, seeds=seeds,
+                    again_times=again_times, shorten=shorten, sure=sure, race=race,
+                )
+                if found is not None:
+                    return found
+            return None
+        finally:
+            self._terrain_search = terrain_search or self._terrain_search
+
+    def _search_leg(
+        self, sector: int, sim: Sim, at_checkpoint: bool, *,
+        tries: int, seeds: int, again_times: int, shorten: bool, sure: bool, race: bool,
+    ) -> tuple[Leg, Sim] | None:
+        """Search and optimize a sector with the current terrain guidance."""
         began = time.time()
         there = self._bodies(sim)
         best: tuple[_Attempt, Leg] | None = None
@@ -391,6 +415,21 @@ class Solver:
                     f'turns {node.rounds}: {node.came}; near {marks}'
                 )
 
+    def _idle_motion(
+        self, sector: int, there: State, sim: Sim,
+    ) -> tuple[set[int], dict]:
+        """Cache idle-body and oscillator probes across seekers sharing a start state."""
+        key = (sector, sim.state.frame, frozenset((there.bodies or {}).keys()))
+        cached = self._idle_cache.get(key)
+        if cached is None:
+            probe = Seeker.__new__(Seeker)
+            probe.root_sim = sim
+            probe.began = dict(there.bodies or sim.state.bodies or {})
+            restless = probe._restless()
+            cached = (restless, dict(probe.oscillators))
+            self._idle_cache[key] = cached
+        return cached
+
     def _seeker(
         self, sector: int, there: State, sim: Sim, n: int, *,
         retry: bool = False, guide: Guide | None = None,
@@ -398,6 +437,7 @@ class Solver:
     ) -> Seeker:
         """The n-th search of a sector (from 0), each with a seed and weights of its own."""
         parts = self.loose(there)
+        restless, oscillators = self._idle_motion(sector, there, sim)
         return Seeker(
             guide or self.guide(sector, there, retry=retry), sim, self.log,
             bodies=there.bodies, seed=n + 1,
@@ -407,7 +447,23 @@ class Solver:
             pushers={body: self.pushers[part.name] for body, part in parts.items()
                      if part.name in self.pushers},
             objective=objective,
+            restless=restless,
+            oscillators=oscillators,
         )
+
+    def _direct_route_possible(self, sector: int, there: State, start: State) -> bool:
+        """Whether a mechanism-free route (including legal flights) reaches the goal."""
+        guide = self.guide(sector, there, retry=True)
+        guide.start_from(start.at, start.ball)
+        steps = guide.steps(start.at, start.ball, math.inf)
+        if not steps or guide.remaining(start.at, start.ball) >= NOWHERE:
+            return False
+        for _, _, _, kind_idx in steps:
+            kind = guide.ways.kinds[kind_idx]
+            name = kind[2][0] if kind[0] == 'grade' else kind[0]
+            if name in ('push', 'ride', 'blocked launch', 'unknown'):
+                return False
+        return True
 
     def _portfolio(
         self, sector: int, there: State, sim: Sim, tries: int, seeds: int, at_checkpoint: bool,
@@ -417,6 +473,11 @@ class Solver:
         Return the first successful search and any commands it ran before
         searching. If none arrives, return the regular search that got nearest.
         """
+        direct_first = self._direct_route_possible(sector, there, sim.state)
+        if direct_first:
+            fast = self._try_direct(sector, there, sim, min(tries, RETRY_TRIES))
+            if fast is not None:
+                return fast
         run = self._try_mechanisms(sector, there, sim, tries, at_checkpoint)
         if run is not None:
             return run
@@ -434,9 +495,13 @@ class Solver:
             )
             winner, goal = self._seek_in_turn(seekers, first_budget)
             if winner is None and at_checkpoint:
-                # Keep the queues but release their live copies while trying the settled entry.
+                # Keep the queues but release their live copies while trying relaxed retries.
                 for seeker in seekers:
                     seeker.close()
+                # First try keeping entry momentum with relaxed flight doubt before hard-braking.
+                rolling = self._retry_rolling(sector, there, sim, first_budget)
+                if rolling is not None:
+                    return rolling
                 retry = self._retry_checkpoint(sector, sim, first_budget)
                 if retry is not None:
                     return retry
@@ -464,6 +529,39 @@ class Solver:
                 if seeker is not selected:
                     seeker.close()
 
+    def _filter_on_route(
+        self, sector: int, there: State, start: State,
+        mechanisms: list[PressSwitch | SlidePusher], stacks: list[LowerStack],
+    ) -> tuple[list[PressSwitch | SlidePusher], list[LowerStack]]:
+        """Skip off-route mechanisms only when a clear static floor route already reaches the goal."""
+        if not mechanisms and not stacks:
+            return mechanisms, stacks
+        guide = self.guide(sector, there)
+        guide.start_from(start.at, start.ball)
+        steps = guide.steps(start.at, start.ball, math.inf)
+        if not steps or guide.remaining(start.at, start.ball) >= NOWHERE:
+            return mechanisms, stacks
+        for _, _, _, kind_idx in steps:
+            kind = guide.ways.kinds[kind_idx]
+            name = kind[2][0] if kind[0] == 'grade' else kind[0]
+            if name in ('push', 'ride', 'blocked launch', 'unknown'):
+                return mechanisms, stacks
+            if name == 'flight' and kind[1] > EASY:
+                return mechanisms, stacks
+        path = [guide.place(step[1]) for step in steps]
+        keep_mech = [
+            m for m in mechanisms
+            if any(
+                math.dist(p, m.switch.pedal if isinstance(m, PressSwitch) else m.start) < 15.0
+                for p in path
+            )
+        ]
+        keep_stacks = [
+            s for s in stacks
+            if any(math.dist(p, s.crate) < 15.0 for p in path)
+        ]
+        return keep_mech, keep_stacks
+
     def _try_mechanisms(
         self, sector: int, there: State, sim: Sim, tries: int, at_checkpoint: bool,
     ) -> _Attempt | None:
@@ -478,6 +576,7 @@ class Solver:
             for body, part in loose.items() if part.name in self.pushers
         )
         stacks = self._stacks(there, loose)
+        mechanisms, stacks = self._filter_on_route(sector, there, sim.state, mechanisms, stacks)
         crates = self._crate_approaches(sector, there, sim.state)
         pending: deque[Objective] = deque(
             sorted(mechanisms, key=lambda goal: math.dist(goal.approach, sim.state.at))
@@ -513,47 +612,33 @@ class Solver:
                     return None
             while pending:
                 objective = pending.popleft()
-                if (objective.deployed(entry.state) if isinstance(objective, LowerStack)
-                        else objective.reached(entry.state)):
+                reached = objective.deployed if isinstance(objective, LowerStack) else objective.reached
+                if reached(entry.state):
                     continue
-                switch = isinstance(objective, PressSwitch)
-                returning = isinstance(objective, ReachFloor)
-                running = returning and objective.run_up
-                stacked = isinstance(objective, LowerStack)
-                limit = (STACK_TRIES if stacked else SWITCH_TRIES if switch else
-                         RETURN_TRIES if returning else PUSHER_TRIES)
-                budget = min(limit, tries * 3 // 4 - spent)
+                budget = tries * 3 // 4 - spent
                 if budget <= 0:
                     return None
-                ways = self.ways(there)
-                if isinstance(objective, LowerStack):
-                    candidates = self._stack_actions(objective, ways, entry.state)
-                elif isinstance(objective, ReachFloor):
-                    candidates = [objective]
-                else:
-                    candidates = self._mechanism_actions(objective, there)
-                part = (objective.part if returning or stacked else
-                        (objective.switch if switch else objective.pusher).part).split(':')[0]
-                kind = 'stack' if stacked else 'switch' if switch else 'return' if returning else 'pusher'
-                if returning:
-                    if running:
-                        kind = 'stone approach to'
-                        ways = ways.with_momentum(clearance=2) or ways
-                    else:
-                        ways = ways.supported_routes(objective.avoid)
-                for index, action in enumerate(candidates):
+                search = self._mechanism_search(objective, there, entry.state)
+                bridge_return = isinstance(objective, ReachFloor) and objective.avoid is not None
+                unreachable_return = False
+                part = search.part.split(':', 1)[0]
+                budget = min(budget, search.limit)
+                for index, action in enumerate(search.actions):
                     weighted = isinstance(action, (PressSwitch, SlidePusher)) and action.weight is not None
                     cap = min(budget, WEIGHT_TRIES) if weighted else budget
-                    if stacked:
-                        cap //= len(candidates) - index
+                    if isinstance(action, LowerStack):
+                        cap //= len(search.actions) - index
                     guide = Guide(
-                        ways, action.approach, goal_ball=action.material,
-                        flight_doubt=0.0 if running else DOUBT,
+                        search.ways, action.approach, goal_ball=action.material,
+                        flight_doubt=search.flight_doubt,
                     )
                     seeker = self._seeker(sector, there, entry, 0, guide=guide, objective=action)
-                    self.log(f'  seek {kind} {part}')
                     goal = None
                     try:
+                        if bridge_return and self._unreachable_return(seeker, guide, entry.state):
+                            unreachable_return = True
+                            break
+                        self.log(f'  seek {search.kind} {part}')
                         goal = seeker.seek(cap)
                         spent += seeker.tries
                         budget -= seeker.tries
@@ -571,7 +656,7 @@ class Solver:
                             entry = sim
                             seeker.close(keep=goal)
                             return attempt
-                        status = 'reached' if returning else 'cleared'
+                        status = 'reached' if isinstance(action, ReachFloor) else 'cleared'
                         self.log(
                             f'  {part} {status} at frame {goal.state.frame}; {seeker.tries} tries'
                         )
@@ -582,6 +667,10 @@ class Solver:
                     finally:
                         if goal is None or seeker.objective is not None:
                             seeker.close()
+                if unreachable_return:
+                    # Keep the opened bridge and let the next guide fit its live geometry.
+                    self.log(f'  continue from opened bridge {part}')
+                    continue
                 if goal is None:
                     return None
                 if entry is not sim:
@@ -590,8 +679,15 @@ class Solver:
                 onward = (pending[0].approach if pending else
                           self.ground.marks[self.goals[sector - 1]])
                 if isinstance(objective, SlidePusher):
-                    pending.appendleft(self._pusher_exit(objective, onward, entry.state.ball))
-                elif switch and not weighted:
+                    # When pushers share one corridor, clear adjacent ones before returning through it.
+                    paired_next = (
+                        bool(pending)
+                        and isinstance(pending[0], SlidePusher)
+                        and math.dist(objective.start, pending[0].start) < 25.0
+                    )
+                    if not paired_next:
+                        pending.appendleft(self._pusher_exit(objective, onward, entry.state.ball))
+                elif isinstance(objective, PressSwitch) and not weighted:
                     pending.appendleft(self._bridge_entry(objective, onward, entry.state.ball))
             if entry is sim:
                 return None
@@ -611,6 +707,29 @@ class Solver:
         finally:
             if entry is not sim:
                 entry.close()
+
+    def _mechanism_search(
+        self, objective: Objective, there: State, start: State,
+    ) -> _MechanismSearch:
+        """Choose the guide and candidate actions for one mechanism objective."""
+        ways = self.ways(there)
+        if isinstance(objective, ReachFloor):
+            if objective.run_up:
+                return _MechanismSearch(
+                    objective.part, 'stone approach to', ways.with_momentum(clearance=2) or ways,
+                    [objective], RETURN_TRIES, flight_doubt=0.0,
+                )
+            return _MechanismSearch(
+                objective.part, 'return', ways.supported_routes(objective.avoid),
+                [objective], RETURN_TRIES,
+            )
+        if isinstance(objective, LowerStack):
+            actions = self._stack_actions(objective, ways, start)
+            return _MechanismSearch(objective.part, 'stack', ways, actions, STACK_TRIES)
+        actions = self._mechanism_actions(objective, there)
+        if isinstance(objective, PressSwitch):
+            return _MechanismSearch(objective.switch.part, 'switch', ways, actions, SWITCH_TRIES)
+        return _MechanismSearch(objective.pusher.part, 'pusher', ways, actions, PUSHER_TRIES)
 
     def _stacks(self, state: State, loose: dict[int, SceneObject]) -> list[LowerStack]:
         crates, stones = {}, {}
@@ -706,6 +825,20 @@ class Solver:
         return False
 
     @staticmethod
+    def _unreachable_return(seeker: Seeker, guide: Guide, state: State) -> bool:
+        """Whether a supported bridge return has no genuine floor route from state."""
+        if seeker.root.left >= NOWHERE:
+            return True
+        ball = seeker.becoming(state)
+        start_node = guide.node(state.at)
+        if start_node is None or (start_node, ball) not in guide.cost:
+            return True
+        return any(
+            guide.ways.kinds[kind][0] == 'unknown'
+            for _, _, _, kind in guide.steps(state.at, ball, math.inf)
+        )
+
+    @staticmethod
     def _pusher_exit(
         slide: SlidePusher, onward: tuple[float, float, float], ball: str,
     ) -> ReachFloor:
@@ -755,6 +888,25 @@ class Solver:
             if 5.0 < along < 60.0 and abs(rx * dz - rz * dx) < 4.0 and y - 2 <= at[1] < y + 20:
                 weights.append((along, replace(objective, weight=(body, at))))
         return [action for _, action in sorted(weights, key=lambda item: item[0])] + [objective]
+
+    def _try_direct(
+        self, sector: int, there: State, sim: Sim, tries: int,
+    ) -> _Attempt | None:
+        """Try a direct mechanism-free search before taking slower mechanism detours."""
+        if tries <= 0:
+            return None
+        seeker = self._seeker(sector, there, sim, 0)
+        attempt = _Attempt(seeker)
+        try:
+            self.log(f'== sector {sector} as {sim.state.ball}: {seeker.root.left:.0f} to go (direct)')
+            attempt.goal = seeker.seek(tries)
+            if attempt.goal is not None:
+                return attempt
+        finally:
+            if attempt.goal is None:
+                attempt.close()
+        # Also try with relaxed flight doubt while keeping entry speed.
+        return self._retry_rolling(sector, there, sim, tries)
 
     def _try_momentum(self, sector: int, there: State, sim: Sim, tries: int) -> _Attempt | None:
         """Try a route with room to gain speed before steep climbs."""
@@ -828,6 +980,20 @@ class Solver:
             if attempt is None:
                 branch.close()
             elif attempt.goal is None:
+                attempt.close()
+
+    def _retry_rolling(
+        self, sector: int, there: State, sim: Sim, tries: int,
+    ) -> _Attempt | None:
+        """Retry from the moving checkpoint entry without the estimated flight penalty."""
+        self.log('  retry from the rolling checkpoint without the estimated flight penalty')
+        seeker = self._seeker(sector, there, sim, 0, retry=True)
+        attempt = _Attempt(seeker)
+        try:
+            attempt.goal = seeker.seek(tries)
+            return attempt if attempt.goal is not None else None
+        finally:
+            if attempt.goal is None:
                 attempt.close()
 
     def _retry_checkpoint(
