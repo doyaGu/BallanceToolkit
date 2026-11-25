@@ -56,9 +56,13 @@ FASTEST = 0.75  # the most it is taken to fly off an edge at, by any ball
 # paper to 0.45 (measured); a little more is left for a run down a slope to an edge
 TOP_SPEED = {'Wood': 0.6, 'Stone': 0.6, 'Paper': 0.5}
 DOUBT = 200.0  # losses taken before any is seen, a unit a frame a flight asks beyond TOP_SPEED
+DOUBT_KNEE = 0.20  # smooth quadratic ramp over the first band above TOP_SPEED
+SPEED_STEP = 20  # speed quantization bins per unit/frame (0.05 resolution)
 RUN_DOWN = 0.35  # more than FASTEST a flight may need, where a run down to it gives the rest
 FLIGHT_SPEED_MARGIN = 0.35  # room for errors in the sampled edge and takeoff tangent
 RUN_UP = 25  # cells behind an edge looked along for ground falling to it, a run down to it
+LAUNCH_SLOPE_CELLS = 2  # continuous rising cells right behind a rim to infer launch tangent
+MAX_LAUNCH_SLOPE = 0.6  # cap on inferred upward takeoff slope
 ROLLING = 5.0 / 7.0  # of what a ball loses in height, the part that is speed (a solid ball)
 SAG = 1.0  # a ball this far under an edge as it comes to it still gets on
 FLIGHT = 36  # cells: the furthest a flight is followed
@@ -93,6 +97,7 @@ GRADE_CELLS = 4  # measure a slope over several cells to ignore local steps
 GRADE_DIP = 0.15  # tolerate small changes from sampling rails and floors
 MIN_GRADE = 0.24
 MIN_UPHILL = 0.12
+GRADE_ALIGN = 0.5  # cos(60 deg): apply sustained slope only to steps climbing into it
 GRADE_LIMITS = {'Stone': 0.35, 'Wood': 0.55, 'Paper': math.inf}
 GRADE_COST = 140.0  # prefer an easier route, but keep climbs with room for a run-up
 BALL_UP = 2.0  # the ball's middle above the floor it rolls on
@@ -124,6 +129,12 @@ def _band(value: float, bands: tuple) -> float:
 def _flight_allowed(ball: str, kind: tuple) -> bool:
     # The speed band already discounts speed the ground can supply on the way down.
     return kind[0] != 'flight' or kind[1] <= TOP_SPEED[ball] + FLIGHT_SPEED_MARGIN
+
+
+def _flight_doubt(ball: str, speed: float, scale: float) -> float:
+    """Smooth prior losses for flights exceeding nominal ball speed."""
+    excess = max(0.0, speed - TOP_SPEED[ball])
+    return scale * excess * min(1.0, excess / DOUBT_KNEE)
 
 
 @dataclass(frozen=True, slots=True)
@@ -197,6 +208,7 @@ class Ways:
                     self.back[step].append((node, *self._step(node, step, rise, cost)))
         self.rim: set[Node] = set()
         self.flights: list[tuple[Node, Node]] = []
+        self.flight_conditions: dict[tuple[Node, Node], Flight] = {}
         covered = {}
         for node, part in self.in_way.items():
             covered[part] = max(covered.get(part, -math.inf), self.place(node)[1])
@@ -204,14 +216,18 @@ class Ways:
             part for node, part in self.on_top.items()
             if self.place(node)[1] - covered.get(part, math.inf) >= TALL_BLOCKER
         }
-        for node, step, cost, speed, fall in self._flights():
+        for node, step, cost, speed, raw_speed, fall in self._flights():
             part = self.in_way.get(node) or self.on_top.get(node)
             if part in self.blockers:
                 kind = self.kind(('blocked launch', part_kind(part)))
             else:
-                kind = self.kind(('flight', math.ceil(speed * 10) / 10, _band(fall, FALLS)))
+                kind = self.kind(('flight', math.ceil(speed * SPEED_STEP) / SPEED_STEP,
+                                  _band(fall, FALLS)))
             self.back[step].append((node, cost, kind))
             self.flights.append((node, step))
+            old = self.flight_conditions.get((node, step))
+            if old is None or raw_speed < old.speed:
+                self.flight_conditions[(node, step)] = Flight(raw_speed)
         for fan in fans:
             self._lift(fan)
 
@@ -227,19 +243,20 @@ class Ways:
             return self.kind(('roll', 'beam'))  # along a ridge: it holds only on the line
         return self.kind(('roll', 'open' if level == 8 else 'edge' if level >= 5 else 'narrow'))
 
-    def _grades(self) -> dict[Node, float]:
-        """The steepest sustained uphill grade at a node, along supported ground.
+    def _grades(self) -> dict[Node, list[tuple[float, float, float]]]:
+        """Sustained uphill grades at each node by direction (ux, uz, grade).
 
-        Using the surface grade keeps a diagonal staircase of grid edges from
-        making one steep slope look like a series of gentler slopes.
+        Keeping the ascent direction prevents diagonal staircases from hiding
+        a steep ramp while avoiding penalising travel perpendicular to a slope.
         """
         layers, grades = self.ground.layers, {}
         directions = [
-            (di, dj, GRADE_CELLS * CELL * math.hypot(di, dj))
+            (di, dj, di / math.hypot(di, dj), dj / math.hypot(di, dj),
+             GRADE_CELLS * CELL * math.hypot(di, dj))
             for di in (-1, 0, 1) for dj in (-1, 0, 1) if di or dj
         ]
         for (i, j), heights in layers.items():
-            for di, dj, length in directions:
+            for di, dj, ux, uz, length in directions:
                 ends = layers.get((i + di * GRADE_CELLS, j + dj * GRADE_CELLS), ())
                 for k, h in enumerate(heights):
                     if not any(end - h > MIN_GRADE * length for end in ends):
@@ -258,9 +275,22 @@ class Ways:
                     else:
                         grade = (before - h) / length
                         if grade > MIN_GRADE:
-                            node = (i, j, k)
-                            grades[node] = max(grade, grades.get(node, 0.0))
+                            grades.setdefault((i, j, k), []).append((ux, uz, grade))
         return grades
+
+    def _step_grade(self, prior: Node, step: Node) -> float:
+        """Steepest sustained uphill grade aligned with stepping from prior to step."""
+        dx, dz = step[0] - prior[0], step[1] - prior[1]
+        length = math.hypot(dx, dz)
+        if length <= 0.0:
+            return 0.0
+        ux, uz = dx / length, dz / length
+        best = 0.0
+        for node in (prior, step):
+            for gx, gz, grade in self.grades.get(node, ()):
+                if ux * gx + uz * gz >= GRADE_ALIGN and grade > best:
+                    best = grade
+        return best
 
     def _step(self, prior: Node, step: Node, rise: float, cost: float) -> tuple[float, int]:
         """The cost and the kind of a step onto a node beside, rising so."""
@@ -274,7 +304,7 @@ class Ways:
         if self.kinds[kind] == ('roll', 'beam'):
             cost *= BEAM_COST  # a ball keeps on a ridge only now and then
         if self.terrain_search and not self.momentum and rise > MIN_UPHILL:
-            grade = max(self.grades.get(prior, 0.0), self.grades.get(step, 0.0))
+            grade = self._step_grade(prior, step)
             if grade:
                 kind = self.kind(('grade', round(grade, 1), self.kinds[kind]))
         return cost, kind
@@ -572,8 +602,44 @@ class Ways:
             for n in rim:
                 self.rim.add((int(i[n]), int(j[n]), int(nk[n])))
             reach = np.arange(2, FLIGHT + 1)
+            back = np.arange(1, RUN_UP + 1)
             for first in range(0, len(rim), 2000):
                 part = rim[first : first + 2000]
+                # behind the edge, follow continuous ground to detect upward launch lips and
+                # downhill run-ups (including dips before a kicker lip, as on jump ramps)
+                bi = np.floor(
+                    (x[part, None, None] - back[None, None, :] * dx[None, :, None]) / CELL
+                ).astype(np.int64)
+                bj = np.floor(
+                    (z[part, None, None] - back[None, None, :] * dz[None, :, None]) / CELL
+                ).astype(np.int64)
+                back_h = table[rows(bi, bj)]  # node, ray, back, layer
+                rim_h = h[part, None]
+                prev = rim_h
+                alive = np.ones(rim_h.shape, bool)
+                max_drop = np.zeros(rim_h.shape)
+                lip_slopes = []
+                for k in range(RUN_UP):
+                    cand = back_h[:, :, k, :]
+                    diff = np.abs(cand - prev[:, :, None])
+                    step_ok = diff <= MOST_RISE
+                    pick = np.where(step_ok, diff, np.inf).argmin(axis=2)
+                    picked = np.take_along_axis(cand, pick[:, :, None], axis=2)[:, :, 0]
+                    ok = alive & step_ok.any(axis=2)
+                    alive = ok
+                    prev = np.where(ok, picked, prev)
+                    rise_k = picked - rim_h
+                    max_drop = np.where(ok & (rise_k > max_drop), rise_k, max_drop)
+                    if k < LAUNCH_SLOPE_CELLS:
+                        slope_k = np.where(ok, (rim_h - picked) / ((k + 1) * CELL), 0.0)
+                        lip_slopes.append(np.maximum(0.0, slope_k))
+                lip_slope = np.minimum(
+                    MAX_LAUNCH_SLOPE,
+                    np.minimum.reduce(lip_slopes) if lip_slopes else np.zeros(rim_h.shape),
+                )
+                lip_slope = np.where(lip_slope > 0.05, lip_slope, 0.0)
+                given = 2.0 * GRAVITY * ROLLING * max_drop
+
                 ti = np.floor(
                     (x[part, None, None] + reach[None, None, :] * dx[None, :, None]) / CELL
                 ).astype(np.int64)
@@ -583,35 +649,23 @@ class Ways:
                 row = rows(ti, tj)  # node, ray, reach
                 there = table[row]  # node, ray, reach, layer
                 fall = h[part, None, None, None] - there
-                time = np.sqrt(2.0 * (np.maximum(fall, 0.0) + SAG) / GRAVITY)
+                arc_lift = lip_slope[:, :, None] * reach[None, None, :] * CELL
+                fall_eff = fall + arc_lift[:, :, :, None]
+                time = np.sqrt(2.0 * (np.maximum(fall_eff, 0.0) + SAG) / GRAVITY)
                 speed = reach[None, None, :, None] / time
-                # ground in its way: the ball falls along a curve, as the square of how far it
-                # has got, and what stands higher than it is by then, on the way, stops it
-                # (ground higher than where it left, any; a wall level with it, a deep fall)
+                # ground in its way: the ball follows a parabola with initial slope lip_slope;
+                # what stands higher than the curve on the way stops it
                 over = np.where(fall > -OVERHEAD, -fall, -np.inf).max(axis=3)  # node, ray, reach
-                room = np.where(over > CLEAR, -np.inf, (CLEAR - over) / reach**2)
+                over_eff = over - arc_lift
+                room = np.where(over_eff > CLEAR, -np.inf, (CLEAR - over_eff) / reach**2)
                 room = np.minimum.accumulate(room, axis=2)
                 deepest = np.full(room.shape, np.inf)
                 deepest[:, :, 1:] = room[:, :, :-1] * reach[1:] ** 2
-                clear = fall <= deepest[:, :, :, None]
+                clear = fall_eff <= deepest[:, :, :, None]
                 lands = (
-                    (fall > -0.5) & (speed <= FASTEST + RUN_DOWN) & clear
+                    (fall_eff > -0.5) & (speed <= FASTEST + RUN_DOWN) & clear
                     & open_[part][:, :, None, None]
                 )
-                # behind it, against the ray, ground on from it and higher: a run down to the edge
-                # gives speed of its own, and the flight asks the ball for only the rest
-                back = np.arange(1, RUN_UP + 1)
-                bi = np.floor(
-                    (x[part, None, None] - back[None, None, :] * dx[None, :, None]) / CELL
-                ).astype(np.int64)
-                bj = np.floor(
-                    (z[part, None, None] - back[None, None, :] * dz[None, :, None]) / CELL
-                ).astype(np.int64)
-                rise = table[rows(bi, bj)] - h[part, None, None, None]  # node, ray, back, layer
-                rise = np.where((rise > -LEVEL) & (rise < RUN_UP), rise, np.inf).min(axis=3)
-                on = np.logical_and.accumulate(np.isfinite(rise), axis=2)
-                drop = np.where(on, rise, 0.0).max(axis=2)  # node, ray
-                given = 2.0 * GRAVITY * ROLLING * np.maximum(drop, 0.0)
                 # in a cell, the highest it can come down on; along a ray, the first two cells
                 top = np.where(lands, there, -np.inf).max(axis=3)
                 layer = np.where(lands, there, -np.inf).argmax(axis=3)
@@ -621,16 +675,20 @@ class Ways:
                     a, b = np.nonzero(any_.any(axis=2))
                     c = hit[a, b]
                     f = h[part][a] - top[a, b, c]
-                    v = reach[c] / np.sqrt(2.0 * (np.maximum(f, 0.0) + SAG) / GRAVITY)
-                    v = np.sqrt(np.maximum(v * v - given[a, b], 0.0))  # what the ball must add
+                    fe = f + lip_slope[a, b] * reach[c] * CELL
+                    raw_v = reach[c] / np.sqrt(2.0 * (np.maximum(fe, 0.0) + SAG) / GRAVITY)
+                    v = np.sqrt(np.maximum(raw_v * raw_v - given[a, b], 0.0))  # ball must add
                     cost = reach[c] * CELL + FLIGHT_COST + SPEED_COST * np.maximum(0.0, v - EASY)
                     r = row[a, b, c]
-                    for n, rr, kk, cc, vv, ff in zip(part[a], r, layer[a, b, c], cost, v, f):
+                    for n, rr, kk, cc, vv, rv, ff in zip(
+                        part[a], r, layer[a, b, c], cost, v, raw_v, f
+                    ):
                         yield (
                             (int(i[n]), int(j[n]), int(nk[n])),
                             (int(ci[rr]), int(cj[rr]), int(kk)),
                             float(cc),
                             float(vv),
+                            float(rv),
                             max(0.0, float(ff)),
                         )
                     any_[a, b, c] = False
@@ -722,7 +780,7 @@ class Guide:
                    and kind[0] in ('climb', 'steep roll') else 0.0)
                 + self.book.price(
                     ball, kind,
-                    self.flight_doubt * max(0.0, kind[1] - TOP_SPEED[ball])
+                    _flight_doubt(ball, kind[1], self.flight_doubt)
                     if kind[0] == 'flight' else 0.0,
                 )
                 if _flight_allowed(ball, kind) else math.inf
@@ -934,6 +992,9 @@ class Guide:
         if name == 'lift':
             return self.ways.lift_conditions[(start, end)]
         if name == 'flight':
+            stored = self.ways.flight_conditions.get((start, end))
+            if stored is not None:
+                return stored
             x, h, z = self.place(start)
             tx, th, tz = self.place(end)
             time = math.sqrt(2.0 * (max(h - th, 0.0) + SAG) / GRAVITY)
@@ -960,12 +1021,22 @@ class Guide:
         steps = self.steps(at, ball, cells)
         if not steps:
             return
+        places = [self.place(s[0]) for s in steps]
+        use_y = min(abs(p[1] + BALL_UP - ended[1]) for p in places) <= 6.0
         near = min(
             range(len(steps)),
-            key=lambda n: math.hypot(
-                self.place(steps[n][0])[0] - ended[0], self.place(steps[n][0])[2] - ended[2]
+            key=lambda n: (
+                math.hypot(places[n][0] - ended[0], places[n][2] - ended[2])
+                + (abs(places[n][1] + BALL_UP - ended[1]) * 0.75 if use_y else 0.0)
             ),
         )
+        if failed:
+            # Never credit a gap jump as won if the ball fell below its landing nearby.
+            for m in range(max(0, near - 2), near):
+                u, v = places[m], self.place(steps[m][1])
+                if math.dist(u, v) > 2.5 and ended[1] < v[1] - 1.5:
+                    near = m
+                    break
         passed = steps[:near] if not failed else steps[: max(0, near - 1)]
         for _, _, with_, kind in passed:
             self.book.step(with_, self.ways.kinds[kind], True)
