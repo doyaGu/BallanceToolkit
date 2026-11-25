@@ -1,9 +1,13 @@
 """Regression checks for reusable route operations."""
 
+import math
+import os
 import sys
 import unittest
+from contextlib import closing
 from dataclasses import replace
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -12,12 +16,15 @@ import numpy as np
 
 from ballance.autoplay.book import Book
 from ballance.autoplay.guide import NOWHERE, SETTLE_TRIES, Flight, Guide, Lift, Ways, part_kind
+from ballance.autoplay.level import START_BALLS
 from ballance.autoplay.modules import BridgeSwitch, FanField, Pusher
-from ballance.autoplay.seek import LowerStack, PressSwitch, Seeker, SlidePusher
+from ballance.autoplay.seek import LowerStack, PressSwitch, Seeker, SlidePusher, Try
+from ballance.autoplay.sim import Sim, State, _state
 from ballance.autoplay.solve import Solver
 from ballance.autoplay.space import _holding
 from ballance.autoplay.steer import format_points, parse
 from ballance.autoplay.terrain import Terrain
+from ballance.core.nmo import Nmo
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -185,6 +192,82 @@ class GuideTests(unittest.TestCase):
         for i in range(3, 10):
             terrain.layers[(i, 0)] = [10.0]
         self.assertEqual(run_lanes(), {3, 4})
+
+    def test_side_slope_does_not_penalise_perpendicular_travel(self):
+        # Gentle road rising along +Z next to a steep side bank rising along +X.
+        terrain = ground((0, 12, 0, 20, 0))
+        for (i, j), heights in terrain.layers.items():
+            heights[0] = j * 0.15 + max(0, i - 3) * 0.73
+        guide = Guide(terrain, (1.5, 19 * 0.15, 19.5))
+        steps = guide.steps((1.5, 2.0, 1.5), 'Wood', 40.0)
+        kinds = [guide.ways.kinds[k] for _, _, _, k in steps]
+        self.assertFalse(any(k[0] == 'grade' and k[1] > 0.55 for k in kinds))
+        self.assertLess(guide.remaining((1.5, 2.0, 1.5), 'Wood'), 40.0)
+
+    def test_borderline_flight_has_mild_doubt_while_unrealistic_jump_stays_dear(self):
+        # 10-cell centre-to-centre jump with 1.2 drop needs ~0.64 speed (just over Wood's 0.60).
+        borderline = ground((0, 10, 0, 4, 1.2), (19, 30, 0, 4, 0.0))
+        ways = Ways(borderline)
+        start, goal = (2.5, 3.2, 1.5), (28.5, 0.0, 1.5)
+        doubted = Guide(ways, goal).remaining(start, 'Wood')
+        relaxed = Guide(ways, goal, flight_doubt=0.0).remaining(start, 'Wood')
+        self.assertGreater(doubted - relaxed, 0.0)
+        self.assertLess(doubted - relaxed, 30.0)
+
+        # Level 8-cell gap (~0.854 speed) still carries heavy doubt.
+        steep = Ways(ground((0, 10, 0, 4, 0.0), (18, 28, 0, 4, 0.0)))
+        self.assertGreater(
+            Guide(steep, (26.5, 0.0, 1.5)).remaining((1.5, 2.0, 1.5), 'Wood')
+            - Guide(steep, (26.5, 0.0, 1.5), flight_doubt=0.0).remaining((1.5, 2.0, 1.5), 'Wood'),
+            200.0,
+        )
+
+    def test_upward_kicker_lip_lowers_required_flight_speed_while_cliff_does_not(self):
+        # 12-cell level gap: unreachable on a flat rim, feasible off a continuous upward lip.
+        flat = ground((0, 10, 0, 4, 0.0), (22, 30, 0, 4, 0.0))
+        kicker = ground((0, 10, 0, 4, 0.0), (22, 30, 0, 4, 0.0))
+        for i in range(4, 10):
+            for j in range(4):
+                kicker.layers[(i, j)] = [(i - 9) * 0.4]
+        for i in range(0, 4):
+            for j in range(4):
+                kicker.layers[(i, j)] = [-2.0]
+        cliff = ground((0, 10, 0, 4, 0.0), (22, 30, 0, 4, 0.0))
+        for i in range(0, 9):
+            for j in range(4):
+                cliff.layers[(i, j)] = [-5.0]
+
+        goal = (26.5, 0.0, 1.5)
+        kicker_guide = Guide(kicker, goal, flight_doubt=0.0)
+        flat_guide = Guide(flat, goal, flight_doubt=0.0)
+        cliff_guide = Guide(cliff, goal, flight_doubt=0.0)
+        self.assertLess(kicker_guide.remaining((5.5, 0.4, 1.5), 'Wood'), 80.0)
+        self.assertGreater(flat_guide.remaining((5.5, 2.0, 1.5), 'Wood'), NOWHERE)
+        self.assertGreater(cliff_guide.remaining((9.5, 2.0, 1.5), 'Wood'), NOWHERE)
+
+    def test_failed_jump_drifted_into_abyss_is_blamed_not_credited(self):
+        terrain = ground((0, 10, 0, 4, 0.0), (15, 26, 0, 4, 0.0))
+        book = Book()
+        guide = Guide(terrain, (24.5, 0.0, 1.5), book=book)
+        start = (2.5, 2.0, 1.5)
+        guide.start_from(start, 'Wood')
+        # Ball fell in the gap and drifted past the far rim before hitting the death plane.
+        guide.learn(start, 'Wood', 40.0, (16.0, -30.0, 1.5), 10.0)
+        flights = [(k, v) for k, v in book.steps.items() if '|flight|' in k]
+        self.assertTrue(flights)
+        self.assertTrue(all(wins == 0 and losses >= 1 for _, (wins, losses) in flights))
+
+    def test_grounded_failure_blames_matching_vertical_layer(self):
+        # Upper and lower decks overlap in XZ; path runs on the upper deck then drops down.
+        terrain = ground((0, 14, 0, 4, 12.0), (12, 24, 0, 4, 0.0))
+        guide = Guide(terrain, (22.5, 0.0, 1.5))
+        start = (1.5, 14.0, 1.5)
+        guide.start_from(start, 'Wood')
+        before = dict(guide.extra)
+        # Failure recorded while still grounded on the upper deck at x=12.5, y=14.0.
+        guide.learn(start, 'Wood', 40.0, (12.5, 14.0, 1.5), 12.0)
+        blamed_heights = [guide.place(u)[1] for (u, _, _) in guide.extra if (u, _, _) not in before]
+        self.assertTrue(any(abs(h - 12.0) < 0.5 for h in blamed_heights))
 
 
 class SearchTests(unittest.TestCase):
@@ -375,6 +458,328 @@ class SearchTests(unittest.TestCase):
         self.assertFalse(Solver._stack_runout(stack, Ways(pocket)))
         self.assertTrue(Solver._stack_runout(stack, Ways(bend)))
 
+    def test_state_parses_grounded_and_death_blames_grounded_point(self):
+        line = (
+            '{"frame":120,"gameplay":{"deaths":1,"checkpoints":0,"finished":false,'
+            '"grounded":[9.5,2.0,1.5]},"ball":{"name":"Ball_Wood",'
+            '"position":[18.0,-32.0,1.5],"velocity":[0.3,-0.8,0.0]}}'
+        )
+        parsed = _state(line)
+        self.assertEqual(parsed.grounded, (9.5, 2.0, 1.5))
+
+        seen = []
+        guide = SimpleNamespace(
+            learn=lambda at, ball, cells, ended, failed: seen.append((ended, failed)),
+            book=SimpleNamespace(option=lambda *_: None),
+        )
+        parent = SimpleNamespace(
+            state=State(100, 0, 0, False, 'Wood', (2.5, 2.0, 1.5), (0.0, 0.0, 0.0), {}, None),
+            guide=guide, came={},
+        )
+        closed = []
+        sim = SimpleNamespace(state=parsed, close=lambda: closed.append(True))
+        seeker = Seeker.__new__(Seeker)
+        seeker.frames, seeker.racing = 0, False
+        seeker.root = SimpleNamespace(state=parent.state)
+        attempt = Try(parent, 'go 16', ['steer 100 0 18,1.5'], sim, way=16.0)
+        self.assertIsNone(seeker._end(attempt))
+        self.assertEqual(closed, [True])
+        self.assertEqual(seen, [((9.5, 2.0, 1.5), 8.0)])
+
+    def test_dynamic_zone_keeps_fast_aligned_state_beside_slow_early_arrival(self):
+        terrain = ground((0, 12, 0, 4, 0.0), (17, 28, 0, 4, 0.0))
+        guide = Guide(terrain, (26.5, 0.0, 1.5), flight_doubt=0.0)
+        guide.start_from((1.5, 2.0, 1.5), 'Wood')
+
+        class StubSim:
+            def __init__(self, state):
+                self.state = state
+                self.closed = False
+
+            def fork(self):
+                return StubSim(self.state)
+
+            def step(self, frames, keys):
+                return self.state
+
+            def close(self):
+                self.closed = True
+
+        root_state = State(0, 0, 0, False, 'Wood', (1.5, 2.0, 1.5), (0.0, 0.0, 0.0), {}, None)
+        seeker = Seeker(guide, StubSim(root_state), log=lambda *_: None)
+
+        slow_state = State(100, 0, 0, False, 'Wood', (8.5, 2.0, 1.5), (0.05, 0.0, 0.0), {}, None)
+        fast_state = State(130, 0, 0, False, 'Wood', (8.5, 2.0, 1.5), (0.42, 0.0, 0.0), {}, None)
+        faster_state = State(160, 0, 0, False, 'Wood', (8.5, 2.0, 1.5), (0.55, 0.0, 0.0), {}, None)
+
+        n_slow = seeker._end(Try(seeker.root, 'go 8', [], StubSim(slow_state)))
+        n_fast = seeker._end(Try(seeker.root, 'rush 8', [], StubSim(fast_state)))
+        self.assertIsNotNone(n_slow)
+        self.assertIsNotNone(n_fast)
+        self.assertNotEqual(n_slow.key, n_fast.key)
+        self.assertIn(n_slow.key, seeker.nodes)
+        self.assertIn(n_fast.key, seeker.nodes)
+
+        n_faster = seeker._end(Try(seeker.root, 'runup 8', [], StubSim(faster_state)))
+        self.assertIsNotNone(n_faster)
+        self.assertEqual(n_faster.key, n_fast.key)
+        self.assertIs(seeker.nodes[n_fast.key], n_faster)
+
+        # Open road with no jump/slope/mechanism ahead keeps a single base key.
+        open_guide = Guide(ground((0, 40, 0, 8, 0.0)), (38.5, 0.0, 3.5))
+        open_guide.start_from((1.5, 2.0, 3.5), 'Wood')
+        open_root = State(0, 0, 0, False, 'Wood', (1.5, 2.0, 3.5), (0.0, 0.0, 0.0), {}, None)
+        open_seeker = Seeker(open_guide, StubSim(open_root), log=lambda *_: None)
+        open_slow = State(50, 0, 0, False, 'Wood', (8.5, 2.0, 3.5), (0.05, 0.0, 0.0), {}, None)
+        open_fast = State(70, 0, 0, False, 'Wood', (8.5, 2.0, 3.5), (0.45, 0.0, 0.0), {}, None)
+        self.assertEqual(open_seeker._key(open_slow), open_seeker._key(open_fast))
+
+    def test_periodic_restless_body_adds_local_phase_while_one_way_drop_does_not(self):
+        class MixedIdleGame:
+            frame = 0
+
+            def step(self, frames, keys):
+                self.frame += frames
+                # Body 1 oscillates back and forth along X; body 2 drops once and stops.
+                phase = math.sin(self.frame * 2 * math.pi / 90.0)
+                return SimpleNamespace(bodies={
+                    1: ('P_Modul_26_Sack', (20.0 + 5.0 * phase, 4.0, 2.0)),
+                    2: ('Plate', (40.0, -2.0 if self.frame >= 300 else 0.0, 2.0)),
+                })
+
+            def close(self):
+                pass
+
+        guide = Guide(ground((0, 60, 0, 6, 0.0)), (58.5, 0.0, 2.5))
+        guide.start_from((1.5, 2.0, 2.5), 'Wood')
+        seeker = Seeker.__new__(Seeker)
+        seeker.began = {
+            1: ('P_Modul_26_Sack', (20.0, 4.0, 2.0)),
+            2: ('Plate', (40.0, 0.0, 2.0)),
+        }
+        seeker.began_turns, seeker.parts, seeker.switches, seeker.pushers = {}, {}, {}, {}
+        seeker.late, seeker.racing, seeker.trafos = set(), False, []
+        seeker.guide = seeker.base = guide
+        seeker.root_sim = SimpleNamespace(fork=MixedIdleGame, state=SimpleNamespace(bodies={}))
+
+        seeker.restless = seeker._restless()
+        self.assertEqual(seeker.restless, {1, 2})
+        self.assertIn(1, seeker.oscillators)
+        self.assertNotIn(2, seeker.oscillators)
+
+        # Near the swinging sack: opposite swing extremes get distinct archive keys.
+        near_left = State(
+            100, 0, 0, False, 'Wood', (14.5, 2.0, 2.5), (0.0, 0.0, 0.0),
+            {1: ('P_Modul_26_Sack', (15.5, 4.0, 2.0))}, None,
+        )
+        near_right = State(
+            145, 0, 0, False, 'Wood', (14.5, 2.0, 2.5), (0.0, 0.0, 0.0),
+            {1: ('P_Modul_26_Sack', (24.5, 4.0, 2.0))}, None,
+        )
+        self.assertNotEqual(seeker._key(near_left), seeker._key(near_right))
+
+        # Far from the sack: phase is omitted so distant cells do not multiply.
+        far_left = State(
+            100, 0, 0, False, 'Wood', (52.5, 2.0, 2.5), (0.0, 0.0, 0.0),
+            {1: ('P_Modul_26_Sack', (15.5, 4.0, 2.0))}, None,
+        )
+        far_right = State(
+            145, 0, 0, False, 'Wood', (52.5, 2.0, 2.5), (0.0, 0.0, 0.0),
+            {1: ('P_Modul_26_Sack', (24.5, 4.0, 2.0))}, None,
+        )
+        self.assertEqual(seeker._key(far_left), seeker._key(far_right))
+
+    def test_unreachable_bridge_return_rejects_air_gap_and_synthetic_breaks(self):
+        # Two islands separated by a 6-cell gap: within OFF_GROUND=12, no supported floor route.
+        ways = Ways(ground((0, 6, 0, 4, 0.0), (12, 18, 0, 4, 0.0))).supported_routes()
+        guide = Guide(ways, (15.5, 0.0, 1.5))
+        state = State(0, 0, 0, False, 'Stone', (4.5, 2.0, 1.5), (0.0, 0.0, 0.0), {}, None)
+        guide.start_from(state.at, state.ball)
+        seeker = SimpleNamespace(
+            root=SimpleNamespace(left=guide.remaining(state.at, state.ball)),
+            becoming=lambda s: s.ball,
+        )
+        self.assertLess(seeker.root.left, NOWHERE)
+        self.assertTrue(Solver._unreachable_return(seeker, guide, state))
+
+        # Connected supported floor route is accepted.
+        connected = Ways(ground((0, 18, 0, 4, 0.0))).supported_routes()
+        ok_guide = Guide(connected, (15.5, 0.0, 1.5))
+        ok_guide.start_from(state.at, state.ball)
+        ok_seeker = SimpleNamespace(
+            root=SimpleNamespace(left=ok_guide.remaining(state.at, state.ball)),
+            becoming=lambda s: s.ball,
+        )
+        self.assertFalse(Solver._unreachable_return(ok_seeker, ok_guide, state))
+
+    def test_wait_crossings_generates_timed_wait_points_for_oscillator_on_path(self):
+        guide = Guide(ground((0, 40, 0, 6, 0.0)), (38.5, 0.0, 2.5))
+        guide.start_from((1.5, 2.0, 2.5), 'Wood')
+        seeker = Seeker.__new__(Seeker)
+        seeker.guide = seeker.base = guide
+        seeker.began = {7: ('P_Modul_26_Sack', (20.0, 4.0, 2.5))}
+        seeker.trafos = []
+        seeker.oscillators = {7: ((20.0, 4.0, 2.5), (0.0, 0.0, 1.0), 5.0)}
+
+        state = State(0, 0, 0, False, 'Wood', (8.5, 2.0, 2.5), (0.0, 0.0, 0.0), {}, None)
+        crossings = seeker.wait_crossings(state)
+        self.assertEqual(len(crossings), 2)
+        for _, (command,) in crossings:
+            pts = parse(command.split(' ', 3)[3])
+            self.assertEqual(len(pts), 2)
+            self.assertIsNotNone(pts[0].wait)
+            self.assertEqual(pts[0].wait[0], 'P_Modul_26_Sack')
+            self.assertLess(pts[0].x, 20.0)
+            self.assertGreater(pts[1].x, 20.0)
+            self.assertEqual(pts[1].hold, -1)
+
+        # Oscillator far off the path produces no wait crossing.
+        seeker.oscillators = {7: ((20.0, 4.0, 40.0), (0.0, 0.0, 1.0), 5.0)}
+        self.assertEqual(seeker.wait_crossings(state), [])
+
+    def test_let_go_preserves_sparse_ancestor_anchors(self):
+        from ballance.autoplay.seek import ANCHOR_EVERY, LIVE, Node
+
+        class DummySim:
+            def __init__(self):
+                self.closed = False
+
+            def close(self):
+                self.closed = True
+
+        seeker = Seeker.__new__(Seeker)
+        seeker.racing, seeker.greed, seeker.best = False, 2.5, None
+        root_state = State(0, 0, 0, False, 'Wood', (0.0, 2.0, 0.0), (0.0, 0.0, 0.0), {}, None)
+        seeker.root = Node(None, 'start', (), root_state, (0, 0, 0, 'Wood', frozenset()), 100.0, DummySim(), depth=0)
+        seeker.nodes = {seeker.root.key: seeker.root}
+
+        # Build a chain where an anchor node at depth=ANCHOR_EVERY has worse worth than leaves,
+        # but is an ancestor of a top-ranked frontier node.
+        parent = seeker.root
+        anchor = None
+        for d in range(1, ANCHOR_EVERY + 2):
+            st = State(d * 10, 0, 0, False, 'Wood', (float(d), 2.0, 0.0), (0.0, 0.0, 0.0), {}, None)
+            # Give the anchor a large left cost so it sits in the bottom quarter by worth,
+            # while its child has the very best worth.
+            left = 999.0 if d == ANCHOR_EVERY else (1.0 if d == ANCHOR_EVERY + 1 else 50.0)
+            node = Node(parent, 'go', (), st, (d, 0, 0, 'Wood', frozenset()), left, DummySim(), depth=d)
+            seeker.nodes[node.key] = node
+            if d == ANCHOR_EVERY:
+                anchor = node
+            parent = node
+
+        for k in range(LIVE + 20):
+            st = State(10 + k, 0, 0, False, 'Wood', (100.0 + k, 2.0, 0.0), (0.0, 0.0, 0.0), {}, None)
+            node = Node(seeker.root, 'leaf', (), st, (100 + k, 0, 0, 'Wood', frozenset()), 100.0 + k, DummySim(), depth=1)
+            seeker.nodes[node.key] = node
+
+        seeker._let_go()
+        self.assertIsNotNone(anchor.sim)
+
+    def test_filter_on_route_skips_off_route_mechanism_when_floor_is_clear(self):
+        clear_ways = Ways(ground((0, 30, 0, 4, 0.0)))
+        solver = Solver.__new__(Solver)
+        solver.goals = ['PC_TwoFlames_01']
+        solver.ground = SimpleNamespace(marks={'PC_TwoFlames_01': (28.5, 0.0, 1.5)})
+        solver.guide = lambda sector, there: Guide(clear_ways, (28.5, 0.0, 1.5))
+
+        start = State(0, 0, 0, False, 'Wood', (1.5, 2.0, 1.5), (0.0, 0.0, 0.0), {}, None)
+        off_route = SlidePusher(Pusher('far', (0.0, 1.0)), 1, (15.0, 0.0, 40.0))
+        on_route = SlidePusher(Pusher('near', (0.0, 1.0)), 2, (15.0, 0.0, 2.0))
+
+        kept_m, kept_s = solver._filter_on_route(1, start, start, [off_route, on_route], [])
+        self.assertEqual(kept_m, [on_route])
+        self.assertEqual(kept_s, [])
+
+    def test_async_seek_truncates_multi_command_sequence_on_early_arrival(self):
+        guide = Guide(ground((0, 20, 0, 4, 0.0)), (18.5, 0.0, 1.5))
+        root_state = State(0, 0, 0, False, 'Wood', (1.5, 2.0, 1.5), (0.0, 0.0, 0.0), {}, None)
+
+        class SeqSim:
+            def __init__(self, state):
+                self.state = state
+                self.stdout = None
+                self.sent = []
+
+            def fork(self):
+                return SeqSim(self.state)
+
+            def step(self, frames, keys):
+                return self.state
+
+            def send(self, command):
+                self.sent.append(command)
+                if command == 'cmd1':
+                    self.state = State(
+                        20, 0, 1, False, 'Wood', (18.5, 2.0, 1.5), (0.0, 0.0, 0.0), {}, None,
+                    )
+
+            def receive(self):
+                return self.state
+
+            def close(self):
+                pass
+
+        seeker = Seeker(guide, SeqSim(root_state), log=lambda *_: None, restless=set(), oscillators={})
+        seeker.options = lambda node: [('multi', ('cmd1', 'cmd2', 'cmd3'), 0.0, '', ())]
+        goal = seeker.seek(tries=5)
+        self.assertIsNotNone(goal)
+        self.assertEqual(goal.commands, ('cmd1',))
+
+    @unittest.skipUnless(hasattr(os, 'mkfifo'), 'requires POSIX mkfifo')
+    def test_selector_reads_unlinked_fifo_with_large_payload(self):
+        import threading
+        import time
+
+        with TemporaryDirectory() as folder:
+            fifo = Path(folder) / 'resp.out'
+            os.mkfifo(fifo)
+            payload = ('{"x":"' + 'a' * 20000 + '"}\n').encode('utf-8')
+            go = threading.Event()
+            writer_fd = [None]
+
+            def open_writer():
+                fd = os.open(fifo, os.O_WRONLY)
+                writer_fd[0] = fd
+                go.wait()
+                time.sleep(0.05)  # write after reader is already blocked in _wait_fds
+                os.write(fd, payload)
+
+            t = threading.Thread(target=open_writer, daemon=True)
+            t.start()
+            with open(fifo, 'r', encoding='utf-8') as reader:
+                os.unlink(fifo)
+                go.set()
+                ready = Seeker._wait_fds([reader.fileno()], timeout=2.0)
+                self.assertEqual(ready, [reader.fileno()])
+                line = reader.readline()
+                self.assertEqual(len(line), len(payload))
+            t.join(timeout=2.0)
+            if writer_fd[0] is not None:
+                os.close(writer_fd[0])
+
+
+@unittest.skipUnless(
+    os.environ.get('NMO_TEST_PHYSICS') == '1'
+    and all(os.environ.get(key) for key in ('BALLANCE', 'NMO_TEST_CLI')),
+    'requires the native Ballance simulation and level assets',
+)
+class MechanismPhysicsTests(unittest.TestCase):
+    def test_search_continues_from_an_open_bridge_switch(self):
+        level, sector = 7, 1
+        game, nmo = Path(os.environ['BALLANCE']), Nmo(os.environ['NMO_TEST_CLI'])
+        with TemporaryDirectory() as folder:
+            work = Path(folder)
+            solver = Solver(nmo, game, level, work, log=lambda _: None)
+            with closing(Sim.start(nmo, game, level, work, ball=START_BALLS.get(level, 'Wood'))) as sim:
+                solver._terrain_search = solver._needs_material_change(sector, sim)
+                there = solver._bodies(sim)
+                attempt = solver._try_mechanisms(sector, there, sim, tries=4000, at_checkpoint=False)
+                self.assertIsNotNone(attempt, 'opening the bridge must lead to the checkpoint')
+                with closing(attempt):
+                    self.assertEqual(attempt.goal.state.checkpoints, sim.state.checkpoints + 1)
+                    self.assertEqual(attempt.goal.state.deaths, 0)
+
 
 class GroundTests(unittest.TestCase):
     def test_a_ridge_is_kept_as_a_beam_and_a_skirt_is_not(self):
@@ -443,6 +848,830 @@ class PartTests(unittest.TestCase):
 
     def test_parts_of_one_kind_are_told_by_their_kind(self):
         self.assertEqual(part_kind('P_Modul_29_01:P_Modul_29_Platte07'), 'P_Modul_29_Platte')
+
+
+class RefineAndLearnTests(unittest.TestCase):
+    def test_state_parses_camera_and_keys(self):
+        import json
+        from ballance.autoplay.sim import _state
+
+        raw = json.dumps({
+            'frame': 42,
+            'gameplay': {'deaths': 0, 'checkpoints': 0, 'finished': False},
+            'ball': {'name': 'Ball_Wood', 'position': [1.0, 2.0, 3.0], 'velocity': [0.1, 0.0, 0.2]},
+            'camera': [0.0, 1.0, 1.0, 0.0],
+            'keys': 5,
+        })
+        st = _state(raw)
+        self.assertEqual(st.camera, (0.0, 1.0, 1.0, 0.0))
+        self.assertEqual(st.keys, 5)
+
+        legacy = json.dumps({
+            'frame': 43,
+            'gameplay': {'deaths': 0, 'checkpoints': 0, 'finished': False},
+            'ball': {'name': 'Ball_Wood', 'position': [1.0, 2.0, 3.0], 'velocity': [0.0, 0.0, 0.0]},
+        })
+        st2 = _state(legacy)
+        self.assertIsNone(st2.camera)
+        self.assertEqual(st2.keys, 0)
+
+    def test_find_stretches_absorbs_grounded_idle_settle_between_plain_commands(self):
+        from ballance.autoplay.refine import find_stretches
+
+        cmds = [
+            'steer 200 2 10,0;20,0',
+            'step 30 0',
+            'steer 200 2 30,0;40,0',
+            'step 30 0',
+            'steer 120 0 42,0',
+        ]
+        # Grounded idle settle between two plain steers merges into one stretch;
+        # an idle settle before a non-plain stop steer stays outside.
+        self.assertEqual(find_stretches(cmds, [False, True, False, True, False]), {0: 3})
+        # Non-absorbable idle settle (e.g. during trafo) keeps the stretches split.
+        self.assertEqual(find_stretches(cmds, [False, False, False, False, False]), {0: 1, 2: 3})
+
+    def test_refiner_terminal_score_penalizes_exit_pose_and_velocity_mismatch(self):
+        from ballance.autoplay.refine import Refiner
+        from ballance.autoplay.sim import Probe
+
+        refiner = Refiner(lambda **_: None, [], Path('.'), log=lambda *_: None)
+        refiner.road = [(float(i * 2), 2.0, 0.0) for i in range(40)]
+        target_at = (40.0, 2.0, 0.0)
+        target_vel = (0.3, 0.0, 0.0)
+        aligned = Probe(1, 200, 0, 0, False, (40.2, 2.0, 0.1), 0.3, (0.3, 0.0, 0.0))
+        misaligned = Probe(5, 200, 0, 0, False, (41.0, 2.0, 4.5), 0.6, (0.2, 0.0, 0.55))
+        s_ok = refiner._score_probe(aligned, 16.0, 20.0, target_at, target_vel, False, False)
+        s_bad = refiner._score_probe(misaligned, 16.0, 20.0, target_at, target_vel, False, False)
+        self.assertGreater(s_ok, s_bad)
+
+    def test_refiner_arrives_many_runs_lockstep_and_stops_on_death(self):
+        from ballance.autoplay.refine import Refiner
+
+        sent_counts: list[int] = []
+        max_inflight = [0]
+
+        class LockstepSim:
+            def __init__(self, deaths=0, fin=False):
+                self.state = State(0, deaths, 0, fin, 'Wood', (0.0, 2.0, 0.0), (0.0, 0.0, 0.0), {}, None)
+                self.inflight = 0
+                self.sent = 0
+
+            def fork(self):
+                return LockstepSim(self.state.deaths, self.state.finished)
+
+            def send(self, cmd: str):
+                self.inflight += 1
+                self.sent += 1
+                max_inflight[0] = max(max_inflight[0], self.inflight)
+                if cmd == 'die':
+                    self.state = State(10, 1, 0, False, 'Wood', (0.0, -20.0, 0.0), (0.0, 0.0, 0.0), {}, None)
+                elif cmd == 'win':
+                    self.state = State(25, 0, 0, True, 'Wood', (10.0, 2.0, 0.0), (0.0, 0.0, 0.0), {}, None)
+
+            def receive(self) -> State:
+                self.inflight -= 1
+                return self.state
+
+            def close(self):
+                sent_counts.append(self.sent)
+
+        refiner = Refiner(lambda **_: None, [], Path('.'), log=lambda *_: None)
+        res = refiner._arrives_many(
+            LockstepSim(),
+            [['die'] + ['noop'] * 50, ['noop', 'win'] + ['noop'] * 50],
+        )
+        self.assertEqual(res, [None, 25])
+        self.assertEqual(max_inflight[0], 1)
+        self.assertEqual(sorted(sent_counts), [1, 2])
+
+    def test_refiner_seam_bridge_reconnects_when_direct_handoff_fails(self):
+        from ballance.autoplay.refine import Refiner
+        from ballance.autoplay.sim import Probe, UP
+
+        class SeamSim:
+            def __init__(self, frame=0, x=0.0, z=0.0, deaths=0, finished=False, aligned=True,
+                         trace: Path | None = None):
+                self.state = State(frame, deaths, 0, finished, 'Wood', (x, 2.0, z), (0.3, 0.0, 0.0), {}, None)
+                self.aligned = aligned
+                self.trace = trace
+                self._queue: list[State] = []
+                self._rows: list[tuple[int, float, float, float]] = [(frame, x, 2.0, z)]
+
+            def fork(self):
+                s = SeamSim(
+                    self.state.frame, self.state.at[0], self.state.at[2],
+                    self.state.deaths, self.state.finished, self.aligned,
+                )
+                return s
+
+            def _apply(self, cmd: str) -> State:
+                f = self.state.frame
+                x, y, z = self.state.at
+                d, fin = self.state.deaths, self.state.finished
+                if cmd == 'steer 200 2 30,0;50,0':
+                    for step in range(1, 101):
+                        self._rows.append((f + step, x + 0.3 * step, y, 0.0))
+                    f, x, z, self.aligned = f + 100, 30.0, 0.0, True
+                elif cmd.startswith('step '):
+                    _, cnt, mask = cmd.split()
+                    cnt, mask = int(cnt), int(mask)
+                    dx = 0.6 * cnt if mask == UP else 0.25 * cnt
+                    # Fast key drifts off centerline (z=3.0) so direct handoff fails.
+                    z = 3.0 if mask == UP else 0.0
+                    f, x, self.aligned = f + cnt, x + dx, (abs(z) < 0.5)
+                elif cmd.startswith('steer ') and '30.00,0.00' in cmd:
+                    # Seam bridge pulls the ball back onto (30, 0) in 12 frames.
+                    f, x, z, self.aligned = f + 12, 30.0, 0.0, True
+                elif cmd == 'steer 120 0 50,0':
+                    if self.aligned and x >= 26.0:
+                        for step in range(1, 51):
+                            self._rows.append((f + step, x + 0.4 * step, y, 0.0))
+                        f, x, fin = f + 50, 50.0, True
+                    else:
+                        f, d = f + 10, d + 1
+                self.state = State(f, d, 0, fin, 'Wood', (x, y, z), (0.3, 0.0, 0.0), {}, None)
+                return self.state
+
+            def run(self, cmd: str) -> State:
+                return self._apply(cmd)
+
+            def send(self, cmd: str) -> None:
+                self._queue.append(self._apply(cmd))
+
+            def send_step(self, frames: int, keys: int = 0) -> None:
+                self.send(f'step {frames} {keys}')
+
+            def receive(self) -> State:
+                return self._queue.pop(0)
+
+            def step(self, frames: int, keys: int) -> State:
+                return self._apply(f'step {frames} {keys}')
+
+            def probe(self, hold: int, after: int, keys: tuple[int, ...], points: str):
+                x, y, z = self.state.at
+                return [
+                    Probe(
+                        k, self.state.frame + hold + 20, 0, 0, False,
+                        (x + (12.0 if k == UP else 4.0), y, 3.0 if k == UP else z),
+                        0.6 if k == UP else 0.2, (0.6 if k == UP else 0.2, 0.0, 0.0),
+                    )
+                    for k in keys
+                ]
+
+            def close(self) -> None:
+                if self.trace is not None:
+                    lines = ['frame,id,name,' + ','.join(f'm{i}' for i in range(16))]
+                    for fr, x, y, z in self._rows:
+                        lines.append(f'{fr},1,Ball_Wood,1,0,0,0,0,1,0,0,0,0,1,0,{x},{y},{z},1')
+                    self.trace.write_text('\n'.join(lines) + '\n', encoding='utf-8')
+
+        with TemporaryDirectory() as folder:
+            work = Path(folder)
+            cmds = ['steer 200 2 30,0;50,0', 'steer 120 0 50,0']
+            out, arrived = Refiner(lambda trace=None: SeamSim(trace=trace), cmds, work, log=lambda *_: None).run()
+            self.assertIsNotNone(arrived)
+            self.assertLess(arrived, 150)
+            self.assertTrue(any('30.00,0.00' in c for c in out))
+
+    def test_refiner_rollback_recovers_from_dead_end_mid_stretch(self):
+        from ballance.autoplay.refine import Refiner
+        from ballance.autoplay.sim import Probe, RIGHT, UP
+
+        class DeadEndSim:
+            def __init__(self, frame=0, x=0.0, mode='safe', deaths=0, finished=False,
+                         trace: Path | None = None):
+                self.state = State(frame, deaths, 0, finished, 'Wood', (x, 2.0, 0.0), (0.3, 0.0, 0.0), {}, None)
+                self.mode = mode
+                self.trace = trace
+                self._queue: list[State] = []
+                self._rows: list[tuple[int, float, float, float]] = [(frame, x, 2.0, 0.0)]
+
+            def fork(self):
+                return DeadEndSim(
+                    self.state.frame, self.state.at[0], self.mode,
+                    self.state.deaths, self.state.finished,
+                )
+
+            def _apply(self, cmd: str) -> State:
+                f = self.state.frame
+                x, y, z = self.state.at
+                d, fin = self.state.deaths, self.state.finished
+                if cmd == 'steer 300 2 40,0;60,0':
+                    for step in range(1, 141):
+                        self._rows.append((f + step, x + 40.0 * step / 140.0, y, 0.0))
+                    f, x, fin = f + 140, 40.0, True
+                elif cmd.startswith('step '):
+                    _, cnt, mask = cmd.split()
+                    cnt, mask = int(cnt), int(mask)
+                    if mask == UP:
+                        self.mode = 'doomed'
+                        x += 5.0
+                    elif mask == RIGHT:
+                        x += 4.5
+                    else:
+                        x += 1.0
+                    f += cnt
+                    if x >= 40.0 and self.mode != 'doomed':
+                        fin = True
+                self.state = State(f, d, 0, fin, 'Wood', (x, y, z), (0.4, 0.0, 0.0), {}, None)
+                return self.state
+
+            def run(self, cmd: str) -> State:
+                return self._apply(cmd)
+
+            def send(self, cmd: str) -> None:
+                self._queue.append(self._apply(cmd))
+
+            def send_step(self, frames: int, keys: int = 0) -> None:
+                self.send(f'step {frames} {keys}')
+
+            def receive(self) -> State:
+                return self._queue.pop(0)
+
+            def step(self, frames: int, keys: int) -> State:
+                return self._apply(f'step {frames} {keys}')
+
+            def probe(self, hold: int, after: int, keys: tuple[int, ...], points: str):
+                x, y, z = self.state.at
+                # Once in the doomed branch past x=12, every choice dies!
+                if self.mode == 'doomed' and x >= 12.0:
+                    return [
+                        Probe(k, self.state.frame + hold, 1, 0, False, (x, -20.0, z), 0.0)
+                        for k in keys
+                    ]
+                out = []
+                rush_road = 'rush' in points
+                for k in keys:
+                    if k == UP:
+                        # Looks greedily fastest on rush, but leads into the x>=12 dead end.
+                        step_dx = 14.0 if rush_road else 6.0
+                        out.append(Probe(k, self.state.frame + hold + 10, 0, 0, False, (x + step_dx, y, z), 0.6))
+                    elif k == RIGHT:
+                        nx = x + 10.0
+                        out.append(Probe(k, self.state.frame + hold + 10, 0, 0, nx >= 40.0, (nx, y, z), 0.40))
+                    else:
+                        out.append(Probe(k, self.state.frame + hold + 10, 0, 0, False, (x + 2.0, y, z), 0.15))
+                return out
+
+            def close(self) -> None:
+                if self.trace is not None:
+                    lines = ['frame,id,name,' + ','.join(f'm{i}' for i in range(16))]
+                    for fr, x, y, z in self._rows:
+                        lines.append(f'{fr},1,Ball_Wood,1,0,0,0,0,1,0,0,0,0,1,0,{x},{y},{z},1')
+                    self.trace.write_text('\n'.join(lines) + '\n', encoding='utf-8')
+
+        with TemporaryDirectory() as folder:
+            work = Path(folder)
+            out, arrived = Refiner(
+                lambda trace=None: DeadEndSim(trace=trace),
+                ['steer 300 2 40,0;60,0'], work, log=lambda *_: None, beam=1,
+            ).run()
+            self.assertIsNotNone(arrived)
+            self.assertLess(arrived, 140)
+            self.assertTrue(any(c == f'step 8 {RIGHT}' for c in out))
+
+    def test_refiner_seam_score_does_not_penalize_fast_probe_passing_exit(self):
+        from ballance.autoplay.refine import Refiner
+        from ballance.autoplay.sim import Probe
+
+        refiner = Refiner(lambda **_: None, [], Path('.'), log=lambda *_: None)
+        refiner.road = [(float(i * 2), 2.0, 0.0) for i in range(40)]
+        target_at = (40.0, 2.0, 0.0)
+        target_vel = (0.3, 0.0, 0.0)
+        fast_past = Probe(1, 200, 0, 0, False, (56.0, 2.0, 0.0), 0.5, (0.5, 0.0, 0.0))
+        slow_at = Probe(0, 200, 0, 0, False, (40.0, 2.0, 0.0), 0.3, (0.3, 0.0, 0.0))
+        s_fast = refiner._score_probe(fast_past, 16.0, 20.0, target_at, target_vel, False, False)
+        s_slow = refiner._score_probe(slow_at, 16.0, 20.0, target_at, target_vel, False, False)
+        self.assertGreater(s_fast, s_slow)
+
+    def test_refiner_beam_search_discovers_multistep_corner_setup(self):
+        from ballance.autoplay.refine import Refiner
+        from ballance.autoplay.sim import LEFT, Probe, UP
+
+        class SetupSim:
+            def __init__(self, frame=0, x=0.0, setup=False, deaths=0, finished=False,
+                         trace: Path | None = None):
+                self.state = State(frame, deaths, 0, finished, 'Wood', (x, 2.0, 0.0), (0.3, 0.0, 0.0), {}, None)
+                self.setup = setup
+                self.trace = trace
+                self._queue: list[State] = []
+                self._rows: list[tuple[int, float, float, float]] = [(frame, x, 2.0, 0.0)]
+
+            def fork(self):
+                return SetupSim(
+                    self.state.frame, self.state.at[0], self.setup,
+                    self.state.deaths, self.state.finished,
+                )
+
+            def _apply(self, cmd: str) -> State:
+                f, (x, y, z) = self.state.frame, self.state.at
+                d, fin = self.state.deaths, self.state.finished
+                if cmd == 'steer 200 2 30,0;50,0':
+                    for s in range(1, 101):
+                        self._rows.append((f + s, x + 0.3 * s, y, 0.0))
+                    f, x, fin = f + 100, 30.0, True
+                elif cmd.startswith('step '):
+                    _, cnt, mask = cmd.split()
+                    cnt, mask = int(cnt), int(mask)
+                    if mask == LEFT and not self.setup:
+                        self.setup = True
+                        x += 4.0
+                    elif mask == UP and self.setup:
+                        x += 18.0
+                    elif mask == UP:
+                        x += 6.0
+                    else:
+                        x += 1.0
+                    f += cnt
+                    if x >= 30.0:
+                        fin = True
+                self.state = State(f, d, 0, fin, 'Wood', (x, y, z), (0.4, 0.0, 0.0), {}, None)
+                return self.state
+
+            def run(self, cmd: str) -> State:
+                return self._apply(cmd)
+
+            def send(self, cmd: str) -> None:
+                self._queue.append(self._apply(cmd))
+
+            def send_step(self, frames: int, keys: int = 0) -> None:
+                self.send(f'step {frames} {keys}')
+
+            def receive(self) -> State:
+                return self._queue.pop(0)
+
+            def probe(self, hold: int, after: int, keys: tuple[int, ...], points: str):
+                x, y, z = self.state.at
+                out = []
+                for k in keys:
+                    if self.setup and k == UP:
+                        # After the LEFT setup, UP dives straight to the finish!
+                        nx = x + 26.0
+                        out.append(Probe(k, self.state.frame + hold + 8, 0, 0, nx >= 30.0, (nx, y, z), 0.6))
+                    elif not self.setup and k == UP:
+                        # Looks greedily best at step 0, but stays slow.
+                        out.append(Probe(k, self.state.frame + hold + 12, 0, 0, False, (x + 12.0, y, z), 0.3))
+                    elif not self.setup and k == LEFT:
+                        # Slightly behind UP at step 0, but stays on centerline for beam slot 2!
+                        out.append(Probe(k, self.state.frame + hold + 12, 0, 0, False, (x + 10.0, y, 0.0), 0.3))
+                    else:
+                        out.append(Probe(k, self.state.frame + hold + 12, 0, 0, False, (x + 2.0, y, 2.0), 0.1))
+                return out
+
+            def close(self) -> None:
+                if self.trace is not None:
+                    lines = ['frame,id,name,' + ','.join(f'm{i}' for i in range(16))]
+                    for fr, x, y, z in self._rows:
+                        lines.append(f'{fr},1,Ball_Wood,1,0,0,0,0,1,0,0,0,0,1,0,{x},{y},{z},1')
+                    self.trace.write_text('\n'.join(lines) + '\n', encoding='utf-8')
+
+        with TemporaryDirectory() as folder:
+            work = Path(folder)
+            out, arrived = Refiner(
+                lambda trace=None: SetupSim(trace=trace),
+                ['steer 200 2 30,0;50,0'], work, log=lambda *_: None, beam=2,
+            ).run()
+            self.assertIsNotNone(arrived)
+            self.assertLessEqual(arrived, 24)
+            self.assertEqual(out[0], f'step 8 {LEFT}')
+
+    def test_clear_tight_allows_apex_cutting_and_race_relaxes_doubt_without_idle(self):
+        from ballance.autoplay.guide import DOUBT
+
+        # L-shaped corner: x in [0, 8), z in [0, 4) joined with x in [4, 8), z in [0, 8)
+        terrain = ground((0, 8, 0, 4, 0.0), (4, 8, 4, 8, 0.0))
+        guide = Guide(terrain, (6.5, 0.0, 6.5))
+        root_state = State(0, 0, 0, False, 'Wood', (1.5, 2.0, 2.5), (0.0, 0.0, 0.0), {}, None)
+
+        class DummySim:
+            def __init__(self, st):
+                self.state = st
+                self.stdout = None
+                self.sent = []
+
+            def fork(self):
+                return DummySim(self.state)
+
+            def step(self, frames, keys):
+                return self.state
+
+            def send(self, cmd):
+                self.sent.append(cmd)
+                # Return an airborne state (y=12, vy=-0.1) to test zero-idle during racing.
+                self.state = State(
+                    self.state.frame + 10, 0, 1, False, 'Wood',
+                    (6.5, 12.0, 6.5), (0.2, -0.1, 0.2), {}, None,
+                )
+
+            def receive(self):
+                return self.state
+
+            def close(self):
+                pass
+
+        seeker = Seeker(guide, DummySim(root_state), log=lambda *_: None, restless=set(), oscillators={})
+        # Diagonal grazing the inside corner cells (3, 3) and (4, 4): rejected by safe clear(),
+        # allowed by tight=True.
+        a, b = (1.5, 0.0, 1.5), (6.5, 0.0, 6.5)
+        self.assertFalse(seeker.clear(a, b, tight=False))
+        self.assertTrue(seeker.clear(a, b, tight=True))
+        # Cutting straight across the empty quadrant (1.5, 6.5) is still rejected even with tight=True.
+        self.assertFalse(seeker.clear((1.5, 0.0, 3.5), (1.5, 0.0, 6.5), tight=True))
+
+        # Racing temporarily relaxes flight_doubt to 0 and skips airborne idle settle.
+        observed_doubt = []
+        orig_seek = seeker.seek
+
+        def spy_seek(tries):
+            observed_doubt.append(seeker.base.flight_doubt)
+            return orig_seek(tries)
+
+        seeker.seek = spy_seek
+        seeker.options = lambda node: [('rush 16', ('steer 60 0 6.5,6.5,,rush',), 0.0, '', ())]
+        initial_goal = seeker._node(
+            seeker.root, 'init', ('steer 100 0 6.5,6.5',),
+            State(100, 0, 1, False, 'Wood', (6.5, 2.0, 6.5), (0.0, 0.0, 0.0), {}, None),
+            DummySim(root_state),
+        )
+        initial_goal.done = True
+        raced = seeker.race(initial_goal, tries=5)
+        self.assertEqual(observed_doubt, [0.0])
+        self.assertEqual(seeker.base.flight_doubt, DOUBT)
+        self.assertEqual(raced.state.frame, 10)
+        self.assertEqual(raced.commands, ('steer 60 0 6.5,6.5,,rush',))
+
+    def test_learn_sees_is_invariant_under_camera_yaw_rotation(self):
+        from ballance.autoplay.learn import Course
+
+        # World A: corridor along +X (x in [0, 30), z in [0, 6)), camera facing +X (fx=1, fz=0, rx=0, rz=-1)
+        terrain_a = ground((0, 30, 0, 6, 0.0), (10, 14, 0, 2, 1.5))
+        guide_a = Guide(terrain_a, (28.5, 0.0, 2.5))
+        state_a = State(
+            0, 0, 0, False, 'Wood', (8.5, 2.0, 2.5), (0.35, 0.05, -0.10),
+            {1: ('Crate', (14.5, 2.0, 0.5))}, None,
+            camera=(1.0, 0.0, 0.0, -1.0),
+        )
+
+        # World B: exact 90-deg CCW rotation around Y: (x, z) -> (-z, x),
+        # so +X maps to +Z and -Z maps to +X; camera faces +Z (fx=0, fz=1, rx=1, rz=0).
+        layers_b: dict[tuple[int, int], list[float]] = {}
+        for (i, j), hs in terrain_a.layers.items():
+            # Cell centre (i + 0.5, j + 0.5) rotates to (-j - 0.5, i + 0.5) -> cell (-j - 1, i)
+            layers_b[(-j - 1, i)] = list(hs)
+        terrain_b = Terrain(layers_b, set(), {}, {}, {})
+        guide_b = Guide(terrain_b, (-2.5, 0.0, 28.5))
+        state_b = State(
+            0, 0, 0, False, 'Wood', (-2.5, 2.0, 8.5), (0.10, 0.05, 0.35),
+            {1: ('Crate', (-0.5, 2.0, 14.5))}, None,
+            camera=(0.0, 1.0, 1.0, 0.0),
+        )
+
+        class StaticSim:
+            def __init__(self, st):
+                self.state = st
+
+            def fork(self):
+                return StaticSim(self.state)
+
+            def run(self, cmd):
+                return self.state
+
+            def close(self):
+                pass
+
+        course_a = Course(lambda: StaticSim(state_a), [], terrain_a, [guide_a])
+        course_b = Course(lambda: StaticSim(state_b), [], terrain_b, [guide_b])
+        try:
+            obs_a = course_a.sees(state_a)
+            obs_b = course_b.sees(state_b)
+            np.testing.assert_allclose(obs_a, obs_b, atol=1e-5)
+        finally:
+            course_a.close()
+            course_b.close()
+
+    def test_games_failure_weighted_starts_prioritize_hard_starts(self):
+        from ballance.autoplay.learn import Course, Games, START_UNIFORM
+
+        terrain = ground((0, 30, 0, 4, 0.0))
+        guide = Guide(terrain, (28.5, 0.0, 1.5))
+
+        class StartSim:
+            def __init__(self, frame):
+                self.state = State(frame, 0, 0, False, 'Wood', (1.5, 2.0, 1.5), (0.0, 0.0, 0.0), {}, None)
+
+            def fork(self):
+                return StartSim(self.state.frame)
+
+            def run(self, cmd):
+                self.state = State(self.state.frame + 160, 0, 0, False, 'Wood', (5.5, 2.0, 1.5), (0.0, 0.0, 0.0), {}, None)
+                return self.state
+
+            def close(self):
+                pass
+
+        course = Course(lambda: StartSim(0), ['step 160 1', 'step 160 1'], terrain, [guide])
+        self.assertEqual(len(course.starts), 3)
+        games = Games(course, count=3, seed=7)
+        try:
+            games.start_tries[:] = [10.0, 10.0, 10.0]
+            games.start_fails[:] = [0.0, 0.0, 9.0]
+            weights = games.start_weights()
+            self.assertAlmostEqual(float(weights.sum()), 1.0, places=6)
+            self.assertGreater(weights[2], 2.0 * weights[0])
+            self.assertGreaterEqual(weights[0], START_UNIFORM / 3.0)
+        finally:
+            games.close()
+            course.close()
+
+    def test_collect_demonstrations_and_zero_rollback_evaluation(self):
+        from ballance.autoplay.learn import (
+            KEY_TO_INDEX, Course, collect_demonstrations, evaluate_policy, normalize_key_mask,
+        )
+        from ballance.autoplay.sim import DOWN, LEFT, RIGHT, UP
+
+        self.assertEqual(normalize_key_mask(UP | DOWN | RIGHT), RIGHT)
+        self.assertEqual(normalize_key_mask(LEFT | RIGHT | UP), UP)
+
+        terrain = ground((0, 20, 0, 4, 0.0))
+        guide = Guide(terrain, (18.5, 0.0, 1.5))
+
+        class LineSim:
+            def __init__(self, frame=0, x=1.5, deaths=0, finished=False):
+                self.state = State(
+                    frame, deaths, 0, finished, 'Wood', (x, 2.0, 1.5), (0.0, 0.0, 0.0), {}, None,
+                    camera=(1.0, 0.0, 0.0, -1.0),
+                )
+
+            def fork(self):
+                return LineSim(self.state.frame, self.state.at[0], self.state.deaths, self.state.finished)
+
+            def step(self, frames: int, keys: int) -> State:
+                f = self.state.frame + frames
+                x, d, fin = self.state.at[0], self.state.deaths, self.state.finished
+                if keys == UP:
+                    x += 0.5 * frames
+                    if x >= 18.0:
+                        fin = True
+                elif keys == DOWN:
+                    d += 1
+                self.state = State(f, d, 0, fin, 'Wood', (x, 2.0, 1.5), (0.5, 0.0, 0.0), {}, None,
+                                   camera=(1.0, 0.0, 0.0, -1.0), keys=keys)
+                return self.state
+
+            def run(self, cmd: str) -> State:
+                _, frames, mask = cmd.split()
+                return self.step(int(frames), int(mask))
+
+            def close(self):
+                pass
+
+        cmds = [f'step 12 {UP}', f'step 24 {UP}']
+        course = Course(lambda: LineSim(), cmds, terrain, [guide])
+        try:
+            obs, act = collect_demonstrations(course, lambda: LineSim(), cmds)
+            self.assertEqual(obs.shape[0], 9)
+            self.assertTrue(np.all(act == KEY_TO_INDEX[UP]))
+
+            good = evaluate_policy(course, lambda _: KEY_TO_INDEX[UP], limit=200, episodes=2)
+            self.assertEqual(good.successes, 2)
+            self.assertEqual(good.success_rate, 1.0)
+            self.assertIsNotNone(good.best_frame)
+
+            bad = evaluate_policy(course, lambda _: KEY_TO_INDEX[DOWN], limit=200, episodes=2)
+            self.assertEqual(bad.successes, 0)
+            self.assertEqual(bad.success_rate, 0.0)
+            self.assertIsNone(bad.best_frame)
+        finally:
+            course.close()
+
+    def test_solver_direct_route_possible_distinguishes_clear_and_blocked(self):
+        from ballance.autoplay.guide import NOWHERE
+        from ballance.autoplay.solve import Solver
+
+        class FakeWays:
+            def __init__(self, kinds):
+                self.kinds = kinds
+
+        class FakeGuide:
+            def __init__(self, ways, steps, rem):
+                self.ways = ways
+                self._steps = steps
+                self._rem = rem
+
+            def start_from(self, at, ball):
+                pass
+
+            def steps(self, at, ball, limit):
+                return self._steps
+
+            def remaining(self, at, ball):
+                return self._rem
+
+        class FakeSolver:
+            def __init__(self, guide):
+                self._guide = guide
+
+            def guide(self, sector, there, retry=False):
+                return self._guide
+
+        st = State(0, 0, 0, False, 'Wood', (0.0, 2.0, 0.0), (0.0, 0.0, 0.0), {}, None)
+        clear_ways = FakeWays([('floor',), ('flight', 0.8, 5), ('grade', 0.2, ('floor',))])
+        clear_solver = FakeSolver(FakeGuide(clear_ways, [(0, 1, 1.0, 0), (1, 2, 2.0, 1), (2, 3, 1.0, 2)], 20.0))
+        self.assertTrue(Solver._direct_route_possible(clear_solver, 2, st, st))
+
+        for blocker in (('unknown',), ('push',), ('ride',), ('grade', 0.3, ('blocked launch',))):
+            blocked_ways = FakeWays([('floor',), blocker])
+            blocked_solver = FakeSolver(FakeGuide(blocked_ways, [(0, 1, 1.0, 0), (1, 2, 2.0, 1)], 20.0))
+            self.assertFalse(Solver._direct_route_possible(blocked_solver, 1, st, st))
+
+        unreachable_solver = FakeSolver(FakeGuide(clear_ways, [(0, 1, 1.0, 0)], NOWHERE))
+        self.assertFalse(Solver._direct_route_possible(unreachable_solver, 2, st, st))
+
+    def test_refiner_drive_beats_baseline_continuously_and_falls_back_when_slower(self):
+        from ballance.autoplay.refine import Refiner
+        from ballance.autoplay.sim import Probe, UP
+
+        class DriveSim:
+            def __init__(self, frame=0, x=0.0, deaths=0, finished=False, slow_drive=False,
+                         trace: Path | None = None):
+                self.state = State(frame, deaths, 0, finished, 'Wood', (x, 2.0, 0.0), (0.3, 0.0, 0.0), {}, None)
+                self.slow_drive = slow_drive
+                self.trace = trace
+                self._queue: list[State] = []
+                self._rows: list[tuple[int, float, float, float]] = [(frame, x, 2.0, 0.0)]
+
+            def fork(self):
+                return DriveSim(
+                    self.state.frame, self.state.at[0], self.state.deaths,
+                    self.state.finished, self.slow_drive,
+                )
+
+            def _apply(self, cmd: str) -> State:
+                f, (x, y, z) = self.state.frame, self.state.at
+                d, fin = self.state.deaths, self.state.finished
+                if cmd == 'steer 200 2 20,0;40,0':
+                    for s in range(1, 101):
+                        self._rows.append((f + s, x + 0.2 * s, y, 0.0))
+                    f, x = f + 100, 20.0
+                elif cmd == 'steer 200 0 40,0':
+                    if x < 18.0:
+                        f, d = f + 10, d + 1
+                    else:
+                        for s in range(1, 101):
+                            self._rows.append((f + s, x + 0.2 * s, y, 0.0))
+                        f, x, fin = f + 100, 40.0, True
+                elif cmd.startswith('step '):
+                    _, cnt, mask = cmd.split()
+                    cnt, mask = int(cnt), int(mask)
+                    speed = 0.1 if self.slow_drive else (0.8 if mask == UP else 0.15)
+                    x += speed * cnt
+                    f += cnt
+                    if x >= 40.0:
+                        fin = True
+                self.state = State(f, d, 0, fin, 'Wood', (x, y, z), (0.5, 0.0, 0.0), {}, None)
+                return self.state
+
+            def run(self, cmd: str) -> State:
+                return self._apply(cmd)
+
+            def send(self, cmd: str) -> None:
+                self._queue.append(self._apply(cmd))
+
+            def send_step(self, frames: int, keys: int = 0) -> None:
+                self.send(f'step {frames} {keys}')
+
+            def receive(self) -> State:
+                return self._queue.pop(0)
+
+            def probe(self, hold: int, after: int, keys: tuple[int, ...], points: str):
+                x, y, z = self.state.at
+                out = []
+                for k in keys:
+                    if self.slow_drive:
+                        dx = 0.8
+                    else:
+                        dx = 12.0 if k == UP else 2.0
+                    nx = x + dx
+                    out.append(Probe(k, self.state.frame + hold + 8, 0, 0, nx >= 40.0, (nx, y, z), 0.8 if k == UP else 0.15))
+                return out
+
+            def close(self) -> None:
+                if self.trace is not None:
+                    lines = ['frame,id,name,' + ','.join(f'm{i}' for i in range(16))]
+                    for fr, x, y, z in self._rows:
+                        lines.append(f'{fr},1,Ball_Wood,1,0,0,0,0,1,0,0,0,0,1,0,{x},{y},{z},1')
+                    self.trace.write_text('\n'.join(lines) + '\n', encoding='utf-8')
+
+        with TemporaryDirectory() as folder:
+            work = Path(folder)
+            cmds = ['steer 200 2 20,0;40,0', 'steer 200 0 40,0']
+            # Fast continuous beam drive completes well below baseline 200 frames with pure step commands.
+            out, arrived = Refiner(
+                lambda trace=None: DriveSim(trace=trace), cmds, work, log=lambda *_: None, beam=2,
+            ).run()
+            self.assertIsNotNone(arrived)
+            self.assertLess(arrived, 100)
+            self.assertTrue(all(c.startswith('step 8 ') for c in out))
+
+            # When continuous drive cannot beat best, it returns None cleanly and leaves baseline intact.
+            slow_refiner = Refiner(
+                lambda trace=None: DriveSim(slow_drive=True, trace=trace), cmds, work, log=lambda *_: None, beam=2,
+            )
+            out_slow, arrived_slow = slow_refiner.run()
+            self.assertIsNone(slow_refiner.drive(200))
+            self.assertEqual(arrived_slow, 200)
+            self.assertEqual(out_slow, cmds)
+
+    def test_refiner_drive_sectors_chains_best_beam_per_sector(self):
+        from ballance.autoplay.refine import Refiner
+        from ballance.autoplay.sim import Probe, UP
+
+        class TwoSectorSim:
+            def __init__(self, frame=0, x=0.0, cp=0, deaths=0, finished=False, trace: Path | None = None):
+                self.state = State(frame, deaths, cp, finished, 'Wood', (x, 2.0, 0.0), (0.3, 0.0, 0.0), {}, None)
+                self.trace = trace
+                self._queue: list[State] = []
+                self._rows: list[tuple[int, float, float, float]] = [(frame, x, 2.0, 0.0)]
+
+            def fork(self):
+                return TwoSectorSim(
+                    self.state.frame, self.state.at[0], self.state.checkpoints,
+                    self.state.deaths, self.state.finished,
+                )
+
+            def _apply(self, cmd: str) -> State:
+                f, (x, y, z) = self.state.frame, self.state.at
+                cp, d, fin = self.state.checkpoints, self.state.deaths, self.state.finished
+                if cmd == 'steer 200 1 20,0;40,0':
+                    for s in range(1, 101):
+                        self._rows.append((f + s, x + 0.2 * s, y, 0.0))
+                    f, x, cp = f + 100, 20.0, 1
+                elif cmd == 'steer 200 0 40,0':
+                    for s in range(1, 101):
+                        self._rows.append((f + s, x + 0.2 * s, y, 0.0))
+                    f, x, fin = f + 100, 40.0, True
+                elif cmd.startswith('step '):
+                    _, cnt, mask = cmd.split()
+                    cnt, mask = int(cnt), int(mask)
+                    # hold=6 is fastest on sector 1 (cp=0); hold=8 is fastest on sector 2 (cp=1).
+                    if mask == UP:
+                        speed = 1.0 if (cp == 0 and cnt == 6) or (cp == 1 and cnt == 8) else 0.5
+                    else:
+                        speed = 0.1
+                    x += speed * cnt
+                    f += cnt
+                    if x >= 20.0 and cp == 0:
+                        cp = 1
+                    if x >= 40.0:
+                        fin = True
+                self.state = State(f, d, cp, fin, 'Wood', (x, y, z), (0.5, 0.0, 0.0), {}, None)
+                return self.state
+
+            def run(self, cmd: str) -> State:
+                return self._apply(cmd)
+
+            def send(self, cmd: str) -> None:
+                self._queue.append(self._apply(cmd))
+
+            def send_step(self, frames: int, keys: int = 0) -> None:
+                self.send(f'step {frames} {keys}')
+
+            def receive(self) -> State:
+                return self._queue.pop(0)
+
+            def probe(self, hold: int, after: int, keys: tuple[int, ...], points: str):
+                x, y, z = self.state.at
+                cp = self.state.checkpoints
+                return [
+                    Probe(
+                        k, self.state.frame + hold + 8, 0,
+                        1 if (cp == 0 and x + (10.0 if k == UP else 1.0) >= 20.0) else cp,
+                        x + (10.0 if k == UP else 1.0) >= 40.0,
+                        (x + (10.0 if k == UP else 1.0), y, z),
+                        0.8 if k == UP else 0.1,
+                    )
+                    for k in keys
+                ]
+
+            def close(self) -> None:
+                if self.trace is not None:
+                    lines = ['frame,id,name,' + ','.join(f'm{i}' for i in range(16))]
+                    for fr, x, y, z in self._rows:
+                        lines.append(f'{fr},1,Ball_Wood,1,0,0,0,0,1,0,0,0,0,1,0,{x},{y},{z},1')
+                    self.trace.write_text('\n'.join(lines) + '\n', encoding='utf-8')
+
+        with TemporaryDirectory() as folder:
+            work = Path(folder)
+            cmds = ['steer 200 1 20,0;40,0', 'steer 200 0 40,0']
+            out, arrived = Refiner(
+                lambda trace=None: TwoSectorSim(trace=trace), cmds, work, log=lambda *_: None, beam=2,
+            ).run()
+            self.assertIsNotNone(arrived)
+            # Optimal mix: 4*6=24 frames on sector 1 + 3*8=24 frames on sector 2 = 48 frames (vs 200).
+            self.assertLessEqual(arrived, 56)
+            self.assertTrue(any(c.startswith('step 6 ') for c in out))
+            self.assertTrue(any(c.startswith('step 8 ') for c in out))
 
 
 if __name__ == '__main__':
