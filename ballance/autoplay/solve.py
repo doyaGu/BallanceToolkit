@@ -30,7 +30,7 @@ from ..core.nmo import Nmo
 from ..view import scene as scenes
 from ..view.scene import SceneObject
 from .book import Book
-from .guide import GRADE_LIMITS, MOST_RISE, Guide, Ways, part_kind
+from .guide import BALL_UP, DOUBT, GRADE_LIMITS, MOST_RISE, Guide, Ways, part_kind
 from .level import START_BALLS
 from .modules import bridge_switches, fan_fields, ground_parts, pushers, stack_axes
 from .search import nearest, neighbours
@@ -457,11 +457,13 @@ class Solver:
             for body, part in loose.items() if part.name in self.pushers
         )
         stacks = self._stacks(there, loose)
+        crates = self._crate_approaches(sector, there, sim.state)
         pending: deque[Objective] = deque(
             sorted(mechanisms, key=lambda goal: math.dist(goal.approach, sim.state.at))
         )
         # A lower stone can complete a road to the next stack's crate.
         pending.extend(sorted(stacks, key=lambda goal: (goal.crate[1], math.dist(goal.crate, sim.state.at))))
+        pending.extend(crates)
         if not pending or tries < 2:
             return None
         entry = sim
@@ -473,7 +475,7 @@ class Solver:
                 # Levelinit can reuse a mechanism's body ID in the incoming sector.
                 # Start these objectives after that sector's bodies have appeared.
                 entry = sim.fork()
-                if stacks:
+                if stacks or crates:
                     x, _, z = self.ground.marks[self.goals[sector - 2]]
                     command = f'steer {STOP} 0 {x:g},{z:g}'
                     entry.run(command)
@@ -495,6 +497,7 @@ class Solver:
                     continue
                 switch = isinstance(objective, PressSwitch)
                 returning = isinstance(objective, ReachFloor)
+                running = returning and objective.run_up
                 stacked = isinstance(objective, LowerStack)
                 limit = (STACK_TRIES if stacked else SWITCH_TRIES if switch else
                          RETURN_TRIES if returning else PUSHER_TRIES)
@@ -512,7 +515,11 @@ class Solver:
                         (objective.switch if switch else objective.pusher).part).split(':')[0]
                 kind = 'stack' if stacked else 'switch' if switch else 'return' if returning else 'pusher'
                 if returning:
-                    ways = ways.supported_routes(objective.avoid)
+                    if running:
+                        kind = 'stone approach to'
+                        ways = ways.with_momentum(clearance=2) or ways
+                    else:
+                        ways = ways.supported_routes(objective.avoid)
                 for index, action in enumerate(candidates):
                     weighted = isinstance(action, (PressSwitch, SlidePusher)) and action.weight is not None
                     cap = min(budget, WEIGHT_TRIES) if weighted else budget
@@ -520,6 +527,7 @@ class Solver:
                         cap //= len(candidates) - index
                     guide = Guide(
                         ways, action.approach, goal_ball=action.material,
+                        flight_doubt=0.0 if running else DOUBT,
                     )
                     seeker = self._seeker(sector, there, entry, 0, guide=guide, objective=action)
                     self.log(f'  seek {kind} {part}')
@@ -597,6 +605,43 @@ class Solver:
             LowerStack(name, at, stones[name], state.bodies[stones[name]][1], self.stack_axes[name])
             for name, at in crates.items() if name in stones
         ]
+
+    def _crate_approaches(self, sector: int, state: State, start: State) -> list[ReachFloor]:
+        """Approach stacked loose crates with enough weight to clear the lane."""
+        bodies = (state.bodies or {}).values()
+        boxes = [at for name, at in bodies if name.startswith('P_Box_')]
+        weights = [at for name, at in bodies if name.startswith('P_Ball_Stone')]
+        stacked = [
+            (x, y, z) for x, y, z in boxes
+            if any(3.5 < high - y < 6.5 and math.hypot(xx - x, zz - z) < 2.0
+                   for xx, high, zz in boxes)
+        ]
+        if not stacked or not weights:
+            return []
+
+        guide = self.guide(sector, state)
+        guide.start_from(start.at, start.ball)
+        path = guide.ahead(start.at, start.ball, math.inf)
+        approaches = []
+        for x, y, z in weights:
+            if not any(math.dist(p, (x, y - BALL_UP, z)) < 5.0 for p in path):
+                continue
+            for xx, yy, zz in stacked:
+                dx, dz = xx - x, zz - z
+                length = math.hypot(dx, dz)
+                if not (3.5 < length < 9.0 and abs(yy - y) < 2.0):
+                    continue
+                # Approach along the lane from the stone's side of the stack.
+                dx, dz = ((math.copysign(1.0, dx), 0.0) if abs(dx) > abs(dz)
+                          else (0.0, math.copysign(1.0, dz)))
+                behind = x - 11 * dx, y - BALL_UP, z - 11 * dz
+                node = nearest(guide.ground, behind, 2)
+                if node is None or math.dist(behind, guide.place(node)) > 1.5:
+                    continue
+                target = ReachFloor('stacked crates', guide.place(node), 'Stone', run_up=True)
+                if target not in approaches:
+                    approaches.append(target)
+        return approaches
 
     @staticmethod
     def _stack_actions(stack: LowerStack, ways: Ways, state: State) -> list[LowerStack]:

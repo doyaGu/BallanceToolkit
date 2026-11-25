@@ -167,6 +167,25 @@ class GuideTests(unittest.TestCase):
             del terrain.layers[(6, j)]
         self.assertIsNone(Ways(terrain).with_momentum())
 
+    def test_wide_run_uses_the_interior_of_the_slope(self):
+        heights = (4, 4, 3.2, 2.4, 1.6, 0.8, 0, 0.8, 1.6, 2.4, 3.2, 4, 4)
+        terrain = ground(*((i, i + 1, 0, 7, h) for i, h in enumerate(heights)))
+
+        def run_lanes():
+            ways = Ways(terrain).with_momentum(clearance=2)
+            self.assertIsNotNone(ways)
+            run = ways.kinds.index(('momentum',))
+            return {
+                node[1] for node, edges in ways.back.items()
+                if any(k == run and prior[1] == node[1] for prior, _, k in edges)
+            }
+
+        self.assertEqual(run_lanes(), {2, 3, 4})
+
+        for i in range(3, 10):
+            terrain.layers[(i, 0)] = [10.0]
+        self.assertEqual(run_lanes(), {3, 4})
+
 
 class SearchTests(unittest.TestCase):
     def test_switch_goal_waits_for_the_bridge_in_its_road_pose(self):

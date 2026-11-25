@@ -275,6 +275,7 @@ class ReachFloor:
     approach: Point3
     material: str
     avoid: str | None = None
+    run_up: bool = False
 
     def reached(self, state: State) -> bool:
         x, y, z = self.approach

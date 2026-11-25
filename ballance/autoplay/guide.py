@@ -86,6 +86,7 @@ BLOCKED_LAUNCH_COST = 4000.0  # a tall body may need a heavier ball to move it
 RUN_UP_REACH = 26  # cells on either side of a valley to look for crests
 RUN_UP_DROP = 3.0  # a valley deep enough to give the ball speed
 RUN_UP_RISE = 1.3  # how much higher the far crest may be
+RUN_UP_LEVEL = 0.7  # the road beside a run-up must be at the same height
 STONE_GRADE = 0.36  # beyond this, a stone ball needs a run-up
 STONE_CLIMB_COST = 400.0
 GRADE_CELLS = 4  # measure a slope over several cells to ignore local steps
@@ -310,9 +311,9 @@ class Ways:
         new.flights = []
         return new
 
-    def with_momentum(self) -> Ways | None:
+    def with_momentum(self, *, clearance: int = 0) -> Ways | None:
         """An alternative guide that approaches steep slopes with a run-up."""
-        runs = list(self._runs())
+        runs = list(self._runs(clearance))
         if not runs:
             return None
         new = copy.copy(self)
@@ -339,7 +340,7 @@ class Ways:
             new.back[a].append((b, length, run))
         return new
 
-    def _runs(self) -> Iterator[tuple[Node, Node, float]]:
+    def _runs(self, clearance: int) -> Iterator[tuple[Node, Node, float]]:
         """Straight rolls from crest to crest across supported ground."""
         for axis in (0, 1):
             strips = defaultdict(list)
@@ -371,10 +372,24 @@ class Ways:
                     b, hb = max(strip[i + 1:last + 1], key=lambda point: point[1])
                     if min(ha, hb) - low <= RUN_UP_DROP or abs(ha - hb) >= RUN_UP_RISE:
                         continue
-                    if axis == 0:
-                        yield (a, across, 0), (b, across, 0), (b - a) * CELL
-                    else:
-                        yield (across, a, 0), (across, b, 0), (b - a) * CELL
+                    start, end = ((a, across, 0), (b, across, 0)) if axis == 0 else (
+                        (across, a, 0), (across, b, 0)
+                    )
+                    if not clearance or self._run_has_room(start, end, axis, clearance):
+                        yield start, end, (b - a) * CELL
+
+    def _run_has_room(self, start: Node, end: Node, axis: int, clearance: int) -> bool:
+        """Check the road beside a straight run through the valley."""
+        layers = self.ground.layers
+        across = start[1 - axis]
+        for along in range(start[axis] + 1, end[axis]):
+            cell = (along, across) if axis == 0 else (across, along)
+            h = layers[cell][0]
+            for shift in (-clearance, clearance):
+                side = (along, across + shift) if axis == 0 else (across + shift, along)
+                if not any(abs(h - y) < RUN_UP_LEVEL for y in layers.get(side, ())):
+                    return False
+        return True
 
     def with_parts(
         self, gone: set[str], come: list[tuple[str, np.ndarray]], *,
