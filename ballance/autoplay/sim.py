@@ -22,6 +22,11 @@ import subprocess
 from dataclasses import dataclass
 from pathlib import Path
 
+try:
+    import resource
+except ImportError:  # pragma: no cover - non-POSIX
+    resource = None  # type: ignore[assignment]
+
 from ..core.nmo import Nmo
 from ..verify import harness
 from ..verify.play import BALLS, steer_from
@@ -44,6 +49,9 @@ class State:
     bodies: dict[int, tuple[str, Point3]] | None  # the movable physical bodies, by id
     next: int | None  # the point a steer command was heading for when it ended
     turns: dict[int, tuple] | None = None  # the bodies' axes, three rows of three (bodies 2)
+    grounded: Point3 | None = None  # last grounded ball position before free fall
+    camera: tuple[float, float, float, float] | None = None  # flat unit (fx, fz, rx, rz)
+    keys: int = 0  # arrow key bitmask held on the last stepped frame
 
     @property
     def speed(self) -> float:
@@ -61,12 +69,15 @@ class Probe:
     finished: bool
     at: Point3
     speed: float
+    velocity: Point3 = (0.0, 0.0, 0.0)
 
 
 def _state(line: str) -> State:
     doc = json.loads(line)
     play, ball = doc['gameplay'], doc.get('ball')
     bodies = doc.get('bodies')
+    grounded = play.get('grounded')
+    camera = doc.get('camera')
     return State(
         frame=doc['frame'],
         deaths=play['deaths'],
@@ -83,6 +94,9 @@ def _state(line: str) -> State:
             {b[0]: tuple(b[5:14]) for b in bodies}
             if bodies and len(bodies[0]) >= 14 else None
         ),
+        grounded=tuple(grounded) if grounded is not None else None,
+        camera=tuple(camera) if camera is not None and len(camera) == 4 else None,
+        keys=int(doc.get('keys', 0)),
     )
 
 
@@ -99,12 +113,20 @@ class Sim:
     @classmethod
     def start(
         cls, nmo: Nmo, game: Path, level: int, work: Path, sector: int = 1, ball: str = 'Wood',
-        trace: Path | None = None,
+        trace: Path | None = None, steer_log: Path | None = None,
     ) -> Sim:
         """The level's sector begun with ball, at the first frame the ball
         takes keys; what the game writes goes to work.  With trace, every
         movable body's place is written there each frame (--physics-log),
         complete once the game is closed."""
+        if resource is not None:
+            try:
+                soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+                want = min(4096, hard) if hard != resource.RLIM_INFINITY else 4096
+                if soft < want:
+                    resource.setrlimit(resource.RLIMIT_NOFILE, (want, hard))
+            except (OSError, ValueError):
+                pass
         source = game / '3D Entities' / 'Level' / f'Level_{level:02d}.NMO'
         work.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(source, work / 'Level_01.NMO')
@@ -116,7 +138,9 @@ class Sim:
                 nmo.executable, 'behavior', 'run', '--control', '--physics', 'ivp',
                 '--write', str(work), '--path', str(game), '--observe', 'Ball_Wood',
                 '--steer-object', BALLS,
-                *(['--physics-log', str(trace)] if trace else []), str(base),
+                *(['--physics-log', str(trace)] if trace else []),
+                *(['--steer-log', str(steer_log)] if steer_log else []),
+                str(base),
             ],
             cwd=game, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL, text=True, env=env,
@@ -180,6 +204,7 @@ class Sim:
             found[doc['probe']] = Probe(
                 keys[doc['probe']], doc['frame'], doc['deaths'], doc['checkpoints'],
                 doc['finished'], tuple(doc['at']), doc['speed'],
+                tuple(doc['velocity']) if 'velocity' in doc else (0.0, 0.0, 0.0),
             )
 
     def fork(self) -> Sim:
