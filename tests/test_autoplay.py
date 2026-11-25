@@ -109,6 +109,32 @@ class GuideTests(unittest.TestCase):
         self.assertGreater(guide.remaining((20.5, 2.0, 1.5), 'Wood'), 0)
         self.assertIn(((27, 1, 0), 'Stone'), guide.cost)
 
+    def test_trafo_range_is_measured_from_the_ball_centre(self):
+        terrain = ground((0, 14, 0, 6, 0), (0, 14, 0, 6, 5))
+        ways = Ways(terrain, trafos={'P_Trafo_Stone_01': (5.5, 0.0, 2.5)})
+
+        self.assertEqual(ways.switch.get((8, 2, 0)), 'Stone')
+        self.assertNotIn((9, 2, 0), ways.switch)
+        self.assertNotIn((5, 2, 1), ways.switch)
+        self.assertNotIn((8, 2, 0), ways.regular().switch)
+
+    def test_a_steep_slope_favours_changing_to_a_lighter_ball(self):
+        terrain = ground((0, 32, 0, 7, 0), (0, 10, 7, 18, 0))
+        for (i, j), heights in terrain.layers.items():
+            heights[0] = max(0, i - 10) * 0.73
+        guide = Guide(terrain, (30.5, 14.6, 3.5),
+                      trafos={'P_Trafo_Paper_01': (5.5, 0.0, 13.5)})
+        start = (2.5, 2.0, 3.5)
+
+        for ball in ('Stone', 'Wood'):
+            steps = guide.steps(start, ball, 100.0)
+            self.assertTrue(any(guide.place(step)[2] >= 10 for _, step, _, _ in steps))
+            self.assertEqual(steps[-1][2], 'Paper')
+        self.assertTrue(all(ball == 'Paper' for _, _, ball, _ in guide.steps(start, 'Paper', 100)))
+        self.assertTrue(all(p[2] < 7 for p in guide.ahead(start, 'Paper', 100)))
+        regular = Guide(guide.ways.regular(), guide.goal)
+        self.assertTrue(all(p[2] < 7 for p in regular.ahead(start, 'Wood', 100)))
+
     def test_light_balls_go_around_an_obstructed_launch(self):
         terrain = ground(
             (0, 10, 0, 4, 0), (18, 30, 0, 4, 0), (0, 4, 4, 60, 0),
@@ -140,6 +166,31 @@ class GuideTests(unittest.TestCase):
 
 
 class SearchTests(unittest.TestCase):
+    def test_side_push_uses_supported_ground_off_the_pivot(self):
+        state = SimpleNamespace(
+            at=(25.0, 2.0, 12.0),
+            bodies={1: ('Arm', (0.0, 2.0, 0.0))},
+            turns={1: tuple(np.eye(3).ravel())},
+        )
+        seeker = SimpleNamespace(
+            parts={1: SimpleNamespace(name='Arm')},
+            restless=set(),
+            _corners=lambda _: np.array([[-0.5, -1, -12], [0.5, 1, 12]]),
+            supported=lambda p: abs(p[0]) <= 6 and p[2] > 0,
+        )
+
+        pushes = Seeker.side_pushes(seeker, state)
+
+        self.assertEqual(len(pushes), 4)
+        for _, (approach, push, settle) in pushes:
+            start = parse(approach.split()[-1])[0]
+            end = parse(push.split()[-1])[0]
+            self.assertEqual(start.z, end.z)
+            self.assertGreater(start.z, 0)
+            self.assertEqual(start.x, -end.x)
+            self.assertEqual(end.hold, -1)
+            self.assertTrue(settle.endswith(' 0'))
+
     def test_idle_sampling_detects_delayed_plate_motion(self):
         class IdleGame:
             frame = 0
@@ -178,6 +229,22 @@ class GroundTests(unittest.TestCase):
 
 
 class PartTests(unittest.TestCase):
+    def test_moving_a_blocker_discards_launches_from_its_old_position(self):
+        terrain = ground((0, 10, 0, 4, 0), (15, 30, 0, 4, 0))
+        name = 'MovablePlank'
+        blocked = {(9, j, 0): name for j in range(4)}
+        terrain.layers[(9, 1)].append(8.0)
+        ways = Ways(terrain, in_way=blocked, on_top={(9, 1, 1): name})
+        launch = ('blocked launch', name)
+        self.assertTrue(any(ways.kinds[k] == launch for edges in ways.back.values()
+                            for _, _, k in edges))
+
+        moved = ways.with_parts({name}, [])
+
+        self.assertFalse(any(moved.kinds[k] == launch for edges in moved.back.values()
+                             for _, _, k in edges))
+        self.assertTrue(moved.flights)
+
     def test_a_part_lying_over_a_gap_is_a_way_across_it(self):
         terrain = ground((0, 10, 0, 4, 0), (22, 32, 0, 4, 0))
         ways = Ways(terrain)

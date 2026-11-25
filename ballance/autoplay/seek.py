@@ -80,6 +80,10 @@ RUN_ON = 16.0  # and how far past where it stood it runs
 PUSH_NEAR = 22.0  # bodies this near are pushed at
 PUSH_FROM = 6.0  # from this far off
 PUSH_FRAMES = 90
+PUSH_ARM_SPAN = 16.0  # a long, narrow body can be turned by pushing off centre
+PUSH_ARM_REACH = 34.0  # the approach can start at the far end of its clear floor
+PUSH_ARM_THROUGH = 360
+PUSH_ARM_SETTLE = 140  # allow a part hit by the turning arm to move as well
 DEATH_BLAME, STALL_BLAME = 8.0, 4.0
 ON_LINE = 1.0  # ground this near a straight line's height is under it
 BESIDE_LINE = 1.5  # and this near, a cell to each side
@@ -506,6 +510,46 @@ class Seeker:
                 )
         return found
 
+    def side_pushes(self, state: State) -> list[tuple[str, tuple[str, ...]]]:
+        """Push across an elongated body away from its pivot, where both sides have ground."""
+        found = []
+        for body, part in self.parts.items():
+            seen, axes = (state.bodies or {}).get(body), (state.turns or {}).get(body)
+            if seen is None or axes is None or body in self.restless:
+                continue
+            at = seen[1]
+            if math.dist(at, state.at) > PUSH_ARM_REACH:
+                continue
+            corners = self._corners(body)
+            if corners is None:
+                continue
+            spans = np.ptp(corners @ np.array(axes).reshape(3, 3), axis=0)
+            along = 0 if spans[0] > spans[2] else 2
+            across = 2 - along
+            if spans[along] < PUSH_ARM_SPAN or spans[across] > PUSH_FROM:
+                continue
+            for side in (-1, 1):
+                for offset in (0.23, 0.27):
+                    lane = list(at)
+                    lane[along] = math.floor(at[along] + side * spans[along] * offset) + 0.5
+                    lane[1] = state.at[1]
+                    for direction in (-1, 1):
+                        start, end = list(lane), list(lane)
+                        start[across] = round(at[across] - direction * (PUSH_FROM - 0.5))
+                        end[across] = round(at[across] + direction * (PUSH_FROM - 0.5))
+                        distance = math.dist(start, state.at)
+                        if distance > PUSH_ARM_REACH or not (
+                            self.supported(start) and self.supported(end)
+                        ):
+                            continue
+                        frames = int(distance / SLOWEST) + SPARE
+                        found.append((f'push across {part.name}', (
+                            f'steer {frames} 0 {start[0]:g},{start[2]:g}',
+                            f'steer {PUSH_ARM_THROUGH} 0 {end[0]:g},{end[2]:g},,rush',
+                            f'step {PUSH_ARM_SETTLE} 0',
+                        )))
+        return found
+
     def options(self, node: Node) -> list[tuple]:
         """The tries of a state's next turn: label, command, cells of the
         guide's way followed, and, for an option along it, its family and
@@ -590,6 +634,11 @@ class Seeker:
             for _ in range(6):
                 keys, frames = self.random.choice(KEYS), self.random.randint(10, 90)
                 found.append((f'keys {keys} {frames}', (f'step {frames} {keys}',), 0.0, '', ()))
+        if (not self.racing and self.guide.ways.terrain_search
+                and node.rounds == 0 and state.ball in ('Wood', 'Stone')):
+            found += [
+                (label, given, 0.0, '', ()) for label, given in self.side_pushes(state)
+            ]
         return found
 
     # the tree

@@ -29,7 +29,7 @@ from ..core.nmo import Nmo
 from ..view import scene as scenes
 from ..view.scene import SceneObject
 from .book import Book
-from .guide import Guide, Ways, part_kind
+from .guide import GRADE_LIMITS, Guide, Ways, part_kind
 from .level import START_BALLS
 from .modules import fans, ground_parts
 from .seek import Node, Seeker, commands, labels
@@ -45,6 +45,7 @@ RACES = 2  # times it is raced against, each time the quicker way
 RACE_GAIN = 15  # frames a race must gain for another to be run
 PORTFOLIO = 400  # tries a search of a sector goes on with before the next has its turn
 RETRY_TRIES = 3 * PORTFOLIO  # try a settled entry before spending the rest of the budget
+WORLD_RETRY_AT = 3 * RETRY_TRIES  # revisit changed terrain after the regular search stalls
 SURE_OF = 12  # plays a little off a way is tried with
 SAME_PART = 3.0  # a body this near a part of its name is that part
 
@@ -83,27 +84,42 @@ class Solution:
 
 @dataclass
 class _Attempt:
-    """A sector search, including the game and commands for a settled start."""
+    """A sector search, with any commands that brought the game to its entry."""
 
     seeker: Seeker
     goal: Node | None = None
     approach: list[str] = field(default_factory=list)
-    checkpoint: Sim | None = None
+    approach_labels: list[str] = field(default_factory=list)
+    entry: Sim | None = None
+    prior_tries: int = 0
 
     def close(self) -> None:
         self.seeker.close()
         if self.goal is not None and self.goal.sim is not None:
             self.goal.sim.close()
             self.goal.sim = None
-        if self.checkpoint is not None:
-            self.checkpoint.close()
-            self.checkpoint = None
+        if self.entry is not None:
+            self.entry.close()
+            self.entry = None
 
     def take_game(self) -> Sim:
         """Hand the goal's game to the next sector before closing this attempt."""
         assert self.goal is not None and self.goal.sim is not None
         game, self.goal.sim = self.goal.sim, None
         return game
+
+
+class _GroundBook(Book):
+    """After a mechanism moves, favour supported routes over estimated shortcuts."""
+
+    def price(self, ball: str, kind: tuple, doubt: float = 0.0) -> float:
+        cost = super().price(ball, kind, doubt)
+        step = kind[2] if kind[0] == 'grade' else kind
+        if step[0] == 'flight' and step[2] <= 2:
+            return cost + 120.0
+        if step[0] == 'roll' and step[1] in ('beam', 'narrow'):
+            return cost + 10.0
+        return cost
 
 
 class Solver:
@@ -121,6 +137,8 @@ class Solver:
         marks = self.ground.marks
         self.trafos = {n: at for n, at in marks.items() if n.startswith('P_Trafo_')}
         self._ways: dict[frozenset, Ways] = {}
+        self._regular_ways: dict[frozenset, Ways] = {}
+        self._terrain_search = True
         names = sorted(marks)
         self.goals = [n for n in names if n.startswith('PC_TwoFlames_')] + [
             n for n in names if n.startswith('PE_Balloon_')
@@ -152,7 +170,12 @@ class Solver:
                 terrain, self.fans, self.trafos, in_way, on_top,
                 [(part_kind(p.name), p.at) for p in loose],
             )
-        return self._ways[key]
+        ways = self._ways[key]
+        if self._terrain_search:
+            return ways
+        if key not in self._regular_ways:
+            self._regular_ways[key] = ways.regular()
+        return self._regular_ways[key]
 
     def guide(self, sector: int, state: State, *, retry: bool = False) -> Guide:
         ways, goal = self.ways(state), self.ground.marks[self.goals[sector - 1]]
@@ -160,6 +183,18 @@ class Solver:
             # Try a fresh guide while the original search keeps its accumulated evidence.
             return Guide(ways, goal, flight_doubt=0.0)
         return Guide(ways, goal, book=self.book)
+
+    def _needs_material_change(self, sector: int, sim: Sim) -> bool:
+        """Whether the entry route uses a lighter ball to climb a sustained slope."""
+        start = sim.state
+        guide = self.guide(sector, self._bodies(sim))
+        guide.start_from(start.at, start.ball)
+        limit = GRADE_LIMITS[start.ball]
+        return any(
+            kind[0] == 'grade' and limit < kind[1] <= GRADE_LIMITS[ball]
+            for _, _, ball, index in guide.steps(start.at, start.ball, math.inf)
+            for kind in (guide.ways.kinds[index],)
+        )
 
     def solve(
         self, tries: int = 20000, first: int = 1, last: int | None = None, on: bool = False,
@@ -181,12 +216,19 @@ class Solver:
         solution = Solution(self.level, list(sim.opening))
         end = last or len(self.goals)
         try:
+            self._terrain_search = True
+            self._terrain_search = first <= end and self._needs_material_change(first, sim)
             for sector in range(first, end + 1):
                 at_checkpoint = bool(solution.legs and solution.legs[-1].sector == sector - 1)
-                found = self._find_leg(
-                    sector, sim, at_checkpoint, tries=tries, seeds=seeds,
-                    again_times=again_times, shorten=shorten, sure=sure, race=race,
-                )
+                while True:
+                    found = self._find_leg(
+                        sector, sim, at_checkpoint, tries=tries, seeds=seeds,
+                        again_times=again_times, shorten=shorten, sure=sure, race=race,
+                    )
+                    if found is not None or self._terrain_search:
+                        break
+                    self._terrain_search = True
+                    self.log('  retry with slope and mechanism guidance')
                 if found is None:
                     solution.missed.append(sector)
                     if not on or sector == end:
@@ -287,8 +329,8 @@ class Solver:
             attempt.goal = goal = shorter
         return Leg(
             sector, start.ball, attempt.approach + commands(goal),
-            (['settle at checkpoint'] if attempt.approach else []) + labels(goal),
-            goal.state.frame - start.frame, seeker.tries, 0.0, found, raced,
+            attempt.approach_labels + labels(goal),
+            goal.state.frame - start.frame, attempt.prior_tries + seeker.tries, 0.0, found, raced,
         )
 
     def _report_failure(self, seeker: Seeker) -> None:
@@ -343,7 +385,11 @@ class Solver:
         selected = None
         try:
             self.log(f'== sector {sector} as {sim.state.ball}: {seekers[0].root.left:.0f} to go')
-            first_budget = min(tries, RETRY_TRIES) if at_checkpoint else tries
+            ways = seekers[0].base.ways
+            world_retry = ways.terrain_search and tries > WORLD_RETRY_AT and bool(ways.blockers)
+            first_budget = min(tries, RETRY_TRIES) if at_checkpoint else (
+                WORLD_RETRY_AT if world_retry else tries
+            )
             winner, goal = self._seek_in_turn(seekers, first_budget)
             if winner is None and at_checkpoint:
                 # Keep the queues but release their live copies while trying the settled entry.
@@ -352,6 +398,18 @@ class Solver:
                 retry = self._retry_checkpoint(sector, sim, first_budget)
                 if retry is not None:
                     return retry
+            if winner is None and world_retry:
+                tried = set()
+                for budget in (WORLD_RETRY_AT, 2 * WORLD_RETRY_AT):
+                    if budget >= tries:
+                        break
+                    winner, goal = self._seek_in_turn(seekers, budget)
+                    if winner is not None:
+                        break
+                    retry = self._retry_world(sector, there, seekers, tried)
+                    if retry is not None:
+                        return retry
+            if winner is None:
                 winner, goal = self._seek_in_turn(seekers, tries)
             if winner is None:
                 winner = min(seekers, key=lambda k: min(n.left for n in k.nodes.values()))
@@ -398,6 +456,46 @@ class Solver:
                 if came is not None:
                     return seeker, came
 
+    def _retry_world(
+        self, sector: int, there: State, seekers: list[Seeker], tried: set,
+    ) -> _Attempt | None:
+        """Explore from a stable state that opened obstacles the old guide had to cross."""
+        candidates = []
+        for seeker in seekers:
+            blockers = {
+                body for body, part in seeker.parts.items() if part.name in seeker.base.ways.blockers
+            }
+            for node in seeker.nodes.values():
+                if node.key in tried or abs(node.state.velocity[1]) >= 0.05:
+                    continue
+                opened = sum(body in blockers and pose is not None for body, pose in node.key[4])
+                if opened:
+                    candidates.append((opened, node, seeker))
+        if not candidates:
+            return None
+        _, node, parent = min(candidates, key=lambda c: (-c[0], c[1].left, c[1].state.frame))
+        tried.add(node.key)
+        branch = parent.sim_of(node).fork()
+        attempt = None
+        try:
+            base = parent.base
+            guide = Guide(
+                base.ways, base.goal, book=_GroundBook(), flight_doubt=base.flight_doubt,
+            )
+            seeker = self._seeker(sector, there, branch, parent.seed - 1, guide=guide)
+            attempt = _Attempt(
+                seeker, approach=commands(node), approach_labels=labels(node), entry=branch,
+                prior_tries=sum(k.tries for k in seekers),
+            )
+            self.log('  retry from a state with moved obstacles')
+            attempt.goal = seeker.seek(RETRY_TRIES)
+            return attempt if attempt.goal is not None else None
+        finally:
+            if attempt is None:
+                branch.close()
+            elif attempt.goal is None:
+                attempt.close()
+
     def _retry_checkpoint(
         self, sector: int, sim: Sim, tries: int,
     ) -> _Attempt | None:
@@ -424,7 +522,9 @@ class Solver:
                 return None
             self.log('  retry from the settled checkpoint without the estimated flight penalty')
             seeker = self._seeker(sector, self._bodies(settled), settled, 0, retry=True)
-            attempt = _Attempt(seeker, approach=approach, checkpoint=settled)
+            attempt = _Attempt(
+                seeker, approach=approach, approach_labels=['settle at checkpoint'], entry=settled,
+            )
             attempt.goal = seeker.seek(tries)
             return attempt if attempt.goal is not None else None
         finally:
