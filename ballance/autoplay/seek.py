@@ -284,6 +284,85 @@ class ReachFloor:
         return []
 
 
+@dataclass(frozen=True, slots=True)
+class LowerStack:
+    part: str
+    crate: Point3
+    stone: int
+    start: Point3
+    axis: tuple[float, float]
+    through: bool = False
+
+    @property
+    def approach(self) -> Point3:
+        x, y, z = self.crate
+        dx, dz = self.axis
+        return x - 7.0 * dx, y - 2.5, z - 7.0 * dz
+
+    @property
+    def material(self) -> str:
+        return 'Stone'
+
+    @property
+    def far_floor(self) -> Point3:
+        x, _, z = self.crate
+        dx, dz = self.axis
+        return x + 7.0 * dx, self.approach[1], z + 7.0 * dz
+
+    def _behind(self, at: Point3) -> float:
+        dx, dz = self.axis
+        return (self.crate[0] - at[0]) * dx + (self.crate[2] - at[2]) * dz
+
+    def deployed(self, state: State) -> bool:
+        """The stone has dropped into the gap and stayed aligned with it."""
+        seen = (state.bodies or {}).get(self.stone)
+        if seen is None:
+            return False
+        x, y, z = seen[1]
+        return (
+            3.7 <= self.start[1] - y <= 6.0
+            and math.hypot(x - self.start[0], z - self.start[2]) < 2.0
+        )
+
+    def reached(self, state: State) -> bool:
+        behind = self._behind(state.at)
+        return (
+            self.deployed(state) and (behind <= -4.5 if self.through else behind >= 8.0)
+            and abs(state.at[1] - self.approach[1] - BALL_UP) < BALL_UP
+        )
+
+    def actions(self, state: State) -> list[tuple[str, tuple[str, ...]]]:
+        if state.ball != self.material or math.dist(state.at, self.approach) > 12.0:
+            return []
+        x, _, z = self.crate
+        dx, dz = self.axis
+
+        def target(along: float, across: float = 0.0) -> str:
+            return f'{x + along * dx - across * dz:.3f},{z + along * dz + across * dx:.3f}'
+
+        if self.through:
+            return [
+                ('dislodge crate and roll through', (
+                    f'steer {frames} 0 {target(8.0, side)},,rush',
+                    f'steer 140 0 {target(7.0)}',
+                    'step 90 0',
+                ))
+                for frames in (120, 170, 225) for side in (0.0, 1.25, -1.25)
+            ]
+        return [
+            ('dislodge crate and back away', (
+                f'steer 150 0 {target(-11.35, side)}',
+                f'steer {frames} 0 {target(7.0)},,push:390',
+                f'steer 270 0 {target(-14.85, side)}',
+                'step 120 0',
+            ))
+            for frames in (190, 165, 215) for side in (3.4, -3.4, 0.0)
+        ]
+
+
+Objective = PressSwitch | SlidePusher | ReachFloor | LowerStack
+
+
 @dataclass
 class Seeker:
     guide: Guide
@@ -296,7 +375,7 @@ class Seeker:
     parts: dict | None = None  # the level's parts those bodies are, by body
     switches: dict[int, BridgeSwitch] | None = None  # support after the bridge is down
     pushers: dict[int, Pusher] | None = None
-    objective: PressSwitch | SlidePusher | ReachFloor | None = None
+    objective: Objective | None = None
     tries: int = 0
     frames: int = 0
     nodes: dict[tuple, Node] = field(default_factory=dict)
@@ -352,23 +431,27 @@ class Seeker:
         """What the ball has moved: the bodies off where they began."""
         found = []
         for body, (name, at) in self.began.items():
-            if body in self.restless or name.startswith('Ball_'):
+            if name.startswith('Ball_'):
                 continue
             now = (state.bodies or {}).get(body)
             if now is None and body in self.late:
                 continue  # not put there yet
+            if now is None or now[1][1] < at[1] - GONE:
+                if body in self.parts or body not in self.restless:
+                    found.append((body, None))
+                continue
+            if body in self.restless:
+                continue
             switch = self.switches.get(body)
-            if switch is not None and now is not None:
+            if switch is not None:
                 if switch.opened((state.turns or {}).get(body)):
                     found.append((body, 'open'))
                 continue
             pusher = self.pushers.get(body)
-            if pusher is not None and now is not None and pusher.cleared(at, now[1]):
+            if pusher is not None and pusher.cleared(at, now[1]):
                 found.append((body, 'clear'))
                 continue
-            if now is None or now[1][1] < at[1] - GONE:
-                found.append((body, None))
-            elif math.dist(now[1], at) > MOVED:
+            if math.dist(now[1], at) > MOVED:
                 found.append((body, tuple(round(v / 2.0) for v in now[1])))
             else:
                 # where it was, but turned (a plank on its hinge): the room it takes up now,
@@ -415,7 +498,7 @@ class Seeker:
         """Of what has been moved, the parts of the level: what a guide is for."""
         return frozenset(
             (body, pose) for body, pose in moved
-            if body in self.parts and pose is not None
+            if body in self.parts
             and self.parts[body].name not in self.base.ways.omitted
         )
 
@@ -443,7 +526,8 @@ class Seeker:
                 del self.guides[old]
             come = [
                 (self.parts[body].name, self._lying(body, node.state))
-                for body, pose in lies if pose != 'clear' and body in (node.state.bodies or {})
+                for body, pose in lies if pose not in (None, 'clear')
+                and body in (node.state.bodies or {})
             ]
             ways = self.base.ways.with_parts(
                 {self.parts[body].name for body, _ in lies}, come,

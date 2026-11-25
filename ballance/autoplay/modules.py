@@ -26,6 +26,7 @@ PLACEHOLDER = re.compile(r'^(P_Modul_\d+|P_Box|P_Ball_(?:Paper|Wood|Stone))_\d+$
 # mechanisms, and the boxes and loose balls to push
 FAN = 'P_Modul_18'
 PUSHER = 'P_Modul_01'
+STONE_STACK = 'P_Modul_34'
 SWITCH_BRIDGE = 'P_Modul_37'
 NO_GROUND = {FAN, 'P_Modul_26'}  # the fan's air and the sack on its rope
 PUSHABLE = {'P_Box', 'P_Ball_Paper', 'P_Ball_Wood', 'P_Ball_Stone'}
@@ -222,6 +223,18 @@ def pushers(level: Path, nmo: Nmo) -> dict[str, Pusher]:
             if length:
                 result[name] = Pusher(name, (dx / length, dz / length))
     return result
+
+
+def stack_axes(level: Path, nmo: Nmo) -> dict[str, tuple[float, float]]:
+    """The horizontal axis along which the crate can be knocked out."""
+    axes = {}
+    for p in placed(level, nmo):
+        if p.kind == STONE_STACK:
+            dx, dz = p.matrix[8], p.matrix[10]
+            length = math.hypot(dx, dz)
+            if length:
+                axes[p.name] = (dx / length, dz / length)
+    return axes
 
 
 def bridge_switches(level: Path, nmo: Nmo) -> dict[str, BridgeSwitch]:

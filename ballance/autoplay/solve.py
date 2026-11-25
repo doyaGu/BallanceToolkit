@@ -30,10 +30,12 @@ from ..core.nmo import Nmo
 from ..view import scene as scenes
 from ..view.scene import SceneObject
 from .book import Book
-from .guide import GRADE_LIMITS, Guide, Ways, part_kind
+from .guide import GRADE_LIMITS, MOST_RISE, Guide, Ways, part_kind
 from .level import START_BALLS
-from .modules import bridge_switches, fan_fields, ground_parts, pushers
-from .seek import Node, PressSwitch, ReachFloor, Seeker, SlidePusher, commands, labels
+from .modules import bridge_switches, fan_fields, ground_parts, pushers, stack_axes
+from .search import nearest, neighbours
+from .seek import LowerStack, Node, Objective, PressSwitch, ReachFloor, Seeker, SlidePusher
+from .seek import commands, labels
 from .sim import Sim, State
 from .space import ground, ground_with
 
@@ -51,6 +53,7 @@ SWITCH_TRIES = 8000
 WEIGHT_TRIES = 2100
 PUSHER_TRIES = 4600
 RETURN_TRIES = 2600
+STACK_TRIES = 4000
 SURE_OF = 12  # plays a little off a way is tried with
 SAME_PART = 3.0  # a body this near a part of its name is that part
 
@@ -140,6 +143,7 @@ class Solver:
         self.fans = fan_fields(path, game, nmo)
         self.bridge_switches = bridge_switches(path, nmo)
         self.pushers = pushers(path, nmo)
+        self.stack_axes = stack_axes(path, nmo)
         self.ground = ground(self.scene, self.parts)  # as it all stands: for its marks
         marks = self.ground.marks
         self.trafos = {n: at for n, at in marks.items() if n.startswith('P_Trafo_')}
@@ -369,7 +373,7 @@ class Solver:
     def _seeker(
         self, sector: int, there: State, sim: Sim, n: int, *,
         retry: bool = False, guide: Guide | None = None,
-        objective: PressSwitch | SlidePusher | ReachFloor | None = None,
+        objective: Objective | None = None,
     ) -> Seeker:
         """The n-th search of a sector (from 0), each with a seed and weights of its own."""
         parts = self.loose(there)
@@ -452,9 +456,12 @@ class Solver:
             SlidePusher(self.pushers[part.name], body, there.bodies[body][1])
             for body, part in loose.items() if part.name in self.pushers
         )
-        pending: deque[PressSwitch | SlidePusher | ReachFloor] = deque(
+        stacks = self._stacks(there, loose)
+        pending: deque[Objective] = deque(
             sorted(mechanisms, key=lambda goal: math.dist(goal.approach, sim.state.at))
         )
+        # A lower stone can complete a road to the next stack's crate.
+        pending.extend(sorted(stacks, key=lambda goal: (goal.crate[1], math.dist(goal.crate, sim.state.at))))
         if not pending or tries < 2:
             return None
         entry = sim
@@ -466,6 +473,12 @@ class Solver:
                 # Levelinit can reuse a mechanism's body ID in the incoming sector.
                 # Start these objectives after that sector's bodies have appeared.
                 entry = sim.fork()
+                if stacks:
+                    x, _, z = self.ground.marks[self.goals[sector - 2]]
+                    command = f'steer {STOP} 0 {x:g},{z:g}'
+                    entry.run(command)
+                    approach.append(command)
+                    before.append('settle at checkpoint')
                 while entry.state.frame < there.frame:
                     command = f'step {there.frame - entry.state.frame} 0'
                     state = entry.run(command)
@@ -473,26 +486,38 @@ class Solver:
                         return None
                     approach.append(command)
                     before.append('wait for sector')
+                if entry.state.deaths != sim.state.deaths or not entry.state.ball:
+                    return None
             while pending:
                 objective = pending.popleft()
-                if objective.reached(entry.state):
+                if (objective.deployed(entry.state) if isinstance(objective, LowerStack)
+                        else objective.reached(entry.state)):
                     continue
                 switch = isinstance(objective, PressSwitch)
                 returning = isinstance(objective, ReachFloor)
-                limit = SWITCH_TRIES if switch else RETURN_TRIES if returning else PUSHER_TRIES
+                stacked = isinstance(objective, LowerStack)
+                limit = (STACK_TRIES if stacked else SWITCH_TRIES if switch else
+                         RETURN_TRIES if returning else PUSHER_TRIES)
                 budget = min(limit, tries * 3 // 4 - spent)
                 if budget <= 0:
                     return None
-                candidates = [objective] if returning else self._mechanism_actions(objective, there)
-                part = (objective.part if returning else
-                        (objective.switch if switch else objective.pusher).part).split(':')[0]
-                kind = 'switch' if switch else 'return' if returning else 'pusher'
                 ways = self.ways(there)
+                if isinstance(objective, LowerStack):
+                    candidates = self._stack_actions(objective, ways, entry.state)
+                elif isinstance(objective, ReachFloor):
+                    candidates = [objective]
+                else:
+                    candidates = self._mechanism_actions(objective, there)
+                part = (objective.part if returning or stacked else
+                        (objective.switch if switch else objective.pusher).part).split(':')[0]
+                kind = 'stack' if stacked else 'switch' if switch else 'return' if returning else 'pusher'
                 if returning:
                     ways = ways.supported_routes(objective.avoid)
-                for action in candidates:
-                    weighted = not returning and action.weight is not None
+                for index, action in enumerate(candidates):
+                    weighted = isinstance(action, (PressSwitch, SlidePusher)) and action.weight is not None
                     cap = min(budget, WEIGHT_TRIES) if weighted else budget
+                    if stacked:
+                        cap //= len(candidates) - index
                     guide = Guide(
                         ways, action.approach, goal_ball=action.material,
                     )
@@ -557,6 +582,62 @@ class Solver:
         finally:
             if entry is not sim:
                 entry.close()
+
+    def _stacks(self, state: State, loose: dict[int, SceneObject]) -> list[LowerStack]:
+        crates, stones = {}, {}
+        for body, part in loose.items():
+            name, _, piece = part.name.partition(':')
+            if name not in self.stack_axes:
+                continue
+            if piece.endswith('_Kiste'):
+                crates[name] = state.bodies[body][1]
+            elif piece.endswith('_Schiebestein'):
+                stones[name] = body
+        return [
+            LowerStack(name, at, stones[name], state.bodies[stones[name]][1], self.stack_axes[name])
+            for name, at in crates.items() if name in stones
+        ]
+
+    @staticmethod
+    def _stack_actions(stack: LowerStack, ways: Ways, state: State) -> list[LowerStack]:
+        dx, dz = stack.axis
+        sides = [stack, replace(stack, axis=(-dx, -dz))]
+
+        def remaining(action: LowerStack) -> float:
+            guide = Guide(ways, action.approach, goal_ball=action.material)
+            guide.start_from(state.at, state.ball)
+            return guide.remaining(state.at, state.ball)
+
+        actions = []
+        for side in sorted(sides, key=remaining):
+            if Solver._stack_runout(side, ways):
+                actions.append(replace(side, through=True))
+            actions.append(side)
+        return actions
+
+    @staticmethod
+    def _stack_runout(stack: LowerStack, ways: Ways) -> bool:
+        """Check that the road beyond the crate leads out of the mechanism."""
+        far = nearest(ways.ground, stack.far_floor, 2)
+        if far is None or math.dist(ways.place(far), stack.far_floor) > 1.5:
+            return False
+        cx, _, cz = stack.crate
+        dx, dz = stack.axis
+        pending, seen = [far], {far}
+        while pending:
+            node = pending.pop()
+            _, height, _ = ways.place(node)
+            for step, _ in neighbours(ways.ground, node):
+                if step in seen or step in ways.in_way or step in ways.on_top:
+                    continue
+                x, y, z = ways.place(step)
+                if (x - cx) * dx + (z - cz) * dz < 3.0 or abs(y - height) > MOST_RISE:
+                    continue
+                if math.hypot(x - cx, z - cz) >= 15.0:
+                    return True
+                seen.add(step)
+                pending.append(step)
+        return False
 
     @staticmethod
     def _pusher_exit(

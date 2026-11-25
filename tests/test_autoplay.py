@@ -2,6 +2,7 @@
 
 import sys
 import unittest
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -12,7 +13,7 @@ import numpy as np
 from ballance.autoplay.book import Book
 from ballance.autoplay.guide import NOWHERE, SETTLE_TRIES, Flight, Guide, Lift, Ways, part_kind
 from ballance.autoplay.modules import BridgeSwitch, FanField, Pusher
-from ballance.autoplay.seek import PressSwitch, Seeker, SlidePusher
+from ballance.autoplay.seek import LowerStack, PressSwitch, Seeker, SlidePusher
 from ballance.autoplay.solve import Solver
 from ballance.autoplay.space import _holding
 from ballance.autoplay.steer import format_points, parse
@@ -296,6 +297,19 @@ class SearchTests(unittest.TestCase):
         )
         self.assertEqual(Seeker._restless(seeker), set())
 
+    def test_fallen_part_is_removed_even_if_it_is_still_moving(self):
+        name = 'Crate'
+        guide = Guide(ground((0, 8, 0, 4, 0)), (6.5, 0.0, 1.5))
+        seeker = Seeker.__new__(Seeker)
+        seeker.base = guide
+        seeker.parts = {1: SimpleNamespace(name=name)}
+        seeker.began = {1: (name, (4.5, 2.0, 1.5))}
+        seeker.restless = {1}
+        seeker.late = set()
+        fallen = SimpleNamespace(bodies={1: (name, (4.5, -32.0, 1.5))})
+        moved = seeker.moved(fallen)
+        self.assertEqual(seeker.lies(moved), {(1, None)})
+
     def test_pusher_opens_along_its_axis_and_exits_across_the_lane(self):
         slide = SlidePusher(Pusher('gate', (0.0, -1.0)), 2, (25.5, 2.0, 12.5))
         state = SimpleNamespace(ball='Stone', at=(25.5, 2.0, 25.5),
@@ -312,6 +326,35 @@ class SearchTests(unittest.TestCase):
         target = Solver._pusher_exit(slide, (50.0, 3.0, 12.0), 'Stone')
         self.assertGreater(target.approach[0], slide.start[0])
         self.assertEqual(target.approach[2], slide.start[2])
+
+    def test_stack_requires_the_stone_to_land_and_the_ball_to_retreat(self):
+        stack = LowerStack('stack', (16.0, 2.5, 20.0), 3, (16.0, 7.3, 20.0), (-1.0, 0.0))
+        state = SimpleNamespace(ball='Wood', at=(25.0, 2.0, 20.0), bodies={3: ('Stone', stack.start)})
+        self.assertFalse(stack.reached(state))
+        self.assertEqual(stack.actions(state), [])
+
+        state.ball = 'Stone'
+        _, action = stack.actions(state)[0]
+        align, push, retreat = [parse(command.split()[-1])[0] for command in action[:3]]
+        self.assertGreater(align.x, stack.crate[0])
+        self.assertLess(push.x, stack.crate[0])
+        self.assertGreater(retreat.x, align.x)
+
+        state.bodies[3] = ('Stone', (21.0, 2.5, 20.0))
+        self.assertFalse(stack.deployed(state))
+        state.bodies[3] = ('Stone', (16.0, 2.5, 20.0))
+        self.assertTrue(stack.reached(state))
+        state.at = (10.0, 2.0, 20.0)
+        self.assertTrue(stack.deployed(state))
+        self.assertFalse(stack.reached(state))
+        self.assertTrue(replace(stack, through=True).reached(state))
+
+    def test_stack_runout_needs_a_route_beyond_the_landing(self):
+        stack = LowerStack('stack', (3.5, 2.5, 2.5), 3, (3.5, 7.3, 2.5), (1.0, 0.0))
+        pocket = ground((6, 15, 0, 5, 0))
+        bend = ground((6, 15, 0, 5, 0), (10, 14, 5, 24, 0))
+        self.assertFalse(Solver._stack_runout(stack, Ways(pocket)))
+        self.assertTrue(Solver._stack_runout(stack, Ways(bend)))
 
 
 class GroundTests(unittest.TestCase):
