@@ -204,30 +204,41 @@ def _solid_spans(
     return spans
 
 
-def _bridge_seams(cells: dict[Cell, list[float]]) -> None:
+def _bridge_seams(
+    cells: dict[Cell, list[float]], starts: list[tuple[Cell, float]] | None = None,
+) -> dict[Cell, list[float]]:
     """Fills the narrow seams between floors (a groove where two pieces meet,
     steeper than a floor, so missed): a gap of up to SEAM cells along X, Z or
     a diagonal, with floor on both sides about as high, which the ball, wider
-    than it, rolls straight over."""
+    than it, rolls straight over. With starts, only scan gaps adjacent to
+    those supports."""
     added: dict[Cell, list[float]] = defaultdict(list)
-    for (i, j), hs in list(cells.items()):
-        for di, dj in ((1, 0), (0, 1), (1, 1), (1, -1)):
-            for h in hs:
-                if any(abs(hh - h) < MERGE for hh in cells.get((i + di, j + dj), [])):
-                    continue
-                for gap in range(1, SEAM + 1):
-                    far = cells.get((i + (gap + 1) * di, j + (gap + 1) * dj), [])
-                    level = [hh for hh in far if abs(hh - h) <= CLIMB * (gap + 1)]
-                    if level:
-                        other = min(level, key=lambda hh: abs(hh - h))
-                        for k in range(1, gap + 1):
-                            here = h + (other - h) * k / (gap + 1)
-                            cell = (i + k * di, j + k * dj)
-                            if not any(abs(hh - here) < MERGE for hh in cells.get(cell, [])):
-                                added[cell].append(here)
-                        break
+    directions = ((1, 0), (0, 1), (1, 1), (1, -1))
+    if starts is not None:
+        directions += tuple((-di, -dj) for di, dj in directions)
+    sources = (
+        ((i, j), di, dj, h)
+        for (i, j), hs in cells.items() for di, dj in directions for h in hs
+    ) if starts is None else (
+        (cell, di, dj, h) for cell, h in starts for di, dj in directions
+    )
+    for (i, j), di, dj, h in sources:
+        if any(abs(hh - h) < MERGE for hh in cells.get((i + di, j + dj), [])):
+            continue
+        for gap in range(1, SEAM + 1):
+            far = cells.get((i + (gap + 1) * di, j + (gap + 1) * dj), [])
+            level = [hh for hh in far if abs(hh - h) <= CLIMB * (gap + 1)]
+            if level:
+                other = min(level, key=lambda hh: abs(hh - h))
+                for k in range(1, gap + 1):
+                    here = h + (other - h) * k / (gap + 1)
+                    cell = (i + k * di, j + k * dj)
+                    if not any(abs(hh - here) < MERGE for hh in cells.get(cell, [])):
+                        added[cell].append(here)
+                break
     for cell, hs in added.items():
         cells[cell] = cells.get(cell, []) + hs
+    return added
 
 
 def _flat(p: list[Point3]) -> bool:

@@ -42,10 +42,10 @@ from dataclasses import dataclass
 import numpy as np
 
 from .book import Book
-from .modules import FanField
+from .modules import SWITCH_BRIDGE, FanField
 from .search import CLIMB, Node, nearest, neighbours
 from .space import SAME, room, tops
-from .terrain import CELL, Terrain, centre
+from .terrain import CELL, MERGE, SEAM, Terrain, _bridge_seams, centre
 
 Point3 = tuple[float, float, float]
 BALLS = ('Wood', 'Stone', 'Paper')
@@ -155,6 +155,7 @@ class Ways:
         self.ground, self.loose = ground, list(loose)
         self.momentum = False
         self.terrain_search = True
+        self.omitted: frozenset[str] = frozenset()
         self.in_way, self.on_top = dict(in_way or {}), dict(on_top or {})
         self.dead: set[Node] = set()  # nodes on parts no longer there
         self.switch: dict[Node, str] = {}
@@ -289,6 +290,26 @@ class Ways:
         })
         return new
 
+    def supported_routes(self, avoid: str | None = None) -> Ways:
+        """Keep floor connections for a mechanism's return, optionally avoiding the part."""
+        new = copy.copy(self)
+        excluded = {
+            k for k, kind in enumerate(self.kinds)
+            if kind[0] in ('flight', 'blocked launch', 'ride', 'climb', 'fall')
+        }
+        blocked = {
+            node for by_part in (self.in_way, self.on_top)
+            for node, name in by_part.items() if name == avoid
+        } if avoid is not None else set()
+        if avoid is not None:
+            new.omitted = self.omitted | {avoid}
+        new.back = defaultdict(list, {
+            node: [edge for edge in edges if edge[2] not in excluded and edge[0] not in blocked]
+            for node, edges in self.back.items() if node not in blocked
+        })
+        new.flights = []
+        return new
+
     def with_momentum(self) -> Ways | None:
         """An alternative guide that approaches steep slopes with a run-up."""
         runs = list(self._runs())
@@ -355,7 +376,10 @@ class Ways:
                     else:
                         yield (across, a, 0), (across, b, 0), (b - a) * CELL
 
-    def with_parts(self, gone: set[str], come: list[tuple[str, np.ndarray]]) -> Ways:
+    def with_parts(
+        self, gone: set[str], come: list[tuple[str, np.ndarray]], *,
+        cleared: set[str] | None = None,
+    ) -> Ways:
         """These ways with parts elsewhere than they began: gone, the names
         of those no longer there (what was on them is on nothing, what they
         stood in the way of is open); come, name and triangles of each where
@@ -368,7 +392,10 @@ class Ways:
         new.back = defaultdict(list, self.back)  # each node's list shared till it is changed
         new.in_way = {n: part for n, part in self.in_way.items() if part not in gone}
         new.on_top = {n: part for n, part in self.on_top.items() if part not in gone}
-        moved_blockers = self.blockers & gone if self.terrain_search else set()
+        moved_blockers = set(cleared or ()) | {
+            name for name in self.blockers & gone
+            if self.terrain_search or part_kind(name) == f'{SWITCH_BRIDGE}_Bridge'
+        }
         new.blockers = self.blockers - gone
         new.width = dict(self.width)
         new.dead = self.dead | {n for n, part in self.on_top.items() if part in gone}
@@ -400,6 +427,8 @@ class Ways:
                 layers[cell] = heights + [h]
                 new.on_top[(*cell, len(heights))] = name
                 fresh.add((*cell, len(heights)))
+        if fresh:
+            new._join_supports(fresh)
         about = set(fresh)
         for i, j, _ in fresh:
             new.width[(i, j, _)] = new._wide((i, j, _))
@@ -446,6 +475,30 @@ class Ways:
             new.flights = [f for f in self.flights if f[0] not in stopped.get(f[1], ())]
         new.fresh = fresh
         return new
+
+    def _join_supports(self, fresh: set[Node]) -> None:
+        """Fill rolling seams with an end on the newly positioned support."""
+        layers = self.ground.layers
+        near = {
+            (i + di, j + dj)
+            for i, j, _ in fresh
+            for di in range(-SEAM - 1, SEAM + 2)
+            for dj in range(-SEAM - 1, SEAM + 2)
+            if (i + di, j + dj) in layers
+        }
+        live = {
+            cell: [h for k, h in enumerate(layers[cell])
+                   if (*cell, k) not in self.dead and (*cell, k) not in self.in_way]
+            for cell in near
+        }
+        starts = [((i, j), layers[(i, j)][k]) for i, j, k in sorted(fresh)]
+        for cell, added in _bridge_seams(live, starts).items():
+            for h in sorted(added):
+                heights = layers.get(cell, [])
+                if any(abs(h - old) < MERGE for old in heights):
+                    continue
+                layers[cell] = heights + [h]
+                fresh.add((*cell, len(heights)))
 
     def unknown(self, a: Point3, b: Point3) -> int:
         """The kind of a break crossed somehow from a to b: by the part that
@@ -618,10 +671,12 @@ class Guide:
         book: Book | None = None,
         *,
         flight_doubt: float = DOUBT,
+        goal_ball: str | None = None,
     ) -> None:
         self.ways = ways if isinstance(ways, Ways) else Ways(ways, fans, trafos)
         self.book = book or Book()
         self.flight_doubt = flight_doubt
+        self.goal_ball = goal_ball
         self.ground, self.goal = self.ways.ground, goal
         self.switch, self.back, self.lifts = self.ways.switch, self.ways.back, self.ways.lifts
         self.goal_node = nearest(self.ground, goal, 30)
@@ -673,7 +728,7 @@ class Guide:
         queue = []
         for ball in BALLS:
             kind = self.switch.get(self.goal_node)
-            if kind is None or kind == ball:
+            if (self.goal_ball is None or self.goal_ball == ball) and (kind is None or kind == ball):
                 self.cost[(self.goal_node, ball)] = 0.0
                 queue.append((0.0, self.goal_node, ball))
         heapq.heapify(queue)

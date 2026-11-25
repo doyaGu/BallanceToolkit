@@ -11,8 +11,9 @@ import numpy as np
 
 from ballance.autoplay.book import Book
 from ballance.autoplay.guide import NOWHERE, SETTLE_TRIES, Flight, Guide, Lift, Ways, part_kind
-from ballance.autoplay.modules import FanField
-from ballance.autoplay.seek import Seeker
+from ballance.autoplay.modules import BridgeSwitch, FanField, Pusher
+from ballance.autoplay.seek import PressSwitch, Seeker, SlidePusher
+from ballance.autoplay.solve import Solver
 from ballance.autoplay.space import _holding
 from ballance.autoplay.steer import format_points, parse
 from ballance.autoplay.terrain import Terrain
@@ -167,6 +168,35 @@ class GuideTests(unittest.TestCase):
 
 
 class SearchTests(unittest.TestCase):
+    def test_switch_goal_waits_for_the_bridge_in_its_road_pose(self):
+        switch = BridgeSwitch('bridge', (20.0, 3.0, 10.0), (0.0, 1.0))
+        goal = PressSwitch(switch, 17)
+        stone = SimpleNamespace(
+            ball='Stone', at=(20.0, 5.0, 6.0), turns={17: (0.0, -1.0, 0.0)},
+            bodies={17: ('Bridge', (20.0, 3.0, 10.0))},
+        )
+        wood = SimpleNamespace(ball='Wood', at=stone.at)
+        self.assertTrue(goal.actions(stone))
+        self.assertFalse(goal.actions(wood))
+        self.assertFalse(goal.reached(stone))
+        stone.turns[17] = (0.0, 0.0, 1.0)
+        self.assertFalse(goal.reached(stone))
+        stone.turns[17] = (0.0, 0.0, -1.0)
+        self.assertTrue(goal.reached(stone))
+        stone.bodies[17] = ('Bridge', (120.0, 3.0, 10.0))
+        self.assertFalse(goal.reached(stone))
+
+    def test_guide_can_require_a_material_at_a_subgoal(self):
+        terrain = ground((0, 20, 0, 4, 0))
+        guide = Guide(terrain, (18.5, 0.0, 1.5), goal_ball='Stone')
+        at = (2.5, 2.0, 1.5)
+        self.assertLess(guide.remaining(at, 'Stone'), 30.0)
+        self.assertGreater(guide.remaining(at, 'Wood'), NOWHERE)
+        through_trafo = Guide(
+            terrain, guide.goal, goal_ball='Stone', trafos={'P_Trafo_Stone_01': (9.5, 0, 1.5)},
+        )
+        self.assertLess(through_trafo.remaining(at, 'Wood'), 50.0)
+
     def test_lift_steers_into_the_air_and_waits_for_landing_height(self):
         terrain = ground((0, 8, 0, 5, 7), (12, 18, 1, 4, 15))
         fan = FanField((7.5, 1.0, 1.5), (9.5, 17.0, 3.5))
@@ -252,10 +282,36 @@ class SearchTests(unittest.TestCase):
                 pass
 
         seeker = SimpleNamespace(
-            root_sim=SimpleNamespace(fork=IdleGame),
+            root_sim=SimpleNamespace(fork=IdleGame, state=SimpleNamespace(bodies={})),
             began={1: ('Plate', (0.0, 0.0, 0.0))},
         )
         self.assertEqual(Seeker._restless(seeker), {1})
+
+    def test_idle_sampling_keeps_a_part_moved_before_retry(self):
+        state = SimpleNamespace(bodies={1: ('Pusher', (5.0, 0.0, 0.0))})
+        game = SimpleNamespace(step=lambda *_: state, close=lambda: None)
+        seeker = SimpleNamespace(
+            root_sim=SimpleNamespace(state=state, fork=lambda: game),
+            began={1: ('Pusher', (0.0, 0.0, 0.0))},
+        )
+        self.assertEqual(Seeker._restless(seeker), set())
+
+    def test_pusher_opens_along_its_axis_and_exits_across_the_lane(self):
+        slide = SlidePusher(Pusher('gate', (0.0, -1.0)), 2, (25.5, 2.0, 12.5))
+        state = SimpleNamespace(ball='Stone', at=(25.5, 2.0, 25.5),
+                                bodies={2: ('gate', (21.5, 2.0, 12.5))})
+        self.assertFalse(slide.reached(state))
+        state.bodies[2] = ('gate', (25.5, 2.0, 9.5))
+        self.assertTrue(slide.reached(state))
+        state.bodies[2] = ('gate', (25.5, 2.0, 49.5))
+        self.assertFalse(slide.reached(state))
+        _, (command,) = slide.actions(state)[0]
+        start, end = parse(command.split()[-1])
+        self.assertEqual(start.x, end.x)
+        self.assertGreater(start.z, end.z)
+        target = Solver._pusher_exit(slide, (50.0, 3.0, 12.0), 'Stone')
+        self.assertGreater(target.approach[0], slide.start[0])
+        self.assertEqual(target.approach[2], slide.start[2])
 
 
 class GroundTests(unittest.TestCase):
@@ -277,6 +333,19 @@ class GroundTests(unittest.TestCase):
 
 
 class PartTests(unittest.TestCase):
+    def test_moved_support_joins_a_narrow_seam_without_changing_the_base(self):
+        ways = Ways(ground((0, 10, 0, 4, 0), (22, 32, 0, 4, 0)))
+        plank = np.array([
+            [(9.0, 0.0, 0.0), (21.0, 0.0, 4.0), (21.0, 0.0, 0.0)],
+            [(9.0, 0.0, 0.0), (9.0, 0.0, 4.0), (21.0, 0.0, 4.0)],
+        ])
+        laid = ways.with_parts(set(), [('Bridge', plank)])
+        goal, start = (30.5, 0.0, 1.5), (1.5, 2.0, 1.5)
+        self.assertNotIn((21, 1), ways.ground.layers)
+        self.assertIn((21, 1), laid.ground.layers)
+        self.assertGreater(Guide(ways, goal).remaining(start, 'Wood'), NOWHERE)
+        self.assertLess(Guide(laid, goal).remaining(start, 'Wood'), 40.0)
+
     def test_moving_a_blocker_discards_launches_from_its_old_position(self):
         terrain = ground((0, 10, 0, 4, 0), (15, 30, 0, 4, 0))
         name = 'MovablePlank'

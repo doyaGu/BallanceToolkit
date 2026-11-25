@@ -12,6 +12,7 @@ ground but a way up, for the explorer to try.
 
 from __future__ import annotations
 
+import math
 import re
 from dataclasses import dataclass
 from pathlib import Path
@@ -24,6 +25,8 @@ from .terrain import Point3
 PLACEHOLDER = re.compile(r'^(P_Modul_\d+|P_Box|P_Ball_(?:Paper|Wood|Stone))_\d+$')
 # mechanisms, and the boxes and loose balls to push
 FAN = 'P_Modul_18'
+PUSHER = 'P_Modul_01'
+SWITCH_BRIDGE = 'P_Modul_37'
 NO_GROUND = {FAN, 'P_Modul_26'}  # the fan's air and the sack on its rope
 PUSHABLE = {'P_Box', 'P_Ball_Paper', 'P_Ball_Wood', 'P_Ball_Stone'}
 COLLISION = re.compile(r'_Coll?\d*_')  # a mesh the physics collides with, not one drawn
@@ -181,6 +184,56 @@ def fans(level: Path, nmo: Nmo) -> list[Placed]:
 class FanField:
     low: Point3
     high: Point3
+
+
+@dataclass(frozen=True, slots=True)
+class BridgeSwitch:
+    part: str
+    pedal: Point3
+    towards: tuple[float, float]
+
+    def opened(self, axes: tuple | None) -> bool:
+        """The plank lies horizontally on the road side of its hinge."""
+        dx, dz = self.towards
+        return axes is not None and -(axes[0] * dx + axes[2] * dz) >= 0.997
+
+
+@dataclass(frozen=True, slots=True)
+class Pusher:
+    part: str
+    axis: tuple[float, float]
+
+    def travel(self, start: Point3, at: Point3) -> float:
+        dx, dz = self.axis
+        return (at[0] - start[0]) * dx + (at[2] - start[2]) * dz
+
+    def cleared(self, start: Point3, at: Point3) -> bool:
+        # The plate overlaps the lane by half its five-unit width at rest.
+        return abs(self.travel(start, at)) >= 2.5
+
+
+def pushers(level: Path, nmo: Nmo) -> dict[str, Pusher]:
+    result = {}
+    for p in placed(level, nmo):
+        if p.kind == PUSHER:
+            name = f'{p.name}:{PUSHER}_Pusher'
+            dx, dz = p.matrix[0], p.matrix[2]
+            length = math.hypot(dx, dz)
+            if length:
+                result[name] = Pusher(name, (dx / length, dz / length))
+    return result
+
+
+def bridge_switches(level: Path, nmo: Nmo) -> dict[str, BridgeSwitch]:
+    switches = {}
+    for p in placed(level, nmo):
+        if p.kind == SWITCH_BRIDGE:
+            name = f'{p.name}:{SWITCH_BRIDGE}_Bridge'
+            dx, dz = -p.matrix[0], -p.matrix[2]
+            length = math.hypot(dx, dz)
+            if length:
+                switches[name] = BridgeSwitch(name, p.at, (dx / length, dz / length))
+    return switches
 
 
 def fan_fields(level: Path, game: Path, nmo: Nmo) -> list[FanField]:

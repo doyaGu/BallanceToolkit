@@ -46,6 +46,7 @@ from dataclasses import dataclass, field, replace
 import numpy as np
 
 from .guide import BALL_UP, EASY, Flight, Guide, Lift
+from .modules import BridgeSwitch, Pusher
 from .sim import DOWN, LEFT, RIGHT, UP, Sim, State
 from .steer import SteerPoint, format_points, simplify
 
@@ -154,6 +155,135 @@ class Try:
     last: State | None = None  # the state its last answer before this one left
 
 
+def _behind_weight(weight: Point3, axis: tuple[float, float]) -> Point3:
+    x, y, z = weight
+    dx, dz = axis
+    return x - 8.0 * dx, y - BALL_UP, z - 8.0 * dz
+
+
+def _roll_weight(
+    state: State, body: int, axis: tuple[float, float], label: str,
+    *, retreat: bool = False,
+) -> list[tuple[str, tuple[str, ...]]]:
+    weight = (state.bodies or {}).get(body)
+    if weight is None or math.dist(state.at, weight[1]) > 17.0:
+        return []
+    x, _, z = weight[1]
+    dx, dz = axis
+    x0, _, z0 = _behind_weight(weight[1], axis)
+    back = (f'steer 140 0 {x0:g},{z0:g}',) if retreat else ()
+    return [
+        (label, (
+            f'steer 230 0 {x0:g},{z0:g}',
+            f'steer 120 0 {x + through * dx:g},{z + through * dz:g},,rush',
+            *back,
+            'step 240 0',
+        ))
+        for through in (1.5, 3.0)
+    ]
+
+
+@dataclass(frozen=True, slots=True)
+class PressSwitch:
+    switch: BridgeSwitch
+    body: int
+    weight: tuple[int, Point3] | None = None
+
+    @property
+    def approach(self) -> Point3:
+        x, y, z = self.switch.pedal
+        dx, dz = self.switch.towards
+        if self.weight is not None:
+            return _behind_weight(self.weight[1], self.switch.towards)
+        return x - 4.0 * dx, y, z - 4.0 * dz
+
+    @property
+    def material(self) -> str | None:
+        return 'Stone' if self.weight is None else None
+
+    def reached(self, state: State) -> bool:
+        seen = (state.bodies or {}).get(self.body)
+        return (
+            seen is not None and math.dist(self.switch.pedal, seen[1]) < 6.0
+            and self.switch.opened((state.turns or {}).get(self.body))
+        )
+
+    def actions(self, state: State) -> list[tuple[str, tuple[str, ...]]]:
+        dx, dz = self.switch.towards
+        if self.weight is not None:
+            return _roll_weight(state, self.weight[0], self.switch.towards, 'roll weight onto switch')
+        x, y, z = self.switch.pedal
+        if state.ball != 'Stone' or math.dist(state.at, (x, y + BALL_UP, z)) > 11.0:
+            return []
+        return [
+            ('press switch', (
+                f'steer 180 0 {x + dx - across * dz:g},{z + dz + across * dx:g},,rush',
+                'step 22 0',
+            ))
+            for across in (0.0, -1.5, 1.5)
+        ]
+
+
+@dataclass(frozen=True, slots=True)
+class SlidePusher:
+    pusher: Pusher
+    body: int
+    start: Point3
+    weight: tuple[int, Point3] | None = None
+
+    @property
+    def approach(self) -> Point3:
+        if self.weight is not None:
+            return _behind_weight(self.weight[1], self.pusher.axis)
+        p = self._on_axis(-14.5, grid=1.0)
+        return p.x, self.start[1] - 1.1, p.z
+
+    @property
+    def material(self) -> str | None:
+        return 'Stone' if self.weight is None else None
+
+    def reached(self, state: State) -> bool:
+        seen = (state.bodies or {}).get(self.body)
+        return (
+            seen is not None and math.dist(self.start, seen[1]) < 18.0
+            and self.pusher.cleared(self.start, seen[1])
+        )
+
+    def _on_axis(self, travel: float, grid: float = 0.5) -> SteerPoint:
+        x, _, z = self.start
+        dx, dz = self.pusher.axis
+        origin = x * dx + z * dz
+        travel = round((origin + travel) / grid) * grid - origin
+        return SteerPoint(x + travel * dx, z + travel * dz)
+
+    def actions(self, state: State) -> list[tuple[str, tuple[str, ...]]]:
+        if self.weight is not None:
+            return _roll_weight(
+                state, self.weight[0], self.pusher.axis, 'roll weight into pusher', retreat=True,
+            )
+        if state.ball != self.material or math.dist(state.at, self.approach) > 18.0:
+            return []
+        start, end = self._on_axis(-14.0), self._on_axis(1.5)
+        return [('slide pusher', (
+            f'steer 420 0 {start.x:.9f},{start.z:.9f};{end.x:.9f},{end.z:.9f},,push:175',
+        ))]
+
+
+@dataclass(frozen=True, slots=True)
+class ReachFloor:
+    part: str
+    approach: Point3
+    material: str
+    avoid: str | None = None
+
+    def reached(self, state: State) -> bool:
+        x, y, z = self.approach
+        return state.ball == self.material and math.dist(state.at, (x, y + BALL_UP, z)) < 3.5
+
+    def actions(self, state: State) -> list[tuple[str, tuple[str, ...]]]:
+        return []
+
+
 @dataclass
 class Seeker:
     guide: Guide
@@ -164,6 +294,9 @@ class Seeker:
     greed: float = GREED  # how much what is left counts beside the frames so far
     turns: dict | None = None  # those bodies' axes there
     parts: dict | None = None  # the level's parts those bodies are, by body
+    switches: dict[int, BridgeSwitch] | None = None  # support after the bridge is down
+    pushers: dict[int, Pusher] | None = None
+    objective: PressSwitch | SlidePusher | ReachFloor | None = None
     tries: int = 0
     frames: int = 0
     nodes: dict[tuple, Node] = field(default_factory=dict)
@@ -182,6 +315,8 @@ class Seeker:
             body: part for body, part in (self.parts or {}).items()
             if 'P_Ball_' not in part.name
         }
+        self.switches = self.switches or {}
+        self.pushers = self.pushers or {}
         self.late = set(self.began) - set(first.bodies or {})  # not there yet at the root
         self.racing, self.best, self.seeded = False, None, []
         self.spots: dict[tuple, int] = {}  # turns had by the states of each spot
@@ -203,11 +338,12 @@ class Seeker:
 
     def _restless(self) -> set[int]:
         """The bodies that move with the ball left alone."""
+        initial = self.began | (self.root_sim.state.bodies or {})
         sim, moving = self.root_sim.fork(), set()
         for _ in range(IDLE_FRAMES // 60):
             state = sim.step(60, 0)
             for body, (_, at) in (state.bodies or {}).items():
-                if body in self.began and math.dist(at, self.began[body][1]) > RESTLESS:
+                if body in initial and math.dist(at, initial[body][1]) > RESTLESS:
                     moving.add(body)
         sim.close()
         return moving
@@ -221,6 +357,15 @@ class Seeker:
             now = (state.bodies or {}).get(body)
             if now is None and body in self.late:
                 continue  # not put there yet
+            switch = self.switches.get(body)
+            if switch is not None and now is not None:
+                if switch.opened((state.turns or {}).get(body)):
+                    found.append((body, 'open'))
+                continue
+            pusher = self.pushers.get(body)
+            if pusher is not None and now is not None and pusher.cleared(at, now[1]):
+                found.append((body, 'clear'))
+                continue
             if now is None or now[1][1] < at[1] - GONE:
                 found.append((body, None))
             elif math.dist(now[1], at) > MOVED:
@@ -268,7 +413,11 @@ class Seeker:
 
     def lies(self, moved: frozenset) -> frozenset:
         """Of what has been moved, the parts of the level: what a guide is for."""
-        return frozenset(m for m in moved if m[0] in self.parts and m[1] is not None)
+        return frozenset(
+            (body, pose) for body, pose in moved
+            if body in self.parts and pose is not None
+            and self.parts[body].name not in self.base.ways.omitted
+        )
 
     def _lying(self, body: int, state: State) -> np.ndarray:
         """A part's triangles where its body is now."""
@@ -294,11 +443,15 @@ class Seeker:
                 del self.guides[old]
             come = [
                 (self.parts[body].name, self._lying(body, node.state))
-                for body, _ in lies if body in (node.state.bodies or {})
+                for body, pose in lies if pose != 'clear' and body in (node.state.bodies or {})
             ]
-            ways = self.base.ways.with_parts({self.parts[body].name for body, _ in lies}, come)
+            ways = self.base.ways.with_parts(
+                {self.parts[body].name for body, _ in lies}, come,
+                cleared={self.parts[body].name for body, pose in lies if pose == 'clear'},
+            )
             guide = Guide(
                 ways, self.base.goal, book=self.base.book, flight_doubt=self.base.flight_doubt,
+                goal_ball=self.base.goal_ball,
             )
             guide.places, guide.lies, guide.tries = self.base.places, lies, self.tries
             guide.start_from(self.root.state.at, self.root.state.ball)
@@ -630,6 +783,11 @@ class Seeker:
                 if near:
                     before = self.seeded[min(near)[1]][1]
                     found.append((f'as before: {before.label}', before.commands, 0.0, '', ()))
+        elif self.objective is not None and turn <= 1:
+            found += [
+                (label, commands, 0.0, '', ())
+                for label, commands in self.objective.actions(state)
+            ]
 
         def guided(label, cells, family='', **how):
             made = self.guided(state, cells, **how)
@@ -751,7 +909,7 @@ class Seeker:
             return None
         node = self._node(parent, attempt.label, attempt.commands, state, attempt.sim)
         self._by_itself(parent, node)
-        node.done = state.checkpoints > self.root.state.checkpoints or state.finished
+        node.done = self._arrived(state)
         holder = self.nodes.get(node.key)
         if holder is None:
             keeps = False
@@ -964,7 +1122,10 @@ class Seeker:
     # a way found, made better
 
     def _arrived(self, state: State) -> bool:
-        return state.checkpoints > self.root.state.checkpoints or state.finished
+        return (
+            state.checkpoints > self.root.state.checkpoints or state.finished
+            or (self.objective is not None and self.objective.reached(state))
+        )
 
     def shorten(self, goal: Node, passes: int = 3) -> Node:
         """A quicker way to the goal than the one found, if trying finds one:

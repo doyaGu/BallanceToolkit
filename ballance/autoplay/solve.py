@@ -21,8 +21,9 @@ from __future__ import annotations
 
 import math
 import time
+from collections import deque
 from collections.abc import Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 from ..core.nmo import Nmo
@@ -31,8 +32,8 @@ from ..view.scene import SceneObject
 from .book import Book
 from .guide import GRADE_LIMITS, Guide, Ways, part_kind
 from .level import START_BALLS
-from .modules import fan_fields, ground_parts
-from .seek import Node, Seeker, commands, labels
+from .modules import bridge_switches, fan_fields, ground_parts, pushers
+from .seek import Node, PressSwitch, ReachFloor, Seeker, SlidePusher, commands, labels
 from .sim import Sim, State
 from .space import ground, ground_with
 
@@ -46,6 +47,10 @@ RACE_GAIN = 15  # frames a race must gain for another to be run
 PORTFOLIO = 400  # tries a search of a sector goes on with before the next has its turn
 RETRY_TRIES = 3 * PORTFOLIO  # try a settled entry before spending the rest of the budget
 WORLD_RETRY_AT = 3 * RETRY_TRIES  # revisit changed terrain after the regular search stalls
+SWITCH_TRIES = 8000
+WEIGHT_TRIES = 2100
+PUSHER_TRIES = 4600
+RETURN_TRIES = 2600
 SURE_OF = 12  # plays a little off a way is tried with
 SAME_PART = 3.0  # a body this near a part of its name is that part
 
@@ -133,6 +138,8 @@ class Solver:
         self.scene = scenes.load(path, nmo, hidden=True)
         self.parts = ground_parts(path, game, nmo, pushables=True)
         self.fans = fan_fields(path, game, nmo)
+        self.bridge_switches = bridge_switches(path, nmo)
+        self.pushers = pushers(path, nmo)
         self.ground = ground(self.scene, self.parts)  # as it all stands: for its marks
         marks = self.ground.marks
         self.trafos = {n: at for n, at in marks.items() if n.startswith('P_Trafo_')}
@@ -362,12 +369,19 @@ class Solver:
     def _seeker(
         self, sector: int, there: State, sim: Sim, n: int, *,
         retry: bool = False, guide: Guide | None = None,
+        objective: PressSwitch | SlidePusher | ReachFloor | None = None,
     ) -> Seeker:
         """The n-th search of a sector (from 0), each with a seed and weights of its own."""
+        parts = self.loose(there)
         return Seeker(
             guide or self.guide(sector, there, retry=retry), sim, self.log,
             bodies=there.bodies, seed=n + 1,
-            greed=GREEDS[n % len(GREEDS)], turns=there.turns, parts=self.loose(there),
+            greed=GREEDS[n % len(GREEDS)], turns=there.turns, parts=parts,
+            switches={body: self.bridge_switches[part.name] for body, part in parts.items()
+                      if part.name in self.bridge_switches},
+            pushers={body: self.pushers[part.name] for body, part in parts.items()
+                     if part.name in self.pushers},
+            objective=objective,
         )
 
     def _portfolio(
@@ -378,6 +392,9 @@ class Solver:
         Return the first successful search and any commands it ran before
         searching. If none arrives, return the regular search that got nearest.
         """
+        run = self._try_mechanisms(sector, there, sim, tries, at_checkpoint)
+        if run is not None:
+            return run
         run = self._try_momentum(sector, there, sim, min(tries, RETRY_TRIES))
         if run is not None:
             return run
@@ -421,6 +438,176 @@ class Solver:
             for seeker in seekers:
                 if seeker is not selected:
                     seeker.close()
+
+    def _try_mechanisms(
+        self, sector: int, there: State, sim: Sim, tries: int, at_checkpoint: bool,
+    ) -> _Attempt | None:
+        """Seek the mechanism actions, then continue in the same game."""
+        loose = self.loose(there)
+        mechanisms: list[PressSwitch | SlidePusher] = [
+            PressSwitch(self.bridge_switches[part.name], body)
+            for body, part in loose.items() if part.name in self.bridge_switches
+        ]
+        mechanisms.extend(
+            SlidePusher(self.pushers[part.name], body, there.bodies[body][1])
+            for body, part in loose.items() if part.name in self.pushers
+        )
+        pending: deque[PressSwitch | SlidePusher | ReachFloor] = deque(
+            sorted(mechanisms, key=lambda goal: math.dist(goal.approach, sim.state.at))
+        )
+        if not pending or tries < 2:
+            return None
+        entry = sim
+        approach: list[str] = []
+        before: list[str] = []
+        spent = 0
+        try:
+            if at_checkpoint:
+                # Levelinit can reuse a mechanism's body ID in the incoming sector.
+                # Start these objectives after that sector's bodies have appeared.
+                entry = sim.fork()
+                while entry.state.frame < there.frame:
+                    command = f'step {there.frame - entry.state.frame} 0'
+                    state = entry.run(command)
+                    if state.deaths != sim.state.deaths or state.checkpoints != sim.state.checkpoints:
+                        return None
+                    approach.append(command)
+                    before.append('wait for sector')
+            while pending:
+                objective = pending.popleft()
+                if objective.reached(entry.state):
+                    continue
+                switch = isinstance(objective, PressSwitch)
+                returning = isinstance(objective, ReachFloor)
+                limit = SWITCH_TRIES if switch else RETURN_TRIES if returning else PUSHER_TRIES
+                budget = min(limit, tries * 3 // 4 - spent)
+                if budget <= 0:
+                    return None
+                candidates = [objective] if returning else self._mechanism_actions(objective, there)
+                part = (objective.part if returning else
+                        (objective.switch if switch else objective.pusher).part).split(':')[0]
+                kind = 'switch' if switch else 'return' if returning else 'pusher'
+                ways = self.ways(there)
+                if returning:
+                    ways = ways.supported_routes(objective.avoid)
+                for action in candidates:
+                    weighted = not returning and action.weight is not None
+                    cap = min(budget, WEIGHT_TRIES) if weighted else budget
+                    guide = Guide(
+                        ways, action.approach, goal_ball=action.material,
+                    )
+                    seeker = self._seeker(sector, there, entry, 0, guide=guide, objective=action)
+                    self.log(f'  seek {kind} {part}')
+                    goal = None
+                    try:
+                        goal = seeker.seek(cap)
+                        spent += seeker.tries
+                        budget -= seeker.tries
+                        if goal is None:
+                            self._report_failure(seeker)
+                            if budget <= 0:
+                                break
+                            continue
+                        if goal.state.checkpoints > sim.state.checkpoints or goal.state.finished:
+                            seeker.objective = None
+                            attempt = _Attempt(
+                                seeker, goal, approach, before, None if entry is sim else entry,
+                                spent - seeker.tries,
+                            )
+                            entry = sim
+                            seeker.close(keep=goal)
+                            return attempt
+                        status = 'reached' if returning else 'cleared'
+                        self.log(
+                            f'  {part} {status} at frame {goal.state.frame}; {seeker.tries} tries'
+                        )
+                        approach.extend(commands(goal))
+                        before.extend(labels(goal))
+                        continue_from = goal.sim.fork()
+                        break
+                    finally:
+                        if goal is None or seeker.objective is not None:
+                            seeker.close()
+                if goal is None:
+                    return None
+                if entry is not sim:
+                    entry.close()
+                entry = continue_from
+                onward = (pending[0].approach if pending else
+                          self.ground.marks[self.goals[sector - 1]])
+                if isinstance(objective, SlidePusher):
+                    pending.appendleft(self._pusher_exit(objective, onward, entry.state.ball))
+                elif switch and not weighted:
+                    pending.appendleft(self._bridge_entry(objective, onward, entry.state.ball))
+            if entry is sim:
+                return None
+            seeker = self._seeker(sector, there, entry, 0)
+            attempt = _Attempt(seeker, approach=approach, approach_labels=before,
+                               entry=entry, prior_tries=spent)
+            entry = sim
+            try:
+                attempt.goal = seeker.seek(max(1, tries - spent))
+                if attempt.goal is not None:
+                    return attempt
+                self._report_failure(seeker)
+                return None
+            finally:
+                if attempt.goal is None:
+                    attempt.close()
+        finally:
+            if entry is not sim:
+                entry.close()
+
+    @staticmethod
+    def _pusher_exit(
+        slide: SlidePusher, onward: tuple[float, float, float], ball: str,
+    ) -> ReachFloor:
+        """Choose the far side of the pusher's perpendicular lane."""
+        x, y, z = slide.start
+        dx, dz = slide.pusher.axis
+        side = math.copysign(1.0, (onward[2] - z) * dx - (onward[0] - x) * dz)
+        at = (
+            math.floor(x - side * 12.5 * dz) + 0.5,
+            round(y + 1.1, 1),
+            math.floor(z + side * 12.5 * dx) + 0.5,
+        )
+        return ReachFloor(slide.pusher.part, at, ball)
+
+    @staticmethod
+    def _bridge_entry(
+        press: PressSwitch, onward: tuple[float, float, float], ball: str,
+    ) -> ReachFloor:
+        """Find the road on the approach side of the deployed plank."""
+        x, y, z = press.switch.pedal
+        dx, dz = press.switch.towards
+        side = math.copysign(1.0, (onward[2] - z) * dx - (onward[0] - x) * dz)
+        at = (
+            math.floor(x + 13.0 * dx + side * 12.5 * dz) + 0.5,
+            round(y - 0.1, 1),
+            math.floor(z + 13.0 * dz - side * 12.5 * dx) + 0.5,
+        )
+        return ReachFloor(press.switch.part, at, ball, avoid=press.switch.part)
+
+    @staticmethod
+    def _mechanism_actions(
+        objective: PressSwitch | SlidePusher, there: State,
+    ) -> list[PressSwitch | SlidePusher]:
+        """Try aligned loose stones before bringing the player to the mechanism."""
+        if isinstance(objective, PressSwitch):
+            x, y, z = objective.switch.pedal
+            dx, dz = objective.switch.towards
+        else:
+            x, y, z = objective.start
+            dx, dz = objective.pusher.axis
+        weights = []
+        for body, (name, at) in (there.bodies or {}).items():
+            if not name.startswith('P_Ball_Stone'):
+                continue
+            rx, rz = x - at[0], z - at[2]
+            along = rx * dx + rz * dz
+            if 5.0 < along < 60.0 and abs(rx * dz - rz * dx) < 4.0 and y - 2 <= at[1] < y + 20:
+                weights.append((along, replace(objective, weight=(body, at))))
+        return [action for _, action in sorted(weights, key=lambda item: item[0])] + [objective]
 
     def _try_momentum(self, sector: int, there: State, sim: Sim, tries: int) -> _Attempt | None:
         """Try a route with room to gain speed before steep climbs."""
