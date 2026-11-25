@@ -10,7 +10,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import numpy as np
 
 from ballance.autoplay.book import Book
-from ballance.autoplay.guide import NOWHERE, SETTLE_TRIES, Guide, Ways, part_kind
+from ballance.autoplay.guide import NOWHERE, SETTLE_TRIES, Flight, Guide, Lift, Ways, part_kind
+from ballance.autoplay.modules import FanField
 from ballance.autoplay.seek import Seeker
 from ballance.autoplay.space import _holding
 from ballance.autoplay.steer import format_points, parse
@@ -166,6 +167,53 @@ class GuideTests(unittest.TestCase):
 
 
 class SearchTests(unittest.TestCase):
+    def test_lift_steers_into_the_air_and_waits_for_landing_height(self):
+        terrain = ground((0, 8, 0, 5, 7), (12, 18, 1, 4, 15))
+        fan = FanField((7.5, 1.0, 1.5), (9.5, 17.0, 3.5))
+        guide = Guide(terrain, (16.5, 15.0, 2.5), [fan])
+        state = SimpleNamespace(at=(1.5, 9.0, 2.5), ball='Paper')
+        seeker = SimpleNamespace(guide=guide)
+        guide.start_from(state.at, state.ball)
+        lift = next(
+            guide.condition(step) for step in guide.steps(state.at, state.ball, 30)
+            if isinstance(guide.condition(step), Lift)
+        )
+        self.assertFalse(any(
+            isinstance(guide.condition(step), Lift)
+            for step in guide.steps(state.at, 'Wood', 30)
+        ))
+
+        command, _ = Seeker.guided(seeker, state, 30, rush=True)
+        takeoff, landing = parse(command.split()[-1])[-2:]
+        self.assertEqual((takeoff.x, takeoff.z), (8.5, 2.5))
+        self.assertGreater(takeoff.y, lift.height)
+        self.assertLessEqual(takeoff.y, lift.ceiling)
+        self.assertGreaterEqual(landing.x, 12.0)
+        self.assertIsNone(landing.y)
+
+    def test_flight_requires_reachable_speed_and_keeps_the_launch_point(self):
+        terrain = ground(
+            (0, 10, 0, 4, 0), (18, 28, 0, 4, 0), (0, 4, 4, 36, 0),
+            (0, 28, 36, 40, 0), (24, 28, 4, 36, 0),
+        )
+        guide = Guide(terrain, (26.5, 0.0, 1.5), flight_doubt=0.0)
+        state = SimpleNamespace(at=(2.5, 2.0, 1.5), ball='Wood', velocity=(0.0, 0.0, 0.0))
+        seeker = Seeker.__new__(Seeker)
+        seeker.guide = guide
+        guide.start_from(state.at, state.ball)
+        jump = next(
+            step for step in guide.steps(state.at, state.ball, 32)
+            if isinstance(guide.condition(step), Flight)
+        )
+        self.assertTrue(any(p[2] >= 36 for p in guide.ahead(state.at, 'Paper', 140)))
+
+        command, _ = seeker.guided(state, 32)
+        points = parse(command.split()[-1])
+        for point, node in zip(points, jump[:2]):
+            x, _, z = guide.place(node)
+            self.assertEqual((point.x, point.z), (x, z))
+        self.assertEqual(points[0].hold, -1)
+
     def test_side_push_uses_supported_ground_off_the_pivot(self):
         state = SimpleNamespace(
             at=(25.0, 2.0, 12.0),

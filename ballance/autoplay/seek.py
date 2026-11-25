@@ -45,7 +45,7 @@ from dataclasses import dataclass, field, replace
 
 import numpy as np
 
-from .guide import BALL_UP, Guide
+from .guide import BALL_UP, EASY, Flight, Guide, Lift
 from .sim import DOWN, LEFT, RIGHT, UP, Sim, State
 from .steer import SteerPoint, format_points, simplify
 
@@ -60,6 +60,8 @@ LIVE = 320  # copies of the game waiting at once
 TURN = 4  # states gone on from in a turn
 SLOWEST = 0.1  # units a frame: the least the ball is taken to make on a way
 SPARE = 120  # frames more than that a try may take
+LIFT_WAIT = 100  # extra frames to gain height in a fan
+LIFT_CLEARANCE = (1.7, 2.5, 3.4)  # heights above the landing ball centre to try
 TAIL = 45.0  # cells of the way past where a try ends that it is given, to see the road by
 MOVED = 1.0  # a body this far off where it began has been moved
 TURNED = 0.35  # one where it began, an axis of it this far off, has been turned (20 degrees)
@@ -384,17 +386,41 @@ class Seeker:
         (rush), to a side, to a stop there, at pace times the speeds it is
         steered at, or slowly and held to the line (careful: for an edge, a
         beam, a way through something)."""
-        way = self.guide.ahead(state.at, state.ball, cells + TAIL)
-        if len(way) < 2:
+        steps = self.guide.steps(state.at, state.ball, cells + TAIL)
+        if not steps:
             return None
-        gone, cut = 0.0, len(way) - 1
-        for n in range(1, len(way)):
-            gone += math.dist(way[n - 1], way[n])
-            if gone >= cells:
-                cut = n
-                break
+        way = [self.guide.place(steps[0][0])]
+        gone, cut = 0.0, 0
+        flight = None
         on = (state.at[0], state.at[1] - BALL_UP, state.at[2])
-        points = simplify([on] + self.straight(on, way[1 : cut + 1]))[1:]
+        for n, step in enumerate(steps, 1):
+            condition = self.guide.condition(step)
+            landing = self.guide.place(step[1])
+            if isinstance(condition, Lift):
+                if gone < cells:
+                    points = simplify([on] + way)[1:]
+                    clearance = LIFT_CLEARANCE[0 if careful else 2 if rush else 1]
+                    height = min(condition.ceiling, condition.height + clearance)
+                    points.append(SteerPoint(condition.x, condition.z, height))
+                    points.append(SteerPoint(landing[0], landing[2], precision=careful))
+                    distance = gone + math.dist(way[-1], landing)
+                    frames = int(distance / SLOWEST) + SPARE + LIFT_WAIT
+                    return f'steer {frames} 0 {format_points(points)}', distance
+                # Lookahead ends on the approach until an option takes the lift.
+                break
+            if gone < cells:
+                if flight is None and isinstance(condition, Flight) and condition.speed >= EASY:
+                    flight = n, condition
+                gone += math.dist(way[-1], landing)
+                cut = n
+            way.append(landing)
+        if cut == 0:
+            return None
+        if flight is not None and not (rush or careful or aside or stop):
+            n, crossing = flight
+            points = self._flight_points(on, way, n, cut, state.velocity, crossing)
+        else:
+            points = simplify([on] + self.straight(on, way[1 : cut + 1]))[1:]
         if aside:
             dx, dz = points[-1].x - state.at[0], points[-1].z - state.at[2]
             length = math.hypot(dx, dz) or 1.0
@@ -402,7 +428,9 @@ class Seeker:
                 p.x, p.z = p.x - dz / length * aside, p.z + dx / length * aside
         # the road on from there, for it to see: it ends as it comes to these
         ahead = [] if stop else simplify([way[cut]] + self.straight(way[cut], way[cut + 1 :]))[1:]
-        if gone < cells or len(way) - 1 == cut or math.dist(way[-1], self.guide.goal) < 3.0:
+        if len(way) == len(steps) + 1 and (
+            gone < cells or len(way) - 1 == cut or math.dist(way[-1], self.guide.goal) < 3.0
+        ):
             # the way ends at the goal: on to where the goal itself is
             ahead.append(SteerPoint(self.guide.goal[0], self.guide.goal[2]))
             if cut == len(way) - 1:
@@ -417,6 +445,27 @@ class Seeker:
         points += ahead
         paced = f'pace={pace:g} ' if pace != 1.0 else ''
         return f'steer {frames} {len(ahead)} {paced}{format_points(points)}', gone
+
+    def _flight_points(
+        self, on: Point3, way: list[Point3], step: int, cut: int,
+        velocity: Point3, flight: Flight,
+    ) -> list[SteerPoint]:
+        """Keep the launch and landing in the command, with room to accelerate on line."""
+        launch, landing = way[step - 1], way[step]
+        dx, dz = landing[0] - launch[0], landing[2] - launch[2]
+        length = math.hypot(dx, dz)
+        dx, dz = dx / length, dz / length
+        approach = simplify([on] + self.straight(on, way[1:step]))[1:]
+        if not approach:
+            approach.append(SteerPoint(launch[0], launch[2]))
+        approach[-1].hold = -1
+        if velocity[0] * dx + velocity[2] * dz < flight.speed:
+            for point in reversed(approach[:-1]):
+                x, z = launch[0] - point.x, launch[2] - point.z
+                if x * dx + z * dz < 0.0 or abs(x * dz - z * dx) > BESIDE_LINE:
+                    break
+                point.hold = -1
+        return approach + simplify([landing] + self.straight(landing, way[step + 1 : cut + 1]))
 
     def clear(self, a: Point3, b: Point3) -> bool:
         """Whether the straight from a to b (places on the ground) runs over

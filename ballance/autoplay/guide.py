@@ -37,10 +37,12 @@ import heapq
 import math
 from collections import defaultdict, deque
 from collections.abc import Iterator
+from dataclasses import dataclass
 
 import numpy as np
 
 from .book import Book
+from .modules import FanField
 from .search import CLIMB, Node, nearest, neighbours
 from .space import SAME, room, tops
 from .terrain import CELL, Terrain, centre
@@ -55,6 +57,7 @@ FASTEST = 0.75  # the most it is taken to fly off an edge at, by any ball
 TOP_SPEED = {'Wood': 0.6, 'Stone': 0.6, 'Paper': 0.5}
 DOUBT = 200.0  # losses taken before any is seen, a unit a frame a flight asks beyond TOP_SPEED
 RUN_DOWN = 0.35  # more than FASTEST a flight may need, where a run down to it gives the rest
+FLIGHT_SPEED_MARGIN = 0.35  # room for errors in the sampled edge and takeoff tangent
 RUN_UP = 25  # cells behind an edge looked along for ground falling to it, a run down to it
 ROLLING = 5.0 / 7.0  # of what a ball loses in height, the part that is speed (a solid ball)
 SAG = 1.0  # a ball this far under an edge as it comes to it still gets on
@@ -68,12 +71,12 @@ LEVEL = 1.0  # ground this near in height beside a node goes on from it
 BEAM_COST = 4.0  # a step along a ridge, times its length: taken where nothing else goes
 MOST_RISE = 1.4  # the most a roll climbs from one cell to the next
 LIFT_REACH = 14  # cells: how far from a fan the ground it lifts the ball to may be
-LIFT_RISE = (3.0, 45.0)  # how much higher it is
+LIFT_RISE = 3.0  # a landing must be this much above the approach
 LIFT_COST = 20.0
+LIFT_COAST = 4.25  # the ball's centre can coast above the top of the air volume
 SWITCH_COST = 15.0  # a trafo taken
 TRAFO_REACH = 4.3  # the game tests the ball centre in three dimensions
 TRAFO_TARGET = 1.6  # the tighter target used by the regular guide
-AT_FAN = 2.5
 UNKNOWN_COST = (40.0, 3.0, 6.0)  # a break crossed somehow: at least, a cell, a unit climbed
 BREAKS = 24  # the most breaks crossed so
 BY_PART = 12.0  # a break this near a part that moves is crossed by it
@@ -117,6 +120,24 @@ def _band(value: float, bands: tuple) -> float:
     return next((b for b in bands if value <= b), bands[-1])
 
 
+def _flight_allowed(ball: str, kind: tuple) -> bool:
+    # The speed band already discounts speed the ground can supply on the way down.
+    return kind[0] != 'flight' or kind[1] <= TOP_SPEED[ball] + FLIGHT_SPEED_MARGIN
+
+
+@dataclass(frozen=True, slots=True)
+class Flight:
+    speed: float  # horizontal speed at the edge
+
+
+@dataclass(frozen=True, slots=True)
+class Lift:
+    x: float
+    z: float
+    height: float  # minimum centre height for leaving the air column
+    ceiling: float
+
+
 class Ways:
     """What a ball may do on a ground: to each node, the nodes it is come to
     from, at what cost and by which kind of step (back; lifts for paper
@@ -124,7 +145,7 @@ class Ways:
     ground's edges (rim)."""
 
     def __init__(
-        self, ground: Terrain, fans: list[Point3] = (), trafos: dict[str, Point3] | None = None,
+        self, ground: Terrain, fans: list[FanField] = (), trafos: dict[str, Point3] | None = None,
         in_way: dict[Node, str] | None = None, on_top: dict[Node, str] | None = None,
         loose: list[tuple[str, Point3]] = (),
     ) -> None:
@@ -155,6 +176,7 @@ class Ways:
         self._kinds: dict[tuple, int] = {}
         self.back: dict[Node, list[tuple[Node, float, int]]] = defaultdict(list)
         self.lifts: dict[Node, list[tuple[Node, float, int]]] = defaultdict(list)
+        self.lift_conditions: dict[tuple[Node, Node], Lift] = {}
         layers = ground.layers
         self.grades = self._grades()
         self.width: dict[Node, int] = {}
@@ -545,24 +567,45 @@ class Ways:
                         )
                     any_[a, b, c] = False
 
-    def _lift(self, fan: Point3) -> None:
+    def _lift(self, fan: FanField) -> None:
+        """Link supports that meet the air volume to higher ground outside it."""
         layers = self.ground.layers
-        fi, fj = math.floor(fan[0] / CELL), math.floor(fan[2] / CELL)
+        x, z = ((fan.low[axis] + fan.high[axis]) / 2 for axis in (0, 2))
+        fi, fj = math.floor(x / CELL), math.floor(z / CELL)
+        x0, x1 = fan.low[0] - BALL_UP, fan.high[0] + BALL_UP
+        z0, z1 = fan.low[2] - BALL_UP, fan.high[2] + BALL_UP
         feet = [
-            (i, j, k)
-            for (i, j), heights in layers.items()
-            if math.hypot(centre(i) - fan[0], centre(j) - fan[2]) < AT_FAN
-            for k, h in enumerate(heights)
-            if abs(h - fan[1]) < 4.0
+            ((i, j, k), h)
+            for i in range(math.floor(x0 / CELL), math.floor(x1 / CELL) + 1)
+            for j in range(math.floor(z0 / CELL), math.floor(z1 / CELL) + 1)
+            if x0 <= centre(i) <= x1 and z0 <= centre(j) <= z1
+            for k, h in enumerate(layers.get((i, j), ()))
+            if fan.low[1] - 2 * BALL_UP <= h <= fan.high[1]
         ]
+        if not feet:
+            return
+        ceiling = fan.high[1] + LIFT_COAST
+        kind = self.kind(('lift',))
         for di in range(-LIFT_REACH, LIFT_REACH + 1):
             for dj in range(-LIFT_REACH, LIFT_REACH + 1):
-                for k, h in enumerate(layers.get((fi + di, fj + dj), [])):
-                    if LIFT_RISE[0] <= h - fan[1] <= LIFT_RISE[1]:
-                        for foot in feet:
-                            self.lifts[(fi + di, fj + dj, k)].append(
-                                (foot, LIFT_COST + math.hypot(di, dj) * CELL, self.kind(('lift',)))
-                            )
+                i, j = fi + di, fj + dj
+                if x0 <= centre(i) <= x1 and z0 <= centre(j) <= z1:
+                    continue
+                cost = LIFT_COST + math.hypot(centre(i) - x, centre(j) - z)
+                for k, h in enumerate(layers.get((i, j), ())):
+                    if h + BALL_UP >= ceiling:
+                        continue
+                    land = (i, j, k)
+                    lift = Lift(x, z, h + BALL_UP, ceiling)
+                    for foot, height in feet:
+                        if h - height >= LIFT_RISE:
+                            self.lifts[land].append((foot, cost, kind))
+                            edge = (foot, land)
+                            old = self.lift_conditions.get(edge)
+                            if old is None or cost < LIFT_COST + math.hypot(
+                                centre(i) - old.x, centre(j) - old.z,
+                            ):
+                                self.lift_conditions[edge] = lift
 
 
 class Guide:
@@ -570,7 +613,7 @@ class Guide:
         self,
         ways: Ways | Terrain,
         goal: Point3,
-        fans: list[Point3] = (),
+        fans: list[FanField] = (),
         trafos: dict[str, Point3] | None = None,
         book: Book | None = None,
         *,
@@ -612,6 +655,7 @@ class Guide:
                     self.flight_doubt * max(0.0, kind[1] - TOP_SPEED[ball])
                     if kind[0] == 'flight' else 0.0,
                 )
+                if _flight_allowed(ball, kind) else math.inf
                 for kind in self.ways.kinds
             ]
             for ball in BALLS
@@ -688,11 +732,11 @@ class Guide:
         self._settle()
         if self.origin in self.cost:
             return
-        onward: dict[Node, list[tuple[Node, bool]]] = defaultdict(list)  # and: as paper only
+        onward: dict[Node, list[tuple[Node, bool, int]]] = defaultdict(list)
         for source, paper in ((self.back, False), (self.lifts, True)):
             for node, steps in source.items():
-                for prior, _, _ in steps:
-                    onward[prior].append((node, paper))
+                for prior, _, kind in steps:
+                    onward[prior].append((node, paper, kind))
         for _ in range(BREAKS):
             if self.origin in self.cost:
                 return
@@ -701,9 +745,12 @@ class Guide:
             queue = deque(near)
             while queue:
                 node, ball = queue.popleft()
-                for step, paper in onward.get(node, []):
+                for step, paper, kind in onward.get(node, []):
                     state = (step, self.switch.get(step, ball))
-                    if state not in near and (ball == 'Paper' or not paper):
+                    if (
+                        state not in near and (ball == 'Paper' or not paper)
+                        and _flight_allowed(ball, self.ways.kinds[kind])
+                    ):
                         near.add(state)
                         queue.append(state)
             best = (math.inf, None, None)
@@ -726,8 +773,9 @@ class Guide:
             u, v = best[1], best[2]
             rise = max(0.0, self.place(v)[1] - self.place(u)[1])
             cost = UNKNOWN_COST[0] + UNKNOWN_COST[1] * best[0] + UNKNOWN_COST[2] * rise
-            self.unknown[v].append((u, cost, self.ways.unknown(self.place(u), self.place(v))))
-            onward[u].append((v, False))
+            kind = self.ways.unknown(self.place(u), self.place(v))
+            self.unknown[v].append((u, cost, kind))
+            onward[u].append((v, False, kind))
             self._settle()
 
     def spot(self, node: Node) -> tuple:
@@ -808,6 +856,19 @@ class Guide:
             gone += math.dist(self.place(node), self.place(step))
             node, ball = step, then
         return found
+
+    def condition(self, step: tuple[Node, Node, str, int]) -> Flight | Lift | None:
+        """The physical condition for a chosen edge, apart from its cost kind."""
+        start, end, _, kind = step
+        name = self.ways.kinds[kind][0]
+        if name == 'lift':
+            return self.ways.lift_conditions[(start, end)]
+        if name == 'flight':
+            x, h, z = self.place(start)
+            tx, th, tz = self.place(end)
+            time = math.sqrt(2.0 * (max(h - th, 0.0) + SAG) / GRAVITY)
+            return Flight(math.hypot(tx - x, tz - z) / time)
+        return None
 
     def ahead_kind(self, at: Point3, ball: str, cells: float) -> tuple:
         """The kind of the first step of the way ahead that is no roll on

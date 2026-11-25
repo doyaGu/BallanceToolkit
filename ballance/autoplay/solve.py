@@ -31,7 +31,7 @@ from ..view.scene import SceneObject
 from .book import Book
 from .guide import GRADE_LIMITS, Guide, Ways, part_kind
 from .level import START_BALLS
-from .modules import fans, ground_parts
+from .modules import fan_fields, ground_parts
 from .seek import Node, Seeker, commands, labels
 from .sim import Sim, State
 from .space import ground, ground_with
@@ -132,7 +132,7 @@ class Solver:
         path = game / '3D Entities' / 'Level' / f'Level_{level:02d}.NMO'
         self.scene = scenes.load(path, nmo, hidden=True)
         self.parts = ground_parts(path, game, nmo, pushables=True)
-        self.fans = [f.at for f in fans(path, nmo)]
+        self.fans = fan_fields(path, game, nmo)
         self.ground = ground(self.scene, self.parts)  # as it all stands: for its marks
         marks = self.ground.marks
         self.trafos = {n: at for n, at in marks.items() if n.startswith('P_Trafo_')}

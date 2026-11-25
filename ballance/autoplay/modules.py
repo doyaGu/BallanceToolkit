@@ -19,6 +19,7 @@ from pathlib import Path
 from ..core.nmo import Nmo, place, turn
 from ..core.obj import Triangle, read_obj
 from ..view.scene import SceneObject, _cached, level_objects, load_level
+from .terrain import Point3
 
 PLACEHOLDER = re.compile(r'^(P_Modul_\d+|P_Box|P_Ball_(?:Paper|Wood|Stone))_\d+$')
 # mechanisms, and the boxes and loose balls to push
@@ -174,3 +175,31 @@ def ground_parts(
 
 def fans(level: Path, nmo: Nmo) -> list[Placed]:
     return [p for p in placed(level, nmo) if p.kind == FAN]
+
+
+@dataclass(frozen=True, slots=True)
+class FanField:
+    low: Point3
+    high: Point3
+
+
+def fan_fields(level: Path, game: Path, nmo: Nmo) -> list[FanField]:
+    """World bounds of the mesh that detects contact with the fan's air."""
+    found = fans(level, nmo)
+    if not found:
+        return []
+    field = next((p for p in template(game, nmo, FAN)
+                  if p.name == 'P_Modul_18_Kollisionsquader'), None)
+    if field is None:
+        return []
+    points = {p for face in field.triangles for p in face.points}
+    if not points:
+        return []
+    fields = []
+    for fan in found:
+        axes = tuple(zip(*(place(fan.matrix, p) for p in points)))
+        fields.append(FanField(
+            tuple(min(axis) for axis in axes),
+            tuple(max(axis) for axis in axes),
+        ))
+    return fields
