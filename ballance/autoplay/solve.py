@@ -49,6 +49,7 @@ RACE_GAIN = 15  # frames a race must gain for another to be run
 PORTFOLIO = 400  # tries a search of a sector goes on with before the next has its turn
 RETRY_TRIES = 3 * PORTFOLIO  # try a settled entry before spending the rest of the budget
 WORLD_RETRY_AT = 3 * RETRY_TRIES  # revisit changed terrain after the regular search stalls
+REGULAR_COST_RATIO = 3.0  # try the simpler guide first when the estimated costs diverge
 SWITCH_TRIES = 8000
 WEIGHT_TRIES = 2100
 PUSHER_TRIES = 4600
@@ -231,15 +232,23 @@ class Solver:
             self._terrain_search = first <= end and self._needs_material_change(first, sim)
             for sector in range(first, end + 1):
                 at_checkpoint = bool(solution.legs and solution.legs[-1].sector == sector - 1)
-                while True:
+                terrain_search = self._terrain_search
+                preferred = terrain_search
+                if terrain_search and at_checkpoint and self._prefer_regular(sector, sim):
+                    preferred = False
+                    self.log('  prefer regular terrain guidance for this sector')
+                for mode in (preferred, not preferred):
+                    self._terrain_search = mode
+                    if mode != preferred:
+                        self.log('  retry with slope and mechanism guidance' if mode else
+                                 '  retry with regular terrain guidance')
                     found = self._find_leg(
                         sector, sim, at_checkpoint, tries=tries, seeds=seeds,
                         again_times=again_times, shorten=shorten, sure=sure, race=race,
                     )
-                    if found is not None or self._terrain_search:
+                    if found is not None:
                         break
-                    self._terrain_search = True
-                    self.log('  retry with slope and mechanism guidance')
+                self._terrain_search = terrain_search or self._terrain_search
                 if found is None:
                     solution.missed.append(sector)
                     if not on or sector == end:
@@ -257,6 +266,18 @@ class Solver:
         finally:
             sim.close()
         return solution
+
+    def _prefer_regular(self, sector: int, sim: Sim) -> bool:
+        """Try both terrain models when their estimates disagree substantially."""
+        start = sim.state
+        guide = self.guide(sector, self._bodies(sim))
+        guide.start_from(start.at, start.ball)
+        cost = guide.remaining(start.at, start.ball)
+        if cost < REGULAR_COST_RATIO * math.dist(start.at, guide.goal):
+            return False
+        regular = Guide(guide.ways.regular(), guide.goal, book=self.book)
+        regular.start_from(start.at, start.ball)
+        return REGULAR_COST_RATIO * regular.remaining(start.at, start.ball) < cost
 
     def _find_leg(
         self, sector: int, sim: Sim, at_checkpoint: bool, *,
