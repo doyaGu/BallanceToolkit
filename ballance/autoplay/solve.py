@@ -688,6 +688,10 @@ class Solver:
                     self.log(f'  continue from opened bridge {part}')
                     continue
                 if goal is None:
+                    if isinstance(objective, ReachFloor) and not objective.run_up:
+                        # Mechanism is already cleared; keep the live world state and continue.
+                        self.log(f'  continue from cleared {part}')
+                        continue
                     return None
                 if entry is not sim:
                     entry.close()
@@ -736,7 +740,8 @@ class Solver:
                     [objective], RETURN_TRIES, flight_doubt=0.0,
                 )
             return _MechanismSearch(
-                objective.part, 'return', ways.supported_routes(objective.avoid),
+                objective.part, 'return',
+                ways.supported_routes(objective.avoid, allow_steps=objective.avoid is None),
                 [objective], RETURN_TRIES,
             )
         if isinstance(objective, LowerStack):

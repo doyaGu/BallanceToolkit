@@ -206,6 +206,7 @@ class Ways:
                         continue
                     node = (i, j, k)
                     self.back[step].append((node, *self._step(node, step, rise, cost)))
+        self._seesaw_bridges()
         self.rim: set[Node] = set()
         self.flights: list[tuple[Node, Node]] = []
         self.flight_conditions: dict[tuple[Node, Node], Flight] = {}
@@ -321,12 +322,118 @@ class Ways:
         })
         return new
 
-    def supported_routes(self, avoid: str | None = None) -> Ways:
+    def _seesaw_bridges(
+        self, names: set[str] | None = None, own: set[Node] | None = None,
+    ) -> None:
+        """Connect each tilted seesaw's high end one-way to the floor it tips down to."""
+        groups: dict[str, list[Node]] = defaultdict(list)
+        for node, name in self.on_top.items():
+            if node in self.dead or part_kind(name) != 'P_Modul_30_Wippe':
+                continue
+            if names is None or name in names:
+                groups[name].append(node)
+        if not groups:
+            return
+        ride_kind = self.kind(('ride', 'P_Modul_30_Wippe'))
+        layers = self.ground.layers
+        for name, nodes in groups.items():
+            # Keep only the top deck layer per cell so underside rests do not skew tilt axis.
+            by_cell: dict[tuple[int, int], tuple[float, Node]] = {}
+            for n in nodes:
+                h = self.place(n)[1]
+                prev = by_cell.get(n[:2])
+                if prev is None or h > prev[0]:
+                    by_cell[n[:2]] = (h, n)
+            deck = [n for _, n in by_cell.values()]
+            if len(deck) < 6:
+                continue
+            places = {n: self.place(n) for n in deck}
+            ys = [p[1] for p in places.values()]
+            y_low, y_high = min(ys), max(ys)
+            if y_high - y_low < 1.0:
+                continue
+            cx = sum(p[0] for p in places.values()) / len(places)
+            cy = sum(ys) / len(ys)
+            cz = sum(p[2] for p in places.values()) / len(places)
+            sxx = sum((p[0] - cx) ** 2 for p in places.values())
+            szz = sum((p[2] - cz) ** 2 for p in places.values())
+            sxz = sum((p[0] - cx) * (p[2] - cz) for p in places.values())
+            sxy = sum((p[0] - cx) * (p[1] - cy) for p in places.values())
+            szy = sum((p[2] - cz) * (p[1] - cy) for p in places.values())
+            det = sxx * szz - sxz * sxz
+            if det <= 1e-6:
+                continue
+            gx = (szz * sxy - sxz * szy) / det
+            gz = (sxx * szy - sxz * sxy) / det
+            grad = math.hypot(gx, gz)
+            if grad < 0.05:
+                continue
+            ax, az = gx / grad, gz / grad
+            high_pts = [p for p in places.values() if p[1] >= y_high - 1.0]
+
+            def proj(p: Point3) -> float:
+                return (p[0] - cx) * ax + (p[2] - cz) * az
+
+            def lat(p: Point3) -> float:
+                return -(p[0] - cx) * az + (p[2] - cz) * ax
+
+            max_proj = max(proj(p) for p in high_pts)
+            high_nodes = [
+                n for n, p in places.items()
+                if p[1] >= y_high - 1.2 and proj(p) >= max_proj - 2.5
+            ]
+            if not high_nodes:
+                continue
+            low_deck = sorted(p[1] for p in places.values() if proj(p) <= 0.0)
+            ref_low = low_deck[len(low_deck) // 2] if low_deck else y_low
+            tx, tz = cx + (max_proj + 3.0) * ax, cz + (max_proj + 3.0) * az
+            ci, cj = math.floor(tx / CELL), math.floor(tz / CELL)
+            landings: list[tuple[Node, Point3, float]] = []
+            for di in range(-6, 7):
+                for dj in range(-6, 7):
+                    for k, h in enumerate(layers.get((ci + di, cj + dj), ())):
+                        v = (ci + di, cj + dj, k)
+                        if v in self.dead or self.on_top.get(v) == name:
+                            continue
+                        pv = (centre(ci + di), h, centre(cj + dj))
+                        pr, lt = proj(pv), lat(pv)
+                        if (
+                            max_proj + 0.5 <= pr <= max_proj + 5.5
+                            and abs(lt) <= 3.5
+                            and ref_low - 3.5 <= h <= ref_low + 2.5
+                        ):
+                            landings.append((v, pv, lt))
+            if not landings:
+                continue
+            for u in high_nodes:
+                pu = places[u]
+                lu = lat(pu)
+                best: tuple[float, Node] | None = None
+                for v, pv, lv in landings:
+                    if abs(lv - lu) > 1.5:
+                        continue
+                    dist = math.hypot(pv[0] - pu[0], pv[2] - pu[2])
+                    if 1.0 <= dist <= 5.5 and (best is None or dist < best[0]):
+                        best = (dist, v)
+                if best is None:
+                    continue
+                dist, v = best
+                if any(prior == u and k == ride_kind for prior, _, k in self.back.get(v, ())):
+                    continue
+                if own is not None and v not in own:
+                    own.add(v)
+                    self.back[v] = list(self.back.get(v, []))
+                self.back[v].append((u, dist + 2.0, ride_kind))
+
+    def supported_routes(self, avoid: str | None = None, *, allow_steps: bool = False) -> Ways:
         """Keep floor connections for a mechanism's return, optionally avoiding the part."""
         new = copy.copy(self)
+        excluded_names = ('flight', 'blocked launch') if allow_steps else (
+            'flight', 'blocked launch', 'ride', 'climb', 'fall'
+        )
         excluded = {
             k for k, kind in enumerate(self.kinds)
-            if kind[0] in ('flight', 'blocked launch', 'ride', 'climb', 'fall')
+            if (kind[2][0] if kind[0] == 'grade' else kind[0]) in excluded_names
         }
         blocked = {
             node for by_part in (self.in_way, self.on_top)
@@ -493,6 +600,11 @@ class Ways:
                     own.add(step)
                     new.back[step] = list(new.back.get(step, []))
                 new.back[step].append((node, *new._step(node, step, rise, cost)))
+        wippe_names = {
+            name for name, _ in come if part_kind(name) == 'P_Modul_30_Wippe'
+        }
+        if wippe_names:
+            new._seesaw_bridges(names=wippe_names, own=own)
         # A blocked launch represented a crossing that required moving a part.
         # Once it moves, use the supports at its new position.
         if fresh or moved_blockers:
