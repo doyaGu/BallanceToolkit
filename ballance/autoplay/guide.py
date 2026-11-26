@@ -59,7 +59,8 @@ DOUBT = 200.0  # losses taken before any is seen, a unit a frame a flight asks b
 DOUBT_KNEE = 0.20  # smooth quadratic ramp over the first band above TOP_SPEED
 SPEED_STEP = 20  # speed quantization bins per unit/frame (0.05 resolution)
 RUN_DOWN = 0.35  # more than FASTEST a flight may need, where a run down to it gives the rest
-FLIGHT_SPEED_MARGIN = 0.35  # room for errors in the sampled edge and takeoff tangent
+FLIGHT_SPEED_MARGIN = 0.35  # default room for errors in the sampled edge and takeoff tangent
+BALL_FLIGHT_MARGIN = {'Wood': 0.30, 'Stone': 0.25, 'Paper': 0.15}
 RUN_UP = 25  # cells behind an edge looked along for ground falling to it, a run down to it
 LAUNCH_SLOPE_CELLS = 2  # continuous rising cells right behind a rim to infer launch tangent
 MAX_LAUNCH_SLOPE = 0.6  # cap on inferred upward takeoff slope
@@ -128,7 +129,8 @@ def _band(value: float, bands: tuple) -> float:
 
 def _flight_allowed(ball: str, kind: tuple) -> bool:
     # The speed band already discounts speed the ground can supply on the way down.
-    return kind[0] != 'flight' or kind[1] <= TOP_SPEED[ball] + FLIGHT_SPEED_MARGIN
+    margin = BALL_FLIGHT_MARGIN.get(ball, FLIGHT_SPEED_MARGIN)
+    return kind[0] != 'flight' or kind[1] <= TOP_SPEED[ball] + margin + 1e-9
 
 
 def _flight_doubt(ball: str, speed: float, scale: float) -> float:

@@ -258,12 +258,13 @@ class SlidePusher:
     body: int
     start: Point3
     weight: tuple[int, Point3] | None = None
+    run_back: float = 14.0
 
     @property
     def approach(self) -> Point3:
         if self.weight is not None:
             return _behind_weight(self.weight[1], self.pusher.axis)
-        p = self._on_axis(-14.5, grid=1.0)
+        p = self._on_axis(-(self.run_back + 0.5), grid=1.0)
         return p.x, self.start[1] - 1.1, p.z
 
     @property
@@ -291,10 +292,19 @@ class SlidePusher:
             )
         if state.ball != self.material or math.dist(state.at, self.approach) > 18.0:
             return []
-        start, end = self._on_axis(-14.0), self._on_axis(1.5)
-        return [('slide pusher', (
-            f'steer 420 0 {start.x:.9f},{start.z:.9f};{end.x:.9f},{end.z:.9f},,push:175',
-        ))]
+        end = self._on_axis(1.5)
+        backs = [self.run_back]
+        if self.run_back > 10.5:
+            backs.append(9.5)
+        elif self.run_back > 8.5:
+            backs.append(8.0)
+        return [
+            ('slide pusher', (
+                f'steer 420 0 {start.x:.9f},{start.z:.9f};{end.x:.9f},{end.z:.9f},,push:175',
+            ))
+            for back in backs
+            for start in (self._on_axis(-back),)
+        ]
 
 
 @dataclass(frozen=True, slots=True)
@@ -307,10 +317,17 @@ class ReachFloor:
 
     def reached(self, state: State) -> bool:
         x, y, z = self.approach
-        return state.ball == self.material and math.dist(state.at, (x, y + BALL_UP, z)) < 3.5
+        if state.ball != self.material or math.dist(state.at, (x, y + BALL_UP, z)) >= 3.5:
+            return False
+        return not self.run_up or getattr(state, 'speed', 0.0) < 0.16
 
     def actions(self, state: State) -> list[tuple[str, tuple[str, ...]]]:
-        return []
+        if not self.run_up or state.ball != self.material:
+            return []
+        x, y, z = self.approach
+        if math.dist(state.at, (x, y + BALL_UP, z)) > 12.0:
+            return []
+        return [('stage for run-up', (f'steer 180 0 {x:g},{z:g}',))]
 
 
 @dataclass(frozen=True, slots=True)
