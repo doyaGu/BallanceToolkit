@@ -46,7 +46,7 @@ from dataclasses import dataclass, field, replace
 
 import numpy as np
 
-from .guide import BALL_UP, EASY, Flight, Guide, Lift
+from .guide import BALL_UP, EASY, Flight, Guide, Lift, part_kind
 from .modules import BridgeSwitch, Pusher
 from .sim import DOWN, LEFT, RIGHT, UP, Sim, State
 from .steer import SteerPoint, format_points, simplify
@@ -917,6 +917,18 @@ class Seeker:
         frames = int(gone / SLOWEST) + SPARE
         return f'steer {frames} 0 {format_points(points)}', ahead[0]
 
+    def _push_supported(self, x: float, y: float, z: float) -> bool:
+        """Whether ground exists near (x, z) on a level or sloped approach to a movable body."""
+        layers = self.guide.ground.layers
+        i, j = math.floor(x), math.floor(z)
+        floor_y = y - BALL_UP
+        return any(
+            -4.5 <= h - floor_y <= 2.5
+            for di in (-1, 0, 1)
+            for dj in (-1, 0, 1)
+            for h in layers.get((i + di, j + dj), [])
+        )
+
     def pushes(self, state: State) -> list[tuple[str, str]]:
         """Runs at the bodies near, from each side that has ground to run from."""
         found = []
@@ -927,9 +939,10 @@ class Seeker:
             and math.dist(at, state.at) < PUSH_NEAR
         )
         for _, body, name, at in near[:3]:
+            loose_blocker = name.startswith(('P_Ball_', 'P_Box_'))
             for dx, dz in ((1, 0), (-1, 0), (0, 1), (0, -1)):
                 run = (at[0] - dx * PUSH_FROM, at[1], at[2] - dz * PUSH_FROM)
-                if not self.supported(run):
+                if not (self.supported(run) or (loose_blocker and self._push_supported(*run))):
                     continue
                 points = [
                     SteerPoint(run[0], run[2]),
@@ -942,6 +955,21 @@ class Seeker:
                         f'steer {frames} 0 {format_points(points)}',
                     )
                 )
+                if (
+                    loose_blocker and state.ball in ('Stone', 'Wood')
+                    and (at[0] - state.at[0]) * dx + (at[2] - state.at[2]) * dz >= -2.0
+                ):
+                    ram_points = [
+                        SteerPoint(run[0], run[2]),
+                        SteerPoint(at[0] + dx * 6.0, at[2] + dz * 6.0, hold=-1),
+                    ]
+                    ram_frames = int((math.dist(run, state.at) + PUSH_FROM + 6.0) / SLOWEST) + SPARE
+                    found.append(
+                        (
+                            f'ram {name}#{body} {dx:+d}{dz:+d}',
+                            f'steer {ram_frames} 0 {format_points(ram_points)}',
+                        )
+                    )
         return found
 
     def side_pushes(self, state: State) -> list[tuple[str, tuple[str, ...]]]:
@@ -1038,6 +1066,27 @@ class Seeker:
             kind = self.guide.ways.kinds[kind_idx]
             base = kind[2] if kind[0] == 'grade' else kind
             if base in (('roll', 'beam'), ('roll', 'narrow')):
+                return True
+        return False
+
+    def _seesaw_ahead(self, state: State, cells: float = 20.0) -> bool:
+        """Whether the guide's way ahead rides a tipping seesaw (P_Modul_30_Wippe)."""
+        for _, _, _, kind_idx in self.guide.steps(state.at, state.ball, cells):
+            kind = self.guide.ways.kinds[kind_idx]
+            base = kind[2] if kind[0] == 'grade' else kind
+            if base == ('ride', 'P_Modul_30_Wippe'):
+                return True
+        return False
+
+    def _blocker_ahead(self, state: State, cells: float = 16.0) -> bool:
+        """Whether the guide's way ahead runs into a loose ball or crate blocker."""
+        for _, _, _, kind_idx in self.guide.steps(state.at, state.ball, cells):
+            kind = self.guide.ways.kinds[kind_idx]
+            base = kind[2] if kind[0] == 'grade' else kind
+            if (
+                len(base) >= 2 and base[0] in ('push', 'ride')
+                and isinstance(base[1], str) and base[1].startswith(('P_Ball_', 'P_Box_'))
+            ):
                 return True
         return False
 
@@ -1149,6 +1198,11 @@ class Seeker:
             found += [
                 (label, given, 0.0, '', ()) for label, given in self.wait_crossings(state)
             ]
+            if self._seesaw_ahead(state):
+                guided('seesaw 28', 28, 'careful', careful=True, pace=0.75)
+                guided('seesaw 24 go', 24, 'go', pace=0.65)
+            if self._blocker_ahead(state):
+                found += [(label, (command,), 0.0, '', ()) for label, command in self.pushes(state)]
         if (not self.racing and self.guide.ways.terrain_search
                 and node.rounds == 0 and state.ball in ('Wood', 'Stone')):
             found += [
@@ -1270,6 +1324,12 @@ class Seeker:
                 continue
             a, b = (before.bodies or {}).get(body), (after.bodies or {}).get(body)
             if a is None or b is None:
+                continue
+            if (
+                part_kind(self.parts[body].name) == 'P_Modul_30_Wippe'
+                and math.dist(after.at, b[1]) < 12.0
+            ):
+                # Do not force idle settles while the ball is actively tipping/riding a seesaw.
                 continue
             if math.dist(a[1], b[1]) > STIR[0]:
                 return True

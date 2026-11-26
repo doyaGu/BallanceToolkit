@@ -839,6 +839,107 @@ class SearchTests(unittest.TestCase):
         open_labels = [o[0] for o in open_seeker.options(open_seeker.root)]
         self.assertEqual(open_labels[:4], ['go 32', 'go 16', 'go 8', 'rush 16'])
 
+    def test_seesaw_bridges_connect_high_end_one_way_to_far_floor(self):
+        # Low floor (0..6), tilted seesaw (6..18, y=0.5..3.8), 2-cell gap (18..20), far floor (20..26).
+        terrain = ground((0, 6, 0, 5, 0.0), (20, 26, 0, 5, 0.0))
+        on_top = {}
+        name = 'P_Modul_30_01:P_Modul_30_Wippe'
+        for i in range(6, 18):
+            h = 0.5 + (i - 6) * 0.3
+            for j in range(1, 4):
+                terrain.layers.setdefault((i, j), []).append(h)
+                on_top[(i, j, len(terrain.layers[(i, j)]) - 1)] = name
+        ways = Ways(terrain, on_top=on_top)
+
+        # Forward (low end -> high end -> tips down to far floor): smooth ride route, no flight.
+        fwd = Guide(ways, (23.5, 0.0, 2.5))
+        start_low = (3.5, 2.0, 2.5)
+        fwd.start_from(start_low, 'Wood')
+        self.assertLess(fwd.remaining(start_low, 'Wood'), 60.0)
+        fwd_kinds = [ways.kinds[k] for _, _, _, k in fwd.steps(start_low, 'Wood', 40.0)]
+        self.assertIn(('ride', 'P_Modul_30_Wippe'), fwd_kinds)
+        self.assertFalse(any(k[0] == 'flight' for k in fwd_kinds))
+
+        # Reverse (far floor -> tilted high end): no one-way seesaw bridge back up,
+        # so Guide must fall back to an expensive unknown/flight break.
+        rev = Guide(ways, (3.5, 0.0, 2.5))
+        start_far = (23.5, 2.0, 2.5)
+        rev.start_from(start_far, 'Wood')
+        rev_kinds = [ways.kinds[k] for _, _, _, k in rev.steps(start_far, 'Wood', 40.0)]
+        self.assertGreater(rev.remaining(start_far, 'Wood'), fwd.remaining(start_low, 'Wood') + 30.0)
+        self.assertTrue(any(k[0] in ('unknown', 'flight') for k in rev_kinds))
+
+        # Seeker offers steady seesaw crossing on turn 0 and does not freeze-settle while riding it.
+        class StubSim:
+            def __init__(self, state):
+                self.state = state
+
+            def close(self):
+                pass
+
+        wippe_part = SimpleNamespace(
+            name=name,
+            triangles=[SimpleNamespace(points=[(0.0, 0.0, 0.0), (1.0, 0.0, 0.0), (0.0, 0.0, 1.0)])],
+        )
+        st0 = State(0, 0, 0, False, 'Wood', start_low, (0.0, 0.0, 0.0), {9: ('P_Modul_30_Wippe', (12.0, 2.0, 2.5))}, None, {9: (1, 0, 0, 0, 1, 0, 0, 0, 1)})
+        seeker = Seeker(fwd, StubSim(st0), log=lambda *_: None, parts={9: wippe_part}, restless=set(), oscillators={})
+        opt_labels = [o[0] for o in seeker.options(seeker.root)]
+        self.assertIn('seesaw 28', opt_labels)
+        self.assertIn('seesaw 24 go', opt_labels)
+
+        before = State(10, 0, 0, False, 'Wood', (12.0, 4.0, 2.5), (0.1, 0.0, 0.0), {9: ('P_Modul_30_Wippe', (12.0, 2.0, 2.5))}, None, {9: (0.98, 0.17, 0, -0.17, 0.98, 0, 0, 0, 1)})
+        after = State(20, 0, 0, False, 'Wood', (13.0, 4.0, 2.5), (0.1, 0.0, 0.0), {9: ('P_Modul_30_Wippe', (12.0, 2.0, 2.5))}, None, {9: (0.98, -0.17, 0, 0.17, 0.98, 0, 0, 0, 1)})
+        self.assertFalse(seeker._stirring(before, after))
+
+    def test_supported_routes_allow_steps_for_recessed_pusher_return(self):
+        # Recessed lower lane (0..14) stepping up via 1.1-unit steps (14..18) to upper corridor (18..26).
+        terrain = ground((0, 14, 0, 4, -2.2), (14, 18, 0, 4, -1.1), (18, 26, 0, 4, 0.0))
+        ways = Ways(terrain)
+        start, goal = (2.5, -0.2, 1.5), (24.5, 0.0, 1.5)
+        strict_ways = ways.supported_routes()
+        strict = Guide(strict_ways, goal)
+        strict.start_from(start, 'Wood')
+        strict_kinds = [strict_ways.kinds[k] for _, _, _, k in strict.steps(start, 'Wood', 40.0)]
+        self.assertTrue(any(k[0] == 'unknown' for k in strict_kinds))
+
+        stepped_ways = ways.supported_routes(allow_steps=True)
+        stepped = Guide(stepped_ways, goal)
+        stepped.start_from(start, 'Wood')
+        stepped_kinds = [stepped_ways.kinds[k] for _, _, _, k in stepped.steps(start, 'Wood', 40.0)]
+        self.assertTrue(
+            any((k[2][0] if k[0] == 'grade' else k[0]) == 'climb' for k in stepped_kinds)
+        )
+        self.assertFalse(any(k[0] == 'unknown' for k in stepped_kinds))
+
+    def test_pushes_handles_sloped_approach_and_rams_loose_blocker_on_turn_zero(self):
+        # Ramp rising from x=0 (y=-3.0) to x=10 (y=0.0), flat corridor x=10..24 blocked across full width at x=12.
+        terrain = ground((10, 24, 0, 3, 0.0))
+        for i in range(0, 10):
+            h = -3.0 + i * 0.3
+            for j in range(0, 3):
+                terrain.layers[(i, j)] = [h]
+        in_way = {(i, j, 0): 'P_Ball_Stone_01:P_Ball_Stone_MF' for i in range(11, 14) for j in range(0, 3)}
+        ways = Ways(terrain, in_way=in_way)
+        guide = Guide(ways, (22.5, 0.0, 1.5))
+        st = State(
+            0, 0, 0, False, 'Stone', (5.5, 0.7, 1.5), (0.0, 0.0, 0.0),
+            {7: ('P_Ball_Stone_MF', (12.5, 2.0, 1.5))}, None,
+        )
+        guide.start_from(st.at, st.ball)
+
+        class StubSim:
+            def __init__(self, state):
+                self.state = state
+
+            def close(self):
+                pass
+
+        seeker = Seeker(guide, StubSim(st), log=lambda *_: None, restless=set(), oscillators={})
+        self.assertTrue(seeker._blocker_ahead(st))
+        labels_out = [o[0] for o in seeker.options(seeker.root)]
+        self.assertTrue(any(lbl.startswith('ram P_Ball_Stone_MF#7 +1+0') for lbl in labels_out))
+        self.assertTrue(any(lbl.startswith('push P_Ball_Stone_MF#7 +1+0') for lbl in labels_out))
+
     def test_async_seek_truncates_multi_command_sequence_on_early_arrival(self):
         guide = Guide(ground((0, 20, 0, 4, 0.0)), (18.5, 0.0, 1.5))
         root_state = State(0, 0, 0, False, 'Wood', (1.5, 2.0, 1.5), (0.0, 0.0, 0.0), {}, None)
