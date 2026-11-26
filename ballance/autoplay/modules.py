@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import math
 import re
+from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -211,6 +212,34 @@ class Pusher:
     def cleared(self, start: Point3, at: Point3) -> bool:
         # The plate overlaps the lane by half its five-unit width at rest.
         return abs(self.travel(start, at)) >= 2.5
+
+
+def crate_barriers(
+    bodies: Iterable[tuple[str, Point3]],
+) -> Iterator[tuple[Point3, tuple[float, float]]]:
+    """Loose stones lined up with stacked crates, with the axis toward the crates."""
+    boxes, stones = [], []
+    for name, at in bodies:
+        if name.startswith('P_Box_'):
+            boxes.append(at)
+        elif name.startswith('P_Ball_Stone'):
+            stones.append(at)
+    if not boxes or not stones:
+        return
+
+    stacked = [
+        (x, y, z) for x, y, z in boxes
+        if any(3.5 < high - y < 6.5 and math.hypot(xx - x, zz - z) < 2.0
+               for xx, high, zz in boxes)
+    ]
+    for stone in stones:
+        x, y, z = stone
+        for xx, yy, zz in stacked:
+            dx, dz = xx - x, zz - z
+            if 3.5 < math.hypot(dx, dz) < 9.0 and abs(yy - y) < 2.0:
+                axis = ((math.copysign(1.0, dx), 0.0) if abs(dx) > abs(dz)
+                        else (0.0, math.copysign(1.0, dz)))
+                yield stone, axis
 
 
 def pushers(level: Path, nmo: Nmo) -> dict[str, Pusher]:

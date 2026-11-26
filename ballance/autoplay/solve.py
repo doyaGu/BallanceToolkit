@@ -33,7 +33,7 @@ from ..view.scene import SceneObject
 from .book import Book
 from .guide import BALL_UP, BALLS, DOUBT, EASY, GRADE_LIMITS, MOST_RISE, NOWHERE, Guide, Ways, part_kind
 from .level import START_BALLS
-from .modules import bridge_switches, fan_fields, ground_parts, pushers, stack_axes
+from .modules import bridge_switches, crate_barriers, fan_fields, ground_parts, pushers, stack_axes
 from .search import nearest, neighbours
 from .seek import DropBridge, LowerStack, Node, Objective, PressSwitch, ReachFloor, Seeker, SlidePusher
 from .seek import commands, labels
@@ -972,39 +972,24 @@ class Solver:
 
     def _crate_approaches(self, sector: int, state: State, start: State) -> list[ReachFloor]:
         """Approach stacked loose crates with enough weight to clear the lane."""
-        bodies = (state.bodies or {}).values()
-        boxes = [at for name, at in bodies if name.startswith('P_Box_')]
-        weights = [at for name, at in bodies if name.startswith('P_Ball_Stone')]
-        stacked = [
-            (x, y, z) for x, y, z in boxes
-            if any(3.5 < high - y < 6.5 and math.hypot(xx - x, zz - z) < 2.0
-                   for xx, high, zz in boxes)
-        ]
-        if not stacked or not weights:
+        barriers = list(crate_barriers((state.bodies or {}).values()))
+        if not barriers:
             return []
 
         guide = self.guide(sector, state)
         guide.start_from(start.at, start.ball)
         path = guide.ahead(start.at, start.ball, math.inf)
         approaches = []
-        for x, y, z in weights:
+        for (x, y, z), (dx, dz) in barriers:
             if not any(math.dist(p, (x, y - BALL_UP, z)) < 5.0 for p in path):
                 continue
-            for xx, yy, zz in stacked:
-                dx, dz = xx - x, zz - z
-                length = math.hypot(dx, dz)
-                if not (3.5 < length < 9.0 and abs(yy - y) < 2.0):
-                    continue
-                # Approach along the lane from the stone's side of the stack.
-                dx, dz = ((math.copysign(1.0, dx), 0.0) if abs(dx) > abs(dz)
-                          else (0.0, math.copysign(1.0, dz)))
-                behind = x - 11 * dx, y - BALL_UP, z - 11 * dz
-                node = nearest(guide.ground, behind, 2)
-                if node is None or math.dist(behind, guide.place(node)) > 1.5:
-                    continue
-                target = ReachFloor('stacked crates', guide.place(node), 'Stone', run_up=True)
-                if target not in approaches:
-                    approaches.append(target)
+            behind = x - 11 * dx, y - BALL_UP, z - 11 * dz
+            node = nearest(guide.ground, behind, 2)
+            if node is None or math.dist(behind, guide.place(node)) > 1.5:
+                continue
+            target = ReachFloor('stacked crates', guide.place(node), 'Stone', run_up=True)
+            if target not in approaches:
+                approaches.append(target)
         return approaches
 
     @staticmethod
