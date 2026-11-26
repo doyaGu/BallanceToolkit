@@ -193,7 +193,7 @@ def ground(
         faces.setdefault(cell, []).append(float(on[n]))
         spans.setdefault(cell, []).append((float(low[n]) - radius, top_h))
     beams: set = set()
-    return Terrain(_holding(layers, faces, beams), beams, {}, set(), marks, spans)
+    return Terrain(_holding(layers, faces, beams, spans), beams, {}, set(), marks, spans)
 
 
 def ground_with(
@@ -289,16 +289,19 @@ def room(
     return taken
 
 
-def _holding(layers: dict, faces: dict, beams: set | None = None) -> dict:
+def _holding(
+    layers: dict, faces: dict, beams: set | None = None, spans: dict | None = None,
+) -> dict:
     """The rests that hold a ball: on a flat face, cradled, or running down
     into one or further than FLOW cells; and the tops of ridges (a rail by
     itself, a wall's top), which hold a ball only as long as it keeps on the
     line: those are kept too, and put in beams as (i, j, height)."""
+    spans = spans or {}
 
     def beside(cell, h):
         """The rests round one, each direction's nearest in height; where
-        there is none near, a wall if something stands higher within the
-        ball's height (no rest, but no void either), else None."""
+        there is none near, a wall if a solid span stands beside and rises
+        above h (no rest, but no void either), else None."""
         for di, dj in STEPS:
             other = (cell[0] + di, cell[1] + dj)
             heights = layers.get(other, [])
@@ -308,10 +311,14 @@ def _holding(layers: dict, faces: dict, beams: set | None = None) -> dict:
             ]
             if near:
                 yield (other, *min(near)[1:])
-            elif any(NEAR[1] < hh - h <= WALL for hh in heights):
-                yield (other, None, h + WALL)
             else:
-                yield None
+                tall = [t for u, t in spans.get(other, ()) if u <= h and t > h + WALL]
+                if tall:
+                    yield (other, None, max(tall))
+                elif any(NEAR[1] < hh - h <= WALL for hh in heights):
+                    yield (other, None, h + WALL)
+                else:
+                    yield None
 
     holds: dict[tuple, bool] = {}
 
@@ -336,13 +343,20 @@ def _holding(layers: dict, faces: dict, beams: set | None = None) -> dict:
             ):
                 holds[node] = True
                 break
-            # a ridge: level along a line through it, and falling away on both sides across
+            # a ridge: level along a line through it, and falling away on both sides across;
+            # reject the outer flank of a tall solid wall (> WALL higher) facing empty abyss
             if any(
                 a is not None and b is not None and abs(a[2] - h) <= ALONG
                 and abs(b[2] - h) <= ALONG
                 and all(
-                    c is None or c[1] is None or c[2] < h - SLIDE  # (a wall beside a rail's
-                    for c in (round_it[x], round_it[7 - x])        # top stands clear of it)
+                    c is None or c[1] is None or c[2] < h - SLIDE
+                    for c in (round_it[x], round_it[7 - x])
+                )
+                and not (
+                    (round_it[x] is None and round_it[7 - x] is not None
+                     and round_it[7 - x][1] is None and round_it[7 - x][2] > h + WALL)
+                    or (round_it[7 - x] is None and round_it[x] is not None
+                        and round_it[x][1] is None and round_it[x][2] > h + WALL)
                 )
                 for a, b, x in zip(round_it[:4], round_it[::-1][:4], ACROSS)
             ):
