@@ -897,11 +897,13 @@ class Guide:
         *,
         flight_doubt: float = DOUBT,
         goal_ball: str | None = None,
+        goal_balls: frozenset[str] | None = None,
     ) -> None:
         self.ways = ways if isinstance(ways, Ways) else Ways(ways, fans, trafos)
         self.book = book or Book()
         self.flight_doubt = flight_doubt
         self.goal_ball = goal_ball
+        self.goal_balls = goal_balls
         self.ground, self.goal = self.ways.ground, goal
         self.switch, self.back, self.lifts = self.ways.switch, self.ways.back, self.ways.lifts
         self.goal_node = nearest(self.ground, goal, 30)
@@ -953,7 +955,11 @@ class Guide:
         queue = []
         for ball in BALLS:
             kind = self.switch.get(self.goal_node)
-            if (self.goal_ball is None or self.goal_ball == ball) and (kind is None or kind == ball):
+            if (
+                (self.goal_ball is None or self.goal_ball == ball)
+                and (self.goal_balls is None or ball in self.goal_balls)
+                and (kind is None or kind == ball)
+            ):
                 self.cost[(self.goal_node, ball)] = 0.0
                 queue.append((0.0, self.goal_node, ball))
         heapq.heapify(queue)

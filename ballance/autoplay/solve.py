@@ -31,7 +31,7 @@ from ..core.nmo import Nmo
 from ..view import scene as scenes
 from ..view.scene import SceneObject
 from .book import Book
-from .guide import BALL_UP, DOUBT, EASY, GRADE_LIMITS, MOST_RISE, NOWHERE, Guide, Ways, part_kind
+from .guide import BALL_UP, BALLS, DOUBT, EASY, GRADE_LIMITS, MOST_RISE, NOWHERE, Guide, Ways, part_kind
 from .level import START_BALLS
 from .modules import bridge_switches, fan_fields, ground_parts, pushers, stack_axes
 from .search import nearest, neighbours
@@ -60,6 +60,7 @@ RETURN_TRIES = 2600
 STACK_TRIES = 4000
 SURE_OF = 12  # plays a little off a way is tried with
 SAME_PART = 3.0  # a body this near a part of its name is that part
+CARRYOVER_GAP = 300.0  # next-sector cost excess that marks an arrival ball soft-locked
 
 
 @dataclass
@@ -164,6 +165,7 @@ class Solver:
         self._ways: dict[frozenset, Ways] = {}
         self._regular_ways: dict[frozenset, Ways] = {}
         self._idle_cache: dict[tuple, tuple[set[int], dict]] = {}
+        self._goal_balls_cache: dict[int, frozenset[str] | None] = {}
         self._terrain_search = True
         names = sorted(marks)
         self.goals = [n for n in names if n.startswith('PC_TwoFlames_')] + [
@@ -203,8 +205,40 @@ class Solver:
             self._regular_ways[key] = ways.regular()
         return self._regular_ways[key]
 
+    def _sector_goal_balls(self, sector: int) -> frozenset[str] | None:
+        """Disallow arrival balls that soft-lock the following sector on unavoidable slopes."""
+        goals = getattr(self, 'goals', ())
+        if sector >= len(goals):
+            return None
+        cache = getattr(self, '_goal_balls_cache', None)
+        if cache is not None and sector in cache:
+            return cache[sector]
+        checkpoint = self.ground.marks[goals[sector - 1]]
+        next_goal = self.ground.marks[goals[sector]]
+        if not hasattr(self, '_static_ways'):
+            self._static_ways = Ways(self.ground, self.fans, self.trafos)
+        next_guide = Guide(self._static_ways, next_goal)
+        costs = {ball: next_guide.remaining(checkpoint, ball) for ball in BALLS}
+        best = min(costs.values())
+        if best >= NOWHERE:
+            allowed = None
+        else:
+            good = frozenset(ball for ball, cost in costs.items() if cost <= best + CARRYOVER_GAP)
+            allowed = good if 0 < len(good) < len(BALLS) else None
+        if cache is not None:
+            cache[sector] = allowed
+        return allowed
+
     def guide(self, sector: int, state: State, *, retry: bool = False) -> Guide:
         ways, goal = self.ways(state), self.ground.marks[self.goals[sector - 1]]
+        goal_balls = self._sector_goal_balls(sector)
+        if goal_balls is not None:
+            candidate = (
+                Guide(ways, goal, flight_doubt=0.0, goal_balls=goal_balls)
+                if retry else Guide(ways, goal, book=self.book, goal_balls=goal_balls)
+            )
+            if not state.ball or candidate.remaining(state.at, state.ball) < NOWHERE:
+                return candidate
         if retry:
             # Try a fresh guide while the original search keeps its accumulated evidence.
             return Guide(ways, goal, flight_doubt=0.0)

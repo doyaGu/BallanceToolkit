@@ -668,7 +668,7 @@ class Seeker:
             )
             guide = Guide(
                 ways, self.base.goal, book=self.base.book, flight_doubt=self.base.flight_doubt,
-                goal_ball=self.base.goal_ball,
+                goal_ball=self.base.goal_ball, goal_balls=self.base.goal_balls,
             )
             guide.places, guide.lies, guide.tries = self.base.places, lies, self.tries
             guide.start_from(self.root.state.at, self.root.state.ball)
@@ -1358,6 +1358,13 @@ class Seeker:
         node = self._node(parent, attempt.label, attempt.commands, state, attempt.sim)
         self._by_itself(parent, node)
         node.done = self._arrived(state)
+        if (
+            self.objective is None and not node.done
+            and state.checkpoints > self.root.state.checkpoints
+        ):
+            learn(STALL_BLAME, False, 'wrong ball')
+            attempt.sim.close()
+            return None
         holder = self.nodes.get(node.key)
         fast_slot = len(node.key) > 5 and node.key[5] == 'fast'
         if holder is None:
@@ -1721,10 +1728,14 @@ class Seeker:
     # a way found, made better
 
     def _arrived(self, state: State) -> bool:
-        return (
-            state.checkpoints > self.root.state.checkpoints or state.finished
-            or (self.objective is not None and self.objective.reached(state))
-        )
+        if self.objective is not None and self.objective.reached(state):
+            return True
+        if state.finished:
+            return True
+        if state.checkpoints > self.root.state.checkpoints:
+            allowed = self.base.goal_balls if self.objective is None else None
+            return allowed is None or not state.ball or state.ball in allowed
+        return False
 
     def shorten(self, goal: Node, passes: int = 3) -> Node:
         """A quicker way to the goal than the one found, if trying finds one:

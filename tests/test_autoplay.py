@@ -2186,6 +2186,26 @@ class RefineAndLearnTests(unittest.TestCase):
         slide = SlidePusher(Pusher('P_Modul_01_01:P_Modul_01_Pusher', (-1.0, 0.0)), 1, (20.0, 1.1, 10.0))
         self.assertIsNone(Solver._pusher_exit(slide, (20.0, 0.0, 40.0)).material)
 
+    def test_guide_and_seeker_respect_goal_balls_for_checkpoint_carryover(self):
+        # Corridor with a Wood trafo at x=10; goal at x=20 disallows Stone via goal_balls.
+        floor = ground((0, 22, 0, 5, 0.0))
+        trafos = {'P_Trafo_Wood_01': (10.5, 2.0, 2.5)}
+        g = Guide(Ways(floor, trafos=trafos), (20.5, 0.0, 2.5), goal_balls=frozenset({'Wood', 'Paper'}))
+        steps = list(g.steps((2.5, 2.0, 2.5), 'Stone', 100.0))
+        self.assertTrue(steps)
+        # Path must transform from Stone to Wood before reaching the goal.
+        self.assertEqual(steps[-1][2], 'Wood')
+
+        # Seeker._arrived rejects checkpoint crossings with a disallowed ball, accepts allowed balls.
+        seeker = Seeker.__new__(Seeker)
+        seeker.objective = None
+        seeker.base = g
+        seeker.root = SimpleNamespace(state=State(0, 0, 0, False, 'Stone', (2.5, 2.0, 2.5), (0.0, 0.0, 0.0), {}, None))
+        stone_cp = State(50, 0, 1, False, 'Stone', (20.5, 2.0, 2.5), (0.0, 0.0, 0.0), {}, None)
+        wood_cp = State(50, 0, 1, False, 'Wood', (20.5, 2.0, 2.5), (0.0, 0.0, 0.0), {}, None)
+        self.assertFalse(seeker._arrived(stone_cp))
+        self.assertTrue(seeker._arrived(wood_cp))
+
 
 if __name__ == '__main__':
     unittest.main()
