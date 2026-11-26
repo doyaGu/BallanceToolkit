@@ -97,7 +97,7 @@ def _rest(tri: np.ndarray, x: np.ndarray, z: np.ndarray, r: float):
 
 def rests(
     triangles: np.ndarray, radius: float = RADIUS, cell: float = CELL,
-    rail: np.ndarray | None = None,
+    rail: np.ndarray | None = None, *, with_spans: bool = False,
 ):
     """Every height the ball's middle can rest at, over the middles of the
     cells: arrays of cell i, cell j, height, and the upward part of the face
@@ -134,7 +134,8 @@ def rests(
         )
         first = last
     if not found:
-        return (np.zeros(0, np.int64),) * 2 + (np.zeros(0),) * 2
+        empty = (np.zeros(0, np.int64),) * 2 + (np.zeros(0),) * 2
+        return (*empty, np.zeros(0)) if with_spans else empty
     i, j, under, top, facing, railed = (np.concatenate(part) for part in zip(*found))
     # the spans of each column joined where they overlap: the top of each run is a rest
     _, column = np.unique(np.stack([i, j]), axis=1, return_inverse=True)
@@ -157,6 +158,8 @@ def rests(
     alone = np.ones(len(height), bool)  # all that is highest there is a rail's
     np.logical_and.at(alone, run[highest], railed[highest])
     on = np.where(alone & (rail is not None), -1.0, on)
+    if with_spans:
+        return i[ends_run], j[ends_run], height, on, under[begins]
     return i[ends_run], j[ends_run], height, on
 
 
@@ -177,15 +180,20 @@ def ground(
         rail += [False] * len(obj.triangles)
     if not points:
         return Terrain({}, set(), {}, set(), marks)
-    i, j, height, on = rests(np.array(points, dtype=np.float64), radius, rail=np.array(rail))
+    i, j, height, on, low = rests(
+        np.array(points, dtype=np.float64), radius, rail=np.array(rail), with_spans=True,
+    )
     layers: dict[tuple[int, int], list[float]] = {}
     faces: dict[tuple[int, int], list[float]] = {}
+    spans: dict[tuple[int, int], list[tuple[float, float]]] = {}
     for n in np.lexsort((height, j, i)):
         cell = (int(i[n]), int(j[n]))
-        layers.setdefault(cell, []).append(float(height[n]) - radius)
+        top_h = float(height[n]) - radius
+        layers.setdefault(cell, []).append(top_h)
         faces.setdefault(cell, []).append(float(on[n]))
+        spans.setdefault(cell, []).append((float(low[n]) - radius, top_h))
     beams: set = set()
-    return Terrain(_holding(layers, faces, beams), beams, {}, set(), marks)
+    return Terrain(_holding(layers, faces, beams), beams, {}, set(), marks, spans)
 
 
 def ground_with(
@@ -235,7 +243,7 @@ def ground_with(
                     in_way.append((cell, h, name))
     for heights in layers.values():
         heights.sort()
-    merged = Terrain(layers, bare.rails | full.rails, {}, set(), bare.marks)
+    merged = Terrain(layers, bare.rails | full.rails, {}, set(), bare.marks, bare.spans)
     return (
         merged,
         {(*cell, layers[cell].index(h)): name for cell, h, name in in_way},

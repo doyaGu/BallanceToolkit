@@ -17,7 +17,7 @@ from __future__ import annotations
 
 import math
 from collections import defaultdict
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from ..game.catalog import MARKERS, element_kind
 from ..kit.rails import GAUGE
@@ -53,6 +53,7 @@ class Terrain:
     tangents: dict[Cell, tuple[float, float]]  # the way a rail runs there, on XZ
     boxes: set[Cell]  # the cells a box would be pushed through
     marks: dict[str, Point3]  # markers and elements, where they are
+    spans: dict[Cell, list[tuple[float, float]]] = field(default_factory=dict)  # solid (under, top) spans
 
     def without(self, x: float, z: float, reach: float) -> None:
         """Takes out the cells within reach of (x, z)."""

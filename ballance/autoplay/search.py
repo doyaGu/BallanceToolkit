@@ -55,6 +55,13 @@ def neighbours(ground: Terrain, node: Node) -> Iterator[tuple[Node, float]]:
                         continue  # only falling carries it over empty cells
                     if fall > 0 and level:
                         continue  # it doesn't fall through what it rolls on
+                    if fall > 0:
+                        cell_spans = ground.spans.get((i + n * di, j + n * dj))
+                        if cell_spans:
+                            if any(u < h + 0.2 and hh + 0.5 < t for u, t in cell_spans):
+                                continue
+                        elif any(hh + 0.5 < other < h + 6.0 for other in there):
+                            continue
                     if (
                         fall > 0
                         and rail is not None

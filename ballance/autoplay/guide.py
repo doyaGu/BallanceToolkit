@@ -60,7 +60,7 @@ DOUBT_KNEE = 0.20  # smooth quadratic ramp over the first band above TOP_SPEED
 SPEED_STEP = 20  # speed quantization bins per unit/frame (0.05 resolution)
 RUN_DOWN = 0.35  # more than FASTEST a flight may need, where a run down to it gives the rest
 FLIGHT_SPEED_MARGIN = 0.35  # default room for errors in the sampled edge and takeoff tangent
-BALL_FLIGHT_MARGIN = {'Wood': 0.30, 'Stone': 0.25, 'Paper': 0.15}
+BALL_FLIGHT_MARGIN = {'Wood': 0.30, 'Stone': 0.05, 'Paper': 0.15}
 RUN_UP = 25  # cells behind an edge looked along for ground falling to it, a run down to it
 LAUNCH_SLOPE_CELLS = 2  # continuous rising cells right behind a rim to infer launch tangent
 MAX_LAUNCH_SLOPE = 0.6  # cap on inferred upward takeoff slope
@@ -542,7 +542,9 @@ class Ways:
         are removed."""
         new = copy.copy(self)
         ground, layers = self.ground, dict(self.ground.layers)
-        new.ground = Terrain(layers, ground.rails, ground.tangents, ground.boxes, ground.marks)
+        new.ground = Terrain(
+            layers, ground.rails, ground.tangents, ground.boxes, ground.marks, ground.spans,
+        )
         new.back = defaultdict(list, self.back)  # each node's list shared till it is changed
         new.in_way = {n: part for n, part in self.in_way.items() if part not in gone}
         new.on_top = {n: part for n, part in self.on_top.items() if part not in gone}
@@ -700,6 +702,27 @@ class Ways:
             at = np.minimum(np.searchsorted(keys, key), len(keys) - 1)
             return np.where(keys[at] == key, at, len(cells))
 
+        spans = self.ground.spans
+        if spans:
+            scells = sorted(spans)
+            sdeep = max(len(spans[c]) for c in scells)
+            su_table = np.full((len(scells) + 1, sdeep), np.nan)
+            st_table = np.full((len(scells) + 1, sdeep), np.nan)
+            for n, c in enumerate(scells):
+                for m, (u, t) in enumerate(spans[c]):
+                    su_table[n, m] = u
+                    st_table[n, m] = t
+            sci = np.array([c[0] for c in scells])
+            scj = np.array([c[1] for c in scells])
+            slow_i, slow_j = sci.min() - FLIGHT - 2, scj.min() - FLIGHT - 2
+            sspan = scj.max() - slow_j + FLIGHT + 3
+            skeys = (sci - slow_i) * sspan + (scj - slow_j)
+
+            def srows(i, j):
+                key = (i - slow_i) * sspan + (j - slow_j)
+                at = np.minimum(np.searchsorted(skeys, key), len(skeys) - 1)
+                return np.where(skeys[at] == key, at, len(scells))
+
         ni = np.repeat(np.arange(len(cells)), [len(layers[c]) for c in cells])
         nk = np.concatenate([np.arange(len(layers[c])) for c in cells])
         i, j, h = ci[ni], cj[ni], table[ni, nk]
@@ -715,7 +738,7 @@ class Ways:
             rim = np.nonzero(open_.any(axis=1))[0]
             for n in rim:
                 self.rim.add((int(i[n]), int(j[n]), int(nk[n])))
-            reach = np.arange(2, FLIGHT + 1)
+            reach = np.arange(1, FLIGHT + 1)
             back = np.arange(1, RUN_UP + 1)
             for first in range(0, len(rim), 2000):
                 part = rim[first : first + 2000]
@@ -768,16 +791,31 @@ class Ways:
                 time = np.sqrt(2.0 * (np.maximum(fall_eff, 0.0) + SAG) / GRAVITY)
                 speed = reach[None, None, :, None] / time
                 # ground in its way: the ball follows a parabola with initial slope lip_slope;
-                # what stands higher than the curve on the way stops it
-                over = np.where(fall > -OVERHEAD, -fall, -np.inf).max(axis=3)  # node, ray, reach
+                # standable floors above the curve (reach >= 2) or solid walls/arches (> 1.8
+                # above the flight envelope at reach >= 1) stop it
+                over = np.where(fall > -OVERHEAD, -fall, -np.inf).max(axis=3)
                 over_eff = over - arc_lift
                 room = np.where(over_eff > CLEAR, -np.inf, (CLEAR - over_eff) / reach**2)
+                # Do not let a low curb or lip at reach == 1 kill flat/ramp launches; only solid
+                # walls well above the launch envelope block at reach == 1.
+                room[:, :, 0] = np.where(over_eff[:, :, 0] > 1.8, -np.inf, np.inf)
+                wall_clear = True
+                if spans:
+                    srow = srows(ti, tj)
+                    s_under = su_table[srow]
+                    s_top = st_table[srow]
+                    blocks = s_under < (h[part, None, None, None] + arc_lift[:, :, :, None] + CLEAR)
+                    wall = np.where(blocks, s_top - h[part, None, None, None], -np.inf).max(axis=3)
+                    wall_eff = wall - arc_lift
+                    room = np.where(wall_eff > 1.8, -np.inf, room)
+                    wall_clear = wall_eff[:, :, :, None] <= 1.8
                 room = np.minimum.accumulate(room, axis=2)
                 deepest = np.full(room.shape, np.inf)
                 deepest[:, :, 1:] = room[:, :, :-1] * reach[1:] ** 2
-                clear = fall_eff <= deepest[:, :, :, None]
+                clear = (fall_eff <= deepest[:, :, :, None]) & wall_clear
                 lands = (
-                    (fall_eff > -0.5) & (speed <= FASTEST + RUN_DOWN) & clear
+                    (reach[None, None, :, None] >= 2)
+                    & (fall_eff > -0.5) & (speed <= FASTEST + RUN_DOWN) & clear
                     & open_[part][:, :, None, None]
                 )
                 # in a cell, the highest it can come down on; along a ray, the first two cells
