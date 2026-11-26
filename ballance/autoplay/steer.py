@@ -93,13 +93,13 @@ def format_points(points: list[SteerPoint]) -> str:
     return ';'.join(str(p) for p in points)
 
 
-def simplify(path: list[Point3]) -> list[SteerPoint]:
-    """The path's points that keep it within TOLERANCE, and where its height
+def simplify(path: list[Point3], tolerance: float = TOLERANCE) -> list[SteerPoint]:
+    """The path's points that keep it within tolerance, and where its height
     turns (more than 1.5 off the straight between)."""
-    return [SteerPoint(p[0], p[2]) for p in _simplified(path)]
+    return [SteerPoint(p[0], p[2]) for p in _simplified(path, tolerance)]
 
 
-def _simplified(path: list[Point3]) -> list[Point3]:
+def _simplified(path: list[Point3], tolerance: float = TOLERANCE) -> list[Point3]:
     if len(path) < 3:
         return path
     a, b = path[0], path[-1]
@@ -109,12 +109,12 @@ def _simplified(path: list[Point3]) -> list[Point3]:
         p = path[k]
         off = abs((b[0] - a[0]) * (a[2] - p[2]) - (a[0] - p[0]) * (b[2] - a[2])) / length
         if abs(p[1] - (a[1] + (b[1] - a[1]) * k / (len(path) - 1))) > 1.5:
-            off = max(off, TOLERANCE * 2)
+            off = max(off, tolerance * 2)
         if off > worst:
             worst, at = off, k
-    if worst <= TOLERANCE:
+    if worst <= tolerance:
         return [a, b]
-    return _simplified(path[: at + 1])[:-1] + _simplified(path[at:])
+    return _simplified(path[: at + 1], tolerance)[:-1] + _simplified(path[at:], tolerance)
 
 
 def fix(

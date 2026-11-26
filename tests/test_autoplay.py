@@ -691,6 +691,154 @@ class SearchTests(unittest.TestCase):
         self.assertEqual(kept_m, [on_route])
         self.assertEqual(kept_s, [])
 
+    def test_portfolio_skips_direct_search_when_no_mechanisms_pending(self):
+        from collections import deque
+        from ballance.autoplay.solve import _Attempt
+
+        start = State(0, 0, 0, False, 'Wood', (1.5, 2.0, 1.5), (0.0, 0.0, 0.0), {}, None)
+        sim = SimpleNamespace(state=start)
+        fake_ways = SimpleNamespace(terrain_search=False, blockers=set())
+        fake_seeker = SimpleNamespace(
+            root=SimpleNamespace(left=10.0),
+            base=SimpleNamespace(ways=fake_ways),
+            nodes={'k': SimpleNamespace(left=10.0)},
+            tries=10,
+            seed=1,
+            close=lambda: None,
+        )
+
+        # Case 1: no pending mechanisms -> _try_direct must NOT be called.
+        direct_calls = []
+        rolling_calls = []
+        solver = Solver.__new__(Solver)
+        solver.log = lambda *_: None
+        solver._pending_mechanisms = lambda sector, there, st: (deque(), [], [])
+        solver._direct_route_possible = lambda sector, there, st: True
+        solver._try_direct = lambda *a, **kw: direct_calls.append(a) or None
+        solver._try_mechanisms = lambda *a, **kw: None
+        solver._try_momentum = lambda *a, **kw: None
+        solver._seeker = lambda *a, **kw: fake_seeker
+        solver._seek_in_turn = lambda seekers, budget: (None, None)
+        solver._retry_rolling = lambda *a, **kw: rolling_calls.append(a) or None
+        solver._retry_checkpoint = lambda *a, **kw: None
+
+        attempt = solver._portfolio(1, start, sim, tries=2000, seeds=1, at_checkpoint=True)
+        self.assertIsNone(attempt.goal)
+        self.assertEqual(direct_calls, [])
+        self.assertEqual(len(rolling_calls), 1)
+
+        # Case 2: pending mechanism + direct possible -> _try_direct runs once,
+        # and if it returns None, _retry_rolling is NOT duplicated in the fallback loop.
+        mech = SlidePusher(Pusher('p', (0.0, 1.0)), 1, (10.0, 0.0, 1.5))
+        solver._pending_mechanisms = lambda sector, there, st: (deque([mech]), [], [])
+        direct_calls.clear()
+        rolling_calls.clear()
+        solver._portfolio(1, start, sim, tries=2000, seeds=1, at_checkpoint=True)
+        self.assertEqual(len(direct_calls), 1)
+        self.assertEqual(rolling_calls, [])
+
+        # Case 3: direct succeeds -> returns immediately without calling _try_mechanisms.
+        mech_calls = []
+        win = _Attempt(fake_seeker, SimpleNamespace(state=start))
+        solver._try_direct = lambda *a, **kw: win
+        solver._try_mechanisms = lambda *a, **kw: mech_calls.append(a) or None
+        res = solver._portfolio(1, start, sim, tries=2000, seeds=1, at_checkpoint=True)
+        self.assertIs(res, win)
+        self.assertEqual(mech_calls, [])
+
+    def test_seek_survives_child_eof_without_aborting_search(self):
+        guide = Guide(ground((0, 20, 0, 4, 0.0)), (18.5, 0.0, 1.5))
+        root_state = State(0, 0, 0, False, 'Wood', (1.5, 2.0, 1.5), (0.0, 0.0, 0.0), {}, None)
+        closed = []
+
+        class FlakySim:
+            def __init__(self, state, mode='root'):
+                self.state = state
+                self.stdout = None
+                self.mode = mode
+                self.cmd = ''
+
+            def fork(self):
+                return FlakySim(self.state, mode='child')
+
+            def send(self, command):
+                self.cmd = command
+                if command == 'crash_send':
+                    raise BrokenPipeError('pipe broken')
+                if command == 'win':
+                    self.state = State(
+                        20, 0, 1, False, 'Wood', (18.5, 2.0, 1.5), (0.0, 0.0, 0.0), {}, None,
+                    )
+
+            def receive(self):
+                if self.cmd == 'crash_eof':
+                    raise RuntimeError('the game ended')
+                return self.state
+
+            def close(self):
+                closed.append(self.cmd)
+
+        seeker = Seeker(guide, FlakySim(root_state), log=lambda *_: None, restless=set(), oscillators={})
+        seeker.options = lambda node: [
+            ('eof', ('crash_eof',), 0.0, '', ()),
+            ('pipe', ('crash_send',), 0.0, '', ()),
+            ('good', ('win',), 0.0, '', ()),
+        ]
+        goal = seeker.seek(tries=10)
+        self.assertIsNotNone(goal)
+        self.assertEqual(goal.label, 'good')
+        self.assertEqual(seeker.root.came.get('crashed'), 2)
+        self.assertIn('crash_eof', closed)
+        self.assertIn('crash_send', closed)
+
+    def test_narrow_rail_prioritizes_careful_options_and_anchors_centerline(self):
+        # Approach pad (0..4, 0..5) leading onto a 1-cell narrow rail (4..30, z=2).
+        terrain = ground((0, 4, 0, 5, 0.0), (4, 30, 2, 3, 0.0))
+        for i in range(4, 30):
+            terrain.rails.add((i, 2, 0.0))
+        guide = Guide(terrain, (28.5, 0.0, 2.5))
+        fast_state = State(0, 0, 0, False, 'Stone', (2.5, 2.0, 2.5), (0.35, 0.0, 0.0), {}, None)
+        guide.start_from(fast_state.at, fast_state.ball)
+
+        class StubSim:
+            def __init__(self, state):
+                self.state = state
+
+            def close(self):
+                pass
+
+        seeker = Seeker(guide, StubSim(fast_state), log=lambda *_: None, restless=set(), oscillators={})
+        self.assertTrue(seeker._narrow_ahead(fast_state))
+        opts = seeker.options(seeker.root)
+        opt_labels = [o[0] for o in opts]
+        self.assertEqual(opt_labels[:3], ['careful 32', 'careful 16', 'careful 8'])
+        self.assertIn('careful 24 slow', opt_labels)
+
+        # Careful guided command on a straight rail anchors way[0] as points[0]
+        # so C cross-track locking (i > 0) is active on the first segment.
+        cmd, _ = seeker.guided(
+            State(0, 0, 0, False, 'Stone', (6.5, 2.0, 2.5), (0.1, 0.0, 0.0), {}, None),
+            16, careful=True,
+        )
+        parts = cmd.split(' ', 3)
+        pass_count = int(parts[2])
+        pts = parse(parts[3])
+        active_pts = pts[:-pass_count] if pass_count else pts
+        self.assertGreaterEqual(len(active_pts), 2)
+        self.assertAlmostEqual(active_pts[0].x, 6.5, places=1)
+        self.assertAlmostEqual(active_pts[0].z, 2.5, places=1)
+        self.assertTrue(all(p.precision for p in pts))
+
+        # Wide open floor does not trigger narrow prioritization.
+        open_guide = Guide(ground((0, 40, 0, 10, 0.0)), (38.5, 0.0, 5.5))
+        open_state = State(0, 0, 0, False, 'Wood', (2.5, 2.0, 5.5), (0.35, 0.0, 0.0), {}, None)
+        open_seeker = Seeker(
+            open_guide, StubSim(open_state), log=lambda *_: None, restless=set(), oscillators={},
+        )
+        self.assertFalse(open_seeker._narrow_ahead(open_state))
+        open_labels = [o[0] for o in open_seeker.options(open_seeker.root)]
+        self.assertEqual(open_labels[:4], ['go 32', 'go 16', 'go 8', 'rush 16'])
+
     def test_async_seek_truncates_multi_command_sequence_on_early_arrival(self):
         guide = Guide(ground((0, 20, 0, 4, 0.0)), (18.5, 0.0, 1.5))
         root_state = State(0, 0, 0, False, 'Wood', (1.5, 2.0, 1.5), (0.0, 0.0, 0.0), {}, None)

@@ -130,6 +130,13 @@ ALONG = (  # the options along the guide's way: family, cells, how
     ('runup', 16, {'back': 10.0}),
     ('careful', 8, {'careful': True}), ('careful', 16, {'careful': True}),
 )
+NARROW_LOOKAHEAD = 24.0  # cells ahead scanned for narrow rails or ledges
+CAREFUL_TOLERANCE = 0.12  # tighter centerline simplification on narrow beams/rails
+CAREFUL_ALONG = (
+    ('careful', 32, {'careful': True}),
+    ('careful', 16, {'careful': True}),
+    ('careful', 8, {'careful': True}),
+)
 KEYS = (UP, DOWN, LEFT, RIGHT, UP | LEFT, UP | RIGHT, DOWN | LEFT, DOWN | RIGHT)
 
 
@@ -719,7 +726,8 @@ class Seeker:
         if self.racing:
             return so_far + RACE_PACE * self.greed / GREED * node.left + RACE_AGAIN * node.rounds
         # a state whose tries are lost, all or most, is one the ball is as good as lost in
-        lost, all_ = node.came.get('lost', 0), sum(node.came.values())
+        lost = node.came.get('lost', 0) + node.came.get('crashed', 0)
+        all_ = sum(node.came.values())
         doomed = LOST * lost * lost / all_ if all_ else 0.0
         return so_far + self.greed * FRAMES_A_CELL * node.left + AGAIN * node.rounds + doomed
 
@@ -778,7 +786,11 @@ class Seeker:
             way.append(landing)
         if cut == 0:
             return None
-        if flight is not None and not (rush or careful or aside or stop):
+        if careful:
+            # Keep the guide's centerline anchor (way[0]) and tight curve tolerance so C's
+            # cross-track tracking (i > 0) locks onto narrow rails from the very first segment.
+            points = simplify(way[: cut + 1], tolerance=CAREFUL_TOLERANCE)
+        elif flight is not None and not (rush or aside or stop):
             n, crossing = flight
             points = self._flight_points(on, way, n, cut, state.velocity, crossing)
         else:
@@ -789,9 +801,11 @@ class Seeker:
             for p in points:
                 p.x, p.z = p.x - dz / length * aside, p.z + dx / length * aside
         # the road on from there, for it to see: it ends as it comes to these
-        ahead = [] if stop else simplify(
-            [way[cut]] + self.straight(way[cut], way[cut + 1 :], tight=tight)
-        )[1:]
+        ahead = [] if stop else (
+            simplify(way[cut:], tolerance=CAREFUL_TOLERANCE)[1:]
+            if careful
+            else simplify([way[cut]] + self.straight(way[cut], way[cut + 1 :], tight=tight))[1:]
+        )
         if len(way) == len(steps) + 1 and (
             gone < cells or len(way) - 1 == cut or math.dist(way[-1], self.guide.goal) < 3.0
         ):
@@ -805,7 +819,8 @@ class Seeker:
         if careful:
             for p in points + ahead:
                 p.precision = True
-        frames = int(gone / (SLOWEST / 2 if careful else SLOWEST)) + SPARE
+        speed = (SLOWEST / 2 if careful else SLOWEST) * min(1.0, pace)
+        frames = int(gone / speed) + SPARE
         points += ahead
         paced = f'pace={pace:g} ' if pace != 1.0 else ''
         return f'steer {frames} {len(ahead)} {paced}{format_points(points)}', gone
@@ -1017,6 +1032,15 @@ class Seeker:
                 ))
         return found
 
+    def _narrow_ahead(self, state: State, cells: float = NARROW_LOOKAHEAD) -> bool:
+        """Whether the guide's way ahead enters a narrow rail or ledge."""
+        for _, _, _, kind_idx in self.guide.steps(state.at, state.ball, cells):
+            kind = self.guide.ways.kinds[kind_idx]
+            base = kind[2] if kind[0] == 'grade' else kind
+            if base in (('roll', 'beam'), ('roll', 'narrow')):
+                return True
+        return False
+
     def options(self, node: Node) -> list[tuple]:
         """The tries of a state's next turn: label, command, cells of the
         guide's way followed, and, for an option along it, its family and
@@ -1060,6 +1084,7 @@ class Seeker:
                 ahead = self.guide.ahead_kind(state.at, state.ball, cells) if family else ()
                 found.append((label, (made[0],), made[1], family, ahead))
 
+        narrow = not self.racing and self._narrow_ahead(state)
         if turn in (0, 1):
             # along the way: first the four that have got on most, before such a step
             book = self.guide.book
@@ -1069,6 +1094,9 @@ class Seeker:
                     state.ball, self.guide.ahead_kind(state.at, state.ball, o[1]), o[0]
                 ),
             )
+            if narrow:
+                other = [o for o in ranked if o[0] != 'careful']
+                ranked = list(CAREFUL_ALONG) + other
             for family, cells, how in ranked[:4] if turn == 0 else ranked[4:]:
                 if family == 'runup':
                     made = self.run_up(state, how['back'], cells)
@@ -1078,6 +1106,8 @@ class Seeker:
                     continue
                 aside = f' aside {how["aside"]:+g}' if 'aside' in how else ''
                 guided(f'{"go" if aside else family} {cells}{aside}', cells, family, **how)
+            if narrow and turn == 0 and state.speed > 0.20:
+                guided('careful 24 slow', 24, 'careful', careful=True, pace=0.65)
         elif turn in (2, 3):
             frames = 30 if turn == 2 else 60
             found += [
@@ -1093,7 +1123,16 @@ class Seeker:
                 if made:
                     found.append((f'run back {back:g}', made, 0.0, '', ()))
         else:
-            for _ in range(6):
+            for idx in range(6):
+                if narrow and idx < 3:
+                    cells = self.random.uniform(8, 36)
+                    aside = self.random.choice((0.0, 0.0, self.random.uniform(-0.8, 0.8)))
+                    pace = self.random.choice((0.65, 0.85, 1.0))
+                    guided(
+                        f'careful {cells:.0f} aside {aside:+.1f} pace {pace:g}',
+                        cells, careful=True, aside=aside, pace=pace,
+                    )
+                    continue
                 cells = self.random.uniform(4, 40)
                 aside = self.random.choice((0.0, self.random.uniform(-3, 3)))
                 rush = self.random.random() < 0.4
@@ -1419,12 +1458,30 @@ class Seeker:
                     if not options:
                         node.spent = self.racing
                         continue
-                    sim = self.sim_of(node)
+                    try:
+                        sim = self.sim_of(node)
+                    except (RuntimeError, OSError):
+                        if node is self.root:
+                            raise
+                        if node.sim is not None:
+                            node.sim.close()
+                            node.sim = None
+                        if not self.racing:
+                            node.came['crashed'] = node.came.get('crashed', 0) + 1
+                        continue
                     for label, given, way, family, ahead in options:
                         if not given:
                             continue
-                        copy = sim.fork()
-                        copy.send(given[0])
+                        copy = None
+                        try:
+                            copy = sim.fork()
+                            copy.send(given[0])
+                        except (RuntimeError, OSError):
+                            if copy is not None:
+                                copy.close()
+                            if not self.racing:
+                                node.came['crashed'] = node.came.get('crashed', 0) + 1
+                            continue
                         next_order += 1
                         self.tries += 1
                         register(Try(
@@ -1445,7 +1502,15 @@ class Seeker:
                             key=lambda a: a.order,
                         )
                     for attempt in ready:
-                        state = attempt.sim.receive()
+                        try:
+                            state = attempt.sim.receive()
+                        except (RuntimeError, OSError):
+                            attempt.sim.close()
+                            if not self.racing:
+                                attempt.parent.came['crashed'] = (
+                                    attempt.parent.came.get('crashed', 0) + 1
+                                )
+                            continue
                         self.guide = attempt.parent.guide
                         alive = state.deaths == self.root.state.deaths
                         arrived = (
@@ -1455,7 +1520,15 @@ class Seeker:
                         if alive and not arrived and attempt.pending:
                             cmd = attempt.pending.pop(0)
                             attempt.commands.append(cmd)
-                            attempt.sim.send(cmd)
+                            try:
+                                attempt.sim.send(cmd)
+                            except (RuntimeError, OSError):
+                                attempt.sim.close()
+                                if not self.racing:
+                                    attempt.parent.came['crashed'] = (
+                                        attempt.parent.came.get('crashed', 0) + 1
+                                    )
+                                continue
                             register(attempt)
                             continue
                         unsettled = (
@@ -1473,7 +1546,15 @@ class Seeker:
                         if alive and not arrived and unsettled and attempt.settles < SETTLES:
                             attempt.settles += 1
                             attempt.commands.append(f'step {SETTLE} 0')
-                            attempt.sim.send(attempt.commands[-1])
+                            try:
+                                attempt.sim.send(attempt.commands[-1])
+                            except (RuntimeError, OSError):
+                                attempt.sim.close()
+                                if not self.racing:
+                                    attempt.parent.came['crashed'] = (
+                                        attempt.parent.came.get('crashed', 0) + 1
+                                    )
+                                continue
                             register(attempt)
                             continue
                         finished.append(attempt)
