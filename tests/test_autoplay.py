@@ -2176,6 +2176,16 @@ class RefineAndLearnTests(unittest.TestCase):
         self.assertTrue(combined.reached(st_front))
         self.assertTrue(combined.reached(st_back))
 
+    def test_pusher_exit_allows_any_ball_and_cleared_continuation_keeps_budget(self):
+        exit_any = ReachFloor('P_Modul_01_01', (10.0, 0.0, 0.0), None)
+        paper_at = State(10, 0, 0, False, 'Paper', (10.0, 2.0, 0.0), (0.0, 0.0, 0.0), {}, None)
+        wood_at = State(10, 0, 0, False, 'Wood', (10.0, 2.0, 0.0), (0.0, 0.0, 0.0), {}, None)
+        self.assertTrue(exit_any.reached(paper_at))
+        self.assertTrue(exit_any.reached(wood_at))
+
+        slide = SlidePusher(Pusher('P_Modul_01_01:P_Modul_01_Pusher', (-1.0, 0.0)), 1, (20.0, 1.1, 10.0))
+        self.assertIsNone(Solver._pusher_exit(slide, (20.0, 0.0, 40.0)).material)
+
 
 if __name__ == '__main__':
     unittest.main()

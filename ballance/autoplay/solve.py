@@ -870,7 +870,7 @@ class Solver:
                         and math.dist(objective.start, pending[0].start) < 25.0
                     )
                     if not paired_next:
-                        pending.appendleft(self._pusher_exit(objective, onward, entry.state.ball))
+                        pending.appendleft(self._pusher_exit(objective, onward, None))
                 elif isinstance(objective, PressSwitch) and not weighted:
                     pending.appendleft(self._bridge_entry(objective, onward, entry.state.ball))
             if not cleared_any or entry is sim:
@@ -880,7 +880,10 @@ class Solver:
                                entry=entry, prior_tries=spent)
             entry = sim
             try:
-                attempt.goal = seeker.seek(max(1, tries - spent))
+                # Preserve real goal-search budget after clearing mechanisms rather than
+                # starving continuation and discarding the cleared world state.
+                final_budget = max(tries - spent, tries * 3 // 4)
+                attempt.goal = seeker.seek(max(1, final_budget))
                 if attempt.goal is not None:
                     return attempt
                 self._report_failure(seeker)
@@ -1028,7 +1031,7 @@ class Solver:
 
     @staticmethod
     def _pusher_exit(
-        slide: SlidePusher, onward: tuple[float, float, float], ball: str,
+        slide: SlidePusher, onward: tuple[float, float, float], ball: str | None = None,
     ) -> ReachFloor:
         """Choose the far side of the pusher's perpendicular lane."""
         x, y, z = slide.start

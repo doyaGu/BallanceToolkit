@@ -311,18 +311,21 @@ class SlidePusher:
 class ReachFloor:
     part: str
     approach: Point3
-    material: str
+    material: str | None = None
     avoid: str | None = None
     run_up: bool = False
 
     def reached(self, state: State) -> bool:
         x, y, z = self.approach
-        if state.ball != self.material or math.dist(state.at, (x, y + BALL_UP, z)) >= 3.5:
+        if (
+            (self.material is not None and state.ball != self.material)
+            or math.dist(state.at, (x, y + BALL_UP, z)) >= 3.5
+        ):
             return False
         return not self.run_up or getattr(state, 'speed', 0.0) < 0.16
 
     def actions(self, state: State) -> list[tuple[str, tuple[str, ...]]]:
-        if not self.run_up or state.ball != self.material:
+        if not self.run_up or (self.material is not None and state.ball != self.material):
             return []
         x, y, z = self.approach
         if math.dist(state.at, (x, y + BALL_UP, z)) > 12.0:
