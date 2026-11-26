@@ -54,6 +54,7 @@ REGULAR_COST_RATIO = 3.0  # try the simpler guide first when the estimated costs
 SWITCH_TRIES = 8000
 WEIGHT_TRIES = 2100
 PUSHER_TRIES = 4600
+BRIDGE_TRIES = 3600
 RETURN_TRIES = 2600
 STACK_TRIES = 4000
 SURE_OF = 12  # plays a little off a way is tried with
@@ -485,13 +486,64 @@ class Solver:
         return slide
 
     @staticmethod
-    def _mechanism_module(objective: PressSwitch | SlidePusher) -> str:
-        part = objective.switch.part if isinstance(objective, PressSwitch) else objective.pusher.part
+    def _mechanism_module(objective: PressSwitch | SlidePusher | DropBridge) -> str:
+        if isinstance(objective, PressSwitch):
+            part = objective.switch.part
+        elif isinstance(objective, DropBridge):
+            part = objective.part
+        else:
+            part = objective.pusher.part
         return part.split(':', 1)[0]
 
+    def _drop_bridges(
+        self, there: State, start: State, loose: dict[int, SceneObject], ways: Ways,
+    ) -> list[DropBridge]:
+        """Collect standing P_Modul_25 drawbridges reachable by Stone or Wood."""
+        bridges: list[DropBridge] = []
+        turns = there.turns or {}
+        for body, part in loose.items():
+            if part_kind(part.name) != 'P_Modul_25_Bridge':
+                continue
+            axes = turns.get(body)
+            if axes is None or abs(axes[1]) < 0.8:
+                continue
+            dx, dz = -axes[3], -axes[5]
+            length = math.hypot(dx, dz)
+            if length < 0.5:
+                continue
+            dx, dz = dx / length, dz / length
+            pts = [p for t in part.triangles for p in t.points]
+            if not pts:
+                continue
+            hinge = (
+                (min(p[0] for p in pts) + max(p[0] for p in pts)) / 2.0,
+                min(p[1] for p in pts),
+                (min(p[2] for p in pts) + max(p[2] for p in pts)) / 2.0,
+            )
+            probe = DropBridge(part.name, body, hinge, (dx, dz))
+            app_node = nearest(ways.ground, probe.approach, 3)
+            if app_node is None or math.dist(ways.place(app_node), probe.approach) > 3.5:
+                continue
+            costs = {}
+            for mat in ('Stone', 'Wood'):
+                g = Guide(ways, probe.approach, goal_ball=mat)
+                g.start_from(start.at, start.ball)
+                costs[mat] = g.remaining(start.at, start.ball)
+            if costs['Stone'] >= NOWHERE and costs['Wood'] >= NOWHERE:
+                continue
+            mat = (
+                'Stone'
+                if costs['Stone'] < NOWHERE and (
+                    costs['Wood'] >= NOWHERE or costs['Stone'] <= costs['Wood'] + 40.0
+                )
+                else 'Wood'
+            )
+            bridges.append(replace(probe, material=mat))
+        return bridges
+
     def _order_mechanisms(
-        self, there: State, start: State, mechanisms: list[PressSwitch | SlidePusher],
-    ) -> list[PressSwitch | SlidePusher]:
+        self, there: State, start: State, mechanisms: list[PressSwitch | SlidePusher | DropBridge],
+    ) -> list[PressSwitch | SlidePusher | DropBridge]:
         """Order mechanisms so blockers standing on the guide path to another mechanism come first."""
         if len(mechanisms) <= 1:
             return list(mechanisms)
@@ -554,7 +606,7 @@ class Solver:
         """Collect on-route switches, pushers, stacks, and crate approaches for sector."""
         loose = self.loose(there)
         ways = self.ways(there)
-        mechanisms: list[PressSwitch | SlidePusher] = [
+        mechanisms: list[PressSwitch | SlidePusher | DropBridge] = [
             PressSwitch(self.bridge_switches[part.name], body)
             for body, part in loose.items() if part.name in self.bridge_switches
         ]
@@ -564,6 +616,7 @@ class Solver:
             )
             for body, part in loose.items() if part.name in self.pushers
         )
+        mechanisms.extend(self._drop_bridges(there, start, loose, ways))
         stacks = self._stacks(there, loose)
         mechanisms, stacks = self._filter_on_route(sector, there, start, mechanisms, stacks)
         crates = self._crate_approaches(sector, there, start)
@@ -644,8 +697,8 @@ class Solver:
 
     def _filter_on_route(
         self, sector: int, there: State, start: State,
-        mechanisms: list[PressSwitch | SlidePusher], stacks: list[LowerStack],
-    ) -> tuple[list[PressSwitch | SlidePusher], list[LowerStack]]:
+        mechanisms: list[PressSwitch | SlidePusher | DropBridge], stacks: list[LowerStack],
+    ) -> tuple[list[PressSwitch | SlidePusher | DropBridge], list[LowerStack]]:
         """Skip off-route mechanisms only when a clear static floor route already reaches the goal."""
         if not mechanisms and not stacks:
             return mechanisms, stacks
@@ -665,7 +718,11 @@ class Solver:
         keep_mech = [
             m for m in mechanisms
             if any(
-                math.dist(p, m.switch.pedal if isinstance(m, PressSwitch) else m.start) < 15.0
+                math.dist(
+                    p,
+                    m.switch.pedal if isinstance(m, PressSwitch)
+                    else m.hinge if isinstance(m, DropBridge) else m.start,
+                ) < 15.0
                 for p in path
             )
         ]
@@ -729,7 +786,8 @@ class Solver:
                 bridge_return = isinstance(objective, ReachFloor) and objective.avoid is not None
                 unreachable_return = False
                 part = search.part.split(':', 1)[0]
-                budget = min(budget, search.limit)
+                limit = min(search.limit, RETRY_TRIES) if id(objective) in deferred else search.limit
+                budget = min(budget, limit)
                 for index, action in enumerate(search.actions):
                     weighted = isinstance(action, (PressSwitch, SlidePusher)) and action.weight is not None
                     cap = min(budget, WEIGHT_TRIES) if weighted else budget
@@ -785,6 +843,7 @@ class Solver:
                         continue
                     if (
                         id(objective) not in deferred
+                        and tries * 3 // 4 - spent >= min(RETRY_TRIES, tries // 4)
                         and any(id(other) not in deferred for other in pending)
                     ):
                         deferred[id(objective)] = progress
@@ -851,6 +910,8 @@ class Solver:
         if isinstance(objective, LowerStack):
             actions = self._stack_actions(objective, ways, start)
             return _MechanismSearch(objective.part, 'stack', ways, actions, STACK_TRIES)
+        if isinstance(objective, DropBridge):
+            return _MechanismSearch(objective.part, 'drawbridge', ways, [objective], BRIDGE_TRIES)
         actions = self._mechanism_actions(objective, there)
         if isinstance(objective, PressSwitch):
             return _MechanismSearch(objective.switch.part, 'switch', ways, actions, SWITCH_TRIES)

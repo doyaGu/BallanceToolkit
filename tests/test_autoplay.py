@@ -20,7 +20,7 @@ from ballance.autoplay.guide import (
 )
 from ballance.autoplay.level import START_BALLS
 from ballance.autoplay.modules import BridgeSwitch, FanField, Pusher
-from ballance.autoplay.seek import LowerStack, PressSwitch, ReachFloor, Seeker, SlidePusher, Try
+from ballance.autoplay.seek import DropBridge, LowerStack, PressSwitch, ReachFloor, Seeker, SlidePusher, Try
 from ballance.autoplay.sim import Sim, State, _state
 from ballance.autoplay.solve import Solver
 from ballance.autoplay.space import _holding
@@ -1927,8 +1927,8 @@ class RefineAndLearnTests(unittest.TestCase):
     def test_per_ball_flight_margin_blocks_unrealistic_paper_and_wood_jumps(self):
         self.assertTrue(_flight_allowed('Paper', ('flight', 0.65, 1)))
         self.assertFalse(_flight_allowed('Paper', ('flight', 0.70, 5)))
-        self.assertTrue(_flight_allowed('Stone', ('flight', 0.85, 1)))
-        self.assertFalse(_flight_allowed('Stone', ('flight', 0.90, 1)))
+        self.assertTrue(_flight_allowed('Stone', ('flight', 0.65, 1)))
+        self.assertFalse(_flight_allowed('Stone', ('flight', 0.70, 2)))
         self.assertTrue(_flight_allowed('Wood', ('flight', 0.90, 1)))
         self.assertFalse(_flight_allowed('Wood', ('flight', 0.95, 2)))
 
@@ -2064,6 +2064,73 @@ class RefineAndLearnTests(unittest.TestCase):
         # Switch retried after pusher progressed, then final sector search ran from cleared state!
         self.assertEqual(events[-1][0], 'final')
         self.assertTrue(events[-1][1].startswith('cleared_pusher'))
+
+    def test_solid_spans_block_flights_and_falls_through_walls_while_allowing_underpasses(self):
+        from ballance.autoplay.search import neighbours
+
+        # Upper ledge (i=0..9, y=0) meets a wall/arch at i=10 spanning [-3.5, +4.0]
+        # over a lower track (i=10..20, y=-4.0).
+        terr = ground((0, 10, 0, 4, 0.0), (10, 20, 0, 4, -4.0))
+        for j in range(4):
+            terr.spans[(10, j)] = [(-8.0, -4.0), (-3.5, 4.0)]
+        self.assertFalse(any(
+            step[0] == 10 and step[2] == 0
+            for step, _ in neighbours(terr, (9, 1, 0))
+        ))
+        ways = Ways(terr)
+        # No flight from the upper ledge may clip through the solid wall at i=10 to the lower track.
+        self.assertFalse(any(
+            src == (9, 1, 0) and dst[0] >= 10
+            for src, dst in ways.flights
+        ))
+
+        # By contrast, an elevated overpass (span [+6.0, +8.0]) allows flying cleanly underneath.
+        underpass = ground((0, 10, 0, 4, 0.0), (14, 22, 0, 4, 0.0))
+        for i in range(10, 14):
+            for j in range(4):
+                underpass.spans[(i, j)] = [(6.0, 8.0)]
+        u_ways = Ways(underpass)
+        self.assertTrue(any(
+            src == (9, 1, 0) and dst[0] >= 14
+            for src, dst in u_ways.flights
+        ))
+
+    def test_drop_bridge_detects_orientation_material_and_push_actions(self):
+        from ballance.core.obj import Triangle
+        from ballance.view.scene import SceneObject
+
+        bridge = DropBridge('P_Modul_25_02:P_Modul_25_Bridge', 7, (20.0, 0.0, 2.0), (1.0, 0.0), 'Stone')
+        self.assertAlmostEqual(bridge.approach[0], 14.5)
+        self.assertAlmostEqual(bridge.approach[2], 2.0)
+
+        upright = (0.0, -1.0, 0.0, -1.0, 0.0, 0.0, 0.0, 0.0, -1.0)
+        fallen = (1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0)
+        self.assertFalse(bridge.opened(upright))
+        self.assertTrue(bridge.opened(fallen))
+        self.assertFalse(bridge.reached(SimpleNamespace(turns={7: upright})))
+        self.assertTrue(bridge.reached(SimpleNamespace(turns={7: fallen})))
+
+        near_stone = SimpleNamespace(ball='Stone', at=(15.0, 2.0, 2.0))
+        near_wood = SimpleNamespace(ball='Wood', at=(15.0, 2.0, 2.0))
+        near_paper = SimpleNamespace(ball='Paper', at=(15.0, 2.0, 2.0))
+        self.assertEqual(len(bridge.actions(near_stone)), 3)
+        self.assertEqual(len(bridge.actions(near_wood)), 3)
+        self.assertEqual(bridge.actions(near_paper), [])
+
+        # Solver._drop_bridges detects standing bridge, infers fall axis (-axes[3], -axes[5]),
+        # and picks Wood when no Stone trafo is reachable.
+        ways = Ways(ground((0, 20, 0, 5, 0.0)))
+        tri = Triangle('', [(19.8, 0.0, 0.0), (20.2, 9.6, 4.0), (19.8, 9.6, 0.0)], [], [])
+        part = SceneObject('P_Modul_25_01:P_Modul_25_Bridge', [], [tri], (20.0, 0.0, 2.0))
+        state = State(
+            0, 0, 0, False, 'Wood', (2.5, 2.0, 2.0), (0.0, 0.0, 0.0),
+            {7: ('B', (20.0, 0.0, 2.0))}, None, turns={7: upright},
+        )
+        solver = Solver.__new__(Solver)
+        found = solver._drop_bridges(state, state, {7: part}, ways)
+        self.assertEqual(len(found), 1)
+        self.assertEqual(found[0].towards, (1.0, 0.0))
+        self.assertEqual(found[0].material, 'Wood')
 
 
 if __name__ == '__main__':

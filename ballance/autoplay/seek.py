@@ -406,7 +406,50 @@ class LowerStack:
         ]
 
 
-Objective = PressSwitch | SlidePusher | ReachFloor | LowerStack
+@dataclass(frozen=True, slots=True)
+class DropBridge:
+    part: str
+    body: int
+    hinge: Point3
+    towards: tuple[float, float]
+    material: str = 'Stone'
+
+    @property
+    def approach(self) -> Point3:
+        x, y, z = self.hinge
+        dx, dz = self.towards
+        return x - 5.5 * dx, y, z - 5.5 * dz
+
+    def opened(self, axes: tuple | None) -> bool:
+        """The drawbridge lies horizontally along its fall axis."""
+        dx, dz = self.towards
+        return axes is not None and abs(axes[1]) < 0.25 and abs(axes[0] * dx + axes[2] * dz) >= 0.9
+
+    def reached(self, state: State) -> bool:
+        return self.opened((state.turns or {}).get(self.body))
+
+    def actions(self, state: State) -> list[tuple[str, tuple[str, ...]]]:
+        if state.ball not in ('Stone', 'Wood'):
+            return []
+        x, y, z = self.hinge
+        dx, dz = self.towards
+        if math.dist(state.at, (x, y + BALL_UP, z)) > 14.0:
+            return []
+        sx, sz = x - 5.5 * dx, z - 5.5 * dz
+        ex, ez = x + 1.2 * dx, z + 1.2 * dz
+        bx, bz = x - 4.5 * dx, z - 4.5 * dz
+        return [
+            ('drop bridge', (
+                f'steer 160 0 {sx - across * dz:g},{sz + across * dx:g}',
+                f'steer 90 0 {ex - across * dz:g},{ez + across * dx:g},,rush',
+                f'steer 100 0 {bx - across * dz:g},{bz + across * dx:g}',
+                'step 55 0',
+            ))
+            for across in (0.0, -1.2, 1.2)
+        ]
+
+
+Objective = PressSwitch | SlidePusher | DropBridge | ReachFloor | LowerStack
 
 
 @dataclass
