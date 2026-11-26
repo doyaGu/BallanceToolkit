@@ -19,6 +19,7 @@ new game they come to the same end, which replay() checks.
 
 from __future__ import annotations
 
+import heapq
 import math
 import time
 from collections import deque
@@ -465,25 +466,108 @@ class Solver:
                 return False
         return True
 
+    @staticmethod
+    def _fit_pusher(slide: SlidePusher, ways: Ways) -> SlidePusher:
+        """Choose the longest supported run-up behind a pusher so short slots do not drop off cliffs."""
+        dx, dz = slide.pusher.axis
+        y = slide.start[1] - 1.1
+
+        def supported(along: float, across: float) -> bool:
+            p = slide._on_axis(-along, grid=0.5)
+            pt = (p.x - across * dz, y, p.z + across * dx)
+            node = nearest(ways.ground, pt, 2)
+            return node is not None and math.dist(ways.place(node), pt) <= 1.5
+
+        for offsets in ((0.0, -1.5, 1.5), (0.0,)):
+            for back in (14.0, 12.0, 10.5, 9.0, 7.5):
+                if all(supported(along, across) for along in (back, back + 1.5) for across in offsets):
+                    return slide if back == slide.run_back else replace(slide, run_back=back)
+        return slide
+
+    @staticmethod
+    def _mechanism_module(objective: PressSwitch | SlidePusher) -> str:
+        part = objective.switch.part if isinstance(objective, PressSwitch) else objective.pusher.part
+        return part.split(':', 1)[0]
+
+    def _order_mechanisms(
+        self, there: State, start: State, mechanisms: list[PressSwitch | SlidePusher],
+    ) -> list[PressSwitch | SlidePusher]:
+        """Order mechanisms so blockers standing on the guide path to another mechanism come first."""
+        if len(mechanisms) <= 1:
+            return list(mechanisms)
+        ways = self.ways(there)
+        modules = [self._mechanism_module(m) for m in mechanisms]
+        by_module: dict[str, list[int]] = {}
+        for idx, mod in enumerate(modules):
+            by_module.setdefault(mod, []).append(idx)
+
+        keys: list[tuple[float, float, int]] = []
+        deps: list[set[int]] = [set() for _ in mechanisms]
+        dependents: list[list[int]] = [[] for _ in mechanisms]
+        for idx, mech in enumerate(mechanisms):
+            guide = Guide(ways, mech.approach, goal_ball=mech.material)
+            guide.start_from(start.at, start.ball)
+            rem = guide.remaining(start.at, start.ball)
+            keys.append((rem, math.dist(mech.approach, start.at), idx))
+            touched: set[str] = set()
+            for prev, node, _, _ in guide.steps(start.at, start.ball, math.inf):
+                for n in (prev, node):
+                    hit = ways.in_way.get(n) or ways.on_top.get(n)
+                    if hit:
+                        touched.add(hit.split(':', 1)[0])
+            for mod in touched:
+                if mod == modules[idx]:
+                    continue
+                for pre in by_module.get(mod, ()):
+                    if pre != idx and pre not in deps[idx]:
+                        deps[idx].add(pre)
+                        dependents[pre].append(idx)
+
+        indegree = [len(d) for d in deps]
+        ready = [keys[i] for i in range(len(mechanisms)) if indegree[i] == 0]
+        heapq.heapify(ready)
+        ordered: list[PressSwitch | SlidePusher] = []
+        done: set[int] = set()
+        while len(ordered) < len(mechanisms):
+            if not ready:
+                nxt = min(
+                    (i for i in range(len(mechanisms)) if i not in done),
+                    key=lambda i: (indegree[i], keys[i]),
+                )
+                heapq.heappush(ready, keys[nxt])
+            _, _, cur = heapq.heappop(ready)
+            if cur in done:
+                continue
+            done.add(cur)
+            ordered.append(mechanisms[cur])
+            for after in dependents[cur]:
+                if after in done:
+                    continue
+                indegree[after] -= 1
+                if indegree[after] <= 0:
+                    heapq.heappush(ready, keys[after])
+        return ordered
+
     def _pending_mechanisms(
         self, sector: int, there: State, start: State,
     ) -> tuple[deque[Objective], list[LowerStack], list[ReachFloor]]:
         """Collect on-route switches, pushers, stacks, and crate approaches for sector."""
         loose = self.loose(there)
+        ways = self.ways(there)
         mechanisms: list[PressSwitch | SlidePusher] = [
             PressSwitch(self.bridge_switches[part.name], body)
             for body, part in loose.items() if part.name in self.bridge_switches
         ]
         mechanisms.extend(
-            SlidePusher(self.pushers[part.name], body, there.bodies[body][1])
+            self._fit_pusher(
+                SlidePusher(self.pushers[part.name], body, there.bodies[body][1]), ways,
+            )
             for body, part in loose.items() if part.name in self.pushers
         )
         stacks = self._stacks(there, loose)
         mechanisms, stacks = self._filter_on_route(sector, there, start, mechanisms, stacks)
         crates = self._crate_approaches(sector, there, start)
-        pending: deque[Objective] = deque(
-            sorted(mechanisms, key=lambda goal: math.dist(goal.approach, start.at))
-        )
+        pending: deque[Objective] = deque(self._order_mechanisms(there, start, mechanisms))
         # A lower stone can complete a road to the next stack's crate.
         pending.extend(sorted(stacks, key=lambda goal: (goal.crate[1], math.dist(goal.crate, start.at))))
         pending.extend(crates)
@@ -606,6 +690,9 @@ class Solver:
         approach: list[str] = []
         before: list[str] = []
         spent = 0
+        cleared_any = False
+        progress = 0
+        deferred: dict[int, int] = {}
         try:
             if at_checkpoint:
                 # Levelinit can reuse a mechanism's body ID in the incoming sector.
@@ -628,11 +715,15 @@ class Solver:
                     return None
             while pending:
                 objective = pending.popleft()
+                if id(objective) in deferred and deferred[id(objective)] == progress:
+                    continue
                 reached = objective.deployed if isinstance(objective, LowerStack) else objective.reached
                 if reached(entry.state):
                     continue
                 budget = tries * 3 // 4 - spent
                 if budget <= 0:
+                    if cleared_any:
+                        break
                     return None
                 search = self._mechanism_search(objective, there, entry.state)
                 bridge_return = isinstance(objective, ReachFloor) and objective.avoid is not None
@@ -692,10 +783,23 @@ class Solver:
                         # Mechanism is already cleared; keep the live world state and continue.
                         self.log(f'  continue from cleared {part}')
                         continue
+                    if (
+                        id(objective) not in deferred
+                        and any(id(other) not in deferred for other in pending)
+                    ):
+                        deferred[id(objective)] = progress
+                        pending.append(objective)
+                        self.log(f'  defer {part}; try remaining mechanisms first')
+                        continue
+                    if cleared_any:
+                        self.log(f'  stop mechanisms after {part}; continue with cleared state')
+                        break
                     return None
                 if entry is not sim:
                     entry.close()
                 entry = continue_from
+                cleared_any = True
+                progress += 1
                 onward = (pending[0].approach if pending else
                           self.ground.marks[self.goals[sector - 1]])
                 if isinstance(objective, SlidePusher):
@@ -709,7 +813,7 @@ class Solver:
                         pending.appendleft(self._pusher_exit(objective, onward, entry.state.ball))
                 elif isinstance(objective, PressSwitch) and not weighted:
                     pending.appendleft(self._bridge_entry(objective, onward, entry.state.ball))
-            if entry is sim:
+            if not cleared_any or entry is sim:
                 return None
             seeker = self._seeker(sector, there, entry, 0)
             attempt = _Attempt(seeker, approach=approach, approach_labels=before,

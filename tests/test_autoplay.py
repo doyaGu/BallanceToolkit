@@ -15,10 +15,12 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import numpy as np
 
 from ballance.autoplay.book import Book
-from ballance.autoplay.guide import NOWHERE, SETTLE_TRIES, Flight, Guide, Lift, Ways, part_kind
+from ballance.autoplay.guide import (
+    NOWHERE, SETTLE_TRIES, Flight, Guide, Lift, Ways, _flight_allowed, part_kind,
+)
 from ballance.autoplay.level import START_BALLS
 from ballance.autoplay.modules import BridgeSwitch, FanField, Pusher
-from ballance.autoplay.seek import LowerStack, PressSwitch, Seeker, SlidePusher, Try
+from ballance.autoplay.seek import LowerStack, PressSwitch, ReachFloor, Seeker, SlidePusher, Try
 from ballance.autoplay.sim import Sim, State, _state
 from ballance.autoplay.solve import Solver
 from ballance.autoplay.space import _holding
@@ -1921,6 +1923,147 @@ class RefineAndLearnTests(unittest.TestCase):
             self.assertLessEqual(arrived, 56)
             self.assertTrue(any(c.startswith('step 6 ') for c in out))
             self.assertTrue(any(c.startswith('step 8 ') for c in out))
+
+    def test_per_ball_flight_margin_blocks_unrealistic_paper_and_wood_jumps(self):
+        self.assertTrue(_flight_allowed('Paper', ('flight', 0.65, 1)))
+        self.assertFalse(_flight_allowed('Paper', ('flight', 0.70, 5)))
+        self.assertTrue(_flight_allowed('Stone', ('flight', 0.85, 1)))
+        self.assertFalse(_flight_allowed('Stone', ('flight', 0.90, 1)))
+        self.assertTrue(_flight_allowed('Wood', ('flight', 0.90, 1)))
+        self.assertFalse(_flight_allowed('Wood', ('flight', 0.95, 2)))
+
+    def test_short_slot_pusher_adapts_run_back_and_emits_compact_push(self):
+        # Floor behind pusher ends at x = 140, so default run_back = 14.0 (x = 142.4) is off-cliff.
+        short_ways = Ways(ground((120, 140, -4, 4, 0.0)))
+        slide = SlidePusher(Pusher('P_Modul_01_01', (-1.0, 0.0)), 1, (128.4, 1.1, 0.0))
+        fitted = Solver._fit_pusher(slide, short_ways)
+        self.assertLess(fitted.run_back, 14.0)
+        self.assertEqual(fitted.run_back, 10.5)
+        self.assertLess(fitted.approach[0], 141.0)
+
+        state = SimpleNamespace(ball='Stone', at=(138.0, 2.0, 0.0))
+        acts = fitted.actions(state)
+        self.assertEqual(len(acts), 2)
+        starts = [parse(cmds[0].split()[-1])[0].x for _, cmds in acts]
+        self.assertAlmostEqual(starts[0], 139.0, places=1)
+        self.assertAlmostEqual(starts[1], 136.5, places=1)
+
+        # Full floor keeps default run_back = 14.0 and includes a compact 9.5 fallback.
+        long_ways = Ways(ground((120, 150, -4, 4, 0.0)))
+        long_fitted = Solver._fit_pusher(slide, long_ways)
+        self.assertEqual(long_fitted.run_back, 14.0)
+        self.assertEqual(len(long_fitted.actions(state)), 2)
+
+    def test_reach_floor_run_up_requires_controlled_speed_and_stages_ball(self):
+        target = ReachFloor('stacked crates', (10.0, 0.0, 0.0), 'Stone', run_up=True)
+        fast = State(10, 0, 0, False, 'Stone', (10.0, 2.0, 0.0), (0.0, 0.0, 0.24), {}, None)
+        slow = State(20, 0, 0, False, 'Stone', (10.0, 2.0, 0.0), (0.0, 0.0, 0.10), {}, None)
+        self.assertFalse(target.reached(fast))
+        self.assertTrue(target.reached(slow))
+        acts = target.actions(fast)
+        self.assertEqual(len(acts), 1)
+        self.assertEqual(acts[0][0], 'stage for run-up')
+        self.assertIn('10,0', acts[0][1][0])
+
+        normal = ReachFloor('P_Modul_01_01', (10.0, 0.0, 0.0), 'Stone', run_up=False)
+        self.assertTrue(normal.reached(fast))
+        self.assertEqual(normal.actions(fast), [])
+
+    def test_mechanism_ordering_puts_blocker_first_and_keeps_cleared_state(self):
+        from collections import deque
+
+        # U-shaped corridor: start at (2.5, 0, 2.5), pusher blocks x in [24..28),
+        # switch lies on the return leg closer in Euclidean distance to start than pusher's approach!
+        terrain = ground((0, 36, 0, 4, 0.0), (32, 36, 4, 16, 0.0), (10, 36, 12, 16, 0.0))
+        in_way = {(i, j, 0): 'P_Modul_01_01:P_Modul_01_Pusher' for i in range(24, 28) for j in range(4)}
+        ways = Ways(terrain, in_way=in_way)
+        solver = Solver.__new__(Solver)
+        solver.ways = lambda state: ways
+
+        start = State(0, 0, 0, False, 'Stone', (2.5, 2.0, 2.5), (0.0, 0.0, 0.0), {}, None)
+        pusher = SlidePusher(Pusher('P_Modul_01_01:P_Modul_01_Pusher', (-1.0, 0.0)), 1, (26.0, 1.1, 2.0), run_back=8.0)
+        switch = PressSwitch(BridgeSwitch('P_Modul_37_01:P_Modul_37_Switch', (14.5, 0.0, 14.0), (-1.0, 0.0)), 2)
+        # Naive Euclidean sorting puts switch before pusher even though pusher blocks switch.
+        self.assertLess(math.dist(switch.approach, start.at), math.dist(pusher.approach, start.at))
+        ordered = solver._order_mechanisms(start, start, [switch, pusher])
+        self.assertEqual(ordered, [pusher, switch])
+
+        # _try_mechanisms defers a failed mechanism, clears the next one, and keeps the cleared state.
+        class DummySim:
+            def __init__(self, frame=0, tag='root'):
+                self.state = State(frame, 0, 0, False, 'Stone', (2.5, 2.0, 2.5), (0.0, 0.0, 0.0), {}, None)
+                self.tag = tag
+                self.closed = False
+
+            def fork(self):
+                return DummySim(self.state.frame, tag=f'{self.tag}+')
+
+            def close(self):
+                self.closed = True
+
+        events = []
+        solver.log = lambda *_: None
+        solver.goals = ['PC_TwoFlames_01']
+        solver.ground = SimpleNamespace(marks={'PC_TwoFlames_01': (12.0, 0.0, 14.0)})
+        solver.bridge_switches = {}
+        solver.pushers = {}
+
+        class FakeSeeker:
+            def __init__(self, entry, objective):
+                self.entry = entry
+                self.objective = objective
+                self.tries = 5
+                self.closed = False
+                self.nodes = {'root': SimpleNamespace(left=10.0, state=entry.state, label='start', rounds=0, came={})}
+                self.guide = SimpleNamespace(ways=ways, steps=lambda *_: [])
+
+            def seek(self, cap):
+                name = 'final' if self.objective is None else (
+                    self.objective.part if isinstance(self.objective, ReachFloor)
+                    else self.objective.switch.part if isinstance(self.objective, PressSwitch)
+                    else self.objective.pusher.part
+                )
+                events.append((name, self.entry.tag))
+                if self.objective is switch:
+                    return None
+                if self.objective is pusher:
+                    nxt = DummySim(50, tag='cleared_pusher')
+                    return SimpleNamespace(
+                        parent=None, label='slide pusher', commands=('steer 10 0 1,1',),
+                        state=nxt.state, sim=nxt,
+                    )
+                if isinstance(self.objective, ReachFloor):
+                    return None
+                # Final sector search must receive the cleared_pusher state, not root!
+                nxt = DummySim(90, tag='won')
+                return SimpleNamespace(
+                    parent=None, label='go', commands=('steer 10 0 2,2',),
+                    state=nxt.state, sim=nxt,
+                )
+
+            def close(self, keep=None):
+                self.closed = True
+
+        solver._mechanism_search = lambda obj, there, st: SimpleNamespace(
+            part=obj.part if isinstance(obj, ReachFloor)
+            else obj.switch.part if isinstance(obj, PressSwitch) else obj.pusher.part,
+            kind='return' if isinstance(obj, ReachFloor) else 'mech',
+            ways=ways, actions=[obj], limit=100, flight_doubt=0.0,
+        )
+        solver._seeker = lambda sec, there, entry, n, *, guide=None, objective=None: FakeSeeker(entry, objective)
+        solver._report_failure = lambda seeker: None
+
+        root_sim = DummySim(0, tag='root')
+        attempt = solver._try_mechanisms(
+            1, root_sim.state, root_sim, tries=400, at_checkpoint=False,
+            prepared=(deque([switch, pusher]), [], []),
+        )
+        self.assertIsNotNone(attempt)
+        self.assertEqual(events[0], ('P_Modul_37_01:P_Modul_37_Switch', 'root'))
+        self.assertEqual(events[1], ('P_Modul_01_01:P_Modul_01_Pusher', 'root'))
+        # Switch retried after pusher progressed, then final sector search ran from cleared state!
+        self.assertEqual(events[-1][0], 'final')
+        self.assertTrue(events[-1][1].startswith('cleared_pusher'))
 
 
 if __name__ == '__main__':
