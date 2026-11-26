@@ -35,7 +35,7 @@ from .guide import BALL_UP, DOUBT, EASY, GRADE_LIMITS, MOST_RISE, NOWHERE, Guide
 from .level import START_BALLS
 from .modules import bridge_switches, fan_fields, ground_parts, pushers, stack_axes
 from .search import nearest, neighbours
-from .seek import LowerStack, Node, Objective, PressSwitch, ReachFloor, Seeker, SlidePusher
+from .seek import DropBridge, LowerStack, Node, Objective, PressSwitch, ReachFloor, Seeker, SlidePusher
 from .seek import commands, labels
 from .sim import Sim, State
 from .space import ground, ground_with
@@ -55,6 +55,7 @@ SWITCH_TRIES = 8000
 WEIGHT_TRIES = 2100
 PUSHER_TRIES = 4600
 BRIDGE_TRIES = 3600
+MOMENTUM_TRIES = 3600
 RETURN_TRIES = 2600
 STACK_TRIES = 4000
 SURE_OF = 12  # plays a little off a way is tried with
@@ -646,7 +647,7 @@ class Solver:
         )
         if run is not None:
             return run
-        run = self._try_momentum(sector, there, sim, min(tries, RETRY_TRIES))
+        run = self._try_momentum(sector, there, sim, min(tries, MOMENTUM_TRIES))
         if run is not None:
             return run
         seekers = [self._seeker(sector, there, sim, n) for n in range(seeds)]
@@ -982,8 +983,9 @@ class Solver:
         actions = []
         for side in sorted(sides, key=remaining):
             if Solver._stack_runout(side, ways):
-                actions.append(replace(side, through=True))
-            actions.append(side)
+                actions.append(replace(side, both=True))
+            else:
+                actions.append(side)
         return actions
 
     @staticmethod

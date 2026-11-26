@@ -2132,6 +2132,50 @@ class RefineAndLearnTests(unittest.TestCase):
         self.assertEqual(found[0].towards, (1.0, 0.0))
         self.assertEqual(found[0].material, 'Wood')
 
+    def test_holding_uses_solid_spans_for_tall_funnel_walls_and_drops_tall_wall_flanks(self):
+        layers, faces, spans = {}, {}, {}
+        for j in range(10):
+            # Funnel floor at x=5 cradled between two +8.0 tall solid walls at x=4 and x=6.
+            layers[(5, j)], faces[(5, j)] = [0.0], [-1.0]
+            spans[(4, j)] = [(-4.0, 8.0)]
+            spans[(6, j)] = [(-4.0, 8.0)]
+            # Outer flank at x=7 beside tall wall x=6 facing abyss at x=8 must be dropped.
+            layers[(7, j)], faces[(7, j)] = [0.0], [-1.0]
+            # Real single-tube rail at x=14 beside low companion lip (+1.4) at x=15 stays kept.
+            layers[(14, j)], faces[(14, j)] = [0.0], [-1.0]
+            layers[(15, j)], faces[(15, j)] = [1.4], [-1.0]
+            spans[(15, j)] = [(-2.0, 1.4)]
+            # Lower rail trough at x=21 beside overhanging upper tube (u=1.5, t=3.1) at x=20
+            # and companion lip (+0.4) at x=22 stays cradled (not shadowed by spans).
+            layers[(20, j)], faces[(20, j)] = [3.1], [-1.0]
+            spans[(20, j)] = [(1.5, 3.1)]
+            layers[(21, j)], faces[(21, j)] = [0.0], [-1.0]
+            layers[(22, j)], faces[(22, j)] = [0.4], [-1.0]
+        beams = set()
+        kept = _holding(layers, faces, beams, spans)
+        self.assertIn((5, 5), kept)
+        self.assertNotIn((7, 5), kept)
+        self.assertIn((14, 5), kept)
+        self.assertIn((14, 5, 0.0), beams)
+        self.assertIn((21, 5), kept)
+
+    def test_stack_actions_deduplicates_runout_side_and_accepts_both_exits(self):
+        stack = LowerStack('stack', (3.5, 2.5, 2.5), 3, (3.5, 7.3, 2.5), (1.0, 0.0))
+        bend = Ways(ground((0, 15, 0, 5, 0), (10, 14, 5, 24, 0)))
+        start = State(0, 0, 0, False, 'Stone', (1.5, 2.0, 2.5), (0.0, 0.0, 0.0), {}, None)
+        actions = Solver._stack_actions(stack, bend, start)
+        self.assertEqual(len(actions), 2)
+        combined = next(a for a in actions if a.both)
+        acts = combined.actions(SimpleNamespace(ball='Stone', at=combined.approach))
+        labels_seen = {label for label, _ in acts}
+        self.assertIn('dislodge crate and roll through', labels_seen)
+        self.assertIn('dislodge crate and back away', labels_seen)
+        # Deployed stone satisfies reached() from either side when both=True.
+        st_front = SimpleNamespace(at=(9.0, 2.0, 2.5), bodies={3: ('Stone', (3.5, 2.5, 2.5))})
+        st_back = SimpleNamespace(at=(-5.0, 2.0, 2.5), bodies={3: ('Stone', (3.5, 2.5, 2.5))})
+        self.assertTrue(combined.reached(st_front))
+        self.assertTrue(combined.reached(st_back))
+
 
 if __name__ == '__main__':
     unittest.main()

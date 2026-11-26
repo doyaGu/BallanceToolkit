@@ -338,6 +338,7 @@ class LowerStack:
     start: Point3
     axis: tuple[float, float]
     through: bool = False
+    both: bool = False
 
     @property
     def approach(self) -> Point3:
@@ -372,8 +373,13 @@ class LowerStack:
 
     def reached(self, state: State) -> bool:
         behind = self._behind(state.at)
+        exited = (
+            (behind <= -4.5 or behind >= 8.0)
+            if self.both
+            else (behind <= -4.5 if self.through else behind >= 8.0)
+        )
         return (
-            self.deployed(state) and (behind <= -4.5 if self.through else behind >= 8.0)
+            self.deployed(state) and exited
             and abs(state.at[1] - self.approach[1] - BALL_UP) < BALL_UP
         )
 
@@ -386,16 +392,15 @@ class LowerStack:
         def target(along: float, across: float = 0.0) -> str:
             return f'{x + along * dx - across * dz:.3f},{z + along * dz + across * dx:.3f}'
 
-        if self.through:
-            return [
-                ('dislodge crate and roll through', (
-                    f'steer {frames} 0 {target(8.0, side)},,rush',
-                    f'steer 140 0 {target(7.0)}',
-                    'step 90 0',
-                ))
-                for frames in (120, 170, 225) for side in (0.0, 1.25, -1.25)
-            ]
-        return [
+        through_actions = [
+            ('dislodge crate and roll through', (
+                f'steer {frames} 0 {target(8.0, side)},,rush',
+                f'steer 140 0 {target(7.0)}',
+                'step 90 0',
+            ))
+            for frames in (120, 170, 225) for side in (0.0, 1.25, -1.25)
+        ]
+        back_actions = [
             ('dislodge crate and back away', (
                 f'steer 150 0 {target(-11.35, side)}',
                 f'steer {frames} 0 {target(7.0)},,push:390',
@@ -404,6 +409,9 @@ class LowerStack:
             ))
             for frames in (190, 165, 215) for side in (3.4, -3.4, 0.0)
         ]
+        if self.both:
+            return through_actions + back_actions
+        return through_actions if self.through else back_actions
 
 
 @dataclass(frozen=True, slots=True)
