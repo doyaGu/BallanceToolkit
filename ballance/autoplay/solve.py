@@ -465,6 +465,30 @@ class Solver:
                 return False
         return True
 
+    def _pending_mechanisms(
+        self, sector: int, there: State, start: State,
+    ) -> tuple[deque[Objective], list[LowerStack], list[ReachFloor]]:
+        """Collect on-route switches, pushers, stacks, and crate approaches for sector."""
+        loose = self.loose(there)
+        mechanisms: list[PressSwitch | SlidePusher] = [
+            PressSwitch(self.bridge_switches[part.name], body)
+            for body, part in loose.items() if part.name in self.bridge_switches
+        ]
+        mechanisms.extend(
+            SlidePusher(self.pushers[part.name], body, there.bodies[body][1])
+            for body, part in loose.items() if part.name in self.pushers
+        )
+        stacks = self._stacks(there, loose)
+        mechanisms, stacks = self._filter_on_route(sector, there, start, mechanisms, stacks)
+        crates = self._crate_approaches(sector, there, start)
+        pending: deque[Objective] = deque(
+            sorted(mechanisms, key=lambda goal: math.dist(goal.approach, start.at))
+        )
+        # A lower stone can complete a road to the next stack's crate.
+        pending.extend(sorted(stacks, key=lambda goal: (goal.crate[1], math.dist(goal.crate, start.at))))
+        pending.extend(crates)
+        return pending, stacks, crates
+
     def _portfolio(
         self, sector: int, there: State, sim: Sim, tries: int, seeds: int, at_checkpoint: bool,
     ) -> _Attempt:
@@ -473,12 +497,16 @@ class Solver:
         Return the first successful search and any commands it ran before
         searching. If none arrives, return the regular search that got nearest.
         """
-        direct_first = self._direct_route_possible(sector, there, sim.state)
-        if direct_first:
+        pending, stacks, crates = self._pending_mechanisms(sector, there, sim.state)
+        tried_rolling = False
+        if pending and tries >= 2 and self._direct_route_possible(sector, there, sim.state):
+            tried_rolling = True
             fast = self._try_direct(sector, there, sim, min(tries, RETRY_TRIES))
             if fast is not None:
                 return fast
-        run = self._try_mechanisms(sector, there, sim, tries, at_checkpoint)
+        run = self._try_mechanisms(
+            sector, there, sim, tries, at_checkpoint, prepared=(pending, stacks, crates),
+        )
         if run is not None:
             return run
         run = self._try_momentum(sector, there, sim, min(tries, RETRY_TRIES))
@@ -499,9 +527,10 @@ class Solver:
                 for seeker in seekers:
                     seeker.close()
                 # First try keeping entry momentum with relaxed flight doubt before hard-braking.
-                rolling = self._retry_rolling(sector, there, sim, first_budget)
-                if rolling is not None:
-                    return rolling
+                if not tried_rolling:
+                    rolling = self._retry_rolling(sector, there, sim, first_budget)
+                    if rolling is not None:
+                        return rolling
                 retry = self._retry_checkpoint(sector, sim, first_budget)
                 if retry is not None:
                     return retry
@@ -564,26 +593,13 @@ class Solver:
 
     def _try_mechanisms(
         self, sector: int, there: State, sim: Sim, tries: int, at_checkpoint: bool,
+        *, prepared: tuple[deque[Objective], list[LowerStack], list[ReachFloor]] | None = None,
     ) -> _Attempt | None:
         """Seek the mechanism actions, then continue in the same game."""
-        loose = self.loose(there)
-        mechanisms: list[PressSwitch | SlidePusher] = [
-            PressSwitch(self.bridge_switches[part.name], body)
-            for body, part in loose.items() if part.name in self.bridge_switches
-        ]
-        mechanisms.extend(
-            SlidePusher(self.pushers[part.name], body, there.bodies[body][1])
-            for body, part in loose.items() if part.name in self.pushers
-        )
-        stacks = self._stacks(there, loose)
-        mechanisms, stacks = self._filter_on_route(sector, there, sim.state, mechanisms, stacks)
-        crates = self._crate_approaches(sector, there, sim.state)
-        pending: deque[Objective] = deque(
-            sorted(mechanisms, key=lambda goal: math.dist(goal.approach, sim.state.at))
-        )
-        # A lower stone can complete a road to the next stack's crate.
-        pending.extend(sorted(stacks, key=lambda goal: (goal.crate[1], math.dist(goal.crate, sim.state.at))))
-        pending.extend(crates)
+        if prepared is None:
+            pending, stacks, crates = self._pending_mechanisms(sector, there, sim.state)
+        else:
+            pending, stacks, crates = deque(prepared[0]), prepared[1], prepared[2]
         if not pending or tries < 2:
             return None
         entry = sim
