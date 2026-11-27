@@ -12,7 +12,12 @@ from types import SimpleNamespace
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-import numpy as np
+try:
+    import numpy as np
+except ModuleNotFoundError as error:
+    if error.name != "numpy":
+        raise
+    raise unittest.SkipTest("Ballance autoplay tests require NumPy") from error
 
 from ballance.autoplay.book import Book
 from ballance.autoplay.guide import (
