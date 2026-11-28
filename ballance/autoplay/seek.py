@@ -41,7 +41,7 @@ import heapq
 import math
 import random
 import select
-from collections.abc import Callable
+from collections.abc import Callable, Collection
 from dataclasses import dataclass, field, replace
 
 import numpy as np
@@ -239,7 +239,9 @@ class PressSwitch:
     def actions(self, state: State) -> list[tuple[str, tuple[str, ...]]]:
         dx, dz = self.switch.towards
         if self.weight is not None:
-            return _roll_weight(state, self.weight[0], self.switch.towards, 'roll weight onto switch')
+            return _roll_weight(
+                state, self.weight[0], self.switch.towards, 'roll weight onto switch'
+            )
         x, y, z = self.switch.pedal
         if state.ball != 'Stone' or math.dist(state.at, (x, y + BALL_UP, z)) > 11.0:
             return []
@@ -1565,8 +1567,11 @@ class Seeker:
         readable, _, _ = select.select(fds, (), (), timeout)
         return list(readable)
 
-    def seek(self, tries: int = 20000) -> Node | None:
-        """Goes on till a try reaches the goal, or tries are spent."""
+    def seek(
+        self, tries: int = 20000, *,
+        on_round: Callable[[list[tuple[Try, Node | None]], Collection[Node]], None] | None = None,
+    ) -> Node | None:
+        """Search to the goal or budget. An observer may inspect the completed merge each round."""
         next_log = self.tries + 1000
         while self.queue and self.tries < tries:
             taken = self._take()
@@ -1578,16 +1583,11 @@ class Seeker:
             next_order = 0
 
             def register(attempt: Try) -> None:
-                stdout = getattr(attempt.sim, 'stdout', None)
-                if stdout is not None and hasattr(stdout, 'fileno'):
-                    try:
-                        fd = stdout.fileno()
-                    except (OSError, ValueError):
-                        sync_active.append(attempt)
-                        return
-                    active[fd] = attempt
-                else:
+                fd = getattr(attempt.sim, 'response_fd', None)
+                if fd is None:
                     sync_active.append(attempt)
+                else:
+                    active[fd] = attempt
 
             try:
                 for node in taken:
@@ -1701,8 +1701,11 @@ class Seeker:
                     attempt.sim.close()
 
             reached: Node | None = None
+            decisions = [] if on_round is not None else None
             for attempt in sorted(finished, key=lambda a: a.order):
                 node = self._end(attempt)
+                if decisions is not None:
+                    decisions.append((attempt, node))
                 if node is not None:
                     self._push(node)
                     if node.done and (
@@ -1712,6 +1715,8 @@ class Seeker:
             for node in taken:
                 if node.held and not node.spent:
                     self._push(node)
+            if decisions is not None and on_round is not None:
+                on_round(decisions, self.nodes.values())
             if reached is not None:
                 return reached
             self._let_go()

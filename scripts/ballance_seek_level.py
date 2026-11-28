@@ -25,7 +25,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from ballance.autoplay.level import START_BALLS  # noqa: E402
 from ballance.autoplay.refine import Refiner  # noqa: E402
 from ballance.autoplay.sim import Sim  # noqa: E402
-from ballance.autoplay.solve import Solver  # noqa: E402
+from ballance.autoplay.solve import Solver, replay_route  # noqa: E402
 from ballance.core.nmo import Nmo, add_nmo_argument  # noqa: E402
 from ballance.verify import harness  # noqa: E402
 from ballance.verify.play import BALLS  # noqa: E402
@@ -50,8 +50,14 @@ def main() -> int:
     parser.add_argument('--refine', type=int, default=0, help='Times the way is refined by frames')
     parser.add_argument('--beam', type=int, default=2, help='Beam width for frame-by-frame refiner')
     parser.add_argument('--route', action='store_true', help='Refine the route WORK already has')
+    parser.add_argument('--backend', choices=('fork', 'pool'), default='fork',
+                        help='Simulation backend for search and refinement')
+    parser.add_argument('--workers', type=int, choices=(1, 4, 8), default=1,
+                        help='Native pool worker count (default 1)')
     add_nmo_argument(parser)
     args = parser.parse_args()
+    if args.workers != 1 and args.backend != 'pool':
+        parser.error('--workers 4 or 8 requires --backend pool')
     nmo = Nmo(args.nmo)
     began = time.time()
     route, best = args.work / 'route.ctl', args.work / 'best.json'
@@ -63,8 +69,11 @@ def main() -> int:
     ball = START_BALLS.get(args.level, 'Wood')
 
     def start(trace=None):
+        # The refiner records its input trajectory in one continuous world.
+        # Branching candidates must keep file effects private.
         return Sim.start(
-            nmo, args.game, args.level, args.work / 'refine', args.first, ball, trace=trace
+            nmo, args.game, args.level, args.work / 'refine', args.first, ball, trace=trace,
+            backend='fork' if trace else args.backend, workers=1 if trace else args.workers,
         )
 
     if args.route:
@@ -74,7 +83,10 @@ def main() -> int:
         commands = [c for c in route.read_text(encoding='utf-8').split('\n') if c]
         commands = commands[len(opening):-1]  # without the opening and the wait at the end
     else:
-        solver = Solver(nmo, args.game, args.level, args.work, book=args.book)
+        solver = Solver(
+            nmo, args.game, args.level, args.work, book=args.book,
+            backend=args.backend, workers=args.workers,
+        )
         solution = solver.solve(
             tries=args.tries, first=args.first, last=args.last, on=args.on,
             shorten=not args.quick, sure=not args.quick, race=not args.quick,
@@ -118,7 +130,21 @@ def main() -> int:
             start, commands, args.work, hold=hold, beam=args.beam,
             guide_commands=guide_commands if n > 0 else None,
         ).run()
-        if frame is None or refined == commands:
+        if frame is None:
+            if args.last is not None:
+                break
+            print('refinement input did not reach the finish', file=sys.stderr)
+            return 1
+        replay = replay_route(
+            nmo, args.game, args.level, args.work / 'refined-replay', args.first, refined
+        )
+        if not replay.finished or replay.frame != frame or replay.deaths:
+            print(
+                f'refined route failed independent replay at frame {replay.frame}',
+                file=sys.stderr,
+            )
+            return 1
+        if refined == commands:
             break
         commands = refined
         route.write_text('\n'.join(opening + commands + ['step 300 0']) + '\n', encoding='utf-8')

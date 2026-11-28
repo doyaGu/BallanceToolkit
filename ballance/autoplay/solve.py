@@ -85,6 +85,7 @@ class Solution:
     finished: bool = False
     missed: list[int] = field(default_factory=list)  # sectors no way was found through
     frame: int = 0  # the last command's
+    final_state: State | None = None
 
     def commands(self) -> list[str]:
         return self.opening + [c for leg in self.legs for c in leg.commands]
@@ -92,6 +93,7 @@ class Solution:
     def matches_replay(self, state: State) -> bool:
         return (
             state.frame == self.frame and state.finished == self.finished and state.deaths == 0
+            and (self.final_state is None or state == self.final_state)
         )
 
 
@@ -148,9 +150,11 @@ class _GroundBook(Book):
 class Solver:
     def __init__(
         self, nmo: Nmo, game: Path, level: int, work: Path,
-        log: Callable[[str], None] = print, book: Path | None = None,
+        log: Callable[[str], None] = print, book: Path | None = None, *,
+        backend: str = 'fork', workers: int = 1,
     ) -> None:
         self.nmo, self.game, self.level, self.work, self.log = nmo, game, level, work, log
+        self.backend, self.workers = backend, workers
         self.book = Book(book)
         path = game / '3D Entities' / 'Level' / f'Level_{level:02d}.NMO'
         self.scene = scenes.load(path, nmo, hidden=True)
@@ -256,6 +260,12 @@ class Solver:
             for kind in (guide.ways.kinds[index],)
         )
 
+    def _start(self, sector, ball):
+        return Sim.start(
+            self.nmo, self.game, self.level, self.work, sector, ball,
+            backend=self.backend, workers=self.workers,
+        )
+
     def solve(
         self, tries: int = 20000, first: int = 1, last: int | None = None, on: bool = False,
         shorten: bool = True, sure: bool = True, race: bool = True, again_times: int = 1,
@@ -272,8 +282,10 @@ class Solver:
         tries each) and keeps the first to arrive. A short retry from a settled
         checkpoint is tried before the regular searches spend their full budget."""
         ball = START_BALLS.get(self.level, 'Wood')
-        sim = Sim.start(self.nmo, self.game, self.level, self.work, first, ball)
-        solution = Solution(self.level, list(sim.opening))
+        sim = self._start(first, ball)
+        solution = Solution(
+            self.level, list(sim.opening), frame=sim.state.frame, final_state=sim.state
+        )
         end = last or len(self.goals)
         try:
             self._terrain_search = True
@@ -290,7 +302,7 @@ class Solver:
                         break
                     held = sim.state.ball or ball
                     sim.close()
-                    sim = Sim.start(self.nmo, self.game, self.level, self.work, sector + 1, held)
+                    sim = self._start(sector + 1, held)
                     continue
                 leg, next_game = found
                 sim.close()
@@ -298,6 +310,7 @@ class Solver:
                 solution.legs.append(leg)
                 solution.finished = sim.state.finished
                 solution.frame = sim.state.frame
+                solution.final_state = sim.state
         finally:
             sim.close()
         return solution
@@ -1256,11 +1269,20 @@ class Solver:
 
     def replay(self, solution: Solution, first: int = 1) -> State:
         """The state a new game comes to, given the solution's commands."""
-        ball = START_BALLS.get(self.level, 'Wood')
-        sim = Sim.start(self.nmo, self.game, self.level, self.work / 'replay', first, ball)
-        try:
-            for command in solution.commands()[len(sim.opening):]:
-                sim.run(command)
-            return sim.state
-        finally:
-            sim.close()
+        return replay_route(
+            self.nmo, self.game, self.level, self.work / 'replay', first,
+            solution.commands()[len(solution.opening):],
+        )
+
+
+def replay_route(
+    nmo: Nmo, game: Path, level: int, work: Path, first: int, commands: list[str],
+) -> State:
+    """Run the selected commands in a fresh continuous game and return its final observation."""
+    sim = Sim.start(nmo, game, level, work, first, START_BALLS.get(level, 'Wood'))
+    try:
+        for command in commands:
+            sim.run(command)
+        return sim.state
+    finally:
+        sim.close()

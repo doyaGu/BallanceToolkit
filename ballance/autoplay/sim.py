@@ -1,16 +1,8 @@
-"""The game held between frames, and copied there.
+"""A game advanced between frames through the controlled CLI.
 
-A Sim is one `nmo behavior run --control` process, waiting for its next
-command.  It runs frames with arrow keys held (step) or rolling the ball
-through points as --steer does (steer), and answers with the State the game
-is in then.  fork() makes a second process of it at that very frame: the two
-go on apart, and with the same commands come to the same states, bit for bit.
-A search keeps the states it may go on from as waiting processes, so that
-trying something from one costs only the frames tried.
-
-Commands are sent with send() and their answers taken with receive(), so
-many processes can run their frames at once: send to each, then receive from
-each.
+The default POSIX backend forks a waiting process for each branch. The native
+pool keeps immutable checkpoint handles in one process and schedules candidate
+commands on its workers. Both backends return replies to a branch in send order.
 """
 
 from __future__ import annotations
@@ -71,9 +63,16 @@ class Probe:
     speed: float
     velocity: Point3 = (0.0, 0.0, 0.0)
 
+    @classmethod
+    def from_reply(cls, keys, doc):
+        return cls(
+            keys, doc['frame'], doc['deaths'], doc['checkpoints'], doc['finished'],
+            tuple(doc['at']), doc['speed'], tuple(doc.get('velocity', (0.0, 0.0, 0.0))),
+        )
 
-def _state(line: str) -> State:
-    doc = json.loads(line)
+
+def _state(line: str | dict) -> State:
+    doc = json.loads(line) if isinstance(line, str) else line
     play, ball = doc['gameplay'], doc.get('ball')
     bodies = doc.get('bodies')
     grounded = play.get('grounded')
@@ -86,17 +85,72 @@ def _state(line: str) -> State:
         ball=ball['name'].replace('Ball_', '') if ball else '',
         at=tuple(ball['position']) if ball else (0.0, 0.0, 0.0),
         velocity=tuple(ball['velocity']) if ball else (0.0, 0.0, 0.0),
-        bodies=(
-            None if bodies is None else {b[0]: (b[1], (b[2], b[3], b[4])) for b in bodies}
-        ),
+        bodies=(None if bodies is None else {b[0]: (b[1], (b[2], b[3], b[4])) for b in bodies}),
         next=doc['steer']['next'] if 'steer' in doc else None,
-        turns=(
-            {b[0]: tuple(b[5:14]) for b in bodies}
-            if bodies and len(bodies[0]) >= 14 else None
-        ),
+        turns=({b[0]: tuple(b[5:14]) for b in bodies} if bodies and len(bodies[0]) >= 14 else None),
         grounded=tuple(grounded) if grounded is not None else None,
         camera=tuple(camera) if camera is not None and len(camera) == 4 else None,
         keys=int(doc.get('keys', 0)),
+    )
+
+
+def launch_control(
+    nmo: Nmo,
+    game: Path,
+    level: int,
+    work: Path,
+    sector: int,
+    ball: str = 'Wood',
+    trace: Path | None = None,
+    steer_log: Path | None = None,
+    *,
+    region: bool = False,
+    pool: int = 0,
+    pool_cache: int | None = None,
+) -> subprocess.Popen:
+    """Stage the same level and harness for either control protocol."""
+    if resource is not None:
+        try:
+            soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+            want = min(4096, hard) if hard != resource.RLIM_INFINITY else 4096
+            if soft < want:
+                resource.setrlimit(resource.RLIMIT_NOFILE, (want, hard))
+        except (OSError, ValueError):
+            pass
+    source = game / '3D Entities' / 'Level' / f'Level_{level:02d}.NMO'
+    work.mkdir(parents=True, exist_ok=True)
+    shutil.copyfile(source, work / 'Level_01.NMO')
+    base = harness.ensure(nmo, sector, ball)
+    env = dict(os.environ)
+    env.setdefault('NMO_DATA_DIR', str(harness.DATA_DIR))
+    return subprocess.Popen(
+        [
+            nmo.executable,
+            'behavior',
+            'run',
+            '--control',
+            *(['--pool', str(int(pool))] if pool else []),
+            *(['--pool-cache', str(pool_cache)] if pool_cache is not None else []),
+            '--physics',
+            'ivp-region' if region or pool else 'ivp',
+            '--write',
+            str(work.resolve()),
+            '--path',
+            str(game.resolve()),
+            '--observe',
+            'Ball_Wood',
+            '--steer-object',
+            BALLS,
+            *(['--physics-log', str(trace.resolve())] if trace else []),
+            *(['--steer-log', str(steer_log.resolve())] if steer_log else []),
+            str(base),
+        ],
+        cwd=game,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        text=True,
+        env=env,
     )
 
 
@@ -111,59 +165,104 @@ class Sim:
         self.receive()
 
     @classmethod
-    def start(
-        cls, nmo: Nmo, game: Path, level: int, work: Path, sector: int = 1, ball: str = 'Wood',
-        trace: Path | None = None, steer_log: Path | None = None,
+    def open(
+        cls,
+        nmo: Nmo,
+        game: Path,
+        level: int,
+        work: Path,
+        sector: int = 1,
+        ball: str = 'Wood',
+        trace: Path | None = None,
+        steer_log: Path | None = None,
+        *,
+        region: bool = False,
+        backend: str = 'fork',
+        workers: int = 1,
     ) -> Sim:
-        """The level's sector begun with ball, at the first frame the ball
-        takes keys; what the game writes goes to work.  With trace, every
-        movable body's place is written there each frame (--physics-log),
-        complete once the game is closed."""
-        if resource is not None:
+        """Open the control session at frame zero, before the harness starts the level."""
+        if backend not in ('fork', 'pool') or workers not in (1, 4, 8):
+            raise ValueError('use the fork or pool backend and 1, 4 or 8 workers')
+        if workers != 1 and backend != 'pool':
+            raise ValueError('multiple workers require the pool backend')
+        if backend == 'pool':
+            from .pool import PoolSim, SimPool
+
+            if trace or steer_log:
+                raise ValueError('record a continuous control replay to produce a trace')
+            process = launch_control(nmo, game, level, work, sector, ball, pool=workers)
+            pool = SimPool(process, workers)
             try:
-                soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
-                want = min(4096, hard) if hard != resource.RLIM_INFINITY else 4096
-                if soft < want:
-                    resource.setrlimit(resource.RLIMIT_NOFILE, (want, hard))
-            except (OSError, ValueError):
-                pass
-        source = game / '3D Entities' / 'Level' / f'Level_{level:02d}.NMO'
-        work.mkdir(parents=True, exist_ok=True)
-        shutil.copyfile(source, work / 'Level_01.NMO')
-        base = harness.ensure(nmo, sector, ball)
-        env = dict(os.environ)
-        env.setdefault('NMO_DATA_DIR', str(harness.DATA_DIR))
-        process = subprocess.Popen(
-            [
-                nmo.executable, 'behavior', 'run', '--control', '--physics', 'ivp',
-                '--write', str(work), '--path', str(game), '--observe', 'Ball_Wood',
-                '--steer-object', BALLS,
-                *(['--physics-log', str(trace)] if trace else []),
-                *(['--steer-log', str(steer_log)] if steer_log else []),
-                str(base),
-            ],
-            cwd=game, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL, text=True, env=env,
+                return PoolSim(pool, pool.request('setup')['state'])
+            except BaseException:
+                process.__exit__(None, None, None)
+                raise
+        process = launch_control(
+            nmo, game, level, work, sector, ball, trace, steer_log, region=region
         )
-        sim = cls(process.stdin, process.stdout, work, process)
-        sim.opening = ['bodies 2']
-        while sim.state.frame < steer_from(sector):  # the harness's own checkpoints end a step
-            sim.opening.append(f'step {steer_from(sector) - sim.state.frame} 0')
-            sim.run(sim.opening[-1])
-        sim.run(sim.opening[0])
+        try:
+            return cls(process.stdin, process.stdout, work.resolve(), process)
+        except BaseException:
+            process.__exit__(None, None, None)
+            raise
+
+    @classmethod
+    def start(
+        cls,
+        nmo: Nmo,
+        game: Path,
+        level: int,
+        work: Path,
+        sector: int = 1,
+        ball: str = 'Wood',
+        trace: Path | None = None,
+        steer_log: Path | None = None,
+        *,
+        region: bool = False,
+        backend: str = 'fork',
+        workers: int = 1,
+    ) -> Sim:
+        """The level's sector begun with ball, at the first frame the ball takes keys."""
+        sim = cls.open(
+            nmo, game, level, work, sector, ball, trace, steer_log,
+            region=region, backend=backend, workers=workers,
+        )
+        try:
+            sim.opening = ['bodies 2']
+            while sim.state.frame < steer_from(sector):  # the harness's own checkpoints end a step
+                sim.opening.append(f'step {steer_from(sector) - sim.state.frame} 0')
+                sim.run(sim.opening[-1])
+            sim.run(sim.opening[0])
+        except BaseException:
+            sim.close()
+            raise
         return sim
+
+    @property
+    def response_fd(self) -> int | None:
+        """Descriptor for waiting on this branch's private response pipe."""
+        try:
+            return self.stdout.fileno()
+        except (AttributeError, OSError, ValueError):
+            return None
 
     def send(self, command: str) -> None:
         self.stdin.write(command + '\n')
         self.stdin.flush()
         self.waiting += 1
 
-    def receive(self) -> State:
+    def receive_snapshot(self) -> dict:
+        """Read one control reply, including any optional diagnostic fields."""
         line = self.stdout.readline()
         if not line:
             raise RuntimeError('the game ended')
         self.waiting -= 1
-        self.state = _state(line)
+        doc = json.loads(line)
+        self.state = _state(doc)
+        return doc
+
+    def receive(self) -> State:
+        self.receive_snapshot()
         return self.state
 
     def send_step(self, frames: int, keys: int = 0) -> None:
@@ -190,6 +289,8 @@ class Sim:
         """What each of keys comes to, held for hold frames in a copy of the
         game that then steers on through points for up to after: one Probe
         for each, in their order.  The game itself stays where it is."""
+        if not keys:
+            return []
         self.stdin.write(f'probe {hold} {after} {",".join(str(k) for k in keys)} {points}\n')
         self.stdin.flush()
         found: list[Probe | None] = [None] * len(keys)
@@ -200,12 +301,16 @@ class Sim:
             doc = json.loads(line)
             if 'probe' not in doc:
                 self.state = _state(line)
+                missing = [i for i, result in enumerate(found) if result is None]
+                if missing:
+                    raise RuntimeError(
+                        f'incomplete probe batch at frame {self.state.frame}: missing {missing}'
+                    )
                 return [p for p in found if p is not None]
-            found[doc['probe']] = Probe(
-                keys[doc['probe']], doc['frame'], doc['deaths'], doc['checkpoints'],
-                doc['finished'], tuple(doc['at']), doc['speed'],
-                tuple(doc['velocity']) if 'velocity' in doc else (0.0, 0.0, 0.0),
-            )
+            index = doc['probe']
+            if type(index) is not int or not 0 <= index < len(found) or found[index] is not None:
+                raise RuntimeError(f'invalid or repeated probe index {index!r}')
+            found[index] = Probe.from_reply(keys[index], doc)
 
     def fork(self) -> Sim:
         """A copy of the game as it waits now."""
@@ -226,10 +331,15 @@ class Sim:
 
     def close(self) -> None:
         """Ends the game (its copies go on)."""
-        for stream in (self.stdin, self.stdout):
-            try:
-                stream.close()
-            except OSError:
-                pass
-        if self.process is not None:
-            self.process.wait()
+        if self.process is None:
+            # A forked world's process is owned and reaped by the CLI.
+            self.stdin.close()
+            self.stdout.close()
+            return
+        if not self.stdout.closed:
+            # Drain the final CLI result before closing stdout, including when a
+            # caller releases a world with a step response still outstanding.
+            self.process.communicate()
+        status = self.process.wait()
+        if status:
+            raise RuntimeError(f'control process exited with status {status}')
