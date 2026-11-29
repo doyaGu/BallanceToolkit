@@ -1206,6 +1206,9 @@ class RefineAndLearnTests(unittest.TestCase):
         from ballance.autoplay.sim import Probe, UP
 
         class SeamSim:
+            def rebase(self):
+                pass
+
             def __init__(self, frame=0, x=0.0, z=0.0, deaths=0, finished=False, aligned=True,
                          trace: Path | None = None):
                 self.state = State(frame, deaths, 0, finished, 'Wood', (x, 2.0, z), (0.3, 0.0, 0.0), {}, None)
@@ -1295,6 +1298,9 @@ class RefineAndLearnTests(unittest.TestCase):
         from ballance.autoplay.sim import Probe, RIGHT, UP
 
         class DeadEndSim:
+            def rebase(self):
+                pass
+
             def __init__(self, frame=0, x=0.0, mode='safe', deaths=0, finished=False,
                          trace: Path | None = None):
                 self.state = State(frame, deaths, 0, finished, 'Wood', (x, 2.0, 0.0), (0.3, 0.0, 0.0), {}, None)
@@ -1749,6 +1755,9 @@ class RefineAndLearnTests(unittest.TestCase):
         from ballance.autoplay.sim import Probe, UP
 
         class DriveSim:
+            def rebase(self):
+                pass
+
             def __init__(self, frame=0, x=0.0, deaths=0, finished=False, slow_drive=False,
                          trace: Path | None = None):
                 self.state = State(frame, deaths, 0, finished, 'Wood', (x, 2.0, 0.0), (0.3, 0.0, 0.0), {}, None)
@@ -1844,6 +1853,9 @@ class RefineAndLearnTests(unittest.TestCase):
         from ballance.autoplay.sim import Probe, UP
 
         class TwoSectorSim:
+            def rebase(self):
+                pass
+
             def __init__(self, frame=0, x=0.0, cp=0, deaths=0, finished=False, trace: Path | None = None):
                 self.state = State(frame, deaths, cp, finished, 'Wood', (x, 2.0, 0.0), (0.3, 0.0, 0.0), {}, None)
                 self.trace = trace

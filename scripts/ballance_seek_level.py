@@ -77,9 +77,11 @@ def main() -> int:
         )
 
     if args.route:
-        probe = start()
-        opening = list(probe.opening)
-        probe.close()
+        probe = Sim.start(nmo, args.game, args.level, args.work / 'refine', args.first, ball)
+        try:
+            opening = list(probe.opening)
+        finally:
+            probe.close()
         commands = [c for c in route.read_text(encoding='utf-8').split('\n') if c]
         commands = commands[len(opening):-1]  # without the opening and the wait at the end
     else:

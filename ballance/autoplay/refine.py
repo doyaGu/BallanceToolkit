@@ -994,6 +994,7 @@ class Refiner:
                     seen_cfg.append(cfg)
             improved_any = False
             for idx, target_cp in enumerate(leg_targets):
+                cur_sim.rebase()  # every candidate of this sector descends from here
                 base_dur = max(120, leg_ends[idx] - leg_starts[idx])
                 leg_limit = best if target_cp is None else (cur_sim.state.frame + base_dur + 180)
                 leg_win: tuple[Sim | None, list[str], int, str] | None = None
@@ -1007,43 +1008,51 @@ class Refiner:
                 ):
                     inc_cmds = leg_incumbent[idx]
                     inc_sim = cur_sim.fork()
-                    ok = True
-                    for icmd in inc_cmds:
-                        st = inc_sim.run(icmd)
-                        if st.deaths != cur_sim.state.deaths:
-                            ok = False
-                            break
-                        if target_cp is None and st.finished:
-                            break
-                        if target_cp is not None and (st.checkpoints >= target_cp or st.finished):
-                            break
-                    reached_ok = ok and (
-                        inc_sim.state.finished
-                        if target_cp is None
-                        else (inc_sim.state.checkpoints >= target_cp or inc_sim.state.finished)
-                    )
-                    if reached_ok:
-                        inc_frame = inc_sim.state.frame
-                        keep_sim = None if (target_cp is None or inc_sim.state.finished) else inc_sim
-                        if keep_sim is None:
+                    try:
+                        ok = True
+                        for icmd in inc_cmds:
+                            st = inc_sim.run(icmd)
+                            if st.deaths != cur_sim.state.deaths:
+                                ok = False
+                                break
+                            if target_cp is None and st.finished:
+                                break
+                            if target_cp is not None and (st.checkpoints >= target_cp or st.finished):
+                                break
+                        reached_ok = ok and (
+                            inc_sim.state.finished
+                            if target_cp is None
+                            else (inc_sim.state.checkpoints >= target_cp or inc_sim.state.finished)
+                        )
+                        if reached_ok:
+                            inc_frame = inc_sim.state.frame
+                            keep_sim = None if (target_cp is None or inc_sim.state.finished) else inc_sim
+                            if keep_sim is None:
+                                inc_sim.close()
+                            leg_win = (keep_sim, list(inc_cmds), inc_frame, 'kept')
+                            leg_limit = min(leg_limit, inc_frame)
+                            inc_sim = None
+                    finally:
+                        if inc_sim is not None:
                             inc_sim.close()
-                        leg_win = (keep_sim, list(inc_cmds), inc_frame, 'kept')
-                        leg_limit = min(leg_limit, inc_frame)
-                    else:
-                        inc_sim.close()
-                for cand_hold, cand_beam in seen_cfg:
-                    res = self._drive_leg(
-                        cur_sim.fork(), leg_limit,
-                        beam=cand_beam, hold=cand_hold,
-                        target_cp=target_cp, start_k=cur_k, quiet=True,
-                    )
-                    if res is not None:
-                        w_sim, w_cmds, w_frame = res
-                        if leg_win is not None and leg_win[0] is not None:
-                            leg_win[0].close()
-                        leg_win = (w_sim, w_cmds, w_frame, f'hold={cand_hold}, beam={cand_beam}')
-                        leg_limit = w_frame
-                        improved_any = True
+                try:
+                    for cand_hold, cand_beam in seen_cfg:
+                        res = self._drive_leg(
+                            cur_sim.fork(), leg_limit,
+                            beam=cand_beam, hold=cand_hold,
+                            target_cp=target_cp, start_k=cur_k, quiet=True,
+                        )
+                        if res is not None:
+                            w_sim, w_cmds, w_frame = res
+                            if leg_win is not None and leg_win[0] is not None:
+                                leg_win[0].close()
+                            leg_win = (w_sim, w_cmds, w_frame, f'hold={cand_hold}, beam={cand_beam}')
+                            leg_limit = w_frame
+                            improved_any = True
+                except BaseException:
+                    if leg_win is not None and leg_win[0] is not None:
+                        leg_win[0].close()
+                    raise
                 if leg_win is None:
                     self.log(f'  sector-chained beam drive: stalled on sector {idx + 1}')
                     return None
@@ -1077,27 +1086,29 @@ class Refiner:
         """Replay self.commands once to build self.road, steer guides, and checkpoint metadata."""
         trace = self.work / 'refine.csv'
         sim = self.start(trace=trace)
-        first, absorbable, spans = sim.state.frame, [], []
-        cp_frames: list[int] = []
-        cp_splits: list[int] = []
-        cp_positions: list[Point3] = []
-        for idx_cmd, command in enumerate(self.commands):
-            before = sim.state
-            after = sim.run(command)
-            spans.append((before.at, after.at, command))
-            if after.checkpoints > before.checkpoints:
-                cp_frames.append(after.frame)
-                cp_splits.append(idx_cmd + 1)
-                cp_positions.append(after.at)
-            absorbable.append(
-                idle_settle(command)
-                and bool(before.ball) and before.ball == after.ball
-                and before.checkpoints == after.checkpoints
-                and before.deaths == after.deaths
-                and not after.finished
-            )
-        best, ended = (sim.state.frame if sim.state.finished else None), sim.state.frame
-        sim.close()
+        try:
+            first, absorbable, spans = sim.state.frame, [], []
+            cp_frames: list[int] = []
+            cp_splits: list[int] = []
+            cp_positions: list[Point3] = []
+            for idx_cmd, command in enumerate(self.commands):
+                before = sim.state
+                after = sim.run(command)
+                spans.append((before.at, after.at, command))
+                if after.checkpoints > before.checkpoints:
+                    cp_frames.append(after.frame)
+                    cp_splits.append(idx_cmd + 1)
+                    cp_positions.append(after.at)
+                absorbable.append(
+                    idle_settle(command)
+                    and bool(before.ball) and before.ball == after.ball
+                    and before.checkpoints == after.checkpoints
+                    and before.deaths == after.deaths
+                    and not after.finished
+                )
+            best, ended = (sim.state.frame if sim.state.finished else None), sim.state.frame
+        finally:
+            sim.close()
         if best is None:
             return None, absorbable, cp_frames, cp_splits, cp_positions
         self.road = road(places(trace), first, ended)
@@ -1150,7 +1161,22 @@ class Refiner:
     def _refine_stretches(self, absorbable: list[bool], best: int) -> tuple[list[str], int]:
         """Fallback stretch-by-stretch beam refinement with seam handoffs and bisection."""
         stretches = find_stretches(self.commands, absorbable)
-        sim = self.start()
+        owned: dict[str, Sim | None] = {'sim': self.start(), 'as_is': None, 'start': None}
+        try:
+            return self._refine_stretches_loop(stretches, best, owned)
+        finally:
+            for handle in owned.values():
+                if handle is not None:
+                    try:
+                        handle.close()
+                    except Exception:
+                        pass
+
+    def _refine_stretches_loop(
+        self, stretches: dict[int, int], best: int, owned: dict[str, Sim | None],
+    ) -> tuple[list[str], int]:
+        sim = owned['sim']
+        assert sim is not None
         out: list[str] = []
         k, n, gained = 0.0, 0, 0
         pending: list[tuple[int, int, int]] = []
@@ -1165,7 +1191,9 @@ class Refiner:
                 n = stretches[n]
             seg_start, seg_end, depth = pending.pop(0)
             was, rest = self.commands[seg_start:seg_end], self.commands[seg_end:]
+            sim.rebase()  # every branch of this stretch descends from here
             as_is, ends, cmd_frames = sim.fork(), [], []
+            owned['as_is'] = as_is
             seg_began = sim.state.frame
             for command in was:
                 st = as_is.run(command)
@@ -1176,6 +1204,7 @@ class Refiner:
             k0 = k = self._along(sim.state.at, k)
             began, deaths = sim.state.frame, sim.state.deaths
             start = sim.fork() if took >= LEAST else None
+            owned['start'] = start
             hand_indices = [len(was) - 1]
             if len(was) > 2:
                 hand_indices.insert(0, len(was) - 2)
@@ -1190,6 +1219,7 @@ class Refiner:
             rollbacks = 0
             recover = 0
             branches: list[_Branch] = [_Branch(sim, [], k, k)]
+            owned['sim'] = None  # owned by branches until the stretch finishes
             last_k = k
             last_steps = 0
 
@@ -1380,19 +1410,23 @@ class Refiner:
                     key=lambda idx: abs(cmd_frames[idx - 1] - half),
                 )
                 as_is.close()
+                owned['as_is'] = None
                 assert start is not None
-                sim = start
+                sim, owned['sim'], owned['start'] = start, start, None
                 k = k0
                 pending.insert(0, (seg_start + mid, seg_end, depth + 1))
                 pending.insert(0, (seg_start, seg_start + mid, depth + 1))
                 continue
             if found is None:
-                sim, taken = as_is, was
+                sim, owned['sim'], owned['as_is'], taken = as_is, as_is, None, was
                 if start is not None:
                     start.close()
+                    owned['start'] = None
             else:
                 as_is.close()
-                sim, taken = start, found[1] + found[2]
+                owned['as_is'] = None
+                assert start is not None
+                sim, owned['sim'], owned['start'], taken = start, start, None, found[1] + found[2]
                 for command in taken:
                     sim.run(command)
                 gained += best - found[0]
@@ -1409,5 +1443,6 @@ class Refiner:
             out += taken
             k = self._along(sim.state.at, k, far=True)
         sim.close()
+        owned['sim'] = None
         self.log(f'  refined: {gained} frames gained with {self.probes} choices; arrives at {best}')
         return out, best
