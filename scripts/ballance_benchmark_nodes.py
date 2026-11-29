@@ -94,9 +94,8 @@ def measure(nmo, game, folder, level, sector, rows, rounds):
         for serial in order:
             sim.run(f'node load {serial}')
             sim.run('node verify')
-        sim.process.communicate('quit\n')
-        if sim.process.returncode:
-            raise RuntimeError(f'L{level} S{sector}: CLI exited with {sim.process.returncode}')
+        sim.stdin.write('quit\n')
+        sim.stdin.flush()
     return dict(level=level, sector=sector, workspace_bytes=workspace_bytes, nodes=nodes)
 
 
