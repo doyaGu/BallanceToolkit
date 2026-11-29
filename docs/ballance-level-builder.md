@@ -304,7 +304,7 @@ in the shell's profile:
 
 ```sh
 export BALLANCE=<GAME_ROOT>
-export NMO=<build>/tools/nmo
+export NMO=<build>/cli/nmo
 ```
 
 Then one command opens a built level (or a level file) in a window, and the

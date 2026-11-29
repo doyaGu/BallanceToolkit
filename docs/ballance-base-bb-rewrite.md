@@ -200,10 +200,10 @@ Prefer this order:
 Before adding any replacement or fold:
 
 ```powershell
-.\build\tools\nmo.exe behavior fold-candidates --parent <id> <cmo>
-.\build\tools\nmo.exe behavior show --id <id> <cmo>
-.\build\tools\nmo.exe object refs <id> <cmo>
-.\build\tools\nmo.exe behavior graph-boundary --id <parent-or-node> <cmo>
+.\build\cli\nmo.exe behavior fold-candidates --parent <id> <cmo>
+.\build\cli\nmo.exe behavior show --id <id> <cmo>
+.\build\cli\nmo.exe object refs <id> <cmo>
+.\build\cli\nmo.exe behavior graph-boundary --id <parent-or-node> <cmo>
 ```
 
 Then add the operation to:
