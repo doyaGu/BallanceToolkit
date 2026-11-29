@@ -150,6 +150,7 @@ def launch_control(
         stdout=subprocess.PIPE,
         stderr=subprocess.DEVNULL,
         text=True,
+        encoding='utf-8',
         env=env,
     )
 
@@ -195,6 +196,8 @@ class Sim:
             try:
                 return PoolSim(pool, pool.request('setup')['state'])
             except BaseException:
+                if process.poll() is None:
+                    process.kill()
                 process.__exit__(None, None, None)
                 raise
         process = launch_control(
@@ -203,6 +206,8 @@ class Sim:
         try:
             return cls(process.stdin, process.stdout, work.resolve(), process)
         except BaseException:
+            if process.poll() is None:
+                process.kill()
             process.__exit__(None, None, None)
             raise
 
@@ -311,6 +316,9 @@ class Sim:
             if type(index) is not int or not 0 <= index < len(found) or found[index] is not None:
                 raise RuntimeError(f'invalid or repeated probe index {index!r}')
             found[index] = Probe.from_reply(keys[index], doc)
+
+    def rebase(self) -> None:
+        """Hint that later copies descend from this state. Only the native pool uses it."""
 
     def fork(self) -> Sim:
         """A copy of the game as it waits now."""

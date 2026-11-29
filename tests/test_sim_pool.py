@@ -66,6 +66,147 @@ class SimPoolTests(unittest.TestCase):
         pool.request.assert_called_with('release', node=1)
         pool.close.assert_called_once()
 
+    def test_pipelined_sends_do_not_block_concurrent_branches(self):
+        pool = SimPool(None, 4)
+        pool.close = Mock()
+        calls = []
+
+        def fake_request(op, **args):
+            calls.append((op, args))
+            if op == 'root':
+                return dict(node=1, state=snapshot(0))
+            if op == 'submit':
+                return dict(job=len(calls))
+            if op == 'wait':
+                return dict(node=100 + args['job'], state=snapshot(args['job']))
+            return {}
+
+        pool.request = Mock(side_effect=fake_request)
+        parent = PoolSim(pool, snapshot(0))
+        a = parent.fork()
+        b = parent.fork()
+        a.send('step 1 0')
+        a.send('step 2 0')
+        b.send('step 3 0')
+        b.send('step 4 0')
+        # Neither branch waited during send(); each has one job in flight and one queued.
+        self.assertEqual([op for op, _ in calls], ['root', 'submit', 'submit'])
+        self.assertEqual(a.waiting, 2)
+        self.assertEqual(b.waiting, 2)
+        self.assertEqual(a.receive().frame, 2)
+        self.assertEqual(b.receive().frame, 3)
+        self.assertEqual(a.receive().frame, 5)
+        self.assertEqual(b.receive().frame, 7)
+        a.close()
+        b.close()
+        parent.close()
+        pool.close.assert_called_once()
+
+    def test_broken_pool_cleanup_releases_handles_kills_process_and_preserves_error(self):
+        class FakeProcess:
+            def __init__(self):
+                self.stdin = Mock()
+                self.stdout = Mock()
+                self.stdout.readline.return_value = ''
+                self.killed = False
+                self.exited = False
+                self.waited = False
+
+            def poll(self):
+                return None if not self.killed else -9
+
+            def kill(self):
+                self.killed = True
+
+            def wait(self):
+                self.waited = True
+                return -9 if self.killed else 0
+
+            def __exit__(self, *args):
+                self.exited = True
+
+        proc = FakeProcess()
+        pool = SimPool(proc, 4)
+        parent = PoolSim(pool, snapshot(0))
+        # Seed root without hitting FakeProcess, then let a probe fail on EOF.
+        parent._accept(dict(node=1, state=snapshot(0)))
+        sibling = parent.fork()
+        sibling.job = 77
+        with self.assertRaises(ValueError):
+            sibling.receive()
+        self.assertTrue(pool.broken)
+        # Closing both branches must not mask/cascade errors and must kill + reap the process.
+        sibling.close()
+        self.assertEqual(pool.branches, 1)
+        self.assertFalse(proc.exited)
+        parent.close()
+        self.assertEqual(pool.branches, 0)
+        self.assertTrue(proc.killed)
+        self.assertTrue(proc.waited)
+        self.assertTrue(proc.exited)
+
+    def test_pool_connection_close_checks_exit_status_and_kills_on_error(self):
+        from ballance.autoplay.pool import PoolConnection
+
+        class StatusProcess:
+            def __init__(self, reply_line, status):
+                self.stdin = Mock()
+                self.stdout = Mock()
+                self.stdout.readline.return_value = reply_line
+                self.stdout.read.return_value = ''
+                self.status = status
+                self.killed = False
+                self.exited = False
+
+            def poll(self):
+                return None if (self.status is None and not self.killed) else (self.status or -9)
+
+            def kill(self):
+                self.killed = True
+
+            def wait(self):
+                return self.status if self.status is not None else -9
+
+            def __exit__(self, *args):
+                self.exited = True
+
+        bad_exit = StatusProcess('{"id":1,"ok":true}\n', 5)
+        with self.assertRaisesRegex(RuntimeError, 'status 5'):
+            PoolConnection(bad_exit).close()
+        self.assertTrue(bad_exit.exited)
+
+        wedged = StatusProcess('{"id":1,"ok":false,"error":"close_failed"}\n', None)
+        with self.assertRaisesRegex(ValueError, 'close_failed'):
+            PoolConnection(wedged).close()
+        self.assertTrue(wedged.killed)
+        self.assertTrue(wedged.exited)
+
+    def test_probe_cancels_remaining_jobs_without_masking_error(self):
+        pool = SimPool(None, 4)
+        pool.close = Mock()
+        cancelled = []
+
+        def fake_request(op, **args):
+            if op == 'root':
+                return dict(node=1, state=snapshot(0))
+            if op == 'submit':
+                return dict(job=10 + (0 if ' 1 ' in args['commands'][0] else 1))
+            if op == 'wait':
+                raise ValueError('worker_retired')
+            if op == 'cancel':
+                cancelled.append(args['job'])
+                raise OSError('broken pipe')
+            return {}
+
+        pool.request = Mock(side_effect=fake_request)
+        parent = PoolSim(pool, snapshot(0))
+        with self.assertRaisesRegex(ValueError, 'worker_retired'):
+            parent.probe(5, 0, (1, 2), '0,0;1,0')
+        self.assertEqual(len(cancelled), 1)
+        self.assertTrue(pool.broken)
+        parent.close()
+        pool.close.assert_called_once()
+
 
 @unittest.skipUnless(
     os.name == 'posix'
