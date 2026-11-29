@@ -277,6 +277,109 @@ class SimPoolTests(unittest.TestCase):
         parent.close()
         pool.close.assert_called_once()
 
+    def test_probe_many_batches_multiple_sims_and_preserves_order(self):
+        from ballance.autoplay.pool import _Handle
+
+        pool = SimPool(None, 16)
+        pool.close = Mock()
+        batches = []
+        jobs_meta = {}
+        next_job = 100
+
+        def fake_request(op, **args):
+            nonlocal next_job
+            if op == 'root':
+                return dict(node=1, state=snapshot(0))
+            if op == 'submit_batch':
+                batches.append(args['items'])
+                out = []
+                for idx, item in enumerate(args['items']):
+                    jid = next_job
+                    next_job += 1
+                    jobs_meta[jid] = item
+                    out.append(dict(job=jid, worker=idx % 16))
+                return dict(jobs=out)
+            if op == 'wait_any':
+                # Complete in reversed order across two chunks to test reordering.
+                jids = list(reversed(args['jobs']))
+                chunk = jids[: max(1, len(jids) // 2)]
+                results = []
+                for jid in chunk:
+                    cmd = jobs_meta[jid]['commands'][0]
+                    parts = cmd.split()
+                    mask = int(parts[3])
+                    node_id = jobs_meta[jid]['node']
+                    results.append(dict(
+                        job=jid,
+                        ok=True,
+                        sample=dict(
+                            frame=node_id * 100 + mask,
+                            deaths=0,
+                            checkpoints=0,
+                            finished=False,
+                            at=[float(mask), 2.0, float(node_id)],
+                            speed=0.25,
+                            velocity=[0.25, 0.0, 0.0],
+                        ),
+                    ))
+                return dict(results=results)
+            return {}
+
+        pool.request = Mock(side_effect=fake_request)
+        sim_a = PoolSim(pool, snapshot(0))
+        sim_b = PoolSim(pool, snapshot(0), _Handle(2))
+        out = pool.probe_many([
+            (sim_a, 8, 90, (0, 1, 5), '1,0;2,0'),
+            (sim_b, 8, 90, (2, 4), '3,0;4,0'),
+            (sim_a, 8, 90, (), '5,0'),
+        ])
+        # All 5 lookaheads across both sims must go out in ONE submit_batch RPC.
+        self.assertEqual(len(batches), 1)
+        self.assertEqual(len(batches[0]), 5)
+        self.assertEqual([p.keys for p in out[0]], [0, 1, 5])
+        self.assertEqual([p.frame for p in out[0]], [100, 101, 105])
+        self.assertEqual([p.keys for p in out[1]], [2, 4])
+        self.assertEqual([p.frame for p in out[1]], [202, 204])
+        self.assertEqual(out[2], [])
+        sim_b.close()
+        sim_a.close()
+        pool.close.assert_called_once()
+
+    def test_probe_many_cancels_remaining_jobs_on_error_and_rejects_foreign_pool(self):
+        pool = SimPool(None, 8)
+        pool.close = Mock()
+        other = SimPool(None, 8)
+        other.close = Mock()
+        cancelled = []
+
+        def fake_request(op, **args):
+            if op == 'root':
+                return dict(node=1, state=snapshot(0))
+            if op == 'submit_batch':
+                return dict(jobs=[dict(job=50 + i, worker=i) for i in range(len(args['items']))])
+            if op == 'wait_any':
+                return dict(results=[dict(job=50, ok=False, error='boom')])
+            if op == 'cancel':
+                cancelled.append(args['job'])
+                return {}
+            return {}
+
+        pool.request = Mock(side_effect=fake_request)
+        other.request = Mock(side_effect=fake_request)
+        sim_a = PoolSim(pool, snapshot(0))
+        sim_other = PoolSim(other, snapshot(0))
+        with self.assertRaises(ValueError):
+            pool.probe_many([(sim_other, 8, 60, (1,), '1,0')])
+        with self.assertRaises(ValueError):
+            sim_a.fork_and_submit_many_seqs([[]])
+        with self.assertRaises(ValueError):
+            pool.probe_many([(sim_a, 8, 60, (0, 1, 2), '1,0')])
+        self.assertEqual(sorted(cancelled), [51, 52])
+        sim_a.close()
+        sim_other.close()
+        pool.close.assert_called_once()
+        other.close.assert_called_once()
+
 
 @unittest.skipUnless(
     os.environ.get('NMO_TEST_PHYSICS') == '1'

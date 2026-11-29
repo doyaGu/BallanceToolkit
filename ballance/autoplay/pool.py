@@ -239,6 +239,82 @@ class SimPool(PoolConnection):
         if error is not None and not was_broken:
             raise error
 
+    def probe_many(self, requests):
+        """Run many (sim, hold, after, keys, points) probe batches in a single pool batch RPC.
+
+        Each request returns its own list[Probe] in exact input request and key order.
+        """
+        if not requests:
+            return []
+        source_nodes = {}
+        resolved = []
+        for sim, hold, after, keys, points in requests:
+            if sim.pool is not self:
+                raise ValueError('probe_many: sim belongs to a different pool')
+            sid = id(sim)
+            node = source_nodes.get(sid)
+            if node is None:
+                node = sim._source().node
+                source_nodes[sid] = node
+            key_list = list(keys)
+            resolved.append((node, hold, after, key_list, points))
+        results = [[] for _ in resolved]
+        if self.workers <= 1:
+            for req_idx, (node, hold, after, key_list, points) in enumerate(resolved):
+                results[req_idx] = [
+                    Probe.from_reply(
+                        mask,
+                        self.request(
+                            'probe',
+                            node=node,
+                            commands=[f'lookahead {hold} {after} {mask} {points}'],
+                        )['sample'],
+                    )
+                    for mask in key_list
+                ]
+            return results
+        items = []
+        meta = []
+        for req_idx, (node, hold, after, key_list, points) in enumerate(resolved):
+            results[req_idx] = [None] * len(key_list)
+            for key_idx, mask in enumerate(key_list):
+                items.append(dict(
+                    action='probe',
+                    node=node,
+                    commands=[f'lookahead {hold} {after} {mask} {points}'],
+                ))
+                meta.append((req_idx, key_idx, mask))
+        if not items:
+            return results
+        jobs = self.submit_batch(items)
+        pending = {
+            entry['job']: slot
+            for slot, entry in zip(meta, jobs)
+        }
+        try:
+            while pending:
+                batch = self.wait_any(list(pending))
+                first_error = None
+                for item in batch:
+                    req_idx, key_idx, mask = pending.pop(item['job'])
+                    if not item['ok']:
+                        if first_error is None:
+                            first_error = ValueError(f'probe: {item}')
+                    else:
+                        results[req_idx][key_idx] = Probe.from_reply(mask, item['sample'])
+                if first_error is not None:
+                    raise first_error
+        finally:
+            for job in pending:
+                if self.broken:
+                    break
+                try:
+                    self.request('cancel', job=job)
+                except (OSError, ValueError, RuntimeError):
+                    self.broken = True
+                    break
+        return results
+
 
 class PoolSim(Sim):
     """One independently advanceable branch. Send and receive follow the ordinary Sim FIFO."""
@@ -317,25 +393,31 @@ class PoolSim(Sim):
         source.references += 1
         return PoolSim(self.pool, self.latest, source)
 
-    def fork_and_submit_many(self, commands_list):
-        """Fork one child per command and launch all of them in a single batch RPC."""
-        if not commands_list:
+    def fork_and_submit_many_seqs(self, command_seqs):
+        """Fork one child per non-empty command sequence, running each in one C advance job."""
+        if not command_seqs:
             return []
+        normalized = [list(seq) for seq in command_seqs]
+        for seq in normalized:
+            if not seq:
+                raise ValueError('fork_and_submit_many_seqs: command sequence must not be empty')
         source = self._source()
         if self.pool.workers <= 1:
             children = []
             try:
-                for command in commands_list:
+                for seq in normalized:
                     child = self.fork()
                     children.append(child)
-                    child.send(command)
+                    for cmd in seq[:-1]:
+                        child.run(cmd)
+                    child.send(seq[-1])
             except BaseException:
                 self.pool.close_many(children)
                 raise
             return children
         items = [
-            dict(action='advance', node=source.node, commands=[command])
-            for command in commands_list
+            dict(action='advance', node=source.node, commands=seq)
+            for seq in normalized
         ]
         jobs = self.pool.submit_batch(items)
         source.references += len(jobs)
@@ -345,6 +427,10 @@ class PoolSim(Sim):
             child.job = entry['job']
             children.append(child)
         return children
+
+    def fork_and_submit_many(self, commands_list):
+        """Fork one child per command and launch all of them in a single batch RPC."""
+        return self.fork_and_submit_many_seqs([[command] for command in commands_list])
 
     def send(self, command):
         if self.closed:
@@ -383,84 +469,7 @@ class PoolSim(Sim):
     def probe(self, hold, after, keys, points):
         if not keys:
             return []
-        source = self._source().node
-        if self.pool.workers <= 1:
-            return [
-                Probe.from_reply(
-                    mask,
-                    self.pool.request(
-                        'probe',
-                        node=source,
-                        commands=[f'lookahead {hold} {after} {mask} {points}'],
-                    )['sample'],
-                )
-                for mask in keys
-            ]
-        items = [
-            dict(
-                action='probe',
-                node=source,
-                commands=[f'lookahead {hold} {after} {mask} {points}'],
-            )
-            for mask in keys
-        ]
-        jobs = self.pool.submit_batch(items)
-        pending = {entry['job']: (idx, mask) for idx, (mask, entry) in enumerate(zip(keys, jobs))}
-        probes = [None] * len(keys)
-        try:
-            while pending:
-                results = self.pool.wait_any(list(pending))
-                first_error = None
-                for item in results:
-                    idx, mask = pending.pop(item['job'])
-                    if not item['ok']:
-                        if first_error is None:
-                            first_error = ValueError(f'probe: {item}')
-                    else:
-                        probes[idx] = Probe.from_reply(mask, item['sample'])
-                if first_error is not None:
-                    raise first_error
-        finally:
-            for job in pending:
-                if self.pool.broken:
-                    break
-                try:
-                    self.pool.request('cancel', job=job)
-                except (OSError, ValueError, RuntimeError):
-                    self.pool.broken = True
-                    break
-        return probes
+        return self.pool.probe_many([(self, hold, after, keys, points)])[0]
 
     def close(self):
-        if self.closed:
-            return
-        self.closed = True
-        was_broken = self.pool.broken
-        job, handle = self.job, self.handle
-        self.handle = self.job = None
-        self.replies.clear()
-        self.queued.clear()
-        error = None
-        try:
-            if job is not None and not self.pool.broken:
-                try:
-                    self.pool.request('cancel', job=job)
-                except (OSError, ValueError, RuntimeError) as exc:
-                    self.pool.broken = True
-                    error = exc
-            try:
-                self.pool.release(handle)
-            except (OSError, ValueError, RuntimeError) as exc:
-                self.pool.broken = True
-                if error is None:
-                    error = exc
-        finally:
-            self.pool.branches -= 1
-            if not self.pool.branches:
-                try:
-                    self.pool.close()
-                except BaseException:
-                    if error is None and not was_broken:
-                        raise
-        if error is not None and not was_broken:
-            raise error
+        self.pool.close_many([self])
