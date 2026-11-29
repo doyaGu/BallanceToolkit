@@ -41,6 +41,7 @@ import heapq
 import math
 import random
 import select
+from collections import deque
 from collections.abc import Callable, Collection
 from dataclasses import dataclass, field, replace
 
@@ -111,12 +112,19 @@ RACE_FASTEST = 0.6  # units a frame: more than the ball makes over any stretch
 RACE_AGAIN = 20.0  # frames a state costs more each time it is gone on from, racing
 SEED_NEAR = 3.0  # a state this near one of the way found is given what that one did
 RACE_BETTER = 3  # frames fewer that take a cell from its state, racing
+RACE_SPEED_BETTER = 0.06  # aligned speed gain that wins a Pareto racing cell tie
+RACE_FRAME_DOMINATE = 12  # frame lead that dominates regardless of aligned speed
+EXIT_FRAME_MARGIN = 45  # frame window to retain fast-exit checkpoint arrivals for sector beam
+EXIT_BB_DIST = 30.0  # distance near checkpoint where B&B permits exit-velocity slack
+EXIT_BB_MARGIN = 25  # frame slack near checkpoint when goal_pool > 1
 RACE = (  # the options of a state's first turn, racing: label, cells, how
     ('rush 16', 16, {'rush': True}), ('rush 32', 32, {'rush': True}),
     ('rush 64', 64, {'rush': True}),
+    ('cut 16', 16, {'rush': True, 'tight': True}),
     ('cut 32', 32, {'rush': True, 'tight': True}),
     ('cut 64', 64, {'rush': True, 'tight': True}),
     ('pace 32', 32, {'pace': 1.35}),
+    ('pace 48 fast', 48, {'pace': 1.55}),
     ('go 32', 32, {}),
 )
 SKIPS = (2, 3, 5, 8, 12)  # steps of a way replaced by one, when it is made shorter
@@ -466,6 +474,16 @@ class DropBridge:
 Objective = PressSwitch | SlidePusher | DropBridge | ReachFloor | LowerStack
 
 
+@dataclass(slots=True)
+class _ParentSlot:
+    """One parent currently expanded inside the deterministic sliding pipeline."""
+
+    node: Node
+    pending_count: int
+    finished: list[Try]
+    restless: frozenset[int]
+
+
 def _parallel_pool(sim: Sim | None):
     if isinstance(sim, PoolSim) and sim.pool.workers > 1:
         return sim.pool
@@ -520,6 +538,8 @@ class Seeker:
     oscillators: dict[int, tuple[Point3, Point3, float]] | None = None
     turn: int = TURN  # states expanded per search round
     at_once: int = AT_ONCE  # parallel batch size during shorten()
+    pipeline: bool = False  # deterministic head-of-line sliding-window pool dispatch
+    goal_pool: int = 1  # Pareto-diverse checkpoint arrivals retained during race()
     tries: int = 0
     frames: int = 0
     nodes: dict[tuple, Node] = field(default_factory=dict)
@@ -542,6 +562,7 @@ class Seeker:
         self.pushers = self.pushers or {}
         self.late = set(self.began) - set(first.bodies or {})  # not there yet at the root
         self.racing, self.best, self.seeded = False, None, []
+        self.arrivals: list[Node] = []
         self.spots: dict[tuple, int] = {}  # turns had by the states of each spot
         self.trafos = [
             (name.split('_')[2], at) for name, at in self.guide.ground.marks.items()
@@ -793,12 +814,12 @@ class Seeker:
         and coarse phase of nearby oscillating bodies."""
         cell = self._cell(state) if cell is None else cell
         phase = self._phase(state)
-        if self.racing:
-            band = min(2, int(state.speed / SPEEDS))
-            return (*cell, band, phase) if phase else (*cell, band)
         active = guide or self.guide
         if aligned is None:
             aligned = self._aligned_speed(state, active)
+        if self.racing:
+            band = min(3, int(max(0.0, aligned) / SPEEDS))
+            return (*cell, band, phase) if phase else (*cell, band)
         fast = aligned >= FAST_ALIGNED and self._dynamic_zone(state, active)
         if fast:
             return (*cell, 'fast', phase) if phase else (*cell, 'fast')
@@ -848,8 +869,8 @@ class Seeker:
         self.pushed += 1
         heapq.heappush(self.queue, (self.worth(node), self.pushed, node))
 
-    def supported(self, at: Point3) -> bool:
-        layers = self.guide.ground.layers
+    def supported(self, at: Point3, guide: Guide | None = None) -> bool:
+        layers = (guide or self.guide).ground.layers
         i, j = math.floor(at[0]), math.floor(at[2])
         return any(
             SUPPORT[0] < at[1] - h < SUPPORT[1]
@@ -1385,9 +1406,11 @@ class Seeker:
         return node.sim
 
     def _let_go(self) -> None:
+        protected = set(getattr(self, 'arrivals', ()))
         live = [
             n for n in self.nodes.values()
             if n.sim is not None and n is not self.root and n is not self.best
+            and n not in protected
         ]
         if len(live) <= LIVE:
             return
@@ -1496,11 +1519,14 @@ class Seeker:
         self.nodes[node.key] = node
         return node
 
-    def _stirring(self, before: State, after: State) -> bool:
+    def _stirring(
+        self, before: State, after: State, *, restless: Collection[int] | None = None,
+    ) -> bool:
         """Whether a part of the level still moves (a plank falling, a bridge
         swinging): a state is not taken till they have come to rest."""
+        skip = self.restless if restless is None else restless
         for body in self.parts:
-            if body in self.restless:
+            if body in skip:
                 continue
             a, b = (before.bodies or {}).get(body), (after.bodies or {}).get(body)
             if a is None or b is None:
@@ -1533,11 +1559,140 @@ class Seeker:
                     self.restless.add(body)
 
     def _hopeless(self, node: Node) -> bool:
-        """Racing: it could not be at the goal sooner than the best is, going
-        straight there at the fastest the ball goes.  (What the guide has
-        left for it is no bound: its costs are more than distances.)"""
-        least = math.dist(node.state.at, self.guide.goal) / RACE_FASTEST
-        return node.state.frame + least >= self.best.state.frame
+        """Racing: it could not beat the best even moving at RACE_FASTEST along
+        the shortest admissible physical path."""
+        guide = node.guide or self.guide
+        if hasattr(guide, 'min_distance'):
+            dist = guide.min_distance(node.state.at)
+        else:
+            dist = math.dist(node.state.at, guide.goal)
+        least = dist / RACE_FASTEST
+        slack = EXIT_BB_MARGIN if (getattr(self, 'goal_pool', 1) > 1 and dist < EXIT_BB_DIST) else 0
+        return node.state.frame + least >= self.best.state.frame + slack
+
+    def _record_arrival(self, node: Node, drop_sim: Callable[[Sim], None]) -> None:
+        """Retain up to goal_pool*2 Pareto-diverse checkpoint arrivals for sector beam."""
+        assert self.best is not None
+        limit = self.best.state.frame + EXIT_FRAME_MARGIN
+        cap = max(self.goal_pool * 2, 6)
+        # Prune any stale arrivals that fell outside the margin after a faster best arrived.
+        kept: list[Node] = []
+        for prev in self.arrivals:
+            if prev is self.best or prev.state.frame <= limit:
+                kept.append(prev)
+            elif prev.sim is not None and self.nodes.get(prev.key) is not prev:
+                drop_sim(prev.sim)
+                prev.sim = None
+        if node is not self.best and node.state.frame > limit:
+            if node.sim is not None:
+                drop_sim(node.sim)
+                node.sim = None
+            self.arrivals = kept
+            return
+        if all(prev is not node for prev in kept):
+            kept.append(node)
+        if len(kept) <= cap:
+            self.arrivals = kept
+            return
+        # Always preserve self.best, fastest arrivals, highest exit speeds, and distinct balls.
+        selected: list[Node] = [self.best] if any(n is self.best for n in kept) else []
+        seen_ids = {id(n) for n in selected}
+        # First keep the fastest distinct arrival per ball type.
+        by_frame = sorted(kept, key=lambda n: (n.state.frame, -n.state.speed))
+        seen_balls = {n.state.ball for n in selected}
+        for cand in by_frame:
+            if len(selected) >= cap:
+                break
+            if id(cand) not in seen_ids and cand.state.ball not in seen_balls:
+                selected.append(cand)
+                seen_ids.add(id(cand))
+                seen_balls.add(cand.state.ball)
+        # Next keep highest exit speed candidates with distinct pose/velocity.
+        by_speed = sorted(kept, key=lambda n: (-n.state.speed, n.state.frame))
+        for cand in by_speed:
+            if len(selected) >= cap:
+                break
+            if id(cand) in seen_ids:
+                continue
+            too_close = any(
+                other.state.ball == cand.state.ball
+                and abs(other.state.frame - cand.state.frame) <= 4
+                and math.dist(other.state.at, cand.state.at) < 1.2
+                and math.dist(other.state.velocity, cand.state.velocity) < 0.08
+                for other in selected
+            )
+            if not too_close:
+                selected.append(cand)
+                seen_ids.add(id(cand))
+        for cand in by_frame:
+            if len(selected) >= cap:
+                break
+            if id(cand) not in seen_ids:
+                selected.append(cand)
+                seen_ids.add(id(cand))
+        for cand in kept:
+            if id(cand) not in seen_ids and cand.sim is not None and self.nodes.get(cand.key) is not cand:
+                drop_sim(cand.sim)
+                cand.sim = None
+        self.arrivals = selected
+
+    def select_exits(
+        self, count: int, next_dir: tuple[float, float] | None = None,
+    ) -> list[Node]:
+        """Select up to count Pareto-diverse live arrival nodes (always including best)."""
+        pool = [n for n in self.arrivals if n.sim is not None]
+        if self.best is not None and self.best.sim is not None and all(n is not self.best for n in pool):
+            pool.insert(0, self.best)
+        if not pool or count <= 0:
+            return []
+        if count == 1:
+            best_node = min(pool, key=lambda n: n.state.frame)
+            return [best_node]
+
+        def exit_proj(node: Node) -> float:
+            if next_dir is None:
+                return node.state.speed
+            return node.state.velocity[0] * next_dir[0] + node.state.velocity[2] * next_dir[1]
+
+        ordered_frame = sorted(pool, key=lambda n: (n.state.frame, -exit_proj(n)))
+        chosen: list[Node] = [ordered_frame[0]]
+        chosen_ids = {id(chosen[0])}
+        # Slot 2+: highest exit velocity aligned with the next sector's entry direction.
+        ordered_vel = sorted(pool, key=lambda n: (-exit_proj(n), n.state.frame))
+        for cand in ordered_vel:
+            if len(chosen) >= count:
+                break
+            if id(cand) in chosen_ids:
+                continue
+            distinct = all(
+                other.state.ball != cand.state.ball
+                or abs(exit_proj(cand) - exit_proj(other)) >= 0.06
+                or math.dist(cand.state.at, other.state.at) >= 1.5
+                or abs(cand.state.frame - other.state.frame) >= 8
+                for other in chosen
+            )
+            if distinct:
+                chosen.append(cand)
+                chosen_ids.add(id(cand))
+        for cand in ordered_frame:
+            if len(chosen) >= count:
+                break
+            if id(cand) not in chosen_ids:
+                chosen.append(cand)
+                chosen_ids.add(id(cand))
+        return chosen
+
+    @staticmethod
+    def _race_beats(node: Node, holder: Node) -> bool:
+        """Cycle-free velocity-aligned Pareto dominance test for racing cells."""
+        f_new, f_old = node.state.frame, holder.state.frame
+        if f_new < f_old - RACE_FRAME_DOMINATE:
+            return True
+        if f_new < f_old - RACE_BETTER and node.aligned >= holder.aligned - RACE_SPEED_BETTER:
+            return True
+        if f_new <= f_old and node.aligned >= holder.aligned + RACE_SPEED_BETTER:
+            return True
+        return False
 
     def _end_race(self, attempt: Try, *, discard: list[Sim] | None = None) -> Node | None:
         state, was = attempt.sim.state, attempt.parent.state
@@ -1561,18 +1716,23 @@ class Seeker:
         node = self._node(attempt.parent, attempt.label, attempt.commands, state, attempt.sim)
         learn(STALL_BLAME if node.key == attempt.parent.key else 0.0)
         if self._arrived(state):
-            if state.frame < self.best.state.frame:
+            node.done = True
+            if self.goal_pool > 1:
+                if state.frame < self.best.state.frame:
+                    self.best = node
+                self._record_arrival(node, drop_sim)
+            elif state.frame < self.best.state.frame:
                 if self.best.sim is not None and self.nodes.get(self.best.key) is not self.best:
                     drop_sim(self.best.sim)
                     self.best.sim = None
-                self.best, node.done = node, True
+                self.best = node
             else:
                 drop_sim(attempt.sim)
             return None
         holder = self.nodes.get(node.key)
         if self._hopeless(node) or (
             holder is not None
-            and (holder.state.frame <= state.frame + RACE_BETTER or holder is self.root)
+            and (holder is self.root or not self._race_beats(node, holder))
         ):
             drop_sim(attempt.sim)
             return None
@@ -1587,7 +1747,7 @@ class Seeker:
     def race(self, goal: Node, tries: int) -> Node:
         """The quickest way to the goal that tries more find, the way
         already found to beat.  The search starts again from the root with
-        frames as what counts: a cell is told apart by the ball's speed
+        frames as what counts: a cell is told apart by the ball's aligned speed
         too, states are taken by the frames so far and what is left, and one
         that could not beat the best is dropped.  From each, the guide's way is
         run flat out first, near and far, and then what any state is given;
@@ -1600,7 +1760,14 @@ class Seeker:
             node = node.parent
         self.seeded = list(zip(way, way[1:]))
         self.racing, self.best = True, goal
-        self.close(keep=goal)
+        if self.goal_pool > 1:
+            if goal.sim is not None and all(n is not goal for n in self.arrivals):
+                self.arrivals.append(goal)
+            keep_set = set(self.arrivals) | {goal}
+            self.close(keep=goal, keep_set=keep_set)
+        else:
+            self.arrivals = []
+            self.close(keep=goal)
         saved_doubt = {k: g.flight_doubt for k, g in self.guides.items()}
         for g in self.guides.values():
             if g.flight_doubt > 0.0:
@@ -1673,11 +1840,260 @@ class Seeker:
         readable, _, _ = select.select(fds, (), (), timeout)
         return list(readable)
 
+    def _record_crashed(self, node: Node, count: int = 1) -> None:
+        if not self.racing:
+            node.came['crashed'] = node.came.get('crashed', 0) + count
+
+    def _log_progress(self, next_log: int) -> int:
+        if self.tries >= next_log and self.nodes:
+            best = min(self.nodes.values(), key=lambda n: n.left)
+            self.log(
+                f'    {self.tries} tries, {len(self.nodes)} states, '
+                f'nearest {best.left:.0f} left at ({best.state.at[0]:.0f}, '
+                f'{best.state.at[1]:.0f}, {best.state.at[2]:.0f}) as {best.state.ball}'
+            )
+            return self.tries + 1000
+        return next_log
+
+    def _next_attempt_command(
+        self, attempt: Try, state: State, *,
+        guide: Guide | None = None,
+        restless: Collection[int] | None = None,
+    ) -> str | None:
+        """Advance an attempt's state machine; return next command to run or None if done."""
+        alive = state.deaths == self.root.state.deaths
+        arrived = (
+            state.checkpoints > self.root.state.checkpoints
+            or state.finished
+        )
+        if alive and not arrived and attempt.pending:
+            cmd = attempt.pending.pop(0)
+            attempt.commands.append(cmd)
+            return cmd
+        unsettled = not state.ball or self.becoming(state) != state.ball
+        if not unsettled and not self.racing:
+            is_supported = (
+                self.supported(state.at) if guide is None else self.supported(state.at, guide)
+            )
+            if not is_supported and state.velocity[1] < -0.02:
+                unsettled = True
+            else:
+                prev = attempt.last or attempt.parent.state
+                unsettled = (
+                    self._stirring(prev, state)
+                    if restless is None
+                    else self._stirring(prev, state, restless=restless)
+                )
+        attempt.last = state
+        if alive and not arrived and unsettled and attempt.settles < SETTLES:
+            attempt.settles += 1
+            cmd = f'step {SETTLE} 0'
+            attempt.commands.append(cmd)
+            return cmd
+        return None
+
+    def _commit_slot(self, slot: _ParentSlot) -> Node | None:
+        """Commit one completed parent slot in deterministic attempt order, freeing discarded sims."""
+        reached: Node | None = None
+        discarded: list[Sim] = []
+        ordered = sorted(slot.finished, key=lambda a: a.order)
+        slot.finished.clear()
+        processed = 0
+        try:
+            for attempt in ordered:
+                child = self._end(attempt, discard=discarded)
+                processed += 1
+                if child is not None:
+                    self._push(child)
+                    if child.done and (
+                        reached is None or child.state.frame < reached.state.frame
+                    ):
+                        reached = child
+        finally:
+            if processed < len(ordered):
+                discarded.extend(a.sim for a in ordered[processed:])
+            if discarded:
+                _close_sims(discarded)
+        if slot.node.held and not slot.node.spent:
+            self._push(slot.node)
+        return reached
+
+    def _seek_pipelined(self, tries: int) -> Node | None:
+        """Deterministic head-of-line sliding-window parallel search.
+
+        Maintains up to self.turn parent expansions concurrently in flight on the
+        simulation pool, eliminating wave-end straggler stalls while committing
+        parent slots strictly in FIFO issue order and refilling immediately after
+        each head commit so results are identical across worker counts and
+        completion orders.
+        """
+        ppool = _parallel_pool(self.root_sim)
+        assert ppool is not None
+        window = max(1, self.turn)
+        in_flight: deque[_ParentSlot] = deque()
+        pool_active: dict[Sim, tuple[_ParentSlot, Try]] = {}
+        current: Try | None = None
+        next_log = self.tries + 1000
+
+        def launch_next() -> None:
+            skipped: list[Node] = []
+            try:
+                while len(in_flight) < window and self.queue and self.tries < tries:
+                    taken = self._take(limit=1)
+                    if not taken:
+                        break
+                    node = taken[0]
+                    options = self.options(node)
+                    node.rounds += 1
+                    if not options:
+                        node.spent = self.racing
+                        if node.held and not node.spent:
+                            skipped.append(node)
+                        continue
+                    try:
+                        sim = self.sim_of(node)
+                    except (RuntimeError, OSError):
+                        if node is self.root:
+                            raise
+                        if node.sim is not None:
+                            node.sim.close()
+                            node.sim = None
+                        self._record_crashed(node)
+                        if node.held and not node.spent:
+                            skipped.append(node)
+                        continue
+                    valid = [opt for opt in options if opt[1]]
+                    if not valid:
+                        if node.held and not node.spent:
+                            skipped.append(node)
+                        continue
+                    try:
+                        children = sim.fork_and_submit_many(
+                            [given[0] for _, given, _, _, _ in valid]
+                        )
+                    except (RuntimeError, OSError):
+                        self._record_crashed(node, len(valid))
+                        if node.held and not node.spent:
+                            skipped.append(node)
+                        continue
+                    slot = _ParentSlot(
+                        node=node,
+                        pending_count=len(valid),
+                        finished=[],
+                        restless=frozenset(getattr(self, 'restless', None) or ()),
+                    )
+                    for order_idx, ((label, given, way, family, ahead), copy) in enumerate(
+                        zip(valid, children), 1
+                    ):
+                        self.tries += 1
+                        pool_active[copy] = (
+                            slot,
+                            Try(
+                                node, label, [given[0]], copy, way=way, family=family,
+                                ahead=ahead, pending=list(given[1:]), order=order_idx,
+                            ),
+                        )
+                    for guide in self.guides.values():
+                        guide.tries = self.tries
+                    in_flight.append(slot)
+            finally:
+                for node in skipped:
+                    self._push(node)
+
+        try:
+            launch_next()
+            while in_flight:
+                while in_flight and in_flight[0].pending_count == 0:
+                    reached = self._commit_slot(in_flight.popleft())
+                    if reached is not None:
+                        return reached
+                    self._let_go()
+                    next_log = self._log_progress(next_log)
+                    # Refill the fixed window after committing this single head slot,
+                    # before checking the next slot, preserving strict FIFO determinism.
+                    launch_next()
+                if not in_flight:
+                    break
+                done = ppool.wait_sims(list(pool_active))
+                followups: list[tuple[_ParentSlot, Try, str]] = []
+                to_close: list[Sim] = []
+                fatal_err: BaseException | None = None
+                for sim_done, err in done:
+                    slot, attempt = pool_active.pop(sim_done)
+                    current = attempt
+                    if err is not None:
+                        to_close.append(attempt.sim)
+                        slot.pending_count -= 1
+                        current = None
+                        if ppool.broken or isinstance(err, ValueError):
+                            if fatal_err is None:
+                                fatal_err = err
+                        else:
+                            self._record_crashed(attempt.parent)
+                        continue
+                    if fatal_err is not None:
+                        to_close.append(attempt.sim)
+                        slot.pending_count -= 1
+                        current = None
+                        continue
+                    state = attempt.sim.receive()
+                    cmd = self._next_attempt_command(
+                        attempt, state,
+                        guide=attempt.parent.guide, restless=slot.restless,
+                    )
+                    if cmd is not None:
+                        followups.append((slot, attempt, cmd))
+                        current = None
+                        continue
+                    slot.finished.append(attempt)
+                    slot.pending_count -= 1
+                    current = None
+                if to_close:
+                    try:
+                        ppool.close_many(to_close)
+                    except Exception:
+                        if fatal_err is None:
+                            raise
+                if fatal_err is not None:
+                    for slot, attempt, _ in followups:
+                        pool_active[attempt.sim] = (slot, attempt)
+                    raise fatal_err
+                if followups:
+                    try:
+                        ppool.submit_sims([(a.sim, cmd) for _, a, cmd in followups])
+                    except (RuntimeError, OSError):
+                        ppool.close_many([a.sim for _, a, _ in followups])
+                        for slot, a, _ in followups:
+                            slot.pending_count -= 1
+                            self._record_crashed(a.parent)
+                    except BaseException:
+                        for slot, a, _ in followups:
+                            pool_active[a.sim] = (slot, a)
+                        raise
+                    else:
+                        for slot, a, _ in followups:
+                            pool_active[a.sim] = (slot, a)
+        finally:
+            leftover = list(pool_active)
+            for slot in in_flight:
+                for attempt in slot.finished:
+                    leftover.append(attempt.sim)
+            if current is not None:
+                leftover.append(current.sim)
+            if leftover:
+                try:
+                    _close_sims(leftover)
+                except Exception:
+                    pass
+        return None
+
     def seek(
         self, tries: int = 20000, *,
         on_round: Callable[[list[tuple[Try, Node | None]], Collection[Node]], None] | None = None,
     ) -> Node | None:
         """Search to the goal or budget. An observer may inspect the completed merge each round."""
+        if self.pipeline and on_round is None and _parallel_pool(self.root_sim) is not None:
+            return self._seek_pipelined(tries)
         next_log = self.tries + 1000
         while self.queue and self.tries < tries:
             taken = self._take()
@@ -1780,10 +2196,8 @@ class Seeker:
                                 if ppool.broken or isinstance(err, ValueError):
                                     if fatal_err is None:
                                         fatal_err = err
-                                elif not self.racing:
-                                    attempt.parent.came['crashed'] = (
-                                        attempt.parent.came.get('crashed', 0) + 1
-                                    )
+                                else:
+                                    self._record_crashed(attempt.parent)
                                 continue
                             if fatal_err is not None:
                                 to_close.append(attempt.sim)
@@ -1791,35 +2205,8 @@ class Seeker:
                                 continue
                             state = attempt.sim.receive()
                             self.guide = attempt.parent.guide
-                            alive = state.deaths == self.root.state.deaths
-                            arrived = (
-                                state.checkpoints > self.root.state.checkpoints
-                                or state.finished
-                            )
-                            if alive and not arrived and attempt.pending:
-                                cmd = attempt.pending.pop(0)
-                                attempt.commands.append(cmd)
-                                followups.append((attempt, cmd))
-                                current = None
-                                continue
-                            unsettled = (
-                                not state.ball
-                                or self.becoming(state) != state.ball
-                                or (
-                                    not self.racing
-                                    and (
-                                        (not self.supported(state.at) and state.velocity[1] < -0.02)
-                                        or self._stirring(
-                                            attempt.last or attempt.parent.state, state
-                                        )
-                                    )
-                                )
-                            )
-                            attempt.last = state
-                            if alive and not arrived and unsettled and attempt.settles < SETTLES:
-                                attempt.settles += 1
-                                cmd = f'step {SETTLE} 0'
-                                attempt.commands.append(cmd)
+                            cmd = self._next_attempt_command(attempt, state)
+                            if cmd is not None:
                                 followups.append((attempt, cmd))
                                 current = None
                                 continue
@@ -1840,11 +2227,8 @@ class Seeker:
                                 ppool.submit_sims([(a.sim, cmd) for a, cmd in followups])
                             except (RuntimeError, OSError):
                                 ppool.close_many([a.sim for a, _ in followups])
-                                if not self.racing:
-                                    for a, _ in followups:
-                                        a.parent.came['crashed'] = (
-                                            a.parent.came.get('crashed', 0) + 1
-                                        )
+                                for a, _ in followups:
+                                    self._record_crashed(a.parent)
                             except BaseException:
                                 for a, _ in followups:
                                     pool_active[a.sim] = a
@@ -1870,57 +2254,17 @@ class Seeker:
                         except (RuntimeError, OSError):
                             attempt.sim.close()
                             current = None
-                            if not self.racing:
-                                attempt.parent.came['crashed'] = (
-                                    attempt.parent.came.get('crashed', 0) + 1
-                                )
+                            self._record_crashed(attempt.parent)
                             continue
                         self.guide = attempt.parent.guide
-                        alive = state.deaths == self.root.state.deaths
-                        arrived = (
-                            state.checkpoints > self.root.state.checkpoints
-                            or state.finished
-                        )
-                        if alive and not arrived and attempt.pending:
-                            cmd = attempt.pending.pop(0)
-                            attempt.commands.append(cmd)
+                        cmd = self._next_attempt_command(attempt, state)
+                        if cmd is not None:
                             try:
                                 attempt.sim.send(cmd)
                             except (RuntimeError, OSError):
                                 attempt.sim.close()
                                 current = None
-                                if not self.racing:
-                                    attempt.parent.came['crashed'] = (
-                                        attempt.parent.came.get('crashed', 0) + 1
-                                    )
-                                continue
-                            register(attempt)
-                            current = None
-                            continue
-                        unsettled = (
-                            not state.ball
-                            or self.becoming(state) != state.ball
-                            or (
-                                not self.racing
-                                and (
-                                    (not self.supported(state.at) and state.velocity[1] < -0.02)
-                                    or self._stirring(attempt.last or attempt.parent.state, state)
-                                )
-                            )
-                        )
-                        attempt.last = state
-                        if alive and not arrived and unsettled and attempt.settles < SETTLES:
-                            attempt.settles += 1
-                            attempt.commands.append(f'step {SETTLE} 0')
-                            try:
-                                attempt.sim.send(attempt.commands[-1])
-                            except (RuntimeError, OSError):
-                                attempt.sim.close()
-                                current = None
-                                if not self.racing:
-                                    attempt.parent.came['crashed'] = (
-                                        attempt.parent.came.get('crashed', 0) + 1
-                                    )
+                                self._record_crashed(attempt.parent)
                                 continue
                             register(attempt)
                             current = None
@@ -1943,9 +2287,12 @@ class Seeker:
             reached: Node | None = None
             decisions = [] if on_round is not None else None
             discarded: list[Sim] = []
+            ordered = sorted(finished, key=lambda a: a.order)
+            processed = 0
             try:
-                for attempt in sorted(finished, key=lambda a: a.order):
+                for attempt in ordered:
                     node = self._end(attempt, discard=discarded)
+                    processed += 1
                     if decisions is not None:
                         decisions.append((attempt, node))
                     if node is not None:
@@ -1955,6 +2302,8 @@ class Seeker:
                         ):
                             reached = node
             finally:
+                if processed < len(ordered):
+                    discarded.extend(a.sim for a in ordered[processed:])
                 if discarded:
                     _close_sims(discarded)
             for node in taken:
@@ -1965,14 +2314,7 @@ class Seeker:
             if reached is not None:
                 return reached
             self._let_go()
-            if self.tries >= next_log and self.nodes:
-                best = min(self.nodes.values(), key=lambda n: n.left)
-                self.log(
-                    f'    {self.tries} tries, {len(self.nodes)} states, '
-                    f'nearest {best.left:.0f} left at ({best.state.at[0]:.0f}, '
-                    f'{best.state.at[1]:.0f}, {best.state.at[2]:.0f}) as {best.state.ball}'
-                )
-                next_log = self.tries + 1000
+            next_log = self._log_progress(next_log)
         return None
 
     # a way found, made better
@@ -2034,12 +2376,13 @@ class Seeker:
                             cells = along[near]
                         if cells < 2.0:
                             continue
-                        for rush, tight, tag in (
-                            (False, False, 'go'),
-                            (True, False, 'rush'),
-                            (True, True, 'cut'),
+                        for rush, tight, pace, tag in (
+                            (False, False, 1.0, 'go'),
+                            (True, False, 1.0, 'rush'),
+                            (True, True, 1.0, 'cut'),
+                            (False, False, 1.55, 'pace'),
                         ):
-                            made = self.guided(state, cells, rush=rush, tight=tight)
+                            made = self.guided(state, cells, rush=rush, tight=tight, pace=pace)
                             if made:
                                 label = f'{tag} {cells:.0f}'
                                 tried.append((i, j, [Step(label, (made[0],))] + steps[j:]))
@@ -2323,13 +2666,24 @@ class Seeker:
             raise
         return sum(result is not None for result in self._read_many(plays))
 
-    def close(self, keep: Node | None = None) -> None:
-        """Ends every waiting game but keep's and the root's."""
+    def close(self, keep: Node | None = None, *, keep_set: Collection[Node] = ()) -> None:
+        """Ends every waiting game but keep's, keep_set's, and the root's."""
+        protected = {self.root}
+        if keep is not None:
+            protected.add(keep)
+        protected.update(keep_set)
         closing = []
-        for node in self.nodes.values():
-            if node.sim is not None and node is not keep and node is not self.root:
-                closing.append(node.sim)
+        seen_sims: set[int] = set()
+        arrivals = getattr(self, 'arrivals', ())
+        for node in (*self.nodes.values(), *arrivals):
+            if node.sim is not None and node not in protected:
+                sid = id(node.sim)
+                if sid not in seen_sims:
+                    seen_sims.add(sid)
+                    closing.append(node.sim)
                 node.sim = None
+        if not keep_set and hasattr(self, 'arrivals'):
+            self.arrivals = [n for n in self.arrivals if n in protected]
         _close_sims(closing)
 
 

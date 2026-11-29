@@ -49,6 +49,12 @@ from .terrain import CELL, MERGE, SEAM, Terrain, _bridge_seams, centre
 
 Point3 = tuple[float, float, float]
 BALLS = ('Wood', 'Stone', 'Paper')
+_BALL_LEX = ('Paper', 'Stone', 'Wood')  # sorted(BALLS), preserves heap tie-break order
+_BALL_TO_LEX = {'Paper': 0, 'Stone': 1, 'Wood': 2}
+_CAME_ALL = (2, 1, 0)  # BALLS order ('Wood', 'Stone', 'Paper') in _BALL_LEX indices
+_PAPER_LEX = 0
+GEO_DISCOUNT = 0.88  # absorbs 8-connected grid factor (<=1.0824) and small corner cuts
+GOAL_TRIGGER_RADIUS = 5.0  # checkpoint / balloon trigger margin for admissible B&B
 GRAVITY = 0.018  # a frame, a frame: how the ball falls (measured)
 EASY = 0.3  # units a frame: a speed the ball has anywhere
 FASTEST = 0.75  # the most it is taken to fly off an edge at, by any ball
@@ -233,6 +239,72 @@ class Ways:
                 self.flight_conditions[(node, step)] = Flight(raw_speed)
         for fan in fans:
             self._lift(fan)
+        self._index: _WaysIndex | None = None
+
+    def _graph_index(self) -> _WaysIndex:
+        """Build and cache a dense integer-indexed view of the static Ways graph."""
+        cached = self._index
+        if cached is not None:
+            return cached
+        layers = self.ground.layers
+        nodes_set: set[Node] = set()
+        for (i, j), heights in layers.items():
+            for k in range(len(heights)):
+                nodes_set.add((i, j, k))
+        nodes_set.update(self.back)
+        nodes_set.update(self.lifts)
+        nodes_set.update(self.switch)
+        for source in (self.back, self.lifts):
+            for edges in source.values():
+                for prior, _, _ in edges:
+                    nodes_set.add(prior)
+        id_to_node = sorted(nodes_set)
+        node_to_id = {node: nid for nid, node in enumerate(id_to_node)}
+        v_count = len(id_to_node)
+        switch_get = self.switch.get
+        switch_bidx = [
+            _BALL_TO_LEX[sw] if (sw := switch_get(node)) is not None else -1
+            for node in id_to_node
+        ]
+        place = self.place
+        places = [place(node) for node in id_to_node]
+        px, py = PLACE
+        floor = math.floor
+        spots = [
+            (floor(at[0] / px), floor(at[1] / py), floor(at[2] / px))
+            for at in places
+        ]
+        dead = self.dead
+
+        def pack_adj(edge_map) -> list[tuple[tuple[int, float, int, int], ...]]:
+            adj: list[tuple[tuple[int, float, int, int], ...]] = [()] * v_count
+            for node, edges in edge_map.items():
+                if not edges:
+                    continue
+                packed = []
+                for prior, length, kind in edges:
+                    if prior not in dead:
+                        pid = node_to_id[prior]
+                        packed.append((pid, length, kind, switch_bidx[pid]))
+                if packed:
+                    adj[node_to_id[node]] = tuple(packed)
+            return adj
+
+        back_adj = pack_adj(self.back)
+        has_lifts = bool(self.lifts)
+        lift_adj = pack_adj(self.lifts) if has_lifts else [()] * v_count
+        cached = _WaysIndex(
+            id_to_node=id_to_node,
+            node_to_id=node_to_id,
+            switch_bidx=switch_bidx,
+            places=places,
+            spots=spots,
+            back_adj=back_adj,
+            lift_adj=lift_adj,
+            has_lifts=has_lifts,
+        )
+        self._index = cached
+        return cached
 
     def _wide(self, node: Node) -> int:
         """The kind of a roll onto a node: by how much ground is level round it."""
@@ -315,6 +387,7 @@ class Ways:
     def regular(self) -> Ways:
         """The regular guide's tighter trafo targets and local slope costs."""
         new = copy.copy(self)
+        new._index = None
         new.terrain_search = False
         new.switch = self.targets
         grades = {k: self._kinds[kind[2]] for k, kind in enumerate(self.kinds) if kind[0] == 'grade'}
@@ -430,6 +503,7 @@ class Ways:
     def supported_routes(self, avoid: str | None = None, *, allow_steps: bool = False) -> Ways:
         """Keep floor connections for a mechanism's return, optionally avoiding the part."""
         new = copy.copy(self)
+        new._index = None
         excluded_names = ('flight', 'blocked launch') if allow_steps else (
             'flight', 'blocked launch', 'ride', 'climb', 'fall'
         )
@@ -456,6 +530,7 @@ class Ways:
         if not runs:
             return None
         new = copy.copy(self)
+        new._index = None
         new.momentum = True
         new.kinds, new._kinds = list(self.kinds), dict(self._kinds)
         run = new.kind(('momentum',))
@@ -541,6 +616,7 @@ class Ways:
         to the ground beside them). Flights relying on the old arrangement
         are removed."""
         new = copy.copy(self)
+        new._index = None
         ground, layers = self.ground, dict(self.ground.layers)
         new.ground = Terrain(
             layers, ground.rails, ground.tangents, ground.boxes, ground.marks, ground.spans,
@@ -887,6 +963,161 @@ class Ways:
                                 self.lift_conditions[edge] = lift
 
 
+@dataclass(slots=True)
+class _WaysIndex:
+    """Dense integer-indexed static adjacency for fast Guide Dijkstra settles."""
+
+    id_to_node: list[Node]
+    node_to_id: dict[Node, int]
+    switch_bidx: list[int]
+    places: list[Point3]
+    spots: list[tuple[int, int, int]]
+    back_adj: list[tuple[tuple[int, float, int, int], ...]]
+    lift_adj: list[tuple[tuple[int, float, int, int], ...]]
+    has_lifts: bool
+
+
+def _guide_sidx(guide: Guide, key: object) -> int:
+    """Resolve a (node, ball) tuple into Guide's flat state index, or -1 if invalid."""
+    if not isinstance(key, tuple) or len(key) != 2:
+        return -1
+    idx = guide._index
+    if idx is None or not guide._dist:
+        return -1
+    nid = idx.node_to_id.get(key[0])
+    if nid is None:
+        return -1
+    bidx = _BALL_TO_LEX.get(key[1])
+    if bidx is None:
+        return -1
+    return nid * 3 + bidx
+
+
+class _GuideCostView:
+    """Read-only dict-compatible view over Guide's flat settle distance array."""
+
+    __slots__ = ('_guide',)
+
+    def __init__(self, guide: Guide) -> None:
+        self._guide = guide
+
+    def __contains__(self, key: object) -> bool:
+        sidx = _guide_sidx(self._guide, key)
+        return sidx >= 0 and self._guide._dist[sidx] < math.inf
+
+    def __getitem__(self, key: tuple[Node, str]) -> float:
+        sidx = _guide_sidx(self._guide, key)
+        if sidx >= 0:
+            val = self._guide._dist[sidx]
+            if val < math.inf:
+                return val
+        raise KeyError(key)
+
+    def get(self, key: tuple[Node, str], default=None):
+        sidx = _guide_sidx(self._guide, key)
+        if sidx >= 0:
+            val = self._guide._dist[sidx]
+            if val < math.inf:
+                return val
+        return default
+
+    def __iter__(self) -> Iterator[tuple[Node, str]]:
+        idx = self._guide._index
+        dist = self._guide._dist
+        if idx is None or not dist:
+            return
+        id_to_node = idx.id_to_node
+        inf = math.inf
+        for sidx, val in enumerate(dist):
+            if val < inf:
+                yield (id_to_node[sidx // 3], _BALL_LEX[sidx % 3])
+
+    def __len__(self) -> int:
+        dist = self._guide._dist
+        if not dist:
+            return 0
+        inf = math.inf
+        return sum(1 for val in dist if val < inf)
+
+    def __bool__(self) -> bool:
+        dist = self._guide._dist
+        inf = math.inf
+        return any(val < inf for val in dist)
+
+    def keys(self):
+        return list(self)
+
+    def items(self):
+        idx = self._guide._index
+        dist = self._guide._dist
+        if idx is None or not dist:
+            return []
+        id_to_node = idx.id_to_node
+        inf = math.inf
+        return [
+            ((id_to_node[sidx // 3], _BALL_LEX[sidx % 3]), val)
+            for sidx, val in enumerate(dist) if val < inf
+        ]
+
+    def values(self):
+        inf = math.inf
+        return [val for val in self._guide._dist if val < inf]
+
+
+class _GuideTowardView:
+    """Read-only dict-compatible view over Guide's flat predecessor array."""
+
+    __slots__ = ('_guide',)
+
+    def __init__(self, guide: Guide) -> None:
+        self._guide = guide
+
+    def __contains__(self, key: object) -> bool:
+        sidx = _guide_sidx(self._guide, key)
+        return sidx >= 0 and self._guide._prev[sidx] >= 0
+
+    def __getitem__(self, key: tuple[Node, str]) -> tuple[Node, str]:
+        sidx = _guide_sidx(self._guide, key)
+        if sidx >= 0:
+            nxt = self._guide._prev[sidx]
+            if nxt >= 0:
+                idx = self._guide._index
+                assert idx is not None
+                return (idx.id_to_node[nxt // 3], _BALL_LEX[nxt % 3])
+        raise KeyError(key)
+
+    def get(self, key: tuple[Node, str], default=None):
+        sidx = _guide_sidx(self._guide, key)
+        if sidx >= 0:
+            nxt = self._guide._prev[sidx]
+            if nxt >= 0:
+                idx = self._guide._index
+                assert idx is not None
+                return (idx.id_to_node[nxt // 3], _BALL_LEX[nxt % 3])
+        return default
+
+
+class _GuideViaView:
+    """Read-only dict-compatible view over Guide's flat edge-kind array."""
+
+    __slots__ = ('_guide',)
+
+    def __init__(self, guide: Guide) -> None:
+        self._guide = guide
+
+    def __contains__(self, key: object) -> bool:
+        sidx = _guide_sidx(self._guide, key)
+        return sidx >= 0 and self._guide._via_arr[sidx] >= 0
+
+    def __getitem__(self, key: tuple[Node, str]) -> int:
+        sidx = _guide_sidx(self._guide, key)
+        if sidx >= 0:
+            kind = self._guide._via_arr[sidx]
+            if kind >= 0:
+                return kind
+        raise KeyError(key)
+
+
 class Guide:
     def __init__(
         self,
@@ -909,22 +1140,40 @@ class Guide:
         self.switch, self.back, self.lifts = self.ways.switch, self.ways.back, self.ways.lifts
         self.goal_node = nearest(self.ground, goal, 30)
         self.unknown: dict[Node, list[tuple[Node, float, int]]] = defaultdict(list)  # breaks
-        self.via: dict[tuple[Node, str], int] = {}  # the kind of each state's step toward the goal
         self.extra: dict[tuple[Node, Node, str], float] = defaultdict(float)
         # what tries came to at each place, with each ball: got past, lost.  A kind of step
         # that fails is dearer everywhere; a place that fails is dearer whatever the step
         # into it, so that the way is taken round it, or with another ball
         self.places: dict[tuple, list[int]] = {}
         self._spots: dict[Node, tuple] = {}
-        self.cost: dict[tuple[Node, str], float] = {}
-        self.toward: dict[tuple[Node, str], tuple[Node, str]] = {}
+        self._index: _WaysIndex | None = None
+        self._dist: list[float] = []
+        self._prev: list[int] = []
+        self._via_arr: list[int] = []
+        self._geo_dist: list[float] | None = None
+        self._geo_goal_gap: float = 0.0
+        self._geo_unknown: int = -1
+        self.cost = _GuideCostView(self)
+        self.toward = _GuideTowardView(self)
+        self.via = _GuideViaView(self)
         self.stale, self.blamed, self.version = True, 0.0, 0
         self.origin: tuple[Node, str] | None = None
         self.tries, self.settled = 0, 0  # the search's tries now, and when costs were worked out
 
     def _settle(self) -> None:
         """The costs to the goal, from it backwards."""
-        self.cost, self.toward, self.via, self.stale = {}, {}, {}, False
+        self.stale = False
+        self.settled = self.tries
+        if self.goal_node is None:
+            self._dist, self._prev, self._via_arr = [], [], []
+            return
+        idx = self.ways._graph_index()
+        self._index = idx
+        node_to_id = idx.node_to_id
+        goal_id = node_to_id.get(self.goal_node)
+        if goal_id is None:
+            self._dist, self._prev, self._via_arr = [], [], []
+            return
         # a flight faster than the ball goes by itself is doubted, by how much faster: what
         # gives it the speed (a slope, a pusher) is not known here, but a win shows it
         price = {
@@ -943,94 +1192,264 @@ class Guide:
             ]
             for ball in BALLS
         }
-        self.settled = self.tries
-        if self.goal_node is None:
-            return
-        hard = {}
+        price_by_bidx = (price['Paper'], price['Stone'], price['Wood'])
+        size = len(idx.id_to_node) * 3
+        inf = math.inf
+        dist = [inf] * size
+        prev = [-1] * size
+        via_arr = [-1] * size
+        self._dist, self._prev, self._via_arr = dist, prev, via_arr
+
+        has_hard = False
+        hard_by_bidx: tuple[dict, dict, dict] = ({}, {}, {})
         for (spot, ball), (wins, losses) in self.places.items():
             if losses:
-                hard[(spot, ball)] = min(
+                hard_by_bidx[_BALL_TO_LEX[ball]][spot] = min(
                     PLACE_DEAREST, PLACE_COST * losses / (wins + PLACE_TRUST)
                 )
-        spot_of, dead = self.spot, self.ways.dead
-        cost_map = self.cost
-        cost_get = cost_map.get
-        toward = self.toward
-        via = self.via
-        switch = self.switch
-        switch_get = switch.get
-        back_get = self.back.get
-        lifts = self.lifts
-        lifts_get = lifts.get
-        unknown = self.unknown
-        unknown_get = unknown.get
-        extra = self.extra
-        extra_get = extra.get
-        has_extra = bool(extra)
-        has_lifts = bool(lifts)
-        has_unknown = bool(unknown)
-        has_hard = bool(hard)
-        hard_get = hard.get
+                has_hard = True
+
+        has_extra = False
+        extra_get = None
+        if self.extra:
+            extra_id: dict[tuple[int, int, int], float] = {}
+            for (prior, node, before_ball), penalty in self.extra.items():
+                if penalty:
+                    pid = node_to_id.get(prior)
+                    nid_ = node_to_id.get(node)
+                    if pid is not None and nid_ is not None:
+                        extra_id[(pid, nid_, _BALL_TO_LEX[before_ball])] = penalty
+            if extra_id:
+                has_extra = True
+                extra_get = extra_id.get
+
+        has_unknown = False
+        unknown_get = None
+        if self.unknown:
+            dead = self.ways.dead
+            switch_bidx_ = idx.switch_bidx
+            unknown_id: dict[int, list[tuple[int, float, int, int]]] = {}
+            for node, edges in self.unknown.items():
+                nid_ = node_to_id.get(node)
+                if nid_ is None or not edges:
+                    continue
+                packed = []
+                for prior, length, kind in edges:
+                    if prior in dead:
+                        continue
+                    pid = node_to_id.get(prior)
+                    if pid is not None:
+                        packed.append((pid, length, kind, switch_bidx_[pid]))
+                if packed:
+                    unknown_id[nid_] = packed
+            if unknown_id:
+                has_unknown = True
+                unknown_get = unknown_id.get
+
+        switch_bidx = idx.switch_bidx
+        back_adj = idx.back_adj
+        lift_adj = idx.lift_adj
+        has_lifts = idx.has_lifts
+        spots = idx.spots
         heappop = heapq.heappop
         heappush = heapq.heappush
-        inf = math.inf
-        origin = self.origin
-        queue = []
-        for ball in BALLS:
-            kind = switch_get(self.goal_node)
+        switch_cost = SWITCH_COST
+        wide0, wide1 = WIDE
+
+        origin_sidx = -1
+        if self.origin is not None:
+            onid = node_to_id.get(self.origin[0])
+            obidx = _BALL_TO_LEX.get(self.origin[1])
+            if onid is not None and obidx is not None:
+                origin_sidx = onid * 3 + obidx
+
+        goal_sw = switch_bidx[goal_id]
+        queue: list[tuple[float, int]] = []
+        for bidx, ball in enumerate(_BALL_LEX):
             if (
                 (self.goal_ball is None or self.goal_ball == ball)
                 and (self.goal_balls is None or ball in self.goal_balls)
-                and (kind is None or kind == ball)
+                and (goal_sw < 0 or goal_sw == bidx)
             ):
-                cost_map[(self.goal_node, ball)] = 0.0
-                queue.append((0.0, self.goal_node, ball))
-        heapq.heapify(queue)
+                sidx = goal_id * 3 + bidx
+                dist[sidx] = 0.0
+                queue.append((0.0, sidx))
+
         most = inf
         while queue:
-            cost, node, ball = heappop(queue)
-            if cost > cost_get((node, ball), inf):
+            cost, sidx = heappop(queue)
+            if cost > dist[sidx]:
                 continue
             if cost > most:
                 break
-            if (node, ball) == origin:
-                most = cost * WIDE[0] + WIDE[1]
-            # onto a trafo's node the ball comes as any, and is its kind there
-            sw = switch_get(node)
-            if sw is not None:
-                if sw != ball:
+            if sidx == origin_sidx:
+                most = cost * wide0 + wide1
+            nid = sidx // 3
+            bidx = sidx - nid * 3
+            sw = switch_bidx[nid]
+            if sw >= 0:
+                if sw != bidx:
                     continue
-                came_as = BALLS
+                came_as = _CAME_ALL
             else:
-                came_as = (ball,)
-            steps = back_get(node)
-            crossed = unknown_get(node) if has_unknown else None
-            into = spot_of(node) if has_hard else None
+                came_as = (bidx,)
+            steps = back_adj[nid]
+            crossed = unknown_get(nid) if has_unknown else None
+            into = spots[nid] if has_hard else None
             for before in came_as:
-                switched = SWITCH_COST if before != ball else 0.0
-                entered = hard_get((into, before), 0.0) if has_hard else 0.0
-                lifted = lifts_get(node) if (has_lifts and before == 'Paper') else None
-                dear = price[before]
-                for source in (steps, lifted, crossed):
-                    if not source:
-                        continue
-                    for prior, length, kind in source:
-                        psw = switch_get(prior)
-                        if psw is not None and psw != before:
-                            continue  # it is never there as that ball
-                        if prior in dead:
+                switched = switch_cost if before != bidx else 0.0
+                entered = hard_by_bidx[before].get(into, 0.0) if has_hard else 0.0
+                lifted = lift_adj[nid] if (has_lifts and before == _PAPER_LEX) else None
+                dear = price_by_bidx[before]
+                if not has_extra and not entered:
+                    if steps:
+                        for prior_id, length, kind, psw in steps:
+                            if psw >= 0 and psw != before:
+                                continue
+                            total = cost + length + switched + dear[kind]
+                            psidx = prior_id * 3 + before
+                            if total < dist[psidx]:
+                                dist[psidx] = total
+                                prev[psidx] = sidx
+                                via_arr[psidx] = kind
+                                heappush(queue, (total, psidx))
+                    if lifted:
+                        for prior_id, length, kind, psw in lifted:
+                            if psw >= 0 and psw != before:
+                                continue
+                            total = cost + length + switched + dear[kind]
+                            psidx = prior_id * 3 + before
+                            if total < dist[psidx]:
+                                dist[psidx] = total
+                                prev[psidx] = sidx
+                                via_arr[psidx] = kind
+                                heappush(queue, (total, psidx))
+                    if crossed:
+                        for prior_id, length, kind, psw in crossed:
+                            if psw >= 0 and psw != before:
+                                continue
+                            total = cost + length + switched + dear[kind]
+                            psidx = prior_id * 3 + before
+                            if total < dist[psidx]:
+                                dist[psidx] = total
+                                prev[psidx] = sidx
+                                via_arr[psidx] = kind
+                                heappush(queue, (total, psidx))
+                else:
+                    for source in (steps, lifted, crossed):
+                        if not source:
                             continue
-                        total = cost + length + switched + dear[kind]
-                        if has_extra:
-                            total += extra_get((prior, node, before), 0.0)
-                        if entered and spot_of(prior) != into:
-                            total += entered
-                        key = (prior, before)
-                        if total < cost_get(key, inf):
-                            cost_map[key] = total
-                            toward[key] = (node, ball)
-                            via[key] = kind
-                            heappush(queue, (total, prior, before))
+                        for prior_id, length, kind, psw in source:
+                            if psw >= 0 and psw != before:
+                                continue
+                            total = cost + length + switched + dear[kind]
+                            if has_extra:
+                                total += extra_get((prior_id, nid, before), 0.0)
+                            if entered and spots[prior_id] != into:
+                                total += entered
+                            psidx = prior_id * 3 + before
+                            if total < dist[psidx]:
+                                dist[psidx] = total
+                                prev[psidx] = sidx
+                                via_arr[psidx] = kind
+                                heappush(queue, (total, psidx))
+
+    def _build_geo_dist(self) -> tuple[list[float], float]:
+        """Pure-geometry backward shortest path (3D Euclidean edge lengths, ball-agnostic)."""
+        idx = self.ways._graph_index()
+        v_count = len(idx.id_to_node)
+        inf = math.inf
+        geo = [inf] * v_count
+        if self.goal_node is None:
+            return geo, 0.0
+        goal_id = idx.node_to_id.get(self.goal_node)
+        if goal_id is None:
+            return geo, 0.0
+        places = idx.places
+        back_adj = idx.back_adj
+        lift_adj = idx.lift_adj
+        has_lifts = idx.has_lifts
+        unknown_id: dict[int, list[int]] = {}
+        if self.unknown:
+            dead = self.ways.dead
+            node_to_id = idx.node_to_id
+            for node, edges in self.unknown.items():
+                nid = node_to_id.get(node)
+                if nid is None:
+                    continue
+                priors = [
+                    pid for prior, _, _ in edges
+                    if prior not in dead and (pid := node_to_id.get(prior)) is not None
+                ]
+                if priors:
+                    unknown_id[nid] = priors
+        has_unknown = bool(unknown_id)
+        unknown_get = unknown_id.get
+        dist_fn = math.dist
+        heappop = heapq.heappop
+        heappush = heapq.heappush
+        geo[goal_id] = 0.0
+        queue = [(0.0, goal_id)]
+        while queue:
+            d, nid = heappop(queue)
+            if d > geo[nid]:
+                continue
+            pt = places[nid]
+            steps = back_adj[nid]
+            if steps:
+                for pid, _, _, _ in steps:
+                    nd = d + dist_fn(places[pid], pt)
+                    if nd < geo[pid]:
+                        geo[pid] = nd
+                        heappush(queue, (nd, pid))
+            if has_lifts:
+                lifted = lift_adj[nid]
+                if lifted:
+                    for pid, _, _, _ in lifted:
+                        nd = d + dist_fn(places[pid], pt)
+                        if nd < geo[pid]:
+                            geo[pid] = nd
+                            heappush(queue, (nd, pid))
+            if has_unknown:
+                crossed = unknown_get(nid)
+                if crossed:
+                    for pid in crossed:
+                        nd = d + dist_fn(places[pid], pt)
+                        if nd < geo[pid]:
+                            geo[pid] = nd
+                            heappush(queue, (nd, pid))
+        return geo, dist_fn(places[goal_id], self.goal)
+
+    def min_distance(self, at: Point3) -> float:
+        """Admissible lower bound on physical travel distance to the goal.
+
+        Tightens straight-line Euclidean distance on winding/switchback tracks
+        using ball-agnostic pure-geometry shortest paths over all physical edges
+        (rolls, flights, lifts, breaks) discounted for 8-connected grid overhang
+        and endpoint offsets. Always >= math.dist(at, self.goal).
+        """
+        euclid = math.dist(at, self.goal)
+        if self.goal_node is None or self.ways.momentum or self.ways.blockers:
+            return euclid
+        unknown_count = sum(len(v) for v in self.unknown.values()) if self.unknown else 0
+        if self._geo_dist is None or self._geo_unknown != unknown_count:
+            self._geo_dist, self._geo_goal_gap = self._build_geo_dist()
+            self._geo_unknown = unknown_count
+        idx = self.ways._graph_index()
+        node = self.node(at, 3)
+        if node is None:
+            return euclid
+        nid = idx.node_to_id.get(node)
+        if nid is None:
+            return euclid
+        geo = self._geo_dist[nid]
+        if not math.isfinite(geo):
+            return euclid
+        start_gap = math.dist((at[0], at[1] - BALL_UP, at[2]), idx.places[nid])
+        if start_gap > 3.5:
+            return euclid
+        bound = (geo - start_gap - self._geo_goal_gap - GOAL_TRIGGER_RADIUS) * GEO_DISCOUNT
+        return bound if bound > euclid else euclid
 
     def start_from(self, at: Point3, ball: str) -> None:
         """Where the ball sets out: costs are worked out only as far from the
@@ -1117,22 +1536,49 @@ class Guide:
         """The node a ball at a place counts from, and what it costs to get
         there: the one it is on, or, off the ground (in the air, on a
         mechanism), the one within OFF_GROUND it is cheapest to the goal by."""
+        idx = self._index
+        dist = self._dist
+        if idx is None or not dist:
+            return None, 0.0
+        bidx = _BALL_TO_LEX.get(ball)
+        if bidx is None:
+            return None, 0.0
+        node_to_id = idx.node_to_id
+        inf = math.inf
         node = self.node(at)
-        if node is not None and (node, ball) in self.cost:
-            return node, 0.0
+        if node is not None:
+            nid = node_to_id.get(node)
+            if nid is not None and dist[nid * 3 + bidx] < inf:
+                return node, 0.0
         i, j = math.floor(at[0] / CELL), math.floor(at[2] / CELL)
-        best, reach = (None, math.inf), OFF_GROUND[0]
+        best_node, best_total, best_known = None, inf, 0.0
+        reach = OFF_GROUND[0]
+        off_scale = OFF_GROUND[1]
+        layers = self.ground.layers
+        dist_fn = math.dist
         for di in range(-reach, reach + 1):
+            ci = i + di
+            cx = centre(ci)
             for dj in range(-reach, reach + 1):
-                for k, h in enumerate(self.ground.layers.get((i + di, j + dj), [])):
-                    known = self.cost.get(((i + di, j + dj, k), ball))
-                    if known is not None:
-                        off = OFF_GROUND[1] * math.dist(
-                            at, (centre(i + di), h + BALL_UP, centre(j + dj))
-                        )
-                        if known + off < best[1]:
-                            best = ((i + di, j + dj, k), known + off)
-        return (best[0], best[1] - self.cost[(best[0], ball)]) if best[0] else (None, 0.0)
+                cj = j + dj
+                heights = layers.get((ci, cj))
+                if not heights:
+                    continue
+                cz = centre(cj)
+                for k, h in enumerate(heights):
+                    cand = (ci, cj, k)
+                    nid = node_to_id.get(cand)
+                    if nid is None:
+                        continue
+                    known = dist[nid * 3 + bidx]
+                    if known < inf:
+                        off = off_scale * dist_fn(at, (cx, h + BALL_UP, cz))
+                        total = known + off
+                        if total < best_total:
+                            best_node = cand
+                            best_total = total
+                            best_known = known
+        return (best_node, best_total - best_known) if best_node is not None else (None, 0.0)
 
     def remaining(self, at: Point3, ball: str) -> float:
         """The cost to the goal from a place with a ball; past NOWHERE where
@@ -1141,7 +1587,9 @@ class Guide:
             self._settle()
         node, off = self._from(at, ball)
         if node is not None:
-            return self.cost[(node, ball)] + off
+            idx = self._index
+            assert idx is not None
+            return self._dist[idx.node_to_id[node] * 3 + _BALL_TO_LEX[ball]] + off
         return NOWHERE + math.dist(at, self.goal)
 
     def ahead(self, at: Point3, ball: str, cells: float) -> list[Point3]:
@@ -1153,11 +1601,22 @@ class Guide:
         node, _ = self._from(at, ball)
         if node is None:
             return []
-        way, gone = [self.place(node)], 0.0
-        while gone < cells and (node, ball) in self.toward:
-            node, ball = self.toward[(node, ball)]
-            gone += math.dist(way[-1], self.place(node))
-            way.append(self.place(node))
+        idx = self._index
+        assert idx is not None
+        places = idx.places
+        prev = self._prev
+        nid = idx.node_to_id[node]
+        sidx = nid * 3 + _BALL_TO_LEX[ball]
+        way, gone = [places[nid]], 0.0
+        dist_fn = math.dist
+        while gone < cells:
+            nxt = prev[sidx]
+            if nxt < 0:
+                break
+            sidx = nxt
+            pt = places[sidx // 3]
+            gone += dist_fn(way[-1], pt)
+            way.append(pt)
         return way
 
     def steps(self, at: Point3, ball: str, cells: float) -> list[tuple[Node, Node, str, int]]:
@@ -1166,12 +1625,35 @@ class Guide:
         if self.stale:
             self._settle()
         node, _ = self._from(at, ball)
-        found, gone = [], 0.0
-        while node is not None and gone < cells and (node, ball) in self.toward:
-            step, then = self.toward[(node, ball)]
-            found.append((node, step, ball, self.via[(node, ball)]))
-            gone += math.dist(self.place(node), self.place(step))
-            node, ball = step, then
+        if node is None:
+            return []
+        idx = self._index
+        assert idx is not None
+        id_to_node = idx.id_to_node
+        places = idx.places
+        prev = self._prev
+        via_arr = self._via_arr
+        nid = idx.node_to_id[node]
+        sidx = nid * 3 + _BALL_TO_LEX[ball]
+        found: list[tuple[Node, Node, str, int]] = []
+        gone = 0.0
+        dist_fn = math.dist
+        cur_node = node
+        cur_pt = places[nid]
+        cur_ball = ball
+        while gone < cells:
+            nxt = prev[sidx]
+            if nxt < 0:
+                break
+            nxt_nid = nxt // 3
+            nxt_node = id_to_node[nxt_nid]
+            nxt_pt = places[nxt_nid]
+            found.append((cur_node, nxt_node, cur_ball, via_arr[sidx]))
+            gone += dist_fn(cur_pt, nxt_pt)
+            sidx = nxt
+            cur_node = nxt_node
+            cur_pt = nxt_pt
+            cur_ball = _BALL_LEX[nxt - nxt_nid * 3]
         return found
 
     def condition(self, step: tuple[Node, Node, str, int]) -> Flight | Lift | None:

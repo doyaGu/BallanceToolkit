@@ -32,7 +32,7 @@ from ballance.verify import harness  # noqa: E402
 from ballance.verify.play import BALLS  # noqa: E402
 
 
-def main() -> int:
+def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description='Seek a level through in the game.')
     parser.add_argument('level', type=int)
     parser.add_argument('--game', type=Path, required=True, help='The Ballance folder')
@@ -48,21 +48,70 @@ def main() -> int:
         '--seeds', type=int, default=1,
         help='Searches of a sector gone on with in turn, the first to arrive kept',
     )
-    parser.add_argument('--refine', type=int, default=0, help='Times the way is refined by frames')
-    parser.add_argument('--beam', type=int, default=2, help='Beam width for frame-by-frame refiner')
+    parser.add_argument('--refine', type=int, default=None, help='Times the way is refined by frames')
+    parser.add_argument('--beam', type=int, default=None, help='Beam width for frame-by-frame refiner')
+    parser.add_argument(
+        '--multiscale', action='store_true',
+        help='Use multi-scale hold schedule (8->4->2->1f) and 4->2->1f key-timing polish',
+    )
+    parser.add_argument(
+        '--diagonal', action=argparse.BooleanOptionalAction, default=True,
+        help='Allow simultaneous dual-key arrow masks in Refiner (default: on; never rotates camera)',
+    )
+    parser.add_argument(
+        '--sector-beam', type=int, default=None,
+        help='Pareto-diverse checkpoint states carried between sectors (default 1)',
+    )
+    parser.add_argument(
+        '--pipeline', action=argparse.BooleanOptionalAction, default=None,
+        help='Deterministic sliding-window pool dispatch (default: on for >8 workers)',
+    )
+    parser.add_argument(
+        '--best', action='store_true',
+        help='Two-stage optimization preset (sector-beam 3, multiscale refine 2, beam 6..8)',
+    )
     parser.add_argument('--route', action='store_true', help='Refine the route WORK already has')
-    parser.add_argument('--backend', choices=('fork', 'pool'), default='fork',
-                        help='Simulation backend for search and refinement')
-    parser.add_argument('--workers', type=int, default=1,
-                        help='Native pool worker count, 1..32 (default 1)')
-    parser.add_argument('--turn', type=int,
-                        help='States expanded per search round (default: 4 for <=8 workers, workers//2 for >8)')
-    parser.add_argument('--at-once', type=int,
-                        help='Parallel batch width for shorten() (default: 48 for <=8 workers, workers*4 for >8)')
+    parser.add_argument(
+        '--backend', choices=('fork', 'pool'), default='fork',
+        help='Simulation backend for search and refinement',
+    )
+    parser.add_argument(
+        '--workers', type=int, default=1,
+        help='Native pool worker count, 1..32 (default 1)',
+    )
+    parser.add_argument(
+        '--turn', type=int,
+        help='States expanded per search round (default: 4 for <=8 workers, workers//2 for >8)',
+    )
+    parser.add_argument(
+        '--at-once', type=int,
+        help='Parallel batch width for shorten() (default: 48 for <=8 workers, workers*4 for >8)',
+    )
     add_nmo_argument(parser)
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
+    if args.best:
+        if args.sector_beam is None:
+            args.sector_beam = 3
+        if args.refine is None:
+            args.refine = 2
+        if args.beam is None:
+            args.beam = 8 if args.workers >= 16 else 6
+        args.multiscale = True
+    else:
+        if args.sector_beam is None:
+            args.sector_beam = 1
+        if args.refine is None:
+            args.refine = 0
+        if args.beam is None:
+            args.beam = 2
     if not (1 <= args.workers <= 32):
         parser.error('--workers must be between 1 and 32')
+    if args.sector_beam < 1:
+        parser.error('--sector-beam must be positive')
+    if args.refine < 0:
+        parser.error('--refine must be non-negative')
+    if args.beam < 1:
+        parser.error('--beam must be positive')
     if args.turn is not None and args.turn < 1:
         parser.error('--turn must be positive')
     if args.at_once is not None and args.at_once < 1:
@@ -71,6 +120,23 @@ def main() -> int:
         parser.error('--workers > 1 requires --backend pool')
     if args.backend == 'fork' and os.name != 'posix':
         parser.error('--backend fork requires POSIX; use --backend pool on this platform')
+    return args
+
+
+def _read_route_commands(route: Path, opening: list[str]) -> list[str]:
+    """Read a saved route.ctl, stripping the opening commands and trailing settle step."""
+    lines = [c for c in route.read_text(encoding='utf-8').split('\n') if c]
+    return lines[len(opening):-1]
+
+
+def _write_route(route: Path, opening: list[str], commands: list[str]) -> None:
+    route.write_text(
+        '\n'.join(opening + commands + ['step 300 0']) + '\n', encoding='utf-8',
+    )
+
+
+def main() -> int:
+    args = _parse_args()
     nmo = Nmo(args.nmo)
     began = time.time()
     route, best = args.work / 'route.ctl', args.work / 'best.json'
@@ -95,13 +161,13 @@ def main() -> int:
             opening = list(probe.opening)
         finally:
             probe.close()
-        commands = [c for c in route.read_text(encoding='utf-8').split('\n') if c]
-        commands = commands[len(opening):-1]  # without the opening and the wait at the end
+        commands = _read_route_commands(route, opening)
     else:
         solver = Solver(
             nmo, args.game, args.level, args.work, book=args.book,
             backend=args.backend, workers=args.workers,
             turn=args.turn, at_once=args.at_once,
+            pipeline=args.pipeline, sector_beam=args.sector_beam,
         )
         solution = solver.solve(
             tries=args.tries, first=args.first, last=args.last, on=args.on,
@@ -130,22 +196,26 @@ def main() -> int:
         whole = solution.finished and args.first == 1
         if whole and kept.get('level') == args.level and kept.get('frame', 1 << 30) <= state.frame:
             print(f'kept the route already here: it arrives at frame {kept["frame"]}')
-            commands = [c for c in route.read_text(encoding='utf-8').split('\n') if c]
-            commands = commands[len(opening):-1]
+            commands = _read_route_commands(route, opening)
         else:
-            route.write_text(
-                '\n'.join(opening + commands + ['step 300 0']) + '\n', encoding='utf-8'
-            )
+            _write_route(route, opening, commands)
             if whole:
                 arrived(state.frame)
     guide_commands = list(commands)
+    hold_schedule = (8, 4, 2, 1) if args.multiscale else (8, 4)
     for n in range(args.refine):
         began = time.time()
-        hold = 8 if n == 0 else 4
-        refined, frame = Refiner(
+        hold = hold_schedule[min(n, len(hold_schedule) - 1)]
+        refiner = Refiner(
             start, commands, args.work, hold=hold, beam=args.beam,
             guide_commands=guide_commands if n > 0 else None,
-        ).run()
+            multiscale=args.multiscale, diagonal=args.diagonal,
+        )
+        refined, frame = refiner.run()
+        if frame is not None and refined == commands and args.multiscale:
+            polished, p_frame = refiner.polish(commands, frame)
+            if p_frame is not None and p_frame < frame:
+                refined, frame = polished, p_frame
         if frame is None:
             if args.last is not None:
                 break
@@ -163,10 +233,13 @@ def main() -> int:
         if refined == commands:
             break
         commands = refined
-        route.write_text('\n'.join(opening + commands + ['step 300 0']) + '\n', encoding='utf-8')
+        _write_route(route, opening, commands)
         if args.first == 1:
             arrived(frame)
-        print(f'refined {n + 1} (hold={hold}, beam={args.beam}): arrives at frame {frame}, {time.time() - began:.0f} s')
+        print(
+            f'refined {n + 1} (hold={hold}, beam={args.beam}): '
+            f'arrives at frame {frame}, {time.time() - began:.0f} s'
+        )
     base = harness.ensure(nmo, args.first)
     print(
         f'watch: cd {args.game} && NMO_DATA_DIR={harness.DATA_DIR} {nmo.executable} behavior run '

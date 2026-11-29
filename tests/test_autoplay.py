@@ -2400,5 +2400,547 @@ class RefineAndLearnTests(unittest.TestCase):
         pool.close.assert_called_once()
 
 
+class RouteOptimizationTests(unittest.TestCase):
+    def test_guide_min_distance_tighter_on_u_turn_and_admissible(self):
+        # U-shaped corridor: start at (2, 0, 2), goes east to x=40, north to z=16, west to x=2.
+        # Straight-line Euclidean distance from (2.5, 2, 2.5) to (2.5, 0, 16.5) is ~14,
+        # while the shortest walkable track around the U-turn is ~90 units!
+        u_terrain = ground(
+            (0, 42, 0, 4, 0.0),    # south arm
+            (38, 42, 0, 18, 0.0),  # east turn
+            (0, 42, 14, 18, 0.0),  # north arm
+        )
+        # Ensure gap between arms is wide enough that no short flight crosses at low height,
+        # OR check that min_distance >= euclid and strictly beats euclid when no direct roll exists.
+        goal = (2.5, 0.0, 16.5)
+        guide = Guide(u_terrain, goal)
+        guide.start_from((2.5, 2.0, 2.5), 'Wood')
+        start = (2.5, 2.0, 2.5)
+        euclid = math.dist(start, goal)
+        bound = guide.min_distance(start)
+        self.assertGreaterEqual(bound, euclid)
+        # Even if a flight bridges part of the gap or not, check a very wide U-turn (gap > 80 cells)
+        wide_u = ground(
+            (0, 100, 0, 4, 0.0),
+            (96, 100, 0, 84, 0.0),
+            (0, 100, 80, 84, 0.0),
+        )
+        wide_goal = (2.5, 0.0, 82.5)
+        wide_guide = Guide(wide_u, wide_goal)
+        wide_guide.start_from((2.5, 2.0, 2.5), 'Wood')
+        wide_euclid = math.dist((2.5, 2.0, 2.5), wide_goal)
+        wide_bound = wide_guide.min_distance((2.5, 2.0, 2.5))
+        # Geodesic around wide U-turn is ~270 units vs Euclidean 80; discounted bound >> Euclidean.
+        self.assertGreater(wide_bound, wide_euclid * 2.2)
+        self.assertLess(wide_bound, 290.0)
+        # Airborne far above ground must safely fall back to Euclidean.
+        air = (2.5, 20.0, 2.5)
+        self.assertAlmostEqual(wide_guide.min_distance(air), math.dist(air, wide_goal), places=6)
+        # Empty ball string (hidden mid-trafo animation) must never raise KeyError.
+        self.assertGreaterEqual(wide_guide.remaining((2.5, 2.0, 2.5), ''), NOWHERE)
+        self.assertEqual(wide_guide.ahead((2.5, 2.0, 2.5), '', 10.0), [])
+        self.assertEqual(wide_guide.steps((2.5, 2.0, 2.5), '', 10.0), [])
+        wide_guide.origin = (wide_guide.node((2.5, 2.0, 2.5)), '')
+        wide_guide._settle()
+        # Momentum / undeployed blockers must safely fall back to Euclidean.
+        wide_guide.ways.blockers = {'P_Modul_25_Bridge'}
+        self.assertAlmostEqual(
+            wide_guide.min_distance((2.5, 2.0, 2.5)), wide_euclid, places=6,
+        )
+        wide_guide.ways.blockers = set()
+
+    def test_race_hopeless_geodesic_pruning_and_aligned_pareto_dominance(self):
+        from ballance.autoplay.seek import RACE_FASTEST, Node
+
+        wide_u = ground(
+            (0, 100, 0, 4, 0.0),
+            (96, 100, 0, 84, 0.0),
+            (0, 100, 80, 84, 0.0),
+        )
+        wide_goal = (2.5, 0.0, 82.5)
+        guide = Guide(wide_u, wide_goal)
+        guide.start_from((2.5, 2.0, 2.5), 'Wood')
+
+        seeker = Seeker.__new__(Seeker)
+        seeker.guide = guide
+        seeker.base = guide
+        seeker.racing = True
+        seeker.goal_pool = 1
+        seeker.trafos = []
+        seeker.began = {}
+        seeker.began_turns = {}
+        seeker.late = set()
+        seeker.parts = {}
+        seeker.restless = set()
+        seeker.switches = {}
+        seeker.pushers = {}
+        seeker.oscillators = {}
+
+        # Best arrived at frame 400. A state at start at frame 100 has Euclidean bound
+        # 80 / 0.6 = 133 -> 233 < 400 (Euclidean CANNOT prune), but geodesic bound
+        # ~230 / 0.6 = 383 -> 483 >= 400 (geodesic DOES prune!).
+        best_state = State(400, 0, 1, False, 'Wood', wide_goal, (0.0, 0.0, 0.0), {}, None)
+        seeker.best = Node(None, 'best', (), best_state, ('best',), 0.0, None)
+        cand_state = State(100, 0, 0, False, 'Wood', (2.5, 2.0, 2.5), (0.3, 0.0, 0.0), {}, None)
+        cand = Node(None, 'c', (), cand_state, ('c',), 0.0, None)
+        cand.guide = guide
+        self.assertLess(100 + math.dist(cand_state.at, wide_goal) / RACE_FASTEST, 400)
+        self.assertTrue(seeker._hopeless(cand))
+
+        # Velocity-aligned racing bands: sideways high speed lands in band 0, forward in band 2.
+        fwd_state = State(100, 0, 0, False, 'Wood', (10.5, 2.0, 2.5), (0.45, 0.0, 0.0), {}, None)
+        side_state = State(100, 0, 0, False, 'Wood', (10.5, 2.0, 2.5), (0.0, 0.0, 0.45), {}, None)
+        k_fwd = seeker._key(fwd_state, guide)
+        k_side = seeker._key(side_state, guide)
+        self.assertEqual(k_fwd[5], 2)
+        self.assertEqual(k_side[5], 0)
+
+        # Pareto replacement: same frame + higher aligned velocity beats slower holder, and
+        # the reverse is strictly False (cycle-free).
+        slow = Node(None, 's', (), fwd_state, k_fwd, 0.0, None, aligned=0.40)
+        fast = Node(None, 'f', (), fwd_state, k_fwd, 0.0, None, aligned=0.50)
+        self.assertTrue(Seeker._race_beats(fast, slow))
+        self.assertFalse(Seeker._race_beats(slow, fast))
+
+    def test_seek_pipelined_deterministic_across_completion_orders(self):
+        from unittest.mock import Mock
+        from ballance.autoplay.pool import PoolSim, SimPool, _Handle
+        from ballance.autoplay.seek import Node, commands
+
+        def make_snap(frame, x, finished=False):
+            return dict(
+                frame=frame,
+                gameplay=dict(deaths=0, checkpoints=0, finished=finished),
+                ball=dict(name='Ball_Wood', position=[float(x), 2.0, 1.5], velocity=[0.2, 0.0, 0.0]),
+            )
+
+        def run_with_order(mode: str):
+            pool = SimPool(None, 16)
+            pool.close = Mock()
+            node_states = {1: make_snap(0, 0)}
+            jobs = {}
+            next_node = 2
+            next_job = 10
+
+            def fake_request(op, **args):
+                nonlocal next_node, next_job
+                if op == 'root':
+                    return dict(node=1, state=node_states[1])
+                if op == 'submit_batch':
+                    out = []
+                    for i, item in enumerate(args['items']):
+                        jid = next_job
+                        next_job += 1
+                        jobs[jid] = (item['node'], item['commands'][0])
+                        out.append(dict(job=jid, worker=i % 16))
+                    return dict(jobs=out)
+                if op == 'wait_any':
+                    jids = list(args['jobs'])
+                    if mode == 'fifo':
+                        chosen = jids[:1]
+                    elif mode == 'reverse':
+                        chosen = [jids[-1]]
+                    elif mode == 'chunk_reverse':
+                        chosen = list(reversed(jids))[: max(1, len(jids) // 2)]
+                    else:
+                        chosen = jids[len(jids) // 2 : len(jids) // 2 + 2]
+                    results = []
+                    for jid in chosen:
+                        parent_nid, cmd = jobs.pop(jid)
+                        pst = node_states[parent_nid]
+                        _, df, dx = cmd.split()
+                        nf = pst['frame'] + int(df)
+                        nx = pst['ball']['position'][0] + int(dx)
+                        fin = nx >= 6
+                        nid = next_node
+                        next_node += 1
+                        st = make_snap(nf, nx, finished=fin)
+                        node_states[nid] = st
+                        results.append(dict(job=jid, ok=True, node=nid, state=st))
+                    return dict(results=results)
+                if op in ('release', 'release_batch', 'cancel'):
+                    return {}
+                raise AssertionError(op)
+
+            pool.request = Mock(side_effect=fake_request)
+            root_sim = PoolSim(pool, node_states[1], _Handle(1))
+
+            dummy_guide = Mock(version=0, goal_balls=None)
+            seeker = Seeker.__new__(Seeker)
+            seeker.root_sim = root_sim
+            seeker.root = Node(
+                None, 'start', (), root_sim.state, (0, 0, 0, 'Wood', frozenset()), 10.0, root_sim,
+                guide=dummy_guide,
+            )
+            seeker.nodes = {seeker.root.key: seeker.root}
+            seeker.queue = []
+            seeker.pushed = 0
+            seeker.tries = 0
+            seeker.frames = 0
+            seeker.racing = False
+            seeker.best = None
+            seeker.arrivals = []
+            seeker.objective = None
+            seeker.turn = 3
+            seeker.at_once = 32
+            seeker.pipeline = True
+            seeker.goal_pool = 1
+            seeker.guides = {}
+            seeker.guide = dummy_guide
+            seeker.base = dummy_guide
+            seeker.log = lambda msg: None
+            seeker.greed = 2.5
+            seeker.worth = lambda n: n.state.frame + (6.0 - n.state.at[0]) * 10.0 + n.rounds * 50.0
+            seeker._push(seeker.root)
+            seeker._fit = lambda n: None
+            seeker.becoming = lambda st: 'Wood'
+            seeker.supported = lambda at, guide=None: True
+            seeker._stirring = lambda a, b, **kw: False
+            seeker._let_go = lambda: None
+
+            def fake_options(node):
+                if node.rounds > 0:
+                    return []
+                return [
+                    ('slow', ('step 20 1',), 0.0, '', ()),
+                    ('fast', ('step 10 2',), 0.0, '', ()),
+                    ('mid', ('step 14 1', 'step 8 2'), 0.0, '', ()),
+                ]
+
+            seeker.options = fake_options
+            commits = []
+
+            def fake_end(attempt, *, discard=None):
+                st = attempt.sim.state
+                key = (int(st.at[0]), 0, 0, 'Wood', frozenset())
+                commits.append((attempt.parent.state.frame, int(attempt.parent.state.at[0]),
+                                attempt.label, st.frame, int(st.at[0])))
+                holder = seeker.nodes.get(key)
+                if holder is not None and holder.state.frame <= st.frame:
+                    if discard is not None:
+                        discard.append(attempt.sim)
+                    else:
+                        attempt.sim.close()
+                    return None
+                node = Node(
+                    attempt.parent, attempt.label, tuple(attempt.commands), st, key,
+                    max(0.0, 6.0 - st.at[0]), attempt.sim, done=st.finished, guide=dummy_guide,
+                )
+                if holder is not None:
+                    holder.held = False
+                    if holder.sim is not None and holder is not seeker.root:
+                        if discard is not None:
+                            discard.append(holder.sim)
+                        else:
+                            holder.sim.close()
+                        holder.sim = None
+                seeker.nodes[key] = node
+                return node
+
+            seeker._end = fake_end
+            goal = seeker.seek(tries=200)
+            self.assertIsNotNone(goal)
+            route = (goal.state.frame, commands(goal), list(commits), seeker.tries)
+            seeker.close()
+            root_sim.close()
+            self.assertEqual(pool.branches, 0)
+            pool.close.assert_called_once()
+            return route
+
+        baseline = run_with_order('fifo')
+        for mode in ('reverse', 'chunk_reverse', 'middle'):
+            self.assertEqual(run_with_order(mode), baseline, f'mismatch under {mode}')
+
+    def test_refiner_coalesce_boundary_candidates_and_polish_improves_frame(self):
+        from ballance.autoplay.refine import (
+            CARDINAL_KEYS, DIAGONAL_KEYS, Refiner, _boundary_candidates, coalesce_steps,
+        )
+        from ballance.autoplay.sim import LEFT, UP
+
+        self.assertEqual(
+            coalesce_steps([f'step 4 {UP}', f'step 4 {UP}', f'step 4 {LEFT}', 'steer 20 0 1,1', f'step 4 {LEFT}']),
+            [f'step 8 {UP}', f'step 4 {LEFT}', 'steer 20 0 1,1', f'step 4 {LEFT}'],
+        )
+        runs = [f'step 8 {UP}', f'step 8 {LEFT}']
+        # Explicit diagonal=False must never emit dual-key combinations.
+        cands_cardinal = _boundary_candidates(runs, 0, 2, diagonal=False)
+        self.assertTrue(cands_cardinal)
+        for cand in cands_cardinal:
+            for cmd in cand:
+                self.assertNotIn(int(cmd.split()[2]), DIAGONAL_KEYS)
+        # Default diagonal=True allows simultaneous orthogonal dual-key apex blend (UP | LEFT).
+        cands_diag = _boundary_candidates(runs, 0, 2)
+        self.assertTrue(any(f'step 2 {UP | LEFT}' in c for c in cands_diag))
+
+        # Toy physics where UP gives 1.2/f and LEFT gives 0.8/f (so shifting UP later saves frames
+        # purely with cardinal keys), while opt-in diagonal UP|LEFT gives 1.5/f.
+        class PolishSim:
+            def __init__(self, frame=0, dist=0.0):
+                self.dist = dist
+                self.closed = False
+                self.state = State(frame, 0, 0, dist >= 16.0, 'Wood', (dist, 2.0, 0.0), (0.0, 0.0, 0.0), {}, None)
+
+            def fork(self):
+                return PolishSim(self.state.frame, self.dist)
+
+            def rebase(self):
+                pass
+
+            def send(self, cmd):
+                self._pending = cmd
+
+            def receive(self):
+                return self.run(self._pending)
+
+            def run(self, cmd):
+                _, frames_s, mask_s = cmd.split()
+                frames, mask = int(frames_s), int(mask_s)
+                rate = 1.5 if mask == (UP | LEFT) else (1.2 if mask == UP else 0.8)
+                f = self.state.frame
+                d = self.dist
+                for _ in range(frames):
+                    f += 1
+                    d += rate
+                    if d >= 16.0:
+                        break
+                self.dist = d
+                self.state = State(f, 0, 0, d >= 16.0, 'Wood', (d, 2.0, 0.0), (rate, 0.0, 0.0), {}, None)
+                return self.state
+
+            def close(self):
+                self.closed = True
+
+        with TemporaryDirectory() as tmp:
+            ref_cardinal = Refiner(
+                lambda: PolishSim(), [f'step 8 {UP}', f'step 8 {LEFT}'], Path(tmp),
+                log=lambda _: None, diagonal=False,
+            )
+            self.assertFalse(ref_cardinal.diagonal)
+            self.assertEqual(ref_cardinal.keys, CARDINAL_KEYS)
+            pol_card, frame_card = ref_cardinal.polish(scales=(4, 2, 1))
+            self.assertIsNotNone(frame_card)
+            self.assertLess(frame_card, 16)
+            for cmd in pol_card:
+                self.assertNotIn(int(cmd.split()[2]), DIAGONAL_KEYS)
+
+            ref_default = Refiner(
+                lambda: PolishSim(), [f'step 8 {UP}', f'step 8 {LEFT}'], Path(tmp),
+                log=lambda _: None,
+            )
+            self.assertTrue(ref_default.diagonal)
+            pol_diag, frame_diag = ref_default.polish(scales=(4, 2, 1))
+            self.assertIsNotNone(frame_diag)
+            self.assertLess(frame_diag, frame_card)
+            self.assertTrue(any(f' {UP | LEFT}' in c for c in pol_diag))
+
+        # Regression test: when _polish_leg crosses target_cp early (before the final command),
+        # trailing unexecuted commands must be truncated so independent replay matches w_sim.
+        class EarlyCpSim:
+            def __init__(self, frame=0, dist=0.0, cp=0):
+                self.dist = dist
+                self.state = State(frame, 0, cp, False, 'Wood', (dist, 2.0, 0.0), (0.0, 0.0, 0.0), {}, None)
+
+            def fork(self):
+                return EarlyCpSim(self.state.frame, self.dist, self.state.checkpoints)
+
+            def send(self, cmd):
+                self._pending = cmd
+
+            def receive(self):
+                return self.run(self._pending)
+
+            def run(self, cmd):
+                _, frames_s, mask_s = cmd.split()
+                frames, mask = int(frames_s), int(mask_s)
+                rate = 2.0 if mask == UP else 0.5
+                f, d, cp = self.state.frame, self.dist, self.state.checkpoints
+                for _ in range(frames):
+                    f += 1
+                    d += rate
+                    if cp == 0 and d >= 10.0:
+                        cp = 1
+                        break
+                self.dist = d
+                self.state = State(f, 0, cp, False, 'Wood', (d, 2.0, 0.0), (rate, 0.0, 0.0), {}, None)
+                return self.state
+
+            def close(self):
+                pass
+
+        with TemporaryDirectory() as tmp:
+            # Baseline: step 4 UP (d=8) + step 4 LEFT (d=10 at frame 8).
+            # Shift UP by +2 -> step 6 UP reaches cp=1 at frame 5 (inside command 0);
+            # trailing step 2 LEFT must NOT leak into the polished sector commands!
+            start_cp = EarlyCpSim()
+            ref_cp = Refiner(lambda: EarlyCpSim(), [], Path(tmp), log=lambda _: None)
+            res = ref_cp._polish_leg(
+                start_cp, [f'step 4 {UP}', f'step 4 {LEFT}'], 8, target_cp=1, scales=(2, 1),
+            )
+            self.assertIsNotNone(res)
+            w_sim, w_cmds, w_frame = res
+            self.assertEqual(w_frame, 5)
+            self.assertEqual(len(w_cmds), 1)
+            # Independent replay must land at the exact same frame & position as w_sim.
+            replay = EarlyCpSim()
+            for cmd in w_cmds:
+                replay.run(cmd)
+            self.assertEqual(replay.state.frame, w_sim.state.frame)
+            self.assertEqual(replay.state.at, w_sim.state.at)
+            self.assertEqual(replay.state.checkpoints, 1)
+            w_sim.close()
+            start_cp.close()
+
+    def test_eval_tails_batched_early_cp_followed_by_death_still_wins(self):
+        from unittest.mock import Mock
+        from ballance.autoplay.pool import PoolSim, SimPool, _Handle
+        from ballance.autoplay.refine import Refiner
+
+        def snap(frame, cp=0, deaths=0):
+            return dict(
+                frame=frame,
+                gameplay=dict(deaths=deaths, checkpoints=cp, finished=False),
+                ball=dict(name='Ball_Wood', position=[float(frame), 2.0, 0.0],
+                          velocity=[0.5, 0.0, 0.0]),
+            )
+
+        pool = SimPool(None, 8)
+        pool.close = Mock()
+        jobs = {}
+        next_job = 10
+        next_node = 2
+
+        def fake_request(op, **args):
+            nonlocal next_job, next_node
+            if op == 'root':
+                return dict(node=1, state=snap(0))
+            if op == 'submit_batch':
+                out = []
+                for idx, item in enumerate(args['items']):
+                    jid = next_job
+                    next_job += 1
+                    jobs[jid] = list(item['commands'])
+                    out.append(dict(job=jid, worker=idx))
+                return dict(jobs=out)
+            if op == 'wait_any':
+                res = []
+                for jid in args['jobs']:
+                    cmds = jobs.pop(jid)
+                    next_node += 1
+                    # Multi-command chunk: cmd 0 crosses cp=1 at frame 10, cmd 1 dies at frame 20!
+                    if len(cmds) >= 2:
+                        st = snap(20, cp=1, deaths=1)
+                    else:
+                        st = snap(10, cp=1, deaths=0)
+                    res.append(dict(job=jid, ok=True, node=next_node, state=st))
+                return dict(results=res)
+            if op == 'submit':
+                jid = next_job
+                next_job += 1
+                jobs[jid] = list(args['commands'])
+                return dict(job=jid, worker=0)
+            if op == 'wait':
+                cmds = jobs.pop(args['job'])
+                next_node += 1
+                # Exact replay: first command reaches cp=1 cleanly at frame 10!
+                st = snap(10, cp=1, deaths=0) if cmds[0] == 'step 10 1' else snap(20, cp=1, deaths=1)
+                return dict(ok=True, node=next_node, state=st)
+            if op in ('release', 'release_batch', 'cancel'):
+                return {}
+            raise AssertionError(op)
+
+        pool.request = Mock(side_effect=fake_request)
+        root_sim = PoolSim(pool, snap(0), _Handle(1))
+        with TemporaryDirectory() as tmp:
+            ref = Refiner(lambda: root_sim, [], Path(tmp), log=lambda _: None)
+            # frame_limit=300 gives safe_budget=120, batching the first 2 commands together.
+            results, win_idx, win_sim, win_used = ref._eval_tails(
+                root_sim,
+                [['step 10 1', 'step 10 4', 'step 10 1']],
+                target_cp=1,
+                frame_limit=300,
+                keep_best_sim=True,
+            )
+            self.assertEqual(results, [10])
+            self.assertEqual(win_idx, 0)
+            self.assertEqual(win_used, 1)
+            self.assertIsNotNone(win_sim)
+            win_sim.close()
+        root_sim.close()
+        self.assertEqual(pool.branches, 0)
+        pool.close.assert_called_once()
+
+    def test_sector_beam_dp_prefers_fast_exit_that_wins_next_sector(self):
+        from ballance.autoplay.solve import Leg, Solver, _SectorCandidate, _select_sector_frontier
+
+        live_sims = []
+
+        class TrackSim:
+            def __init__(self, frame: int, vx: float, finished: bool = False):
+                self.state = State(
+                    frame, 0, 1, finished, 'Wood', (10.0, 2.0, 0.0), (vx, 0.0, 0.0), {}, None,
+                )
+                self.opening = ['step 1 0']
+                self.closed = False
+                live_sims.append(self)
+
+            def rebase(self):
+                pass
+
+            def close(self):
+                self.closed = True
+
+        # Unit test _select_sector_frontier directly: fastest arrival + highest aligned exit kept.
+        s1 = TrackSim(100, 0.05)
+        s2 = TrackSim(110, 0.50)  # +10f slower, but huge +X exit velocity!
+        s3 = TrackSim(105, 0.02)  # slow AND later -> dropped
+        kept = _select_sector_frontier(
+            [
+                _SectorCandidate([], s1, 100, False, s1.state),
+                _SectorCandidate([], s2, 110, False, s2.state),
+                _SectorCandidate([], s3, 105, False, s3.state),
+            ],
+            width=2,
+            next_dir=(1.0, 0.0),
+        )
+        self.assertEqual([c.frame for c in kept], [100, 110])
+        self.assertTrue(s3.closed)
+        for c in kept:
+            c.close()
+
+        # End-to-end 2-sector Solver.solve(sector_beam=2):
+        # Sector 1 returns two exits: slow-exit at frame 100 (vx=0.05) and fast-exit at frame 110 (vx=0.50).
+        # Sector 2 takes 160f from slow-exit (total 260), but only 110f from fast-exit (total 220)!
+        live_sims.clear()
+        solver = Solver.__new__(Solver)
+        solver.level = 1
+        solver.goals = ['PC_TwoFlames_01', 'PE_Balloon_01']
+        solver.sector_beam = 2
+        solver.log = lambda _: None
+        solver._terrain_search = False
+        solver._start = lambda sector, ball: TrackSim(0, 0.0)
+        solver._needs_material_change = lambda first, sim: False
+        solver._next_sector_dir = lambda sector, state=None: (1.0, 0.0) if sector == 1 else None
+
+        def fake_find_candidates(sector, sim, at_cp, **kw):
+            if sector == 1:
+                e_slow = TrackSim(100, 0.05)
+                e_fast = TrackSim(110, 0.50)
+                return [
+                    (Leg(1, 'Wood', ['s1_slow'], ['s1_slow'], 100, 10, 0.1, 100, 100), e_slow),
+                    (Leg(1, 'Wood', ['s1_fast'], ['s1_fast'], 110, 10, 0.1, 110, 110), e_fast),
+                ]
+            dur = 110 if sim.state.velocity[0] >= 0.4 else 160
+            fin = TrackSim(sim.state.frame + dur, 0.3, finished=True)
+            return [(Leg(2, 'Wood', [f's2_{dur}'], [f's2_{dur}'], dur, 10, 0.1, dur, dur), fin)]
+
+        solver._find_leg_candidates = fake_find_candidates
+        sol = solver.solve(first=1, last=2, sector_beam=2)
+        self.assertTrue(sol.finished)
+        self.assertEqual(sol.frame, 220)
+        self.assertEqual([leg.commands for leg in sol.legs], [['s1_fast'], ['s2_110']])
+        # Every single TrackSim created during the solve must be closed cleanly (zero leaks).
+        self.assertTrue(all(s.closed for s in live_sims))
+
+
 if __name__ == '__main__':
     unittest.main()

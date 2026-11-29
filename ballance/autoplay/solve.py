@@ -36,8 +36,8 @@ from .level import START_BALLS
 from .modules import bridge_switches, crate_barriers, fan_fields, ground_parts, pushers, stack_axes
 from .search import nearest, neighbours
 from .seek import (
-    AT_ONCE, TURN, DropBridge, LowerStack, Node, Objective, PressSwitch, ReachFloor, Seeker,
-    SlidePusher,
+    AT_ONCE, EXIT_FRAME_MARGIN, TURN, DropBridge, LowerStack, Node, Objective, PressSwitch,
+    ReachFloor, Seeker, SlidePusher,
 )
 from .seek import commands, labels
 from .sim import Sim, State
@@ -106,6 +106,7 @@ class _Attempt:
 
     seeker: Seeker
     goal: Node | None = None
+    extra_goals: list[Node] = field(default_factory=list)
     approach: list[str] = field(default_factory=list)
     approach_labels: list[str] = field(default_factory=list)
     entry: Sim | None = None
@@ -113,9 +114,10 @@ class _Attempt:
 
     def close(self) -> None:
         self.seeker.close()
-        if self.goal is not None and self.goal.sim is not None:
-            self.goal.sim.close()
-            self.goal.sim = None
+        for node in (self.goal, *self.extra_goals):
+            if node is not None and node.sim is not None:
+                node.sim.close()
+                node.sim = None
         if self.entry is not None:
             self.entry.close()
             self.entry = None
@@ -125,6 +127,90 @@ class _Attempt:
         assert self.goal is not None and self.goal.sim is not None
         game, self.goal.sim = self.goal.sim, None
         return game
+
+    def take_goal_game(self, node: Node) -> Sim:
+        """Detach and return the live Sim owned by a specific goal node."""
+        assert node.sim is not None
+        game, node.sim = node.sim, None
+        return game
+
+
+@dataclass
+class _SectorCandidate:
+    """One frontier trajectory carried across sector boundaries during sector-beam DP."""
+
+    legs: list[Leg]
+    sim: Sim | None
+    frame: int
+    finished: bool
+    final_state: State
+
+    def close(self) -> None:
+        if self.sim is not None:
+            self.sim.close()
+            self.sim = None
+
+
+def _select_sector_frontier(
+    candidates: list[_SectorCandidate],
+    width: int,
+    next_dir: tuple[float, float] | None = None,
+) -> list[_SectorCandidate]:
+    """Keep up to width Pareto-diverse frontier states (fastest cumulative frame +
+    highest exit velocity aligned with next_dir + distinct ball/pose), closing the rest."""
+    if not candidates or width <= 0:
+        for cand in candidates:
+            cand.close()
+        return []
+
+    def exit_proj(cand: _SectorCandidate) -> float:
+        st = cand.final_state
+        if next_dir is None:
+            return st.speed
+        return st.velocity[0] * next_dir[0] + st.velocity[2] * next_dir[1]
+
+    by_frame = sorted(candidates, key=lambda c: (c.frame, -exit_proj(c)))
+    if width == 1 or len(by_frame) <= 1:
+        kept = by_frame[:1]
+        for cand in by_frame[1:]:
+            cand.close()
+        return kept
+
+    best_frame = by_frame[0].frame
+    limit = best_frame + EXIT_FRAME_MARGIN
+    eligible = [c for c in by_frame if c.frame <= limit]
+    kept: list[_SectorCandidate] = [eligible[0]]
+    kept_ids = {id(eligible[0])}
+
+    # Prefer highest exit velocity aligned with the next sector's entry direction.
+    by_vel = sorted(eligible, key=lambda c: (-exit_proj(c), c.frame))
+    for cand in by_vel:
+        if len(kept) >= width:
+            break
+        if id(cand) in kept_ids:
+            continue
+        distinct = all(
+            other.final_state.ball != cand.final_state.ball
+            or abs(exit_proj(cand) - exit_proj(other)) >= 0.06
+            or math.dist(cand.final_state.at, other.final_state.at) >= 1.5
+            or abs(cand.frame - other.frame) >= 8
+            for other in kept
+        )
+        if distinct:
+            kept.append(cand)
+            kept_ids.add(id(cand))
+
+    for cand in eligible:
+        if len(kept) >= width:
+            break
+        if id(cand) not in kept_ids:
+            kept.append(cand)
+            kept_ids.add(id(cand))
+
+    for cand in candidates:
+        if id(cand) not in kept_ids:
+            cand.close()
+    return kept
 
 
 @dataclass(frozen=True, slots=True)
@@ -156,6 +242,7 @@ class Solver:
         log: Callable[[str], None] = print, book: Path | None = None, *,
         backend: str = 'fork', workers: int = 1,
         turn: int | None = None, at_once: int | None = None,
+        pipeline: bool | None = None, sector_beam: int = 1,
     ) -> None:
         self.nmo, self.game, self.level, self.work, self.log = nmo, game, level, work, log
         self.backend, self.workers = backend, workers
@@ -165,6 +252,8 @@ class Solver:
         self.at_once = at_once if at_once is not None else (
             max(AT_ONCE, workers * 4) if workers > 8 else AT_ONCE
         )
+        self.pipeline = (workers > 8) if pipeline is None else pipeline
+        self.sector_beam = max(1, sector_beam)
         self.book = Book(book)
         path = game / '3D Entities' / 'Level' / f'Level_{level:02d}.NMO'
         self.scene = scenes.load(path, nmo, hidden=True)
@@ -276,10 +365,29 @@ class Solver:
             backend=self.backend, workers=self.workers,
         )
 
+    def _next_sector_dir(self, sector: int, state: State | None = None) -> tuple[float, float] | None:
+        """Unit 2D entry heading of sector + 1 from sector's checkpoint, for exit-velocity scoring."""
+        goals = getattr(self, 'goals', ())
+        if sector >= len(goals):
+            return None
+        checkpoint = state.at if state is not None else self.ground.marks[goals[sector - 1]]
+        next_goal = self.ground.marks[goals[sector]]
+        if not hasattr(self, '_static_ways'):
+            self._static_ways = Ways(self.ground, self.fans, self.trafos)
+        next_guide = Guide(self._static_ways, next_goal)
+        ball = (state.ball if state is not None and state.ball else START_BALLS.get(self.level, 'Wood'))
+        way = next_guide.ahead(checkpoint, ball, 14.0)
+        if len(way) < 2:
+            dx, dz = next_goal[0] - checkpoint[0], next_goal[2] - checkpoint[2]
+        else:
+            dx, dz = way[-1][0] - way[0][0], way[-1][2] - way[0][2]
+        length = math.hypot(dx, dz)
+        return (dx / length, dz / length) if length > 1e-6 else None
+
     def solve(
         self, tries: int = 20000, first: int = 1, last: int | None = None, on: bool = False,
         shorten: bool = True, sure: bool = True, race: bool = True, again_times: int = 1,
-        seeds: int = 1,
+        seeds: int = 1, sector_beam: int | None = None,
     ) -> Solution:
         """Seeks sectors first to last (the level's end), each with up to
         tries; stops at the first with no way found, or, with on, goes on
@@ -289,14 +397,23 @@ class Solver:
         little off SURE_OF times (sure); with again_times, each sector is
         sought that often, with other weights, and its quickest way kept.
         With seeds, the first attempt runs that many searches in turn (up to
-        tries each) and keeps the first to arrive. A short retry from a settled
-        checkpoint is tried before the regular searches spend their full budget."""
+        tries each) and keeps the first to arrive.  With sector_beam > 1, up
+        to sector_beam Pareto-diverse checkpoint states (fastest arrival plus
+        highest aligned exit velocity / distinct ball) are carried into the
+        next sector to avoid local sector-boundary traps."""
+        beam_width = max(1, self.sector_beam if sector_beam is None else sector_beam)
         ball = START_BALLS.get(self.level, 'Wood')
         sim = self._start(first, ball)
         solution = Solution(
             self.level, list(sim.opening), frame=sim.state.frame, final_state=sim.state
         )
         end = last or len(self.goals)
+        if beam_width > 1:
+            return self._solve_sector_beam(
+                solution, sim, ball, first, end, beam_width,
+                on=on, tries=tries, seeds=seeds, again_times=again_times,
+                shorten=shorten, sure=sure, race=race,
+            )
         try:
             self._terrain_search = True
             self._terrain_search = first <= end and self._needs_material_change(first, sim)
@@ -325,6 +442,88 @@ class Solver:
             sim.close()
         return solution
 
+    def _solve_sector_beam(
+        self, solution: Solution, sim: Sim, ball: str, first: int, end: int, beam_width: int, *,
+        on: bool, tries: int, seeds: int, again_times: int,
+        shorten: bool, sure: bool, race: bool,
+    ) -> Solution:
+        """Carry up to beam_width Pareto-diverse exits across sector boundaries."""
+        frontier: list[_SectorCandidate] = [
+            _SectorCandidate([], sim, sim.state.frame, sim.state.finished, sim.state)
+        ]
+        next_frontier: list[_SectorCandidate] = []
+        try:
+            self._terrain_search = True
+            self._terrain_search = first <= end and self._needs_material_change(first, sim)
+            for sector in range(first, end + 1):
+                is_last = (sector == end)
+                keep_k = 1 if is_last else beam_width
+                next_dir = None if is_last else self._next_sector_dir(sector)
+                next_frontier = []
+                for entry_idx, entry in enumerate(frontier):
+                    assert entry.sim is not None
+                    at_checkpoint = bool(entry.legs and entry.legs[-1].sector == sector - 1)
+                    if len(frontier) > 1:
+                        self.log(
+                            f'  sector {sector} beam entry {entry_idx + 1}/{len(frontier)}: '
+                            f'frame {entry.frame}, speed {entry.final_state.speed:.2f}, '
+                            f'ball {entry.final_state.ball}'
+                        )
+                    exits = self._find_leg_candidates(
+                        sector, entry.sim, at_checkpoint, tries=tries, seeds=seeds,
+                        again_times=again_times, shorten=shorten, sure=sure, race=race,
+                        keep_k=keep_k, next_dir=next_dir,
+                    )
+                    for leg, next_game in exits:
+                        next_frontier.append(_SectorCandidate(
+                            legs=entry.legs + [leg],
+                            sim=next_game,
+                            frame=next_game.state.frame,
+                            finished=next_game.state.finished,
+                            final_state=next_game.state,
+                        ))
+                if not next_frontier:
+                    solution.missed.append(sector)
+                    if not on or is_last:
+                        break
+                    best_prev = min(frontier, key=lambda c: c.frame)
+                    held = best_prev.final_state.ball or ball
+                    prev_legs = list(best_prev.legs)
+                    for cand in frontier:
+                        cand.close()
+                    fresh = self._start(sector + 1, held)
+                    frontier = [
+                        _SectorCandidate(
+                            prev_legs, fresh, fresh.state.frame,
+                            fresh.state.finished, fresh.state,
+                        )
+                    ]
+                    continue
+                for cand in frontier:
+                    cand.close()
+                total_exits = len(next_frontier)
+                frontier = _select_sector_frontier(next_frontier, keep_k, next_dir=next_dir)
+                next_frontier = []
+                if keep_k > 1 and total_exits > 1:
+                    best_f = frontier[0].frame
+                    top_v = max(c.final_state.speed for c in frontier)
+                    self.log(
+                        f'  sector {sector} beam: kept {len(frontier)}/{total_exits} exits '
+                        f'(best frame {best_f}, top speed {top_v:.2f})'
+                    )
+            if frontier:
+                winner = min(frontier, key=lambda c: c.frame)
+                solution.legs = winner.legs
+                solution.finished = winner.finished
+                solution.frame = winner.frame
+                solution.final_state = winner.final_state
+        finally:
+            for cand in frontier:
+                cand.close()
+            for cand in next_frontier:
+                cand.close()
+        return solution
+
     def _prefer_regular(self, sector: int, sim: Sim) -> bool:
         """Try both terrain models when their estimates disagree substantially."""
         start = sim.state
@@ -337,11 +536,10 @@ class Solver:
         regular.start_from(start.at, start.ball)
         return REGULAR_COST_RATIO * regular.remaining(start.at, start.ball) < cost
 
-    def _find_leg(
-        self, sector: int, sim: Sim, at_checkpoint: bool, *,
-        tries: int, seeds: int, again_times: int, shorten: bool, sure: bool, race: bool,
-    ) -> tuple[Leg, Sim] | None:
-        """Choose a way through one sector and return the game at its goal."""
+    def _with_terrain_fallback(
+        self, sector: int, sim: Sim, at_checkpoint: bool, search: Callable[[], object],
+    ):
+        """Run search under the preferred terrain guidance, retrying the alternate mode if empty."""
         sim.rebase()  # the earlier sectors' states are no longer searched
         terrain_search = self._terrain_search
         preferred = terrain_search
@@ -354,15 +552,178 @@ class Solver:
                 if mode != preferred:
                     self.log('  retry with slope and mechanism guidance' if mode else
                              '  retry with regular terrain guidance')
-                found = self._search_leg(
-                    sector, sim, at_checkpoint, tries=tries, seeds=seeds,
-                    again_times=again_times, shorten=shorten, sure=sure, race=race,
-                )
-                if found is not None:
+                found = search()
+                if found:
                     return found
             return None
         finally:
             self._terrain_search = terrain_search or self._terrain_search
+
+    def _run_sector_attempt(
+        self, sector: int, there: State, sim: Sim, tries: int, seeds: int, again: int,
+        at_checkpoint: bool,
+    ) -> _Attempt:
+        if again == 0:
+            return self._portfolio(sector, there, sim, tries, max(1, seeds), at_checkpoint)
+        attempt = _Attempt(self._seeker(sector, there, sim, seeds + again))
+        try:
+            attempt.goal = attempt.seeker.seek(tries)
+            return attempt
+        except BaseException:
+            attempt.close()
+            raise
+
+    @staticmethod
+    def _race_goal(attempt: _Attempt, *, race: bool) -> Node:
+        seeker, goal = attempt.seeker, attempt.goal
+        assert goal is not None
+        if race:
+            budget = min(MAX_RACE_TRIES, max(RACE_TRIES, seeker.tries * 3 // 2))
+            for _ in range(RACES):
+                before = goal.state.frame
+                attempt.goal = goal = seeker.race(goal, budget)
+                if before - goal.state.frame < RACE_GAIN:
+                    break
+        return goal
+
+    def _find_leg_candidates(
+        self, sector: int, sim: Sim, at_checkpoint: bool, *,
+        tries: int, seeds: int, again_times: int, shorten: bool, sure: bool, race: bool,
+        keep_k: int = 1, next_dir: tuple[float, float] | None = None,
+    ) -> list[tuple[Leg, Sim]]:
+        """Choose up to keep_k Pareto-diverse exits through one sector."""
+        if keep_k <= 1:
+            found = self._find_leg(
+                sector, sim, at_checkpoint, tries=tries, seeds=seeds,
+                again_times=again_times, shorten=shorten, sure=sure, race=race,
+            )
+            return [found] if found is not None else []
+        res = self._with_terrain_fallback(
+            sector, sim, at_checkpoint,
+            lambda: self._search_leg_many(
+                sector, sim, at_checkpoint, tries=tries, seeds=seeds,
+                again_times=again_times, shorten=shorten, sure=sure, race=race,
+                keep_k=keep_k, next_dir=next_dir,
+            ),
+        )
+        return res or []
+
+    def _search_leg_many(
+        self, sector: int, sim: Sim, at_checkpoint: bool, *,
+        tries: int, seeds: int, again_times: int, shorten: bool, sure: bool, race: bool,
+        keep_k: int, next_dir: tuple[float, float] | None = None,
+    ) -> list[tuple[Leg, Sim]]:
+        """Search and optimize a sector, returning up to keep_k Pareto-diverse exits."""
+        began = time.time()
+        there = self._bodies(sim)
+        collected: list[_SectorCandidate] = []
+        failure: Seeker | None = None
+        try:
+            for again in range(max(1, again_times)):
+                attempt = self._run_sector_attempt(
+                    sector, there, sim, tries, seeds, again, at_checkpoint,
+                )
+                try:
+                    self.book.save()
+                    if attempt.goal is None:
+                        if failure is None:
+                            failure = attempt.seeker
+                        continue
+                    attempt.seeker.goal_pool = keep_k
+                    exits = self._make_legs(
+                        sector, sim.state, attempt, race=race, shorten=shorten,
+                        keep_k=keep_k, next_dir=next_dir,
+                    )
+                    best_leg, best_node = exits[0]
+                    if sure:
+                        best_leg.sure = attempt.seeker.sure(best_node, SURE_OF)
+                    best_leg.seconds = time.time() - began
+                    self.log(
+                        f'  try {again + 1}: {best_leg.frames} frames '
+                        f'(found: {best_leg.found}, raced: {best_leg.raced}, '
+                        f'{len(exits)} exits); {best_leg.tries} tries'
+                    )
+                    for leg_i, node_i in exits:
+                        leg_i.seconds = time.time() - began
+                        game_i = attempt.take_goal_game(node_i)
+                        collected.append(_SectorCandidate(
+                            legs=[leg_i],
+                            sim=game_i,
+                            frame=game_i.state.frame,
+                            finished=game_i.state.finished,
+                            final_state=game_i.state,
+                        ))
+                finally:
+                    attempt.close()
+            if not collected:
+                assert failure is not None
+                self._report_failure(failure)
+                return []
+            kept = _select_sector_frontier(collected, keep_k, next_dir=next_dir)
+            collected = []
+            results: list[tuple[Leg, Sim]] = []
+            for cand in kept:
+                assert cand.sim is not None
+                results.append((cand.legs[0], cand.sim))
+                cand.sim = None
+            return results
+        finally:
+            for cand in collected:
+                cand.close()
+
+    def _make_legs(
+        self, sector: int, start: State, attempt: _Attempt, *,
+        race: bool, shorten: bool, keep_k: int, next_dir: tuple[float, float] | None = None,
+    ) -> list[tuple[Leg, Node]]:
+        seeker, goal = attempt.seeker, attempt.goal
+        assert goal is not None
+        found = goal.state.frame - start.frame
+        goal = self._race_goal(attempt, race=race)
+        raced = goal.state.frame - start.frame
+        selected = seeker.select_exits(keep_k, next_dir=next_dir)
+        if not selected:
+            selected = [goal]
+        elif all(n is not goal for n in selected):
+            selected.insert(0, goal)
+            selected = selected[:keep_k]
+        if shorten:
+            keep_nodes = set(selected)
+            seeker.close(keep=goal, keep_set=keep_nodes)
+            shorter = seeker.shorten(goal)
+            old_goal = goal
+            attempt.goal = goal = shorter
+            selected = [shorter if n is old_goal else n for n in selected]
+            if old_goal.sim is not None:
+                old_goal.sim.close()
+                old_goal.sim = None
+        else:
+            seeker.close(keep=selected[0], keep_set=set(selected))
+        selected.sort(key=lambda n: n.state.frame)
+        attempt.goal = selected[0]
+        attempt.extra_goals = selected[1:]
+        out: list[tuple[Leg, Node]] = []
+        for node in selected:
+            leg = Leg(
+                sector, start.ball, attempt.approach + commands(node),
+                attempt.approach_labels + labels(node),
+                node.state.frame - start.frame, attempt.prior_tries + seeker.tries,
+                0.0, found, raced,
+            )
+            out.append((leg, node))
+        return out
+
+    def _find_leg(
+        self, sector: int, sim: Sim, at_checkpoint: bool, *,
+        tries: int, seeds: int, again_times: int, shorten: bool, sure: bool, race: bool,
+    ) -> tuple[Leg, Sim] | None:
+        """Choose a way through one sector and return the game at its goal."""
+        return self._with_terrain_fallback(
+            sector, sim, at_checkpoint,
+            lambda: self._search_leg(
+                sector, sim, at_checkpoint, tries=tries, seeds=seeds,
+                again_times=again_times, shorten=shorten, sure=sure, race=race,
+            ),
+        )
 
     def _search_leg(
         self, sector: int, sim: Sim, at_checkpoint: bool, *,
@@ -375,15 +736,10 @@ class Solver:
         failure: Seeker | None = None
         try:
             for again in range(max(1, again_times)):
-                if again == 0:
-                    attempt = self._portfolio(
-                        sector, there, sim, tries, max(1, seeds), at_checkpoint,
-                    )
-                else:
-                    attempt = _Attempt(self._seeker(sector, there, sim, seeds + again))
+                attempt = self._run_sector_attempt(
+                    sector, there, sim, tries, seeds, again, at_checkpoint,
+                )
                 try:
-                    if again:
-                        attempt.goal = attempt.seeker.seek(tries)
                     self.book.save()
                     if attempt.goal is None:
                         if failure is None:
@@ -429,13 +785,7 @@ class Solver:
         seeker, goal = attempt.seeker, attempt.goal
         assert goal is not None
         found = goal.state.frame - start.frame
-        if race:
-            budget = min(MAX_RACE_TRIES, max(RACE_TRIES, seeker.tries * 3 // 2))
-            for _ in range(RACES):
-                before = goal.state.frame
-                attempt.goal = goal = seeker.race(goal, budget)
-                if before - goal.state.frame < RACE_GAIN:
-                    break
+        goal = self._race_goal(attempt, race=race)
         raced = goal.state.frame - start.frame
         if shorten:
             seeker.close()
@@ -515,6 +865,7 @@ class Solver:
             oscillators=oscillators,
             turn=self.turn,
             at_once=self.at_once,
+            pipeline=self.pipeline,
         )
 
     def _direct_route_possible(self, sector: int, there: State, start: State) -> bool:
