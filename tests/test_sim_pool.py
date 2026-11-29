@@ -209,18 +209,22 @@ class SimPoolTests(unittest.TestCase):
 
 
 @unittest.skipUnless(
-    os.name == 'posix'
-    and os.environ.get('NMO_TEST_PHYSICS') == '1'
+    os.environ.get('NMO_TEST_PHYSICS') == '1'
     and all(os.environ.get(key) for key in ('BALLANCE', 'NMO_TEST_CLI')),
-    'requires a checkpoint-enabled CLI, fork and the game assets',
+    'requires a checkpoint-enabled CLI and the game assets',
 )
 class NativeSimPoolTests(unittest.TestCase):
     def test_probe_and_parent_continuation_match_fork(self):
         game = Path(os.environ['BALLANCE'])
         nmo = Nmo(os.environ['NMO_TEST_CLI'])
+        configs = ([('fork', 1)] if os.name == 'posix' else []) + [
+            ('pool', 1),
+            ('pool', 4),
+            ('pool', 8),
+        ]
         with TemporaryDirectory() as folder, ExitStack() as stack:
             worlds = []
-            for backend, workers in [('fork', 1), ('pool', 1), ('pool', 4), ('pool', 8)]:
+            for backend, workers in configs:
                 world = Sim.start(
                     nmo,
                     game,

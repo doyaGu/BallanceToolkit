@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 import time
 from pathlib import Path
@@ -58,6 +59,8 @@ def main() -> int:
     args = parser.parse_args()
     if args.workers != 1 and args.backend != 'pool':
         parser.error('--workers 4 or 8 requires --backend pool')
+    if args.backend == 'fork' and os.name != 'posix':
+        parser.error('--backend fork requires POSIX; use --backend pool on this platform')
     nmo = Nmo(args.nmo)
     began = time.time()
     route, best = args.work / 'route.ctl', args.work / 'best.json'
