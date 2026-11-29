@@ -100,9 +100,17 @@ class SearchPool:
         if not self.pending:
             return
         pending, self.pending = self.pending, []
-        # Force the last submission at width four and the second at width
-        # eight to finish while the others are still held. Later waves overlap.
-        ordered = pending[::-1] if self.workers == 4 else pending[1::2] + pending[::2]
+        # Force distinct first-to-complete jobs at each worker width so every
+        # pair of widths exercises a reversed guaranteed completion order.
+        if self.workers == 4:
+            ordered = pending[::-1]
+        elif self.workers == 8:
+            ordered = pending[1::2] + pending[::2]
+        else:
+            shift = (self.workers // 8) % len(pending) if len(pending) > 1 else 0
+            if shift == 0 and len(pending) > 1:
+                shift = 1
+            ordered = pending[shift:] + pending[:shift]
         groups = [ordered[:1]]
         groups.extend(ordered[i : i + self.workers] for i in range(1, len(ordered), self.workers))
         for group in groups:
@@ -156,12 +164,12 @@ class SearchJournal:
         self.frontier = frontier
 
 
-def search(nmo, game, folder, level, sector, seed, tries, workers, cache):
+def search(nmo, game, folder, level, sector, seed, tries, workers, cache, turn=None):
     # The retail sector solver uses NumPy. Protocol tests can run without it.
     from ballance.autoplay.seek import commands, labels
     from ballance.autoplay.solve import Solver
 
-    solver = Solver(nmo, game, level, folder, log=lambda _: None)
+    solver = Solver(nmo, game, level, folder, log=lambda _: None, turn=turn)
     with sector_worker(
         nmo,
         game,

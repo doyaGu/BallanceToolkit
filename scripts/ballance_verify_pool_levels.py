@@ -149,7 +149,7 @@ def main():
         '--work', type=Path, required=True, help='New directory for runs and report'
     )
     parser.add_argument('--levels', type=int, nargs='+', default=[1, 3, 6])
-    parser.add_argument('--workers', type=int, choices=(1, 4, 8), default=4)
+    parser.add_argument('--workers', type=int, default=4, help='Native pool worker count (1..32)')
     parser.add_argument('--tries', type=int, default=20000)
     parser.add_argument('--quick', action='store_true', help='Take the first route to each goal')
     parser.add_argument('--repeat', type=int, default=2)
@@ -163,6 +163,8 @@ def main():
     )
     parser.add_argument('--beam', type=int, default=2, help='Beam width of the refinement pass')
     args = parser.parse_args()
+    if not (1 <= args.workers <= 32):
+        parser.error('--workers must be between 1 and 32')
     if min(args.repeat, args.tries, args.beam) < 1:
         parser.error('--repeat, --tries and --beam must be positive')
     if not set(args.refine_levels).issubset(args.levels):

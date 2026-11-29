@@ -53,12 +53,22 @@ def main() -> int:
     parser.add_argument('--route', action='store_true', help='Refine the route WORK already has')
     parser.add_argument('--backend', choices=('fork', 'pool'), default='fork',
                         help='Simulation backend for search and refinement')
-    parser.add_argument('--workers', type=int, choices=(1, 4, 8), default=1,
-                        help='Native pool worker count (default 1)')
+    parser.add_argument('--workers', type=int, default=1,
+                        help='Native pool worker count, 1..32 (default 1)')
+    parser.add_argument('--turn', type=int,
+                        help='States expanded per search round (default: 4 for <=8 workers, workers//2 for >8)')
+    parser.add_argument('--at-once', type=int,
+                        help='Parallel batch width for shorten() (default: 48 for <=8 workers, workers*4 for >8)')
     add_nmo_argument(parser)
     args = parser.parse_args()
+    if not (1 <= args.workers <= 32):
+        parser.error('--workers must be between 1 and 32')
+    if args.turn is not None and args.turn < 1:
+        parser.error('--turn must be positive')
+    if args.at_once is not None and args.at_once < 1:
+        parser.error('--at-once must be positive')
     if args.workers != 1 and args.backend != 'pool':
-        parser.error('--workers 4 or 8 requires --backend pool')
+        parser.error('--workers > 1 requires --backend pool')
     if args.backend == 'fork' and os.name != 'posix':
         parser.error('--backend fork requires POSIX; use --backend pool on this platform')
     nmo = Nmo(args.nmo)
@@ -91,6 +101,7 @@ def main() -> int:
         solver = Solver(
             nmo, args.game, args.level, args.work, book=args.book,
             backend=args.backend, workers=args.workers,
+            turn=args.turn, at_once=args.at_once,
         )
         solution = solver.solve(
             tries=args.tries, first=args.first, last=args.last, on=args.on,

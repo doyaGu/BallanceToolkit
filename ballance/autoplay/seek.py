@@ -48,7 +48,8 @@ import numpy as np
 
 from .guide import BALL_UP, EASY, Flight, Guide, Lift, part_kind
 from .modules import BridgeSwitch, Pusher
-from .sim import DOWN, LEFT, RIGHT, UP, Sim, State
+from .pool import PoolSim
+from .sim import DOWN, LEFT, RIGHT, UP, Sim, State, _state
 from .steer import SteerPoint, format_points, simplify
 
 Point3 = tuple[float, float, float]
@@ -465,6 +466,43 @@ class DropBridge:
 Objective = PressSwitch | SlidePusher | DropBridge | ReachFloor | LowerStack
 
 
+def _parallel_pool(sim: Sim | None):
+    if isinstance(sim, PoolSim) and sim.pool.workers > 1:
+        return sim.pool
+    return None
+
+
+def _close_sims(sims: list[Sim]) -> None:
+    if not sims:
+        return
+    grouped: dict[int, tuple[object, list[PoolSim]]] = {}
+    plain: list[Sim] = []
+    for sim in sims:
+        if isinstance(sim, PoolSim):
+            entry = grouped.get(id(sim.pool))
+            if entry is None:
+                grouped[id(sim.pool)] = (sim.pool, [sim])
+            else:
+                entry[1].append(sim)
+        else:
+            plain.append(sim)
+    first_error = None
+    for pool, group in grouped.values():
+        try:
+            pool.close_many(group)
+        except Exception as exc:
+            if first_error is None:
+                first_error = exc
+    for sim in plain:
+        try:
+            sim.close()
+        except Exception as exc:
+            if first_error is None:
+                first_error = exc
+    if first_error is not None:
+        raise first_error
+
+
 @dataclass
 class Seeker:
     guide: Guide
@@ -480,6 +518,8 @@ class Seeker:
     objective: Objective | None = None
     restless: set[int] | None = None  # optional cached idle-moving bodies
     oscillators: dict[int, tuple[Point3, Point3, float]] | None = None
+    turn: int = TURN  # states expanded per search round
+    at_once: int = AT_ONCE  # parallel batch size during shorten()
     tries: int = 0
     frames: int = 0
     nodes: dict[tuple, Node] = field(default_factory=dict)
@@ -925,21 +965,71 @@ class Seeker:
         tight=True, hugging inside edges is allowed where at least two sides
         stay supported."""
         layers = self.guide.ground.layers
-        steps = max(1, math.ceil(math.hypot(b[0] - a[0], b[2] - a[2]) / 0.5))
-        need_sides = 2 if tight else 4
+        caches = getattr(self, '_clear_caches', None)
+        if caches is None:
+            caches = {}
+            self._clear_caches = caches
+        lid = id(layers)
+        entry = caches.get(lid)
+        if entry is None or entry[0] is not layers:
+            cache: dict[tuple[Point3, Point3, bool], bool] = {}
+            caches[lid] = (layers, cache)
+        else:
+            cache = entry[1]
+        key = (a, b, tight)
+        cached = cache.get(key)
+        if cached is not None:
+            return cached
+
+        ax, ay, az = a
+        dx, dy, dz = b[0] - ax, b[1] - ay, b[2] - az
+        steps = math.ceil(math.hypot(dx, dz) / 0.5)
+        if steps <= 1:
+            if len(cache) < 65536:
+                cache[key] = True
+            return True
+        layers_get = layers.get
+        floor = math.floor
+        on_line = ON_LINE
+        beside_line = BESIDE_LINE
+        max_miss = 2 if tight else 0
+        ok = True
         for n in range(1, steps):
             t = n / steps
-            x, z, h = a[0] + (b[0] - a[0]) * t, a[2] + (b[2] - a[2]) * t, a[1] + (b[1] - a[1]) * t
-            i, j = math.floor(x), math.floor(z)
-            if not any(abs(hh - h) <= ON_LINE for hh in layers.get((i, j), [])):
-                return False
-            sides = sum(
-                any(abs(hh - h) <= BESIDE_LINE for hh in layers.get((i + di, j + dj), []))
-                for di, dj in ((1, 0), (-1, 0), (0, 1), (0, -1))
-            )
-            if sides < need_sides:
-                return False
-        return True
+            h = ay + dy * t
+            i = floor(ax + dx * t)
+            j = floor(az + dz * t)
+            hs = layers_get((i, j))
+            if not hs:
+                ok = False
+                break
+            found = False
+            for hh in hs:
+                if abs(hh - h) <= on_line:
+                    found = True
+                    break
+            if not found:
+                ok = False
+                break
+            misses = 0
+            for cell in ((i + 1, j), (i - 1, j), (i, j + 1), (i, j - 1)):
+                shs = layers_get(cell)
+                side_ok = False
+                if shs:
+                    for hh in shs:
+                        if abs(hh - h) <= beside_line:
+                            side_ok = True
+                            break
+                if not side_ok:
+                    misses += 1
+                    if misses > max_miss:
+                        ok = False
+                        break
+            if not ok:
+                break
+        if len(cache) < 65536:
+            cache[key] = ok
+        return ok
 
     def straight(self, at: Point3, way: list[Point3], tight: bool = False) -> list[Point3]:
         """From a place on the ground, the way's points with those left out
@@ -1313,11 +1403,15 @@ class Seeker:
         evict = [n for n in reversed(live) if n not in anchors]
         if len(evict) < excess:
             evict += [n for n in reversed(live) if n in anchors]
+        closing = []
         for node in evict[:excess]:
-            node.sim.close()
+            closing.append(node.sim)
             node.sim = None
+        _close_sims(closing)
 
-    def _take(self, limit: int = TURN) -> list[Node]:
+    def _take(self, limit: int | None = None) -> list[Node]:
+        if limit is None:
+            limit = self.turn
         taken = []
         while self.queue and len(taken) < limit:
             worth, _, node = heapq.heappop(self.queue)
@@ -1334,13 +1428,19 @@ class Seeker:
             taken.append(node)
         return taken
 
-    def _end(self, attempt: Try) -> Node | None:
+    def _end(self, attempt: Try, *, discard: list[Sim] | None = None) -> Node | None:
         """What a finished try comes to: a node if it holds a cell now."""
         state, parent = attempt.sim.state, attempt.parent
         self.frames += state.frame - parent.state.frame
         was, self.guide = parent.state, parent.guide
         if self.racing:
-            return self._end_race(attempt)
+            return self._end_race(attempt, discard=discard)
+
+        def drop_sim(sim: Sim) -> None:
+            if discard is not None:
+                discard.append(sim)
+            else:
+                sim.close()
 
         def learn(
             failed: float, got_on: bool, outcome: str, ended: Point3 | None = None,
@@ -1355,7 +1455,7 @@ class Seeker:
 
         if state.deaths > self.root.state.deaths:
             learn(DEATH_BLAME, False, 'lost', ended=state.grounded or state.at)
-            attempt.sim.close()
+            drop_sim(attempt.sim)
             return None
         node = self._node(parent, attempt.label, attempt.commands, state, attempt.sim)
         self._by_itself(parent, node)
@@ -1365,7 +1465,7 @@ class Seeker:
             and state.checkpoints > self.root.state.checkpoints
         ):
             learn(STALL_BLAME, False, 'wrong ball')
-            attempt.sim.close()
+            drop_sim(attempt.sim)
             return None
         holder = self.nodes.get(node.key)
         fast_slot = len(node.key) > 5 and node.key[5] == 'fast'
@@ -1385,13 +1485,13 @@ class Seeker:
             stalled = node.key == parent.key
             outcome = 'stayed' if stalled else 'no sooner'
             learn(STALL_BLAME if stalled else 0.0, not stalled, outcome)
-            attempt.sim.close()
+            drop_sim(attempt.sim)
             return None
         learn(0.0, True, 'new')
         if holder is not None:
             holder.held = False
             if holder.sim is not None and holder is not self.root:
-                holder.sim.close()
+                drop_sim(holder.sim)
                 holder.sim = None
         self.nodes[node.key] = node
         return node
@@ -1439,8 +1539,14 @@ class Seeker:
         least = math.dist(node.state.at, self.guide.goal) / RACE_FASTEST
         return node.state.frame + least >= self.best.state.frame
 
-    def _end_race(self, attempt: Try) -> Node | None:
+    def _end_race(self, attempt: Try, *, discard: list[Sim] | None = None) -> Node | None:
         state, was = attempt.sim.state, attempt.parent.state
+
+        def drop_sim(sim: Sim) -> None:
+            if discard is not None:
+                discard.append(sim)
+            else:
+                sim.close()
 
         def learn(failed: float, ended: Point3 | None = None) -> None:
             if attempt.way:
@@ -1450,30 +1556,30 @@ class Seeker:
 
         if state.deaths > self.root.state.deaths:
             learn(DEATH_BLAME, ended=state.grounded or state.at)
-            attempt.sim.close()
+            drop_sim(attempt.sim)
             return None
         node = self._node(attempt.parent, attempt.label, attempt.commands, state, attempt.sim)
         learn(STALL_BLAME if node.key == attempt.parent.key else 0.0)
         if self._arrived(state):
             if state.frame < self.best.state.frame:
                 if self.best.sim is not None and self.nodes.get(self.best.key) is not self.best:
-                    self.best.sim.close()
+                    drop_sim(self.best.sim)
                     self.best.sim = None
                 self.best, node.done = node, True
             else:
-                attempt.sim.close()
+                drop_sim(attempt.sim)
             return None
         holder = self.nodes.get(node.key)
         if self._hopeless(node) or (
             holder is not None
             and (holder.state.frame <= state.frame + RACE_BETTER or holder is self.root)
         ):
-            attempt.sim.close()
+            drop_sim(attempt.sim)
             return None
         if holder is not None:
             holder.held = False
             if holder.sim is not None:
-                holder.sim.close()
+                drop_sim(holder.sim)
                 holder.sim = None
         self.nodes[node.key] = node
         return node
@@ -1579,6 +1685,7 @@ class Seeker:
                 break
             active: dict[int, Try] = {}
             sync_active: list[Try] = []
+            pool_active: dict[Sim, Try] = {}
             ready: list[Try] = []
             finished: list[Try] = []
             current: Try | None = None
@@ -1610,9 +1717,28 @@ class Seeker:
                         if not self.racing:
                             node.came['crashed'] = node.came.get('crashed', 0) + 1
                         continue
-                    for label, given, way, family, ahead in options:
-                        if not given:
+                    valid = [opt for opt in options if opt[1]]
+                    if not valid:
+                        continue
+                    ppool = _parallel_pool(sim)
+                    if ppool is not None:
+                        try:
+                            children = sim.fork_and_submit_many(
+                                [given[0] for _, given, _, _, _ in valid]
+                            )
+                        except (RuntimeError, OSError):
+                            if not self.racing:
+                                node.came['crashed'] = node.came.get('crashed', 0) + len(valid)
                             continue
+                        for (label, given, way, family, ahead), copy in zip(valid, children):
+                            next_order += 1
+                            self.tries += 1
+                            pool_active[copy] = Try(
+                                node, label, [given[0]], copy, way=way, family=family,
+                                ahead=ahead, pending=list(given[1:]), order=next_order,
+                            )
+                        continue
+                    for label, given, way, family, ahead in valid:
                         copy = None
                         try:
                             copy = sim.fork()
@@ -1638,7 +1764,95 @@ class Seeker:
                         ))
                 for guide in self.guides.values():
                     guide.tries = self.tries
-                while active or sync_active:
+                while active or sync_active or pool_active:
+                    if pool_active:
+                        ppool = next(iter(pool_active)).pool
+                        done = ppool.wait_sims(list(pool_active))
+                        followups: list[tuple[Try, str]] = []
+                        to_close: list[Sim] = []
+                        fatal_err: BaseException | None = None
+                        for sim_done, err in done:
+                            attempt = pool_active.pop(sim_done)
+                            current = attempt
+                            if err is not None:
+                                to_close.append(attempt.sim)
+                                current = None
+                                if ppool.broken or isinstance(err, ValueError):
+                                    if fatal_err is None:
+                                        fatal_err = err
+                                elif not self.racing:
+                                    attempt.parent.came['crashed'] = (
+                                        attempt.parent.came.get('crashed', 0) + 1
+                                    )
+                                continue
+                            if fatal_err is not None:
+                                to_close.append(attempt.sim)
+                                current = None
+                                continue
+                            state = attempt.sim.receive()
+                            self.guide = attempt.parent.guide
+                            alive = state.deaths == self.root.state.deaths
+                            arrived = (
+                                state.checkpoints > self.root.state.checkpoints
+                                or state.finished
+                            )
+                            if alive and not arrived and attempt.pending:
+                                cmd = attempt.pending.pop(0)
+                                attempt.commands.append(cmd)
+                                followups.append((attempt, cmd))
+                                current = None
+                                continue
+                            unsettled = (
+                                not state.ball
+                                or self.becoming(state) != state.ball
+                                or (
+                                    not self.racing
+                                    and (
+                                        (not self.supported(state.at) and state.velocity[1] < -0.02)
+                                        or self._stirring(
+                                            attempt.last or attempt.parent.state, state
+                                        )
+                                    )
+                                )
+                            )
+                            attempt.last = state
+                            if alive and not arrived and unsettled and attempt.settles < SETTLES:
+                                attempt.settles += 1
+                                cmd = f'step {SETTLE} 0'
+                                attempt.commands.append(cmd)
+                                followups.append((attempt, cmd))
+                                current = None
+                                continue
+                            finished.append(attempt)
+                            current = None
+                        if to_close:
+                            try:
+                                ppool.close_many(to_close)
+                            except Exception:
+                                if fatal_err is None:
+                                    raise
+                        if fatal_err is not None:
+                            for a, _ in followups:
+                                pool_active[a.sim] = a
+                            raise fatal_err
+                        if followups:
+                            try:
+                                ppool.submit_sims([(a.sim, cmd) for a, cmd in followups])
+                            except (RuntimeError, OSError):
+                                ppool.close_many([a.sim for a, _ in followups])
+                                if not self.racing:
+                                    for a, _ in followups:
+                                        a.parent.came['crashed'] = (
+                                            a.parent.came.get('crashed', 0) + 1
+                                        )
+                            except BaseException:
+                                for a, _ in followups:
+                                    pool_active[a.sim] = a
+                                raise
+                            else:
+                                for a, _ in followups:
+                                    pool_active[a.sim] = a
+                        continue
                     if sync_active:
                         ready.extend(sync_active)
                         sync_active.clear()
@@ -1715,29 +1929,34 @@ class Seeker:
                         current = None
                 completed_round = True
             finally:
-                leftover = [*active.values(), *sync_active, *ready]
+                leftover = [*active.values(), *sync_active, *ready, *pool_active.values()]
                 if current is not None:
                     leftover.append(current)
                 if not completed_round:
                     leftover.extend(finished)
-                for attempt in leftover:
+                if leftover:
                     try:
-                        attempt.sim.close()
+                        _close_sims([attempt.sim for attempt in leftover])
                     except Exception:
                         pass
 
             reached: Node | None = None
             decisions = [] if on_round is not None else None
-            for attempt in sorted(finished, key=lambda a: a.order):
-                node = self._end(attempt)
-                if decisions is not None:
-                    decisions.append((attempt, node))
-                if node is not None:
-                    self._push(node)
-                    if node.done and (
-                        reached is None or node.state.frame < reached.state.frame
-                    ):
-                        reached = node
+            discarded: list[Sim] = []
+            try:
+                for attempt in sorted(finished, key=lambda a: a.order):
+                    node = self._end(attempt, discard=discarded)
+                    if decisions is not None:
+                        decisions.append((attempt, node))
+                    if node is not None:
+                        self._push(node)
+                        if node.done and (
+                            reached is None or node.state.frame < reached.state.frame
+                        ):
+                            reached = node
+            finally:
+                if discarded:
+                    _close_sims(discarded)
             for node in taken:
                 if node.held and not node.spent:
                     self._push(node)
@@ -1824,67 +2043,136 @@ class Seeker:
                             if made:
                                 label = f'{tag} {cells:.0f}'
                                 tried.append((i, j, [Step(label, (made[0],))] + steps[j:]))
-                for first in range(0, len(tried), AT_ONCE):
+                ppool = _parallel_pool(sims[0])
+                for first in range(0, len(tried), self.at_once):
+                    chunk = tried[first : first + self.at_once]
                     group = []
+                    pool_pending: dict[Sim, tuple[int, int, int, list[Step]]] = {}
                     going = []
                     try:
-                        for i, j, rest in tried[first : first + AT_ONCE]:
-                            copy = sims[i].fork()
-                            group.append((i, j, rest, copy))
-                        for _, _, rest, copy in group:
-                            copy.send(rest[0].commands[0])
-                        while group:
-                            i, j, rest, copy = group.pop(0)
-                            # the stretch alone first: only one that ends where the way was, sooner
-                            # (or at the goal), has the rest of the way played after it
-                            try:
-                                state = copy.receive()
-                            except BaseException:
+                        if ppool is not None:
+                            by_parent: dict[int, list[tuple[int, int, int, list[Step]]]] = {}
+                            for idx, (i, j, rest) in enumerate(chunk):
+                                by_parent.setdefault(i, []).append((idx, i, j, rest))
+                            for i, entries in by_parent.items():
+                                copies = sims[i].fork_and_submit_many(
+                                    [rest[0].commands[0] for _, _, _, rest in entries]
+                                )
+                                for entry, copy in zip(entries, copies):
+                                    pool_pending[copy] = entry
+                            found_map: dict[int, tuple[int, int, list[Step]]] = {}
+                            going_map: dict[int, tuple[int, list[Step], Sim]] = {}
+                            while pool_pending:
+                                done = ppool.wait_sims(list(pool_pending))
+                                to_close = []
+                                fatal_err = None
+                                for copy, err in done:
+                                    idx, i, j, rest = pool_pending.pop(copy)
+                                    if err is not None:
+                                        to_close.append(copy)
+                                        if fatal_err is None:
+                                            fatal_err = err
+                                        continue
+                                    if fatal_err is not None:
+                                        to_close.append(copy)
+                                        continue
+                                    state = copy.receive()
+                                    alive = state.deaths == self.root.state.deaths
+                                    if alive and self._arrived(state):
+                                        if state.frame < best - BETTER:
+                                            found_map[idx] = (state.frame, i, rest[:1])
+                                        to_close.append(copy)
+                                    elif alive and j < len(steps):
+                                        was = sims[j].state
+                                        if (
+                                            state.ball == was.ball
+                                            and state.frame < was.frame - BETTER
+                                            and math.dist(state.at, was.at) < SAME_PLACE
+                                        ):
+                                            going_map[idx] = (i, rest, copy)
+                                            continue
+                                        to_close.append(copy)
+                                    else:
+                                        to_close.append(copy)
+                                if to_close:
+                                    try:
+                                        ppool.close_many(to_close)
+                                    except Exception:
+                                        if fatal_err is None:
+                                            raise
+                                if fatal_err is not None:
+                                    for _, _, copy in going_map.values():
+                                        pool_pending[copy] = (0, 0, 0, [])
+                                    raise fatal_err
+                            for idx in sorted(found_map):
+                                found.append(found_map[idx])
+                            first_cmds: list[tuple[Sim, str]] = []
+                            for idx in sorted(going_map):
+                                i, rest, copy = going_map[idx]
+                                going.append((i, rest, copy))
+                                cmds = [c for step in rest[1:] for c in step.commands]
+                                if cmds:
+                                    first_cmds.append((copy, cmds[0]))
+                                    copy.queued.extend(cmds[1:])
+                            if first_cmds:
+                                ppool.submit_sims(first_cmds)
+                        else:
+                            for i, j, rest in chunk:
+                                copy = sims[i].fork()
+                                group.append((i, j, rest, copy))
+                            for _, _, rest, copy in group:
+                                copy.send(rest[0].commands[0])
+                            while group:
+                                i, j, rest, copy = group.pop(0)
+                                # the stretch alone first: only one that ends where the way was,
+                                # sooner (or at the goal), has the rest of the way played after it
                                 try:
-                                    copy.close()
-                                except Exception:
-                                    pass
-                                raise
-                            alive = state.deaths == self.root.state.deaths
-                            if alive and self._arrived(state):
-                                if state.frame < best - BETTER:
-                                    found.append((state.frame, i, rest[:1]))
-                            elif alive and j < len(steps):
-                                was = sims[j].state
-                                if (
-                                    state.ball == was.ball
-                                    and state.frame < was.frame - BETTER
-                                    and math.dist(state.at, was.at) < SAME_PLACE
-                                ):
-                                    going.append((i, rest, copy))
-                                    for step in rest[1:]:
-                                        for command in step.commands:
-                                            copy.send(command)
-                                    continue
-                            copy.close()
+                                    state = copy.receive()
+                                except BaseException:
+                                    try:
+                                        copy.close()
+                                    except Exception:
+                                        pass
+                                    raise
+                                alive = state.deaths == self.root.state.deaths
+                                if alive and self._arrived(state):
+                                    if state.frame < best - BETTER:
+                                        found.append((state.frame, i, rest[:1]))
+                                elif alive and j < len(steps):
+                                    was = sims[j].state
+                                    if (
+                                        state.ball == was.ball
+                                        and state.frame < was.frame - BETTER
+                                        and math.dist(state.at, was.at) < SAME_PLACE
+                                    ):
+                                        going.append((i, rest, copy))
+                                        for step in rest[1:]:
+                                            for command in step.commands:
+                                                copy.send(command)
+                                        continue
+                                copy.close()
                         results = self._read_many([(copy, rest[1:]) for _, rest, copy in going])
                         for (i, rest, _), came in zip(going, results):
                             if came and came[0] < best - BETTER:
                                 found.append((came[0], i, rest[: came[1] + 1]))
                         going.clear()
                     finally:
-                        for _, _, _, copy in group:
+                        leftover_sims = [
+                            *[copy for _, _, _, copy in group],
+                            *pool_pending.keys(),
+                            *[copy for _, _, copy in going],
+                        ]
+                        if leftover_sims:
                             try:
-                                copy.close()
-                            except Exception:
-                                pass
-                        for _, _, copy in going:
-                            try:
-                                copy.close()
+                                _close_sims(leftover_sims)
                             except Exception:
                                 pass
                 self.tries += len(tried)
             finally:
-                for sim in sims:
-                    try:
-                        sim.close()
-                    except Exception:
-                        pass
+                try:
+                    _close_sims(sims)
+                except Exception:
+                    pass
             if not found:
                 break
             best, i, rest = min(found, key=lambda f: f[0])
@@ -1933,30 +2221,54 @@ class Seeker:
         cursor = [0] * len(plays)
         try:
             pending = [idx for idx, q in enumerate(queues) if q]
-            while pending:
-                next_pending = []
-                for idx in pending:
-                    sim = plays[idx][0]
-                    step_num = queues[idx][cursor[idx]]
-                    cursor[idx] += 1
-                    state = sim.receive()
-                    if found[idx] is None and state.deaths > self.root.state.deaths:
-                        found[idx] = False
-                    if found[idx] is None and self._arrived(state):
-                        found[idx] = (state.frame, step_num)
-                    if cursor[idx] < len(queues[idx]):
-                        next_pending.append(idx)
-                pending = next_pending
+            ppool = _parallel_pool(plays[0][0]) if plays else None
+            if ppool is not None and pending:
+                active_pool = {plays[idx][0]: idx for idx in pending}
+                while active_pool:
+                    done = ppool.wait_sims(list(active_pool))
+                    if not done:
+                        raise RuntimeError('parallel pool play has no in-flight job')
+                    next_submits: list[tuple[Sim, str]] = []
+                    for sim, err in done:
+                        idx = active_pool.pop(sim)
+                        if err is not None:
+                            raise err
+                        step_num = queues[idx][cursor[idx]]
+                        cursor[idx] += 1
+                        # Consume buffered snapshot without triggering a single-item submit yet
+                        # so all completed plays in this wakeup submit their next step in one batch.
+                        reply = sim.replies.popleft()
+                        sim.state = _state(reply)
+                        state = sim.state
+                        if found[idx] is None and state.deaths > self.root.state.deaths:
+                            found[idx] = False
+                        if found[idx] is None and self._arrived(state):
+                            found[idx] = (state.frame, step_num)
+                        if cursor[idx] < len(queues[idx]):
+                            if sim.job is not None:
+                                active_pool[sim] = idx
+                            elif sim.queued:
+                                next_submits.append((sim, sim.queued.popleft()))
+                                active_pool[sim] = idx
+                    if next_submits:
+                        ppool.submit_sims(next_submits)
+            else:
+                while pending:
+                    next_pending = []
+                    for idx in pending:
+                        sim = plays[idx][0]
+                        step_num = queues[idx][cursor[idx]]
+                        cursor[idx] += 1
+                        state = sim.receive()
+                        if found[idx] is None and state.deaths > self.root.state.deaths:
+                            found[idx] = False
+                        if found[idx] is None and self._arrived(state):
+                            found[idx] = (state.frame, step_num)
+                        if cursor[idx] < len(queues[idx]):
+                            next_pending.append(idx)
+                    pending = next_pending
         finally:
-            first_error = None
-            for sim, _ in plays:
-                try:
-                    sim.close()
-                except Exception as exc:
-                    if first_error is None:
-                        first_error = exc
-        if first_error is not None:
-            raise first_error
+            _close_sims([sim for sim, _ in plays])
         return [item or None for item in found]
 
     def sure(self, goal: Node, times: int = 12) -> int:
@@ -1968,40 +2280,57 @@ class Seeker:
             node = node.parent
         chance, plays = random.Random(self.seed), []
         try:
+            offs = []
             for _ in range(times):
                 off = list(steps)
                 for at in sorted(
                     chance.sample(range(len(steps)), min(3, len(steps))), reverse=True
                 ):
                     off.insert(at, Step('wait', (f'step {chance.randint(1, 3)} 0',)))
-                copy = self.root_sim.fork()
-                plays.append((copy, off))
-                for step in off:
-                    for command in step.commands:
-                        copy.send(command)
+                offs.append(off)
+            ppool = _parallel_pool(self.root_sim)
+            if ppool is not None and offs:
+                first_cmds = []
+                cmd_lists = []
+                for off in offs:
+                    cmds = [c for step in off for c in step.commands]
+                    cmd_lists.append(cmds)
+                    first_cmds.append(cmds[0] if cmds else None)
+                if all(first_cmds):
+                    copies = self.root_sim.fork_and_submit_many(first_cmds)
+                    for copy, off, cmds in zip(copies, offs, cmd_lists):
+                        copy.queued.extend(cmds[1:])
+                        plays.append((copy, off))
+                else:
+                    for off in offs:
+                        copy = self.root_sim.fork()
+                        plays.append((copy, off))
+                        for step in off:
+                            for command in step.commands:
+                                copy.send(command)
+            else:
+                for off in offs:
+                    copy = self.root_sim.fork()
+                    plays.append((copy, off))
+                    for step in off:
+                        for command in step.commands:
+                            copy.send(command)
         except BaseException:
-            for copy, _ in plays:
-                try:
-                    copy.close()
-                except Exception:
-                    pass
+            try:
+                _close_sims([copy for copy, _ in plays])
+            except Exception:
+                pass
             raise
         return sum(result is not None for result in self._read_many(plays))
 
     def close(self, keep: Node | None = None) -> None:
         """Ends every waiting game but keep's and the root's."""
-        first_error = None
+        closing = []
         for node in self.nodes.values():
             if node.sim is not None and node is not keep and node is not self.root:
-                sim = node.sim
+                closing.append(node.sim)
                 node.sim = None
-                try:
-                    sim.close()
-                except Exception as exc:
-                    if first_error is None:
-                        first_error = exc
-        if first_error is not None:
-            raise first_error
+        _close_sims(closing)
 
 
 def commands(node: Node) -> list[str]:

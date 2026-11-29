@@ -189,10 +189,10 @@ class SimPoolTests(unittest.TestCase):
         def fake_request(op, **args):
             if op == 'root':
                 return dict(node=1, state=snapshot(0))
-            if op == 'submit':
-                return dict(job=10 + (0 if ' 1 ' in args['commands'][0] else 1))
-            if op == 'wait':
-                raise ValueError('worker_retired')
+            if op == 'submit_batch':
+                return dict(jobs=[dict(job=10 + i, worker=i) for i in range(len(args['items']))])
+            if op == 'wait_any':
+                return dict(results=[dict(job=args['jobs'][0], ok=False, error='command_failed')])
             if op == 'cancel':
                 cancelled.append(args['job'])
                 raise OSError('broken pipe')
@@ -200,10 +200,80 @@ class SimPoolTests(unittest.TestCase):
 
         pool.request = Mock(side_effect=fake_request)
         parent = PoolSim(pool, snapshot(0))
-        with self.assertRaisesRegex(ValueError, 'worker_retired'):
+        with self.assertRaisesRegex(ValueError, 'command_failed'):
             parent.probe(5, 0, (1, 2), '0,0;1,0')
-        self.assertEqual(len(cancelled), 1)
+        self.assertEqual(cancelled, [11])
         self.assertTrue(pool.broken)
+        parent.close()
+        pool.close.assert_called_once()
+
+    def test_batch_fork_wait_and_close_preserve_ownership_and_order(self):
+        pool = SimPool(None, 16)
+        pool.close = Mock()
+        calls = []
+
+        def fake_request(op, **args):
+            calls.append((op, args))
+            if op == 'root':
+                return dict(node=1, state=snapshot(0))
+            if op == 'submit_batch':
+                return dict(
+                    jobs=[dict(job=20 + i, worker=i) for i in range(len(args['items']))]
+                )
+            if op == 'wait_any':
+                # Complete out of order (second job first, then first job).
+                if 21 in args['jobs']:
+                    return dict(
+                        results=[dict(job=21, ok=True, node=102, state=snapshot(12))]
+                    )
+                return dict(
+                    results=[dict(job=20, ok=True, node=101, state=snapshot(7))]
+                )
+            return {}
+
+        pool.request = Mock(side_effect=fake_request)
+        parent = PoolSim(pool, snapshot(0))
+        children = parent.fork_and_submit_many(['step 7 0', 'step 12 0'])
+        self.assertEqual([c.job for c in children], [20, 21])
+        first = pool.wait_sims(children)
+        self.assertEqual(len(first), 1)
+        self.assertIs(first[0][0], children[1])
+        self.assertIsNone(first[0][1])
+        self.assertEqual(children[1].receive().frame, 12)
+        second = pool.wait_sims(children)
+        self.assertEqual(len(second), 1)
+        self.assertIs(second[0][0], children[0])
+        self.assertEqual(children[0].receive().frame, 7)
+        pool.close_many(children)
+        # Both children's distinct handles were released in one release_batch call.
+        release_batches = [args['nodes'] for op, args in calls if op == 'release_batch']
+        self.assertEqual(release_batches, [[101, 102]])
+        parent.close()
+        pool.close.assert_called_once()
+
+    def test_submit_sims_submits_even_when_future_commands_are_queued(self):
+        pool = SimPool(None, 4)
+        pool.close = Mock()
+        submitted = []
+
+        def fake_request(op, **args):
+            if op == 'root':
+                return dict(node=1, state=snapshot(0))
+            if op == 'submit_batch':
+                submitted.append(args['items'])
+                return dict(jobs=[dict(job=30 + i, worker=i) for i in range(len(args['items']))])
+            return {}
+
+        pool.request = Mock(side_effect=fake_request)
+        parent = PoolSim(pool, snapshot(0))
+        child = parent.fork()
+        child.queued.extend(['step 2 0', 'step 3 0'])
+        pool.submit_sims([(child, child.queued.popleft())])
+        self.assertEqual(child.job, 30)
+        self.assertEqual(list(child.queued), ['step 3 0'])
+        self.assertEqual(len(submitted), 1)
+        self.assertEqual(submitted[0][0]['commands'], ['step 2 0'])
+        child.close()
         parent.close()
         pool.close.assert_called_once()
 

@@ -2286,6 +2286,119 @@ class RefineAndLearnTests(unittest.TestCase):
         self.assertEqual(pool.branches, 0)
         pool.close.assert_called_once()
 
+    def test_parallel_pool_seek_merges_out_of_order_completions_deterministically(self):
+        from unittest.mock import Mock
+        from ballance.autoplay.pool import PoolSim, SimPool
+        from ballance.autoplay.seek import Node
+
+        def snap(frame, x, finished=False):
+            return dict(
+                frame=frame,
+                gameplay=dict(deaths=0, checkpoints=0, finished=finished),
+                ball=dict(name='Ball_Wood', position=[x, 1.0, 0.0], velocity=[0.0, 0.0, 0.0]),
+            )
+
+        pool = SimPool(None, 16)
+        pool.close = Mock()
+        next_job = [0]
+        next_node = [1]
+        job_cmds = {}
+        ops = []
+
+        def fake_request(op, **args):
+            ops.append(op)
+            if op == 'root':
+                return dict(node=1, state=snap(0, 0.0))
+            if op == 'submit_batch':
+                out = []
+                for idx, item in enumerate(args['items']):
+                    next_job[0] += 1
+                    jid = next_job[0]
+                    job_cmds[jid] = item['commands'][0]
+                    out.append(dict(job=jid, worker=idx))
+                return dict(jobs=out)
+            if op == 'wait_any':
+                # Complete the LAST job in the wait list first (strictly reversed order).
+                jid = args['jobs'][-1]
+                cmd = job_cmds.pop(jid)
+                next_node[0] += 1
+                if cmd == 'step 1 0':
+                    st = snap(10, 4.0)
+                elif cmd == 'step 2 0':
+                    st = snap(12, 8.0)
+                elif cmd == 'step 3 0':
+                    st = snap(15, 12.0, finished=True)
+                else:
+                    st = snap(20, 16.0)
+                return dict(results=[dict(job=jid, ok=True, node=next_node[0], state=st)])
+            return {}
+
+        pool.request = Mock(side_effect=fake_request)
+        root_sim = PoolSim(pool, snap(0, 0.0))
+
+        seeker = object.__new__(Seeker)
+        seeker.root_sim = root_sim
+        seeker.root = Node(None, 'start', (), root_sim.state, (0, 0, 0, 'Wood', frozenset()), 10.0, root_sim)
+        seeker.nodes = {seeker.root.key: seeker.root}
+        seeker.queue = [(10.0, 0, seeker.root)]
+        seeker.pushed = 1
+        seeker.tries = 0
+        seeker.frames = 0
+        seeker.racing = False
+        seeker.best = None
+        seeker.objective = None
+        seeker.turn = 8
+        seeker.at_once = 64
+        seeker.guides = {}
+        seeker.guide = None
+        seeker.base = Mock(goal_balls=None)
+        seeker.options = lambda node: [
+            ('first', ('step 1 0',), 0.0, '', ()),
+            ('multi', ('step 2 0', 'step 3 0'), 0.0, '', ()),
+            ('third', ('step 4 0',), 0.0, '', ()),
+        ]
+        seeker._take = lambda: [seeker.root]
+        seeker.becoming = lambda state: 'Wood'
+        seeker.supported = lambda at: True
+        seeker._stirring = lambda a, b: False
+        seeker._let_go = lambda: None
+
+        seen_order = []
+
+        def fake_end(attempt, *, discard=None):
+            seen_order.append((attempt.label, list(attempt.commands), attempt.sim.state.frame))
+            if attempt.sim.state.finished:
+                return Node(attempt.parent, attempt.label, tuple(attempt.commands),
+                            attempt.sim.state, ('goal',), 0.0, attempt.sim, done=True)
+            if discard is not None:
+                discard.append(attempt.sim)
+            else:
+                attempt.sim.close()
+            return None
+
+        seeker._end = fake_end
+        seeker._push = lambda node: None
+
+        goal = seeker.seek(tries=10)
+        self.assertIsNotNone(goal)
+        self.assertEqual(goal.label, 'multi')
+        # Despite reverse completion order, _end() saw exact launch order.
+        self.assertEqual(
+            seen_order,
+            [
+                ('first', ['step 1 0'], 10),
+                ('multi', ['step 2 0', 'step 3 0'], 15),
+                ('third', ['step 4 0'], 20),
+            ],
+        )
+        self.assertIn('submit_batch', ops)
+        self.assertIn('wait_any', ops)
+        self.assertIn('release_batch', ops)
+        goal.sim.close()
+        root_sim.close()
+        self.assertEqual(pool.branches, 0)
+        pool.close.assert_called_once()
+
 
 if __name__ == '__main__':
     unittest.main()

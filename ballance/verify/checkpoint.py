@@ -18,6 +18,7 @@ from ..core.nmo import Nmo
 FIXTURES = Path(__file__).resolve().parents[2] / 'tests/fixtures/checkpoint'
 HEADER = struct.Struct('<7I')
 BODY = struct.Struct('<4I13d')
+BODY_BITS = struct.Struct('<4I13Q')
 INDEX = struct.Struct('<I')
 BODY_FIELDS = (
     'entity',
@@ -39,6 +40,41 @@ BODY_FIELDS = (
     'wz',
 )
 HEADER_FIELDS = ('frame', 'keys', 'ball', 'deaths', 'checkpoints', 'finished', 'count')
+DIAG_FIELDS = (
+    'engine_time_bits',
+    'ivp_has_env',
+    'ivp_time_bits',
+    'ivp_next_psi_time_bits',
+    'ivp_movement_check_countdown',
+    'camera_matrix_bits',
+    'engine_random_state',
+    'next_engine_id',
+    'live_objects',
+    'pending_messages',
+    'pending_message_hash',
+    'received_messages',
+    'received_message_hash',
+    'delayed_links',
+    'delayed_link_hash',
+    'waits',
+    'wait_hash',
+    'active_scripts',
+    'active_behaviors',
+    'joint_count',
+    'ivp_joint_count',
+    'liquid_count',
+)
+DIAG_HEX_FIELDS = frozenset(
+    {
+        'engine_time_bits',
+        'ivp_time_bits',
+        'ivp_next_psi_time_bits',
+        'pending_message_hash',
+        'received_message_hash',
+        'delayed_link_hash',
+        'wait_hash',
+    }
+)
 
 
 def check_artifact(path: Path, digest: str) -> None:
@@ -83,7 +119,12 @@ def read_frames(source):
 
 def observation(snapshot):
     play = snapshot['gameplay']
-    bodies = snapshot['ivp']
+    if 'ivp_bits' in snapshot:
+        bodies = snapshot['ivp_bits']
+        packer = BODY_BITS
+    else:
+        bodies = snapshot['ivp']
+        packer = BODY
     observed = (
         snapshot['frame'],
         snapshot['keys'],
@@ -93,7 +134,7 @@ def observation(snapshot):
         play['finished'],
         len(bodies),
     )
-    actual = {row[0]: BODY.pack(*row) for row in bodies}
+    actual = {row[0]: packer.pack(*row) for row in bodies}
     if len(actual) != len(bodies):
         raise ValueError(f'frame {observed[0]}: duplicate live entity')
     return observed, actual
@@ -107,7 +148,7 @@ def observation_digest(snapshot):
     return digest.hexdigest()
 
 
-def compare(snapshot, header, expected):
+def compare(snapshot, header, expected, *, skip_keys=False):
     frame = header[0]
     observed, actual = observation(snapshot)
     # Compare physics first so a changed input reports the affected body and component.
@@ -131,8 +172,57 @@ def compare(snapshot, header, expected):
                     )
                 offset += size
     for field, a, b in zip(HEADER_FIELDS, header, observed):
+        if skip_keys and field == 'keys':
+            continue
         if a != b:
             raise ValueError(f'frame {frame}, {field}: expected {a}, got {b}')
+
+
+def compare_snapshots(actual, expected, *, context='', skip_keys=False):
+    """Compare two live snapshots, pinpointing the first body/field or diagnostic difference."""
+    prefix = f'{context}: ' if context else ''
+    exp_header, exp_rows = observation(expected)
+    try:
+        compare(actual, exp_header, exp_rows, skip_keys=skip_keys)
+    except ValueError as error:
+        raise ValueError(f'{prefix}{error}') from error
+    frame = exp_header[0]
+    exp_diag = expected.get('diag')
+    act_diag = actual.get('diag')
+    if exp_diag is not None and act_diag is not None:
+        for field in DIAG_FIELDS:
+            a, b = exp_diag.get(field), act_diag.get(field)
+            if a == b:
+                continue
+            if field == 'camera_matrix_bits' and isinstance(a, list) and isinstance(b, list):
+                if len(a) == len(b):
+                    for idx, (va, vb) in enumerate(zip(a, b)):
+                        if va != vb:
+                            raise ValueError(
+                                f'{prefix}frame {frame}, diag.camera_matrix_bits[{idx}]: '
+                                f'expected 0x{va:08x}, got 0x{vb:08x}'
+                            )
+            if field in DIAG_HEX_FIELDS and isinstance(a, int) and isinstance(b, int):
+                raise ValueError(
+                    f'{prefix}frame {frame}, diag.{field}: expected 0x{a:016x}, got 0x{b:016x}'
+                )
+            raise ValueError(f'{prefix}frame {frame}, diag.{field}: expected {a!r}, got {b!r}')
+        extra = sorted((exp_diag.keys() | act_diag.keys()) - set(DIAG_FIELDS))
+        for field in extra:
+            if exp_diag.get(field) != act_diag.get(field):
+                raise ValueError(
+                    f'{prefix}frame {frame}, diag.{field}: '
+                    f'expected {exp_diag.get(field)!r}, got {act_diag.get(field)!r}'
+                )
+    ignore = {'probe_backend', 'ivp', 'ivp_bits', 'diag'}
+    if skip_keys:
+        ignore.add('keys')
+    for field in sorted((expected.keys() | actual.keys()) - ignore):
+        if expected.get(field) != actual.get(field):
+            raise ValueError(
+                f'{prefix}frame {frame}, {field}: '
+                f'expected {expected.get(field)!r}, got {actual.get(field)!r}'
+            )
 
 
 def replay(
@@ -154,6 +244,7 @@ def replay(
     if perturb is not None and not 1 <= perturb <= len(tape):
         raise ValueError('changed input frame must be on the tape')
     level, _, sector = route.removeprefix('level-').partition('-s')
+    ivp_cmd = 'ivp-state 2' if split is not None else 'ivp-state 1'
     with ExitStack() as stack:
         sim = stack.enter_context(
             closing(Sim.open(nmo, game, int(level), work, int(sector or 1), region=region))
@@ -167,37 +258,44 @@ def replay(
             keys = tape[frame - 1] if frame else 0
             if header[1] != keys:
                 raise ValueError(f'{route}: tape disagrees with reference at frame {frame}')
-            if frame == perturb:
+            perturbed = frame == perturb
+            if perturbed:
                 keys ^= 8
-            command = f'step 1 {keys}' if frame else 'ivp-state 1'
+            command = f'step 1 {keys}' if frame else ivp_cmd
             sim.send(command)
             if copy:
                 copy.send(command)
-            compare(sim.receive_snapshot(), header, rows)
+            sim_snap = sim.receive_snapshot()
+            compare(sim_snap, header, rows, skip_keys=perturbed)
             if copy:
-                compare(copy.receive_snapshot(), header, rows)
+                copy_snap = copy.receive_snapshot()
+                compare(copy_snap, header, rows, skip_keys=perturbed)
+                compare_snapshots(copy_snap, sim_snap, context=f'{route} fork')
             if frame == split:
                 copy = stack.enter_context(closing(sim.fork()))
-                copy.send('ivp-state 1')
-                compare(copy.receive_snapshot(), header, rows)
+                copy.send(ivp_cmd)
+                copy_snap = copy.receive_snapshot()
+                compare(copy_snap, header, rows, skip_keys=perturbed)
+                compare_snapshots(copy_snap, sim_snap, context=f'{route} fork')
             count += 1
         if count != len(tape) + 1:
             raise ValueError(f'{route}: expected {len(tape) + 1} snapshots, read {count}')
     return {'route': route, 'frames': count - 1, 'fork_at': split, 'first_difference': None}
 
 
-def check_node(sim, node, commands):
+def check_node(sim, node, commands, *, ivp_mode=1):
     for command in commands:
         sim.run(command)
-    sim.send('ivp-state 1')
+    sim.send(f'ivp-state {ivp_mode}')
     doc = sim.receive_snapshot()
-    actual = doc['frame'], len(doc['ivp']), observation_digest(doc)
+    actual = doc['frame'], len(doc.get('ivp_bits', doc.get('ivp', ()))), observation_digest(doc)
     expected = int(node['frame']), int(node['bodies']), node['state_sha256']
     if actual != expected:
         raise ValueError(
             f'level {node["level"]}, sector {node["sector"]}, node {node["serial"]}: '
             f'expected (frame, bodies, state digest) {expected}, got {actual}'
         )
+    return doc
 
 
 def check_forks(sim, edges, node):
@@ -215,18 +313,28 @@ def check_node_probes(sim, reference, edges, node, points):
     for command in commands:
         if command.startswith('steer '):
             points = command.split(' ', 3)[3]
-    for backend, world in (('checkpoint', sim), ('reference', reference)):
-        try:
-            check_node(world, node, commands)
-        except ValueError as error:
-            raise ValueError(f'{backend}: {error}') from error
-    sim.send('ivp-state 1')
+    serial = int(node['serial'])
+    name = f'Level {node["level"]}, sector {node["sector"]}, node {serial}'
+    for command in commands:
+        sim.run(command)
+        reference.run(command)
+    sim.send('ivp-state 2')
     parent = sim.receive_snapshot()
+    reference.send('ivp-state 1')
+    ref_doc = reference.receive_snapshot()
+    expected_meta = int(node['frame']), int(node['bodies']), node['state_sha256']
+    ref_meta = ref_doc['frame'], len(ref_doc['ivp']), observation_digest(ref_doc)
+    if ref_meta != expected_meta:
+        raise ValueError(f'reference: {name}: expected {expected_meta}, got {ref_meta}')
+    sim_meta = parent['frame'], len(parent['ivp_bits']), observation_digest(parent)
+    if sim_meta != expected_meta:
+        # Fall back to field-level compare() against the live reference snapshot.
+        compare_snapshots(parent, ref_doc, context=f'checkpoint: {name}')
+        raise ValueError(f'checkpoint: {name}: expected {expected_meta}, got {sim_meta}')
     if parent.pop('probe_backend', None) != 'checkpoint':
         raise ValueError(
             'probe verification needs a CLI built with NMO_ENABLE_CHECKPOINTS=ON and native IVP'
         )
-    serial = int(node['serial'])
     mask = 3 * (1 + serial % 3)
     keys = (mask, mask ^ 15, mask)
     # Exercise the steering phase on alternate nodes. Repeat the original
@@ -234,16 +342,16 @@ def check_node_probes(sim, reference, edges, node, points):
     after = 40 if serial % 2 else 0
     batch = sim.probe(40, after, keys, points)
     expected = reference.probe(40, after, keys, points)
-    name = f'Level {node["level"]}, sector {node["sector"]}, node {serial}'
     for slot, (actual, wanted) in enumerate(zip(batch, expected, strict=True)):
         if actual != wanted:
             raise ValueError(f'{name}, candidate {slot}: expected {wanted}, got {actual}')
     if batch[0] != batch[2]:
         raise ValueError(f'{name}: repeating a candidate returned a different result')
-    sim.send('ivp-state 1')
+    sim.send('ivp-state 2')
     restored = sim.receive_snapshot()
     restored.pop('probe_backend', None)
     if restored != parent:
+        compare_snapshots(restored, parent, context=f'{name} after probe')
         fields = sorted(
             key for key in parent.keys() | restored.keys() if parent.get(key) != restored.get(key)
         )
@@ -457,7 +565,7 @@ def replay_probes(nmo: Nmo, game: Path, work: Path) -> dict:
         keys = (0, 4, 9)
         with closing(Sim.start(nmo, game, level, folder / 'probe', region=True)) as sim:
             sim.run(f'steer 10 0 {points}')
-            sim.send('ivp-state 1')
+            sim.send('ivp-state 2')
             parent = sim.receive_snapshot()
             if parent.get('probe_backend') != 'checkpoint':
                 raise ValueError(
@@ -490,8 +598,12 @@ def replay_probes(nmo: Nmo, game: Path, work: Path) -> dict:
                                 f'Level {level}, after {after}, mask {mask}: '
                                 f'expected {expected}, got {candidate}'
                             )
-                sim.send('ivp-state 1')
-                if sim.receive_snapshot() != parent:
+                sim.send('ivp-state 2')
+                restored = sim.receive_snapshot()
+                if restored != parent:
+                    compare_snapshots(
+                        restored, parent, context=f'Level {level}, after {after} probe restore'
+                    )
                     raise ValueError(
                         f'Level {level}, after {after}: checkpoint probe changed parent'
                     )
@@ -500,9 +612,13 @@ def replay_probes(nmo: Nmo, game: Path, work: Path) -> dict:
             continuation = sim.receive_snapshot()
         with closing(Sim.start(nmo, game, level, folder / 'continuous', region=True)) as control:
             control.run(f'steer 10 0 {points}')
-            control.run('ivp-state 1')
+            control.run('ivp-state 2')
             control.send(f'steer 40 0 {points}')
-            if control.receive_snapshot() != continuation:
+            control_snap = control.receive_snapshot()
+            if control_snap != continuation:
+                compare_snapshots(
+                    continuation, control_snap, context=f'Level {level} parent continuation'
+                )
                 raise ValueError(
                     f'Level {level}: parent continuation differs from uninterrupted run'
                 )

@@ -32,7 +32,8 @@ def verify(args, work, report):
         platform=platform.platform(),
         level_sha256=hashlib.sha256(level.read_bytes()).hexdigest(),
     )
-    for width in (1, 4, 8):
+    widths = list(args.workers)
+    for width in widths:
         run = search(
             nmo,
             game,
@@ -43,10 +44,11 @@ def verify(args, work, report):
             args.tries,
             width,
             args.cache,
+            turn=args.turn,
         )
         report['workers'][width] = run
         outcome = run['outcome']
-        compare_searches(report['workers'][1]['outcome'], outcome)
+        compare_searches(report['workers'][widths[0]]['outcome'], outcome)
         run['replay'] = replay(
             nmo,
             game,
@@ -62,7 +64,7 @@ def verify(args, work, report):
             flush=True,
         )
         if width > 1:
-            for previous in (1, 4) if width == 8 else (1,):
+            for previous in [w for w in widths if w < width]:
                 report['completion_reversals'][f'{previous}-{width}'] = completion_reversal(
                     report['workers'][previous]['completion_barriers'],
                     run['completion_barriers'],
@@ -85,7 +87,7 @@ def verify(args, work, report):
                 )
     if args.inventory:
         report['inventory'] = []
-        for width in (4, 8):
+        for width in [w for w in widths if w > 1]:
             inventory = migrate_inventory(nmo, game, work / f'inventory-{width}', width, args.cache)
             report['inventory'].append(inventory)
             if inventory['bytes']['over']:
@@ -108,10 +110,22 @@ def main():
     parser.add_argument('--seed', type=int, default=1)
     parser.add_argument('--tries', type=int, default=3000)
     parser.add_argument('--cache', type=int, default=2, help='child slots per parallel worker')
+    parser.add_argument(
+        '--workers',
+        type=int,
+        nargs='+',
+        default=[1, 4, 8],
+        help='worker widths to compare (1..32; default 1 4 8)',
+    )
+    parser.add_argument('--turn', type=int, help='fixed states expanded per round across all widths')
     parser.add_argument('--lifecycle-cycles', type=int, default=2)
     args = parser.parse_args()
     if min(args.level, args.sector, args.seed, args.tries, args.cache) < 1:
         parser.error('level, sector, seed, tries and cache must be positive')
+    if args.turn is not None and args.turn < 1:
+        parser.error('--turn must be positive')
+    if not args.workers or any(not (1 <= w <= 32) for w in args.workers):
+        parser.error('--workers entries must be between 1 and 32')
     if args.lifecycle_cycles < 2:
         parser.error('lifecycle verification requires at least two new sessions per width')
     report = dict(
@@ -122,7 +136,7 @@ def main():
             simulation_seed=1,
             tries=args.tries,
             parallel_cache=args.cache,
-            workers=[1, 4, 8],
+            workers=list(args.workers),
             lifecycle_cycles=args.lifecycle_cycles,
         ),
         workers={},

@@ -182,8 +182,13 @@ class Sim:
         workers: int = 1,
     ) -> Sim:
         """Open the control session at frame zero, before the harness starts the level."""
-        if backend not in ('fork', 'pool') or workers not in (1, 4, 8):
-            raise ValueError('use the fork or pool backend and 1, 4 or 8 workers')
+        if (
+            backend not in ('fork', 'pool')
+            or isinstance(workers, bool)
+            or not isinstance(workers, int)
+            or not (1 <= workers <= 32)
+        ):
+            raise ValueError('use the fork or pool backend and 1 to 32 workers')
         if workers != 1 and backend != 'pool':
             raise ValueError('multiple workers require the pool backend')
         if backend == 'pool':

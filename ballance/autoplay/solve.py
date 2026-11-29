@@ -35,7 +35,10 @@ from .guide import BALL_UP, BALLS, DOUBT, EASY, GRADE_LIMITS, MOST_RISE, NOWHERE
 from .level import START_BALLS
 from .modules import bridge_switches, crate_barriers, fan_fields, ground_parts, pushers, stack_axes
 from .search import nearest, neighbours
-from .seek import DropBridge, LowerStack, Node, Objective, PressSwitch, ReachFloor, Seeker, SlidePusher
+from .seek import (
+    AT_ONCE, TURN, DropBridge, LowerStack, Node, Objective, PressSwitch, ReachFloor, Seeker,
+    SlidePusher,
+)
 from .seek import commands, labels
 from .sim import Sim, State
 from .space import ground, ground_with
@@ -152,9 +155,16 @@ class Solver:
         self, nmo: Nmo, game: Path, level: int, work: Path,
         log: Callable[[str], None] = print, book: Path | None = None, *,
         backend: str = 'fork', workers: int = 1,
+        turn: int | None = None, at_once: int | None = None,
     ) -> None:
         self.nmo, self.game, self.level, self.work, self.log = nmo, game, level, work, log
         self.backend, self.workers = backend, workers
+        self.turn = turn if turn is not None else (
+            max(TURN, workers // 2) if workers > 8 else TURN
+        )
+        self.at_once = at_once if at_once is not None else (
+            max(AT_ONCE, workers * 4) if workers > 8 else AT_ONCE
+        )
         self.book = Book(book)
         path = game / '3D Entities' / 'Level' / f'Level_{level:02d}.NMO'
         self.scene = scenes.load(path, nmo, hidden=True)
@@ -503,6 +513,8 @@ class Solver:
             objective=objective,
             restless=restless,
             oscillators=oscillators,
+            turn=self.turn,
+            at_once=self.at_once,
         )
 
     def _direct_route_possible(self, sector: int, there: State, start: State) -> bool:

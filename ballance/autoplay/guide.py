@@ -677,7 +677,8 @@ class Ways:
         return self._kinds[kind]
 
     def place(self, node: Node) -> Point3:
-        return (centre(node[0]), self.ground.layers[node[:2]][node[2]], centre(node[1]))
+        i, j, k = node
+        return ((i + 0.5) * CELL, self.ground.layers[(i, j)][k], (j + 0.5) * CELL)
 
     def _flights(self):
         """From each node at an edge, in RAYS directions, the first two
@@ -952,54 +953,84 @@ class Guide:
                     PLACE_DEAREST, PLACE_COST * losses / (wins + PLACE_TRUST)
                 )
         spot_of, dead = self.spot, self.ways.dead
+        cost_map = self.cost
+        cost_get = cost_map.get
+        toward = self.toward
+        via = self.via
+        switch = self.switch
+        switch_get = switch.get
+        back_get = self.back.get
+        lifts = self.lifts
+        lifts_get = lifts.get
+        unknown = self.unknown
+        unknown_get = unknown.get
+        extra = self.extra
+        extra_get = extra.get
+        has_extra = bool(extra)
+        has_lifts = bool(lifts)
+        has_unknown = bool(unknown)
+        has_hard = bool(hard)
+        hard_get = hard.get
+        heappop = heapq.heappop
+        heappush = heapq.heappush
+        inf = math.inf
+        origin = self.origin
         queue = []
         for ball in BALLS:
-            kind = self.switch.get(self.goal_node)
+            kind = switch_get(self.goal_node)
             if (
                 (self.goal_ball is None or self.goal_ball == ball)
                 and (self.goal_balls is None or ball in self.goal_balls)
                 and (kind is None or kind == ball)
             ):
-                self.cost[(self.goal_node, ball)] = 0.0
+                cost_map[(self.goal_node, ball)] = 0.0
                 queue.append((0.0, self.goal_node, ball))
         heapq.heapify(queue)
-        most = math.inf
+        most = inf
         while queue:
-            cost, node, ball = heapq.heappop(queue)
-            if cost > self.cost.get((node, ball), math.inf):
+            cost, node, ball = heappop(queue)
+            if cost > cost_get((node, ball), inf):
                 continue
             if cost > most:
                 break
-            if (node, ball) == self.origin:
+            if (node, ball) == origin:
                 most = cost * WIDE[0] + WIDE[1]
             # onto a trafo's node the ball comes as any, and is its kind there
-            came_as = BALLS if self.switch.get(node) == ball else (ball,)
-            if node in self.switch and self.switch[node] != ball:
-                continue
-            steps, crossed = self.back.get(node, []), self.unknown.get(node, [])
-            into = spot_of(node) if hard else None
+            sw = switch_get(node)
+            if sw is not None:
+                if sw != ball:
+                    continue
+                came_as = BALLS
+            else:
+                came_as = (ball,)
+            steps = back_get(node)
+            crossed = unknown_get(node) if has_unknown else None
+            into = spot_of(node) if has_hard else None
             for before in came_as:
                 switched = SWITCH_COST if before != ball else 0.0
-                entered = hard.get((into, before), 0.0) if hard else 0.0
-                lifted = self.lifts.get(node, []) if before == 'Paper' else []
+                entered = hard_get((into, before), 0.0) if has_hard else 0.0
+                lifted = lifts_get(node) if (has_lifts and before == 'Paper') else None
                 dear = price[before]
                 for source in (steps, lifted, crossed):
+                    if not source:
+                        continue
                     for prior, length, kind in source:
-                        if prior in self.switch and self.switch[prior] != before:
+                        psw = switch_get(prior)
+                        if psw is not None and psw != before:
                             continue  # it is never there as that ball
                         if prior in dead:
                             continue
-                        total = (
-                            cost + length + switched + dear[kind]
-                            + self.extra.get((prior, node, before), 0.0)
-                        )
+                        total = cost + length + switched + dear[kind]
+                        if has_extra:
+                            total += extra_get((prior, node, before), 0.0)
                         if entered and spot_of(prior) != into:
                             total += entered
-                        if total < self.cost.get((prior, before), math.inf):
-                            self.cost[(prior, before)] = total
-                            self.toward[(prior, before)] = (node, ball)
-                            self.via[(prior, before)] = kind
-                            heapq.heappush(queue, (total, prior, before))
+                        key = (prior, before)
+                        if total < cost_get(key, inf):
+                            cost_map[key] = total
+                            toward[key] = (node, ball)
+                            via[key] = kind
+                            heappush(queue, (total, prior, before))
 
     def start_from(self, at: Point3, ball: str) -> None:
         """Where the ball sets out: costs are worked out only as far from the
