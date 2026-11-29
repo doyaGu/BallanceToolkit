@@ -1579,7 +1579,10 @@ class Seeker:
                 break
             active: dict[int, Try] = {}
             sync_active: list[Try] = []
+            ready: list[Try] = []
             finished: list[Try] = []
+            current: Try | None = None
+            completed_round = False
             next_order = 0
 
             def register(attempt: Try) -> None:
@@ -1620,6 +1623,13 @@ class Seeker:
                             if not self.racing:
                                 node.came['crashed'] = node.came.get('crashed', 0) + 1
                             continue
+                        except BaseException:
+                            if copy is not None:
+                                try:
+                                    copy.close()
+                                except Exception:
+                                    pass
+                            raise
                         next_order += 1
                         self.tries += 1
                         register(Try(
@@ -1629,21 +1639,23 @@ class Seeker:
                 for guide in self.guides.values():
                     guide.tries = self.tries
                 while active or sync_active:
-                    ready: list[Try] = []
                     if sync_active:
                         ready.extend(sync_active)
                         sync_active.clear()
                     elif active:
                         fds = self._wait_fds(list(active))
-                        ready = sorted(
+                        ready.extend(sorted(
                             (active.pop(fd) for fd in fds if fd in active),
                             key=lambda a: a.order,
-                        )
-                    for attempt in ready:
+                        ))
+                    while ready:
+                        attempt = ready.pop(0)
+                        current = attempt
                         try:
                             state = attempt.sim.receive()
                         except (RuntimeError, OSError):
                             attempt.sim.close()
+                            current = None
                             if not self.racing:
                                 attempt.parent.came['crashed'] = (
                                     attempt.parent.came.get('crashed', 0) + 1
@@ -1662,12 +1674,14 @@ class Seeker:
                                 attempt.sim.send(cmd)
                             except (RuntimeError, OSError):
                                 attempt.sim.close()
+                                current = None
                                 if not self.racing:
                                     attempt.parent.came['crashed'] = (
                                         attempt.parent.came.get('crashed', 0) + 1
                                     )
                                 continue
                             register(attempt)
+                            current = None
                             continue
                         unsettled = (
                             not state.ball
@@ -1688,17 +1702,29 @@ class Seeker:
                                 attempt.sim.send(attempt.commands[-1])
                             except (RuntimeError, OSError):
                                 attempt.sim.close()
+                                current = None
                                 if not self.racing:
                                     attempt.parent.came['crashed'] = (
                                         attempt.parent.came.get('crashed', 0) + 1
                                     )
                                 continue
                             register(attempt)
+                            current = None
                             continue
                         finished.append(attempt)
+                        current = None
+                completed_round = True
             finally:
-                for attempt in [*active.values(), *sync_active]:
-                    attempt.sim.close()
+                leftover = [*active.values(), *sync_active, *ready]
+                if current is not None:
+                    leftover.append(current)
+                if not completed_round:
+                    leftover.extend(finished)
+                for attempt in leftover:
+                    try:
+                        attempt.sim.close()
+                    except Exception:
+                        pass
 
             reached: Node | None = None
             decisions = [] if on_round is not None else None
@@ -1757,94 +1783,127 @@ class Seeker:
         for _ in range(passes):
             # the way played once more, a copy of the game kept at each state
             sims = [self.root_sim.fork()]
-            for step in steps[:-1]:
-                sim = sims[-1].fork()
-                for command in step.commands:
-                    sim.run(command)
-                sims.append(sim)
-            found = []  # frame, first step replaced, steps
-            tried = []
-            for i, sim in enumerate(sims):
-                state = sim.state
-                self.guide = self.guides.get(self.lies(self.moved(state)), self.base)
-                way = self.guide.ahead(state.at, state.ball, 400.0)
-                along = [0.0]
-                for a, b in zip(way, way[1:]):
-                    along.append(along[-1] + math.dist(a, b))
-                for skip in SKIPS:
-                    j = i + skip
-                    if j > len(steps) or len(way) < 2:
-                        break
-                    if j == len(steps):
-                        cells = along[-1] + 1.0
-                    else:
-                        to = sims[j].state.at
-                        near = min(
-                            range(len(way)),
-                            key=lambda n: math.hypot(way[n][0] - to[0], way[n][2] - to[2]),
-                        )
-                        if math.hypot(way[near][0] - to[0], way[near][2] - to[2]) > OFF_WAY:
+            try:
+                for step in steps[:-1]:
+                    sim = sims[-1].fork()
+                    sims.append(sim)
+                    for command in step.commands:
+                        sim.run(command)
+                found = []  # frame, first step replaced, steps
+                tried = []
+                for i, sim in enumerate(sims):
+                    state = sim.state
+                    self.guide = self.guides.get(self.lies(self.moved(state)), self.base)
+                    way = self.guide.ahead(state.at, state.ball, 400.0)
+                    along = [0.0]
+                    for a, b in zip(way, way[1:]):
+                        along.append(along[-1] + math.dist(a, b))
+                    for skip in SKIPS:
+                        j = i + skip
+                        if j > len(steps) or len(way) < 2:
+                            break
+                        if j == len(steps):
+                            cells = along[-1] + 1.0
+                        else:
+                            to = sims[j].state.at
+                            near = min(
+                                range(len(way)),
+                                key=lambda n: math.hypot(way[n][0] - to[0], way[n][2] - to[2]),
+                            )
+                            if math.hypot(way[near][0] - to[0], way[near][2] - to[2]) > OFF_WAY:
+                                continue
+                            cells = along[near]
+                        if cells < 2.0:
                             continue
-                        cells = along[near]
-                    if cells < 2.0:
-                        continue
-                    for rush, tight, tag in (
-                        (False, False, 'go'),
-                        (True, False, 'rush'),
-                        (True, True, 'cut'),
-                    ):
-                        made = self.guided(state, cells, rush=rush, tight=tight)
-                        if made:
-                            label = f'{tag} {cells:.0f}'
-                            tried.append((i, j, [Step(label, (made[0],))] + steps[j:]))
-            for first in range(0, len(tried), AT_ONCE):
-                group = [
-                    (i, j, rest, sims[i].fork()) for i, j, rest in tried[first : first + AT_ONCE]
-                ]
-                for _, _, rest, copy in group:
-                    copy.send(rest[0].commands[0])
-                going = []
-                for i, j, rest, copy in group:
-                    # the stretch alone first: only one that ends where the way was, sooner
-                    # (or at the goal), has the rest of the way played after it
-                    state = copy.receive()
-                    alive = state.deaths == self.root.state.deaths
-                    if alive and self._arrived(state):
-                        if state.frame < best - BETTER:
-                            found.append((state.frame, i, rest[:1]))
-                    elif alive and j < len(steps):
-                        was = sims[j].state
-                        if (
-                            state.ball == was.ball
-                            and state.frame < was.frame - BETTER
-                            and math.dist(state.at, was.at) < SAME_PLACE
+                        for rush, tight, tag in (
+                            (False, False, 'go'),
+                            (True, False, 'rush'),
+                            (True, True, 'cut'),
                         ):
-                            for step in rest[1:]:
-                                for command in step.commands:
-                                    copy.send(command)
-                            going.append((i, rest, copy))
-                            continue
-                    copy.close()
-                for i, rest, copy in going:
-                    came = self._read(copy, rest[1:])
-                    copy.close()
-                    if came and came[0] < best - BETTER:
-                        found.append((came[0], i, rest[: came[1] + 1]))
-            self.tries += len(tried)
-            for sim in sims:
-                sim.close()
+                            made = self.guided(state, cells, rush=rush, tight=tight)
+                            if made:
+                                label = f'{tag} {cells:.0f}'
+                                tried.append((i, j, [Step(label, (made[0],))] + steps[j:]))
+                for first in range(0, len(tried), AT_ONCE):
+                    group = []
+                    going = []
+                    try:
+                        for i, j, rest in tried[first : first + AT_ONCE]:
+                            copy = sims[i].fork()
+                            group.append((i, j, rest, copy))
+                        for _, _, rest, copy in group:
+                            copy.send(rest[0].commands[0])
+                        while group:
+                            i, j, rest, copy = group.pop(0)
+                            # the stretch alone first: only one that ends where the way was, sooner
+                            # (or at the goal), has the rest of the way played after it
+                            try:
+                                state = copy.receive()
+                            except BaseException:
+                                try:
+                                    copy.close()
+                                except Exception:
+                                    pass
+                                raise
+                            alive = state.deaths == self.root.state.deaths
+                            if alive and self._arrived(state):
+                                if state.frame < best - BETTER:
+                                    found.append((state.frame, i, rest[:1]))
+                            elif alive and j < len(steps):
+                                was = sims[j].state
+                                if (
+                                    state.ball == was.ball
+                                    and state.frame < was.frame - BETTER
+                                    and math.dist(state.at, was.at) < SAME_PLACE
+                                ):
+                                    going.append((i, rest, copy))
+                                    for step in rest[1:]:
+                                        for command in step.commands:
+                                            copy.send(command)
+                                    continue
+                            copy.close()
+                        results = self._read_many([(copy, rest[1:]) for _, rest, copy in going])
+                        for (i, rest, _), came in zip(going, results):
+                            if came and came[0] < best - BETTER:
+                                found.append((came[0], i, rest[: came[1] + 1]))
+                        going.clear()
+                    finally:
+                        for _, _, _, copy in group:
+                            try:
+                                copy.close()
+                            except Exception:
+                                pass
+                        for _, _, copy in going:
+                            try:
+                                copy.close()
+                            except Exception:
+                                pass
+                self.tries += len(tried)
+            finally:
+                for sim in sims:
+                    try:
+                        sim.close()
+                    except Exception:
+                        pass
             if not found:
                 break
             best, i, rest = min(found, key=lambda f: f[0])
             steps = steps[:i] + rest
         # the way as nodes, its game left waiting at the goal
         node, sim = self.root, self.root_sim.fork()
-        for step in steps:
-            for command in step.commands:
-                sim.run(command)
-            node = self._node(node, step.label, step.commands, sim.state, None)
-            if self._arrived(sim.state):
-                break
+        try:
+            for step in steps:
+                for command in step.commands:
+                    sim.run(command)
+                node = self._node(node, step.label, step.commands, sim.state, None)
+                if self._arrived(sim.state):
+                    break
+        except BaseException:
+            try:
+                sim.close()
+            except Exception:
+                pass
+            raise
         node.sim, node.done = sim, True
         return node
 
@@ -1862,6 +1921,44 @@ class Seeker:
                     found = (state.frame, n + 1)
         return found or None
 
+    def _read_many(
+        self, plays: list[tuple[Sim, list[Step]]],
+    ) -> list[tuple[int, int] | None]:
+        """Read several independent pipelined plays concurrently and close every sim."""
+        queues = [
+            [n + 1 for n, step in enumerate(steps) for _ in step.commands]
+            for _, steps in plays
+        ]
+        found: list[tuple[int, int] | bool | None] = [None] * len(plays)
+        cursor = [0] * len(plays)
+        try:
+            pending = [idx for idx, q in enumerate(queues) if q]
+            while pending:
+                next_pending = []
+                for idx in pending:
+                    sim = plays[idx][0]
+                    step_num = queues[idx][cursor[idx]]
+                    cursor[idx] += 1
+                    state = sim.receive()
+                    if found[idx] is None and state.deaths > self.root.state.deaths:
+                        found[idx] = False
+                    if found[idx] is None and self._arrived(state):
+                        found[idx] = (state.frame, step_num)
+                    if cursor[idx] < len(queues[idx]):
+                        next_pending.append(idx)
+                pending = next_pending
+        finally:
+            first_error = None
+            for sim, _ in plays:
+                try:
+                    sim.close()
+                except Exception as exc:
+                    if first_error is None:
+                        first_error = exc
+        if first_error is not None:
+            raise first_error
+        return [item or None for item in found]
+
     def sure(self, goal: Node, times: int = 12) -> int:
         """How many of times the way still arrives when played a little off:
         with a frame or a few of waiting put in before some of its steps."""
@@ -1870,27 +1967,41 @@ class Seeker:
             steps.insert(0, Step(node.label, node.commands))
             node = node.parent
         chance, plays = random.Random(self.seed), []
-        for _ in range(times):
-            off = list(steps)
-            for at in sorted(chance.sample(range(len(steps)), min(3, len(steps))), reverse=True):
-                off.insert(at, Step('wait', (f'step {chance.randint(1, 3)} 0',)))
-            copy = self.root_sim.fork()
-            for step in off:
-                for command in step.commands:
-                    copy.send(command)
-            plays.append((copy, off))
-        arrived = 0
-        for copy, off in plays:
-            arrived += self._read(copy, off) is not None
-            copy.close()
-        return arrived
+        try:
+            for _ in range(times):
+                off = list(steps)
+                for at in sorted(
+                    chance.sample(range(len(steps)), min(3, len(steps))), reverse=True
+                ):
+                    off.insert(at, Step('wait', (f'step {chance.randint(1, 3)} 0',)))
+                copy = self.root_sim.fork()
+                plays.append((copy, off))
+                for step in off:
+                    for command in step.commands:
+                        copy.send(command)
+        except BaseException:
+            for copy, _ in plays:
+                try:
+                    copy.close()
+                except Exception:
+                    pass
+            raise
+        return sum(result is not None for result in self._read_many(plays))
 
     def close(self, keep: Node | None = None) -> None:
         """Ends every waiting game but keep's and the root's."""
+        first_error = None
         for node in self.nodes.values():
             if node.sim is not None and node is not keep and node is not self.root:
-                node.sim.close()
+                sim = node.sim
                 node.sim = None
+                try:
+                    sim.close()
+                except Exception as exc:
+                    if first_error is None:
+                        first_error = exc
+        if first_error is not None:
+            raise first_error
 
 
 def commands(node: Node) -> list[str]:

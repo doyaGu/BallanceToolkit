@@ -2211,6 +2211,69 @@ class RefineAndLearnTests(unittest.TestCase):
         self.assertFalse(seeker._arrived(stone_cp))
         self.assertTrue(seeker._arrived(wood_cp))
 
+    def test_seeker_closes_all_ready_and_finished_branches_on_pool_error(self):
+        from unittest.mock import Mock
+        from ballance.autoplay.pool import SimPool
+        from ballance.autoplay.seek import Node
+
+        pool = SimPool(None, 4)
+        pool.close = Mock()
+        state0 = State(0, 0, 0, False, 'Wood', (0.0, 0.0, 0.0), (0.0, 0.0, 0.0), {}, None)
+
+        class FakeBranch:
+            response_fd = None
+
+            def __init__(self, fail=False):
+                self.fail = fail
+                self.closed = False
+                self.state = state0
+                pool.branches += 1
+
+            def send(self, cmd):
+                pass
+
+            def receive(self):
+                if self.fail:
+                    raise ValueError('pool_unavailable')
+                return state0
+
+            def close(self):
+                if not self.closed:
+                    self.closed = True
+                    pool.branches -= 1
+                    if not pool.branches:
+                        pool.close()
+
+        root_sim = FakeBranch()
+        seeker = object.__new__(Seeker)
+        seeker.root_sim = root_sim
+        seeker.root = Node(None, '', (), state0, (0,), 0.0, root_sim)
+        seeker.nodes = {(0,): seeker.root}
+        seeker.queue = [(0.0, 0, seeker.root)]
+        seeker.tries = 0
+        seeker.racing = False
+        seeker.guides = {}
+        seeker.guide = None
+        branches = [FakeBranch(fail=False), FakeBranch(fail=True), FakeBranch(fail=False)]
+        it = iter(branches)
+        seeker.sim_of = lambda node: Mock(fork=lambda: next(it))
+        seeker.options = lambda node: [
+            ('a', ('step 1 0',), None, 'go', 0.0),
+            ('b', ('step 2 0',), None, 'go', 0.0),
+            ('c', ('step 3 0',), None, 'go', 0.0),
+        ]
+        seeker._take = lambda: [seeker.root]
+        seeker.becoming = lambda state: 'Wood'
+        seeker.supported = lambda at: True
+        seeker._stirring = lambda a, b: False
+
+        with self.assertRaisesRegex(ValueError, 'pool_unavailable'):
+            seeker.seek(tries=10)
+        self.assertTrue(all(b.closed for b in branches))
+        root_sim.close()
+        self.assertEqual(pool.branches, 0)
+        pool.close.assert_called_once()
+
 
 if __name__ == '__main__':
     unittest.main()

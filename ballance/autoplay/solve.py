@@ -332,6 +332,7 @@ class Solver:
         tries: int, seeds: int, again_times: int, shorten: bool, sure: bool, race: bool,
     ) -> tuple[Leg, Sim] | None:
         """Choose a way through one sector and return the game at its goal."""
+        sim.rebase()  # the earlier sectors' states are no longer searched
         terrain_search = self._terrain_search
         preferred = terrain_search
         if terrain_search and at_checkpoint and self._prefer_regular(sector, sim):
@@ -486,6 +487,9 @@ class Solver:
         objective: Objective | None = None,
     ) -> Seeker:
         """The n-th search of a sector (from 0), each with a seed and weights of its own."""
+        # Every state of the search descends from sim; the native pool encodes its
+        # checkpoints against it and rebuilds missing ones from there.
+        sim.rebase()
         parts = self.loose(there)
         restless, oscillators = self._idle_motion(sector, there, sim)
         return Seeker(

@@ -25,6 +25,11 @@ class PoolWorld:
         reply = self.pool.client.request('clone', node=self.node)
         return PoolWorld(self.pool, reply['node'], self.snapshot, self.worker)
 
+    def rebase(self):
+        # The single-worker protocol keeps one root; parallel pools accept a move.
+        if self.pool.workers > 1:
+            self.pool.client.request('root', node=self.node)
+
     def send(self, command):
         if self.awaiting or self.node is None:
             raise ValueError('branch needs a completed source handle')
