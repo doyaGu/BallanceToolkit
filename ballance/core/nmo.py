@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import re
 import shutil
@@ -85,12 +86,44 @@ def place(m: Matrix, p: tuple[float, float, float]) -> tuple[float, float, float
 
 
 def turn(m: Matrix, n: tuple[float, float, float]) -> tuple[float, float, float]:
-    """A direction of an object's mesh (a normal) turned as its matrix turns it."""
-    return tuple(n[0] * m[i] + n[1] * m[4 + i] + n[2] * m[8 + i] for i in range(3))
+    """A surface normal of an object's mesh turned into world space
+    (inverse-transpose of the upper 3x3, normalized)."""
+    r0 = (m[0], m[1], m[2])
+    r1 = (m[4], m[5], m[6])
+    r2 = (m[8], m[9], m[10])
+    c0 = (
+        r1[1] * r2[2] - r1[2] * r2[1],
+        r1[2] * r2[0] - r1[0] * r2[2],
+        r1[0] * r2[1] - r1[1] * r2[0],
+    )
+    c1 = (
+        r2[1] * r0[2] - r2[2] * r0[1],
+        r2[2] * r0[0] - r2[0] * r0[2],
+        r2[0] * r0[1] - r2[1] * r0[0],
+    )
+    c2 = (
+        r0[1] * r1[2] - r0[2] * r1[1],
+        r0[2] * r1[0] - r0[0] * r1[2],
+        r0[0] * r1[1] - r0[1] * r1[0],
+    )
+    det = r0[0] * c0[0] + r0[1] * c0[1] + r0[2] * c0[2]
+    if abs(det) > 1e-12:
+        raw = tuple((n[0] * c0[i] + n[1] * c1[i] + n[2] * c2[i]) / det for i in range(3))
+    else:
+        raw = tuple(n[0] * r0[i] + n[1] * r1[i] + n[2] * r2[i] for i in range(3))
+    length = math.sqrt(sum(v * v for v in raw))
+    if length <= 1e-12:
+        return (0.0, 0.0, 0.0)
+    return tuple(v / length for v in raw)
 
 
 def into(m: Matrix, p: tuple[float, float, float], w: float = 1.0) -> tuple[float, float, float]:
     """A world point (w 1) or direction (w 0) in the frame of an object placed
     by m, unscaled."""
     d = [p[i] - m[12 + i] * w for i in range(3)]
-    return tuple(sum(d[k] * m[4 * i + k] for k in range(3)) for i in range(3))
+    out = tuple(sum(d[k] * m[4 * i + k] for k in range(3)) for i in range(3))
+    if w == 0.0:
+        length = math.sqrt(sum(v * v for v in out))
+        if length > 1e-12:
+            return tuple(v / length for v in out)
+    return out

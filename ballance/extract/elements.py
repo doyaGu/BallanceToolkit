@@ -374,6 +374,20 @@ def snapped(value: float, targets: list) -> float:
     return value
 
 
+def _is_degenerate(points: list[tuple[float, float, float]]) -> bool:
+    if len(points) < 3:
+        return True
+    a = points[0]
+    for k in range(1, len(points) - 1):
+        b, c = points[k], points[k + 1]
+        ux, uy, uz = b[0] - a[0], b[1] - a[1], b[2] - a[2]
+        vx, vy, vz = c[0] - a[0], c[1] - a[1], c[2] - a[2]
+        cx, cy, cz = uy * vz - uz * vy, uz * vx - ux * vz, ux * vy - uy * vx
+        if cx * cx + cy * cy + cz * cz > 1e-12:
+            return False
+    return True
+
+
 def write_faces(faces: list[Face], mtls: list[str], center: tuple, kind: str, out: Path) -> None:
     """Writes faces moved so center is at the origin, as <kind>.obj and .mtl,
     their coordinates snapped as SNAP says for kind."""
@@ -381,14 +395,17 @@ def write_faces(faces: list[Face], mtls: list[str], center: tuple, kind: str, ou
     lines = [f'mtllib {kind}.mtl']
     material = None
     for face_material, corners in faces:
+        snapped_pts = [
+            tuple(snapped(position[i] - center[i], snap[i]) for i in range(3))
+            for position, _, _ in corners
+        ]
+        if _is_degenerate(snapped_pts):
+            continue
         if face_material != material:
             lines.append(f'usemtl {face_material}')
             material = face_material
-        for position, uv, normal in corners:
-            lines.append(
-                'v %.6f %.6f %.6f'
-                % tuple(snapped(position[i] - center[i], snap[i]) for i in range(3))
-            )
+        for pt, (_, uv, normal) in zip(snapped_pts, corners):
+            lines.append('v %.6f %.6f %.6f' % pt)
             lines.append('vt %.6f %.6f' % uv)
             lines.append('vn %.6f %.6f %.6f' % normal)
         lines.append('f ' + ' '.join(f'{i}/{i}/{i}' for i in range(-len(corners), 0)))
@@ -465,7 +482,13 @@ def _clip(poly: list, axis: int, bound: float, sign: float) -> list:
             out.append(a)
         if (da >= 0) != (db >= 0):
             t = da / (da - db)
-            out.append(tuple(tuple(x + (y - x) * t for x, y in zip(u, v)) for u, v in zip(a, b)))
+            pos = tuple(x + (y - x) * t for x, y in zip(a[0], b[0]))
+            uv = tuple(x + (y - x) * t for x, y in zip(a[1], b[1]))
+            nrm = tuple(x + (y - x) * t for x, y in zip(a[2], b[2]))
+            length = math.sqrt(sum(v * v for v in nrm))
+            if length > 1e-12:
+                nrm = tuple(v / length for v in nrm)
+            out.append((pos, uv, nrm))
     return out
 
 

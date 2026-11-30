@@ -1,5 +1,6 @@
 """Tests for extracting level meshes."""
 
+import math
 import tempfile
 from unittest.mock import patch
 import sys
@@ -8,6 +9,8 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+from ballance.core.nmo import turn
+from ballance.core.obj import read_obj
 from ballance.extract import elements
 
 
@@ -42,6 +45,64 @@ class BallanceTests(unittest.TestCase):
                     return {}
 
             self.assertEqual(elements.export_elements(MissingFloor(), Path(folder)), {})
+
+    def test_turn_uses_inverse_transpose_and_normalizes_for_non_uniform_scale(self):
+        # Diagonal non-uniform scale like Level_04's A04_Towers.
+        sx, sy, sz = 0.9146, 0.9146, 0.9791
+        matrix = [
+            sx, 0.0, 0.0, 0.0,
+            0.0, sy, 0.0, 0.0,
+            0.0, 0.0, sz, 0.0,
+            0.0, 0.0, 0.0, 1.0,
+        ]
+        n = (1.0 / math.sqrt(2.0), 0.0, 1.0 / math.sqrt(2.0))
+        out = turn(matrix, n)
+        self.assertAlmostEqual(math.sqrt(sum(v * v for v in out)), 1.0, places=6)
+        # Transformed tangent (1, 0, -1) -> (sx, 0, -sz) must stay orthogonal to out.
+        self.assertAlmostEqual(out[0] * sx - out[2] * sz, 0.0, places=6)
+
+        # Reflection flips normal cleanly and stays unit length.
+        mirror = [
+            -1.0, 0.0, 0.0, 0.0,
+            0.0, 1.0, 0.0, 0.0,
+            0.0, 0.0, 1.0, 0.0,
+            0.0, 0.0, 0.0, 1.0,
+        ]
+        self.assertEqual(turn(mirror, (1.0, 0.0, 0.0)), (-1.0, 0.0, 0.0))
+
+    def test_clip_renormalizes_interpolated_normals(self):
+        poly = [
+            ((-1.0, 0.0, 0.0), (0.0, 0.0), (1.0, 0.0, 0.0)),
+            ((1.0, 0.0, 0.0), (1.0, 0.0), (0.0, 1.0, 0.0)),
+            ((1.0, 1.0, 0.0), (1.0, 1.0), (0.0, 1.0, 0.0)),
+        ]
+        clipped = elements._clip(poly, axis=0, bound=0.0, sign=1.0)
+        for _, _, n in clipped:
+            self.assertAlmostEqual(math.sqrt(sum(v * v for v in n)), 1.0, places=6)
+
+    def test_write_faces_drops_triangles_collapsed_by_snap(self):
+        # Two vertices snap onto (7.5, 0.0, -2.5), collapsing the first triangle.
+        collapsed = (
+            'Floor_Top_Flat',
+            [
+                ((7.48, 0.0, -2.5), (0.0, 0.0), (0.0, 1.0, 0.0)),
+                ((7.52, 0.0, -2.5), (1.0, 0.0), (0.0, 1.0, 0.0)),
+                ((5.0, 0.0, -2.5), (0.5, 1.0), (0.0, 1.0, 0.0)),
+            ],
+        )
+        valid = (
+            'Floor_Top_Flat',
+            [
+                ((0.0, 0.0, 0.0), (0.0, 0.0), (0.0, 1.0, 0.0)),
+                ((2.5, 0.0, 0.0), (1.0, 0.0), (0.0, 1.0, 0.0)),
+                ((0.0, 0.0, 2.5), (0.0, 1.0), (0.0, 1.0, 0.0)),
+            ],
+        )
+        with tempfile.TemporaryDirectory() as folder:
+            out = Path(folder)
+            elements.write_faces([collapsed, valid], [''], (0.0, 0.0, 0.0), 'Floor_Octagon', out)
+            tris = read_obj(out / 'Floor_Octagon.obj')
+            self.assertEqual(len(tris), 1)
 
 
 if __name__ == '__main__':
