@@ -25,6 +25,7 @@ SIDE_FILES = (
     'route_sectors.json',
     'death_zones.json',
     'scenery_placement.json',
+    'props.json',
     'source_map.json',
     'connections.json',
     'spatial_constraints.json',
@@ -271,3 +272,80 @@ def pack(folder: Path, nmo: Nmo) -> Path:
     level = folder / 'Level_01.NMO'
     nmo.run('patch', 'apply', '--project', str(folder / 'manifest.json'), '-o', str(level))
     return level
+
+
+def pack_release(
+    folder: Path,
+    output: Path,
+    nmo: Nmo,
+    *,
+    compress: int = 9,
+    check: bool = True,
+    strict: bool = False,
+) -> dict:
+    """Pack a built level folder into a validated, optionally compressed .nmo.
+
+    Writes atomically via a sibling staging directory so an existing release
+    file is never overwritten when validation or level checks fail.
+    """
+    if not isinstance(compress, int) or not 0 <= compress <= 9:
+        raise ValueError(f'compress must be an integer between 0 and 9, got {compress!r}')
+    folder = folder.resolve()
+    output = output.resolve()
+    for name in inputs(folder):
+        if not (folder / name).is_file():
+            raise ValueError(f'missing project input: {folder / name}')
+    output.parent.mkdir(parents=True, exist_ok=True)
+
+    with tempfile.TemporaryDirectory(prefix='.nmo-pack-', dir=output.parent) as tmp:
+        stage_dir = Path(tmp)
+        raw = stage_dir / 'raw.nmo'
+        nmo.run('patch', 'apply', '--project', str(folder / 'manifest.json'), '-o', str(raw))
+        if compress > 0:
+            staged = stage_dir / 'packed.nmo'
+            nmo.run(
+                'convert',
+                'copy',
+                '--compress',
+                str(compress),
+                '--validate',
+                '-o',
+                str(staged),
+                str(raw),
+            )
+        else:
+            nmo.run('validate', 'all', str(raw))
+            staged = raw
+
+        errors = 0
+        warnings = 0
+        notes = 0
+        findings: list[dict] = []
+        if check:
+            from ..extract.check import check as check_level
+
+            report = check_level(staged, nmo)
+            errors = report.count('error')
+            warnings = report.count('warning')
+            notes = report.count('info')
+            findings = report.items
+            if errors or (strict and warnings):
+                lines = [
+                    f"{item['severity']:7s} {item['code']}: {item['message']}" for item in findings
+                ]
+                raise ValueError(
+                    f'level check failed ({errors} errors, {warnings} warnings):\n'
+                    + '\n'.join(lines)
+                )
+        staged.replace(output)
+
+    return {
+        'output': str(output),
+        'size_bytes': output.stat().st_size,
+        'compress': compress,
+        'checked': check,
+        'errors': errors,
+        'warnings': warnings,
+        'notes': notes,
+        'findings': findings,
+    }

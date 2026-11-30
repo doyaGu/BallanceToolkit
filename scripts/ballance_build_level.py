@@ -297,20 +297,56 @@ def main() -> int:
         help='Reuse intact sector meshes with unchanged dependencies; recheck global constraints',
     )
     parser.add_argument('--game', type=Path, help='Game directory for native mechanism parameters')
+    parser.add_argument(
+        '--pack',
+        type=Path,
+        metavar='OUTPUT.NMO',
+        help='After building, pack, validate and check a release .nmo at this path',
+    )
+    parser.add_argument(
+        '--compress',
+        type=int,
+        default=9,
+        choices=range(10),
+        metavar='0-9',
+        help='Zlib compression level used with --pack (default: 9; 0 skips re-compression)',
+    )
+    parser.add_argument(
+        '--strict-check',
+        action='store_true',
+        help='With --pack, also fail on level-check warnings',
+    )
+    from ballance.core import project
     from ballance.core.nmo import Nmo, add_nmo_argument
 
     add_nmo_argument(parser)
     args = parser.parse_args()
+    nmo = Nmo(args.nmo)
     try:
-        return build(
+        status = build(
             Path(args.route),
             Path(args.out),
             Path(args.elements) if args.elements else None,
             args.name,
             incremental=args.incremental,
             game=args.game,
-            nmo=Nmo(args.nmo),
+            nmo=nmo,
         )
+        if status == 0 and args.pack is not None:
+            result = project.pack_release(
+                Path(args.out),
+                args.pack,
+                nmo,
+                compress=args.compress,
+                check=True,
+                strict=args.strict_check,
+            )
+            print(
+                f"{result['output']} ({result['size_bytes']:,} B, "
+                f"{result['errors']} errors, {result['warnings']} warnings, "
+                f"{result['notes']} notes)"
+            )
+        return status
     except (OSError, RuntimeError, ValueError) as error:
         print(f'error: {error}', file=sys.stderr)
         return 2
