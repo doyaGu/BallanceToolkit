@@ -439,7 +439,7 @@ def lay_hairpin(layout: Layout, track: Track, side: Heading, sign: int, drop: fl
     track.p = at(p, d, 0.0, sign * (2 * BEND_RADIUS + HAIRPIN_GAP))
     track.d = back_of(d)
     track.h -= drop
-    track.run += first + second
+    track.run += (first[1:] if track.run else first) + second
     layout.points += [[r.x, r.z] for r in (first + second)[4::5]] + [list(track.p)]
     track.floor = 'rail'
 

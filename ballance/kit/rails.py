@@ -91,8 +91,30 @@ class Rails:
         mesh.write(path)
 
 
+def _clean_run(run: list[Ring]) -> list[Ring]:
+    """Drops consecutive identical rings so tubes never emit zero-area segments."""
+    cleaned: list[Ring] = []
+    for r in run:
+        if cleaned:
+            p = cleaned[-1]
+            if (
+                math.dist((p.x, p.y, p.z), (r.x, r.y, r.z)) <= 1e-9
+                and abs(p.dx - r.dx) <= 1e-9
+                and abs(p.dz - r.dz) <= 1e-9
+                and abs(p.bank - r.bank) <= 1e-9
+                and abs(p.gauge - r.gauge) <= 1e-9
+                and abs(p.radius - r.radius) <= 1e-9
+            ):
+                continue
+        cleaned.append(r)
+    return cleaned
+
+
 def _tube(mesh: Mesh, run: list[Ring], side: float) -> None:
     """The tube side * GAUGE / 2 to the right of the run's middle."""
+    run = _clean_run(run)
+    if len(run) < 2:
+        return
     rings = []
     along = 0.0
     for k, r in enumerate(run):
@@ -132,6 +154,9 @@ def _tube(mesh: Mesh, run: list[Ring], side: float) -> None:
 
 def _beam(mesh: Mesh, run: list[Ring]) -> None:
     """The beam along the run's middle."""
+    run = _clean_run(run)
+    if len(run) < 2:
+        return
     rings = []
     along = 0.0
     for k, r in enumerate(run):
@@ -168,13 +193,19 @@ def _caps(mesh: Mesh, rings: list[list[tuple]]) -> None:
     its end."""
     if len(rings) < 2:
         return
-    for ring, inner in ((rings[0], rings[1]), (rings[-1], rings[-2])):
+    for ring, candidates in ((rings[0], rings[1:]), (rings[-1], list(reversed(rings[:-1])))):
         points = [point for point, _, _ in ring]
         centre = tuple(sum(p[j] for p in points) / len(points) for j in range(3))
-        inside = tuple(sum(p[j] for p, _, _ in inner) / len(inner) for j in range(3))
-        out = tuple(c - i for c, i in zip(centre, inside))
-        length = math.sqrt(sum(v * v for v in out)) or 1.0
-        out = tuple(v / length for v in out)
+        out = None
+        for inner in candidates:
+            inside = tuple(sum(p[j] for p, _, _ in inner) / len(inner) for j in range(3))
+            delta = tuple(c - i for c, i in zip(centre, inside))
+            length = math.sqrt(sum(v * v for v in delta))
+            if length > 1e-9:
+                out = tuple(v / length for v in delta)
+                break
+        if out is None:
+            continue
         for k in range(len(points)):
             a, b = points[k], points[(k + 1) % len(points)]
             mesh.triangle(
