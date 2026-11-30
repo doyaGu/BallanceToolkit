@@ -120,7 +120,7 @@ def build_manifest(
         manifest.materials.add('SkyLayer')
     return {
         'version': 1,
-        'document': {'name': name},
+        'document': {'name': name, 'kind': 'objects'},
         'materials': [m for m in presets if m['name'] in manifest.materials]
         + ([] if layout.checkpoints else [FLAMES_TEXTURE]),
         # every sector's group, even one with no element in it: without
