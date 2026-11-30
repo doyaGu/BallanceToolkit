@@ -109,6 +109,7 @@ def build_manifest(
     name: str,
     towers: list[list[float]],
     sticks: list[list[float]],
+    props: list[dict] | None = None,
 ) -> dict:
     """The manifest, with materials from presets (ballance.game.materials)."""
     manifest = Manifest()
@@ -118,6 +119,23 @@ def build_manifest(
     _pads(manifest, assets, layout)
     if assets.has('Pillar'):
         _scenery(manifest, assets, layout, towers, sticks)
+    if props:
+        existing = {obj['name'] for obj in manifest.objects}
+        for prop in props:
+            if prop['name'] in existing:
+                raise ValueError(
+                    f'prop name {prop["name"]!r} collides with an existing level object'
+                )
+            existing.add(prop['name'])
+            manifest.add(
+                prop['name'],
+                prop['obj'],
+                prop['position'],
+                prop['groups'],
+                visible=prop['visible'],
+                turn=prop['turn'],
+            )
+            manifest.materials.update(prop['materials'])
     if assets.has('SkyLayer'):
         # The cloud plane under the level, saved hidden as in all 13 original
         # levels so the game's Clouds option controls its visibility.

@@ -13,6 +13,7 @@ from ..game.materials import load_presets
 from ..kit.railings import railing
 from . import scenery
 from . import attachments, motions
+from .props import prepare as prepare_props
 from .motion_stops import prepare as prepare_motion_stops
 from .spaces import route_space, SCENERY_MARGIN
 from .falls import write_fall_zones
@@ -54,6 +55,7 @@ def build(
 ) -> int:
     """Build in isolation and publish a complete generation, retaining history."""
     try:
+        route_dir = route.resolve().parent if isinstance(route, Path) else None
         request = {'source_file': str(route.resolve())} if isinstance(route, Path) else route
         with project.generation(out, request) as staged:
             if isinstance(route, Path):
@@ -68,6 +70,7 @@ def build(
                 previous=out if incremental else None,
                 game=game,
                 nmo=nmo,
+                route_dir=route_dir,
             )
     except MissingMesh as error:
         print(error, file=sys.stderr)
@@ -85,6 +88,7 @@ def _build(
     previous: Path | None = None,
     game=None,
     nmo=None,
+    route_dir: Path | None = None,
 ) -> int:
     """Lays route out and writes it to out: manifest.json, the OBJ meshes it
     names, and route_points.json.  With elements (a folder of the game's
@@ -162,7 +166,11 @@ def _build(
     from .incremental import write as write_sectors
 
     write_sectors(layout, route, out, elements, previous, write_sector)
-    manifest = build_manifest(load_presets(), assets, layout, name, towers, sticks)
+    presets = load_presets()
+    built_props = prepare_props(route, layout, out, presets, assets=assets, route_dir=route_dir)
+    if built_props:
+        project.write_json(out / 'props.json', {'schema_version': 1, 'props': built_props})
+    manifest = build_manifest(presets, assets, layout, name, towers, sticks, props=built_props)
     attachments.bind_objects(layout, manifest)
     from .resources import describe as describe_resources
 

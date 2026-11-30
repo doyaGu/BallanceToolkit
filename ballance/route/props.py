@@ -1,0 +1,392 @@
+"""First-class custom 3D props and architectural structures for route builds.
+
+Authors declare reusable definitions under ``prop_defs`` and placements under
+``props`` in ``route.json``. Definitions can be built procedurally with
+``ballance.kit.sculpt`` parts or loaded from external Wavefront OBJ files.
+Each prop validates materials, normals, triangle area and vertex limits, checks
+gameplay spatial clearance unless opted out, resolves optional physics/sound
+groups, and shares identical meshes via ``mesh.of`` in the manifest.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import math
+import re
+import shutil
+from pathlib import Path
+
+from ..core.obj import Triangle, read_obj
+from ..core.space import Volume, bounds
+from ..kit.sculpt import build_from_spec
+from .clashes import part_boxes
+from .spaces import SCENERY_MARGIN, part_id, route_space
+
+MAX_CKMESH_VERTICES = 65535
+
+COLLISION_MODES = frozenset({'none', 'floor', 'wood', 'rail', 'railing', 'stopper'})
+SOUND_MODES = frozenset({'auto', 'stone', 'wood', 'metal', 'none'})
+CLEARANCE_MODES = frozenset({'auto', 'check', 'allow'})
+
+_PROP_KEYS = frozenset(
+    {
+        'name',
+        'def',
+        'obj',
+        'parts',
+        'uv_scale',
+        'position',
+        'turn',
+        'visible',
+        'collision',
+        'sound',
+        'shadow',
+        'clearance',
+    }
+)
+_DEF_KEYS = frozenset({'obj', 'parts', 'uv_scale'})
+
+# Route space occupancy kinds that non-colliding decorative props must never enter.
+_CLEARANCE_KINDS = frozenset(
+    {
+        'ball clearance',
+        'floor headroom',
+        'rail',
+        'balloon departure',
+        'floor passage',
+        'landing clearance',
+    }
+)
+
+
+def _sanitize_stem(name: str) -> str:
+    cleaned = re.sub(r'[^A-Za-z0-9_.-]+', '_', name).strip('._')
+    return cleaned or 'Prop'
+
+
+def _resolve_groups(collision: str, sound: str, shadow: str | bool) -> list[str]:
+    if collision not in COLLISION_MODES:
+        raise ValueError(f'unknown prop collision mode: {collision!r}')
+    if sound not in SOUND_MODES:
+        raise ValueError(f'unknown prop sound mode: {sound!r}')
+    if shadow != 'auto' and not isinstance(shadow, bool):
+        raise ValueError(f'prop shadow must be "auto" or boolean, got {shadow!r}')
+
+    groups: list[str] = []
+    if collision in ('floor', 'wood'):
+        groups.append('Phys_Floors')
+    elif collision in ('rail', 'railing'):
+        groups.append('Phys_FloorRails')
+    elif collision == 'stopper':
+        groups.append('Phys_FloorStopper')
+
+    resolved_sound = sound
+    if resolved_sound == 'auto':
+        resolved_sound = {
+            'none': 'none',
+            'stopper': 'none',
+            'floor': 'stone',
+            'wood': 'wood',
+            'rail': 'metal',
+            'railing': 'metal',
+        }[collision]
+
+    if resolved_sound == 'stone':
+        if collision == 'railing':
+            groups.append('Sound_HitID_01')
+        else:
+            groups.extend(['Sound_RollID_01', 'Sound_HitID_01'])
+    elif resolved_sound == 'wood':
+        if collision == 'railing':
+            groups.append('Sound_HitID_02')
+        else:
+            groups.extend(['Sound_RollID_02', 'Sound_HitID_02'])
+    elif resolved_sound == 'metal':
+        if collision == 'railing':
+            groups.append('Sound_HitID_03')
+        else:
+            groups.extend(['Sound_RollID_03', 'Sound_HitID_03'])
+
+    want_shadow = collision in ('floor', 'wood') if shadow == 'auto' else shadow
+    if want_shadow:
+        groups.append('Shadow')
+    return groups
+
+
+def _validate_obj(
+    path: Path, valid_materials: set[str], label: str
+) -> tuple[list[Triangle], set[str], int]:
+    """Reads and validates an OBJ prop against Ballance mesh invariants."""
+    triangles = read_obj(path)
+    if not triangles:
+        raise ValueError(f'prop {label!r}: OBJ {path.name} contains no triangles')
+    corners: set[tuple] = set()
+    used_materials: set[str] = set()
+    degen = 0
+    bad_normals = 0
+    for tri in triangles:
+        if tri.material:
+            if valid_materials and tri.material not in valid_materials:
+                raise ValueError(
+                    f'prop {label!r}: unknown Ballance material {tri.material!r} in {path.name}'
+                )
+            used_materials.add(tri.material)
+        a, b, c = tri.points
+        ux, uy, uz = b[0] - a[0], b[1] - a[1], b[2] - a[2]
+        vx, vy, vz = c[0] - a[0], c[1] - a[1], c[2] - a[2]
+        cx, cy, cz = uy * vz - uz * vy, uz * vx - ux * vz, ux * vy - uy * vx
+        if cx * cx + cy * cy + cz * cz <= 1e-12:
+            degen += 1
+        normals = tri.normals or (None, None, None)
+        uvs = tri.uvs or (None, None, None)
+        for pt, uv, nrm in zip(tri.points, uvs, normals):
+            corners.add((pt, uv, nrm))
+            if nrm is not None:
+                length = math.sqrt(nrm[0] * nrm[0] + nrm[1] * nrm[1] + nrm[2] * nrm[2])
+                if abs(length - 1.0) > 1e-3:
+                    bad_normals += 1
+    if len(corners) > MAX_CKMESH_VERTICES:
+        raise ValueError(
+            f'prop {label!r}: {len(corners)} vertices exceed CKMesh limit ({MAX_CKMESH_VERTICES})'
+        )
+    if degen:
+        raise ValueError(f'prop {label!r}: {degen} degenerate zero-area triangle(s) in {path.name}')
+    if bad_normals:
+        raise ValueError(
+            f'prop {label!r}: {bad_normals} non-unit vertex normal(s) in {path.name}'
+        )
+    return triangles, used_materials, len(corners)
+
+
+def _world_tri_boxes(
+    triangles: list[Triangle], position: list[float], turn: float
+) -> list[tuple[float, float, float, float, float, float]]:
+    px, py, pz = position
+    rad = math.radians(turn)
+    c, s = math.cos(rad), math.sin(rad)
+    boxes = []
+    for tri in triangles:
+        pts = [
+            (p[0] * c + p[2] * s + px, p[1] + py, -p[0] * s + p[2] * c + pz)
+            for p in tri.points
+        ]
+        boxes.append(bounds(pts))
+    return boxes
+
+
+def _check_clearance(
+    name: str,
+    triangles: list[Triangle],
+    position: list[float],
+    turn: float,
+    space,
+) -> None:
+    tri_boxes = _world_tri_boxes(triangles, position, turn)
+    for hit in space.query(tri_boxes, margin=SCENERY_MARGIN):
+        kind = hit.get('kind', '')
+        if kind in _CLEARANCE_KINDS or 'mechanism' in kind:
+            where = hit.get('where') or position
+            raise ValueError(
+                f'prop {name!r} intrudes within {SCENERY_MARGIN}u of '
+                f'{hit.get("owner")} ({kind}) near '
+                f'({where[0]:.1f}, {where[1]:.1f}, {where[2]:.1f}); '
+                'move it clear or set "clearance": "allow" for intentional contact'
+            )
+
+
+def _resolve_source_obj(raw_path: str, route_dir: Path | None, label: str) -> Path:
+    path = Path(raw_path)
+    if not path.is_absolute():
+        if route_dir is not None:
+            candidate = route_dir / path
+            if candidate.is_file():
+                path = candidate
+    if not path.is_file():
+        raise ValueError(f'prop {label!r}: OBJ file not found: {raw_path}')
+    return path.resolve()
+
+
+def _unique_filename(out: Path, stem: str, used: set[str], salt: str = '') -> str:
+    base = f'Prop_{_sanitize_stem(stem)}'
+    candidate = f'{base}.obj'
+    if candidate not in used and not (out / candidate).exists():
+        used.add(candidate)
+        return candidate
+    digest = hashlib.sha256((salt or stem).encode('utf-8')).hexdigest()[:8]
+    candidate = f'{base}_{digest}.obj'
+    index = 2
+    while candidate in used or (out / candidate).exists():
+        candidate = f'{base}_{digest}_{index}.obj'
+        index += 1
+    used.add(candidate)
+    return candidate
+
+
+def _materialize_def(
+    spec: dict,
+    stem: str,
+    out: Path,
+    valid_materials: set[str],
+    used_files: set[str],
+    route_dir: Path | None,
+    external_cache: dict[Path, tuple[str, list[Triangle], set[str], int]],
+    label: str,
+) -> tuple[str, list[Triangle], set[str], int]:
+    has_obj = 'obj' in spec
+    has_parts = 'parts' in spec
+    if has_obj == has_parts:
+        raise ValueError(f'prop {label!r} must specify exactly one of "obj" or "parts"')
+    if has_obj:
+        if not isinstance(spec['obj'], str) or not spec['obj']:
+            raise ValueError(f'prop {label!r}: "obj" must be a non-empty path string')
+        src = _resolve_source_obj(spec['obj'], route_dir, label)
+        if src in external_cache:
+            return external_cache[src]
+        filename = _unique_filename(out, src.stem, used_files, salt=str(src))
+        dst = out / filename
+        shutil.copyfile(src, dst)
+        tris, mats, verts = _validate_obj(dst, valid_materials, label)
+        entry = (filename, tris, mats, verts)
+        external_cache[src] = entry
+        return entry
+    uv_scale = float(spec.get('uv_scale', 0.2))
+    sculpt = build_from_spec(spec['parts'], uv_scale=uv_scale)
+    filename = _unique_filename(out, stem, used_files)
+    dst = out / filename
+    sculpt.write(dst)
+    tris, mats, verts = _validate_obj(dst, valid_materials, label)
+    return (filename, tris, mats, verts)
+
+
+def _build_clearance_space(layout, assets):
+    space = route_space(layout)
+    if assets is not None:
+        for part in layout.parts:
+            _, room = part_boxes(part, assets)
+            owner = part_id(part)
+            for box in room:
+                space.add(Volume(owner, 'floor headroom', box))
+    return space
+
+
+def prepare(
+    route: dict,
+    layout,
+    out: Path,
+    presets: list[dict],
+    *,
+    assets=None,
+    route_dir: Path | None = None,
+) -> list[dict]:
+    """Builds/copies, validates, and clearance-checks custom props in route."""
+    raw_defs = route.get('prop_defs', {})
+    raw_props = route.get('props', [])
+    if not raw_defs and not raw_props:
+        return []
+    if not isinstance(raw_defs, dict):
+        raise ValueError('prop_defs must be a JSON object')
+    if not isinstance(raw_props, list):
+        raise ValueError('props must be a JSON list')
+
+    valid_materials = {m['name'] for m in presets}
+    used_files: set[str] = set()
+    external_cache: dict[Path, tuple[str, list[Triangle], set[str], int]] = {}
+    compiled_defs: dict[str, tuple[str, list[Triangle], set[str], int]] = {}
+
+    for def_name, spec in raw_defs.items():
+        if not isinstance(def_name, str) or not def_name:
+            raise ValueError('prop_defs keys must be non-empty strings')
+        if not isinstance(spec, dict):
+            raise ValueError(f'prop_defs.{def_name} must be an object')
+        extra = set(spec) - _DEF_KEYS
+        if extra:
+            raise ValueError(f'prop_defs.{def_name} has unknown keys: {sorted(extra)}')
+        compiled_defs[def_name] = _materialize_def(
+            spec,
+            def_name,
+            out,
+            valid_materials,
+            used_files,
+            route_dir,
+            external_cache,
+            label=f'prop_defs.{def_name}',
+        )
+
+    space = None
+    seen_names: set[str] = set()
+    built: list[dict] = []
+
+    for index, item in enumerate(raw_props):
+        if not isinstance(item, dict):
+            raise ValueError(f'props[{index}] must be an object')
+        extra = set(item) - _PROP_KEYS
+        if extra:
+            raise ValueError(f'props[{index}] has unknown keys: {sorted(extra)}')
+        name = item.get('name')
+        if not isinstance(name, str) or not name.strip():
+            raise ValueError(f'props[{index}] requires a non-empty string "name"')
+        if name in seen_names:
+            raise ValueError(f'duplicate prop name: {name!r}')
+        seen_names.add(name)
+
+        sources = sum(k in item for k in ('def', 'obj', 'parts'))
+        if sources != 1:
+            raise ValueError(
+                f'prop {name!r} must specify exactly one of "def", "obj", or "parts"'
+            )
+        if 'def' in item:
+            def_name = item['def']
+            if def_name not in compiled_defs:
+                raise ValueError(f'prop {name!r} references unknown prop_def: {def_name!r}')
+            filename, tris, mats, verts = compiled_defs[def_name]
+        else:
+            spec = {k: item[k] for k in ('obj', 'parts', 'uv_scale') if k in item}
+            filename, tris, mats, verts = _materialize_def(
+                spec,
+                name,
+                out,
+                valid_materials,
+                used_files,
+                route_dir,
+                external_cache,
+                label=name,
+            )
+
+        raw_pos = item.get('position', [0.0, 0.0, 0.0])
+        if not isinstance(raw_pos, (list, tuple)) or len(raw_pos) != 3:
+            raise ValueError(f'prop {name!r}: "position" must be [x, y, z]')
+        position = [float(raw_pos[0]), float(raw_pos[1]), float(raw_pos[2])]
+        turn = float(item.get('turn', 0.0))
+        visible = item.get('visible', True)
+        if not isinstance(visible, bool):
+            raise ValueError(f'prop {name!r}: "visible" must be boolean')
+        collision = item.get('collision', 'none')
+        sound = item.get('sound', 'auto')
+        shadow = item.get('shadow', 'auto')
+        clearance = item.get('clearance', 'auto')
+        if clearance not in CLEARANCE_MODES:
+            raise ValueError(f'prop {name!r}: unknown clearance mode {clearance!r}')
+
+        groups = _resolve_groups(collision, sound, shadow)
+        do_check = (collision == 'none') if clearance == 'auto' else (clearance == 'check')
+        if do_check:
+            if space is None:
+                space = _build_clearance_space(layout, assets)
+            _check_clearance(name, tris, position, turn, space)
+
+        built.append(
+            {
+                'name': name,
+                'obj': filename,
+                'position': position,
+                'turn': turn,
+                'visible': visible,
+                'collision': collision,
+                'groups': groups,
+                'clearance': 'check' if do_check else 'allow',
+                'materials': sorted(mats),
+                'vertices': verts,
+                'triangles': len(tris),
+            }
+        )
+    return built

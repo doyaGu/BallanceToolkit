@@ -25,7 +25,17 @@ def keys(route: dict, elements: Path | None) -> list[str]:
     common = {
         k: v
         for k, v in route.items()
-        if k not in ('sectors', 'definitions', 'overrides', 'scenery', 'mechanisms', 'death_zones')
+        if k
+        not in (
+            'sectors',
+            'definitions',
+            'overrides',
+            'scenery',
+            'mechanisms',
+            'death_zones',
+            'props',
+            'prop_defs',
+        )
     }
     common.update(tools=project.tools_identity(), assets=assets, sector_count=len(route['sectors']))
     return [
