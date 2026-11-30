@@ -61,13 +61,14 @@ def level_object(
     groups: list[str],
     visible: bool = True,
     turn: float = 0.0,
+    mesh_of: str | None = None,
 ) -> dict:
     """An object of the manifest; turn is in degrees about Y (90 turns its
     X axis to -Z, CK's Y being left-handed)."""
     obj = {
         'name': name,
         'class': 'CK3dObject',
-        'mesh': {'obj': mesh},
+        'mesh': {'of': mesh_of} if mesh_of is not None else {'obj': mesh},
         'transform': {'position': position},
         'groups': groups,
     }
@@ -85,9 +86,15 @@ class Manifest:
         self.objects: list[dict] = []
         self.materials: set[str] = set(FLOOR_MATERIALS)
         self.counts: dict[str, int] = {}
+        self.mesh_owners: dict[str, str] = {}
 
-    def add(self, *args, **kwargs) -> None:
-        self.objects.append(level_object(*args, **kwargs))
+    def add(self, name: str, mesh: str, *args, **kwargs) -> None:
+        owner = self.mesh_owners.get(mesh)
+        if owner is None:
+            self.mesh_owners[mesh] = name
+            self.objects.append(level_object(name, mesh, *args, **kwargs))
+        else:
+            self.objects.append(level_object(name, mesh, *args, mesh_of=owner, **kwargs))
 
     def number(self, kind: str) -> int:
         """The next number for an object of kind: 1, 2, ..."""
@@ -112,10 +119,15 @@ def build_manifest(
     if assets.has('Pillar'):
         _scenery(manifest, assets, layout, towers, sticks)
     if assets.has('SkyLayer'):
-        # The cloud plane under the level, as far below as the originals'.
+        # The cloud plane under the level, saved hidden as in all 13 original
+        # levels so the game's Clouds option controls its visibility.
         x0, x1, z0, z1 = layout.bounds()
         manifest.add(
-            'SkyLayer', assets.mesh('SkyLayer'), [(x0 + x1) / 2, -SKY_BELOW, (z0 + z1) / 2], []
+            'SkyLayer',
+            assets.mesh('SkyLayer'),
+            [(x0 + x1) / 2, -SKY_BELOW, (z0 + z1) / 2],
+            [],
+            visible=False,
         )
         manifest.materials.add('SkyLayer')
     return {
@@ -307,8 +319,14 @@ def underside_mesh(source: Path, out: Path, below: float = UNDERSIDE_BELOW) -> b
             if up <= 0.5 or not material.startswith(STONE_TOPS):
                 continue
             for k in range(1, len(corners) - 1):
-                # reversed: facing down
-                for x, y, z in (corners[0], corners[k + 1], corners[k]):
+                # reversed: facing down; skip triangles collapsed by snapping
+                a, b, c = corners[0], corners[k + 1], corners[k]
+                ux, uy, uz = b[0] - a[0], b[1] - a[1], b[2] - a[2]
+                vx, vy, vz = c[0] - a[0], c[1] - a[1], c[2] - a[2]
+                cx, cy, cz = uy * vz - uz * vy, uz * vx - ux * vz, ux * vy - uy * vx
+                if cx * cx + cy * cy + cz * cz <= 1e-12:
+                    continue
+                for x, y, z in (a, b, c):
                     lines.append(f'v {x:.6f} {y - below:.6f} {z:.6f}')
                     lines.append(f'vt {x / 5.0:.6f} {z / 5.0:.6f}')
                     lines.append('vn 0 -1 0')

@@ -3,6 +3,7 @@
 from ..game.resources import catalog, elements, assemblies, scenery_resource
 from ..core.motion import place
 from ..core.geometry import turn_of
+from ..core.project import mesh_owners, object_mesh
 from .spaces import part_id
 from .modules import MODULE_FLOORS
 
@@ -97,10 +98,10 @@ def _instances(layout, descriptions):
     return result
 
 
-def _matches(obj, mesh, position, yaw):
+def _matches(obj, mesh, position, yaw, owners):
     transform = obj.get('transform', {})
     return (
-        obj.get('mesh', {}).get('obj') == mesh
+        object_mesh(obj, owners) == mesh
         and transform.get('position') == position
         and transform.get('rotation_euler_deg', [0, 0, 0])[1] % 360 == yaw % 360
     )
@@ -111,6 +112,7 @@ def describe(layout, assets, manifest):
     instances = _instances(layout, descriptions)
     parents = {part_id(p): p for p in layout.parts}
     objects = manifest['scenes'][0]['objects']
+    mesh_map = mesh_owners(objects)
     for instance in instances:
         spec = descriptions[instance['resource']]
         instance['ports'] = {
@@ -154,7 +156,9 @@ def describe(layout, assets, manifest):
                     if any(f.name == component['name'] for f in MODULE_FLOORS[kind])
                 ]
             members = [
-                o['name'] for o in objects if any(_matches(o, mesh, p, yaw) for p, yaw in frames)
+                o['name']
+                for o in objects
+                if any(_matches(o, mesh, p, yaw, mesh_map) for p, yaw in frames)
             ]
             if 'binding' in instance or component['support']:
                 members = [
@@ -162,7 +166,7 @@ def describe(layout, assets, manifest):
                     for b in bindings
                     if component['name'] in b['kinds']
                     for o in objects
-                    if o['name'] in b['objects'] and o.get('mesh', {}).get('obj') == mesh
+                    if o['name'] in b['objects'] and object_mesh(o, mesh_map) == mesh
                 ]
             omitted = spec.get('attachments', {}).get(component['name'], {}).get(
                 'optional', False
@@ -190,7 +194,7 @@ def describe(layout, assets, manifest):
         if len(s['parts']) == 1 and 'generated_by' in s.get('placement', {})
     }
     for obj in objects:
-        mesh = obj.get('mesh', {}).get('obj')
+        mesh = object_mesh(obj, mesh_map)
         if obj['name'] in bound or mesh not in automatic:
             continue
         name, spec = automatic[mesh]
@@ -220,7 +224,7 @@ def describe(layout, assets, manifest):
     unbound = [
         o['name']
         for o in objects
-        if o.get('mesh', {}).get('obj') in native_meshes and o['name'] not in bound
+        if object_mesh(o, mesh_map) in native_meshes and o['name'] not in bound
     ]
     return {
         'schema_version': 1,

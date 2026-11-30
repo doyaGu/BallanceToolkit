@@ -11,6 +11,7 @@ from pathlib import Path
 
 from ..core.obj import Box, write_box, read_obj
 from ..core.path import number
+from ..core.project import mesh_owners, object_mesh
 from ..game.measures import FALL_BOTTOM, FALL_MARGIN, FALL_STEP, FALL_TILE, FALL_TOP
 
 Point3 = tuple[float, float, float]
@@ -18,18 +19,74 @@ Point3 = tuple[float, float, float]
 
 def floor_points(objects: list[dict], out: Path) -> list[Point3]:
     """The corners of the manifest's floors and rails, placed in the world."""
+    owners = mesh_owners(objects)
     points = []
     for obj in objects:
         if not any(group.startswith('Phys_') for group in obj['groups']):
             continue
+        mesh = object_mesh(obj, owners)
+        if not mesh:
+            continue
         px, py, pz = obj['transform']['position']
         t = math.radians(obj['transform'].get('rotation_euler_deg', [0, 0, 0])[1])
         c, s = math.cos(t), math.sin(t)
-        for line in (out / obj['mesh']['obj']).read_text(encoding='utf-8').splitlines():
+        for line in (out / mesh).read_text(encoding='utf-8').splitlines():
             if line.startswith('v '):
                 x, y, z = (float(v) for v in line.split()[1:4])
                 points.append((px + x * c + z * s, py + y, pz - x * s + z * c))
     return points
+
+
+def _merge_tiles(
+    tops: dict[tuple[int, int], float], tile_size: float, depth: float, swap_axes: bool
+) -> list[Box]:
+    runs: dict[tuple[int, int, float], list[int]] = {}
+    ordered = {(j, i) if swap_axes else (i, j): top for (i, j), top in tops.items()}
+    for b in sorted({b for _, b in ordered}):
+        row = sorted(a for a, bb in ordered if bb == b)
+        start = None
+        for k, a in enumerate(row):
+            if start is None:
+                start = a
+            ends = (
+                k + 1 == len(row)
+                or row[k + 1] != a + 1
+                or ordered[(row[k + 1], b)] != ordered[(a, b)]
+            )
+            if ends:
+                runs.setdefault((start, a, ordered[(a, b)]), []).append(b)
+                start = None
+    boxes = []
+    for (a0, a1, top), rows in sorted(runs.items()):
+        rows.sort()
+        first = rows[0]
+        for k, b in enumerate(rows):
+            if k + 1 == len(rows) or rows[k + 1] != b + 1:
+                if swap_axes:
+                    boxes.append(
+                        (
+                            first * tile_size,
+                            (b + 1) * tile_size,
+                            top - depth,
+                            top,
+                            a0 * tile_size,
+                            (a1 + 1) * tile_size,
+                        )
+                    )
+                else:
+                    boxes.append(
+                        (
+                            a0 * tile_size,
+                            (a1 + 1) * tile_size,
+                            top - depth,
+                            top,
+                            first * tile_size,
+                            (b + 1) * tile_size,
+                        )
+                    )
+                if k + 1 < len(rows):
+                    first = rows[k + 1]
+    return boxes
 
 
 def fall_boxes(
@@ -55,36 +112,10 @@ def fall_boxes(
                 near = (i + di, j + dj)
                 if near not in lows:
                     tops[near] = min(tops.get(near, math.inf), top)
-    # runs along X of squares at one depth, then runs of those along Z
-    runs: dict[tuple[int, int, float], list[int]] = {}
-    for j in sorted({j for _, j in tops}):
-        row = sorted(i for i, jj in tops if jj == j)
-        start = None
-        for k, i in enumerate(row):
-            if start is None:
-                start = i
-            ends = k + 1 == len(row) or row[k + 1] != i + 1 or tops[(row[k + 1], j)] != tops[(i, j)]
-            if ends:
-                runs.setdefault((start, i, tops[(i, j)]), []).append(j)
-                start = None
-    boxes = []
-    for (i0, i1, top), rows in sorted(runs.items()):
-        rows.sort()
-        first = rows[0]
-        for k, j in enumerate(rows):
-            if k + 1 == len(rows) or rows[k + 1] != j + 1:
-                boxes.append(
-                    (
-                        i0 * tile_size,
-                        (i1 + 1) * tile_size,
-                        top - depth,
-                        top,
-                        first * tile_size,
-                        (j + 1) * tile_size,
-                    )
-                )
-                if k + 1 < len(rows):
-                    first = rows[k + 1]
+    # Pick whichever axis-aligned sweep (X-then-Z vs Z-then-X) yields fewer boxes.
+    boxes_x = _merge_tiles(tops, tile_size, depth, swap_axes=False)
+    boxes_z = _merge_tiles(tops, tile_size, depth, swap_axes=True)
+    boxes = boxes_z if len(boxes_z) < len(boxes_x) else boxes_x
     x0 = min(b[0] for b in boxes) - margin
     x1 = max(b[1] for b in boxes) + margin
     z0 = min(b[4] for b in boxes) - margin
@@ -100,6 +131,7 @@ def surface_cells(objects, out, tile):
     Depth testing uses boxes, including the rotating ball's box. Four units
     of horizontal padding cover a radius-two ball's worst rotated AABB.
     """
+    owners = mesh_owners(objects)
     lows = {}
     for obj in objects:
         if not any(
@@ -108,10 +140,13 @@ def surface_cells(objects, out, tile):
             continue
         if re.search(r'(?:^|_)(?:Tower|Floor_Columns_Top)(?:_?\d+)?$', obj['name']):
             continue
+        mesh = object_mesh(obj, owners)
+        if not mesh:
+            continue
         px, py, pz = obj['transform']['position']
         angle = math.radians(obj['transform'].get('rotation_euler_deg', [0, 0, 0])[1])
         c, s = math.cos(angle), math.sin(angle)
-        for tri in read_obj(out / obj['mesh']['obj']):
+        for tri in read_obj(out / mesh):
             pts = [(px + x * c + z * s, py + y, pz - x * s + z * c) for x, y, z in tri.points]
             x0, x1 = min(p[0] for p in pts) - 4, max(p[0] for p in pts) + 4
             z0, z1 = min(p[2] for p in pts) - 4, max(p[2] for p in pts) + 4

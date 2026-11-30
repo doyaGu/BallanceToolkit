@@ -161,6 +161,23 @@ def digest(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
+def mesh_owners(objects: list[dict]) -> dict[str, str]:
+    """Maps each manifest object name that defines mesh.obj to its OBJ path."""
+    return {
+        obj['name']: obj['mesh']['obj']
+        for obj in objects
+        if isinstance(obj.get('mesh'), dict) and obj['mesh'].get('obj')
+    }
+
+
+def object_mesh(obj: dict, owners: dict[str, str]) -> str | None:
+    """Resolves an object's OBJ filename through either mesh.obj or mesh.of."""
+    mesh = obj.get('mesh')
+    if not isinstance(mesh, dict):
+        return None
+    return mesh.get('obj') or owners.get(mesh.get('of', ''))
+
+
 def inputs(folder: Path) -> list[str]:
     manifest = json.loads((folder / 'manifest.json').read_text(encoding='utf-8'))
     files = {'manifest.json'}

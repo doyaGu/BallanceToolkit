@@ -13,6 +13,7 @@ from pathlib import Path
 
 from ..core.nmo import Nmo, field_values, matrix_of, place, turn
 from ..core.obj import Triangle, read_obj
+from ..core.project import mesh_owners, object_mesh
 
 # Hidden objects are left out, as the game does; and so is the cloud plane.
 LEFT_OUT = {'SkyLayer'}
@@ -98,10 +99,13 @@ def load_level(path: Path, nmo: Nmo, hidden: bool = False) -> list[SceneObject]:
 
 def load_project(folder: Path, hidden: bool = False) -> list[SceneObject]:
     manifest = json.loads((folder / 'manifest.json').read_text(encoding='utf-8'))
+    owners = mesh_owners(
+        [obj for scn in manifest.get('scenes', []) for obj in scn.get('objects', [])]
+    )
     scene = []
     for scn in manifest.get('scenes', []):
         for obj in scn.get('objects', []):
-            mesh = (obj.get('mesh') or {}).get('obj')
+            mesh = object_mesh(obj, owners)
             if (
                 not mesh
                 or (obj.get('visible') is False and not hidden)

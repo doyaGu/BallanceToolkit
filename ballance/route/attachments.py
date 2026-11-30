@@ -5,6 +5,7 @@ import math
 from ..kit.floors import RISE
 from ..game.resources import resource, scenery_resource, catalog
 from ..core.geometry import at
+from ..core.project import mesh_owners, object_mesh
 from .spaces import part_id
 from .modules import MODULE_FLOORS
 
@@ -285,6 +286,7 @@ def authored(layout, parts):
 def bind_objects(layout, manifest):
     """Link author identities to native names, without changing game naming."""
     objects = manifest['scenes'][0]['objects']
+    owners = mesh_owners(objects)
     parts = {part_id(p): p for p in layout.parts}
     for binding in layout.scenery_bindings:
         parent = parts.get(binding['parent'])
@@ -299,7 +301,7 @@ def bind_objects(layout, manifest):
                     names.extend(
                         o['name']
                         for o in objects
-                        if o.get('mesh', {}).get('obj') == f'{floor.name}.obj'
+                        if object_mesh(o, owners) == f'{floor.name}.obj'
                         and o.get('transform', {}).get('position') == position
                     )
         binding['parent_objects'] = names
