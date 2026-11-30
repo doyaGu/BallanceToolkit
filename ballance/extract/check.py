@@ -14,17 +14,26 @@ The level is read with the nmo CLI and the findings reported by severity:
 
 from __future__ import annotations
 
+import math
 import re
 from collections import defaultdict
 from pathlib import Path
 
-from ..core.nmo import Nmo
+from ..core.nmo import Nmo, matrix_of
 from ..game.catalog import ELEMENT_KINDS, LEVEL_CLASSES, NAMED_GROUPS, SOUND_GROUPS, element_kind
 
 # A box: the 8 corners, or 24 vertices with a normal per face.
 PLACEHOLDER_VERTICES = 24
 # PR_Resetpoint_{N+1} stands where PC_TwoFlames_N does.
 CHECKPOINT_TOLERANCE = 1.0
+MAX_MESH_VERTICES = 65535
+_IDENTITY_MATRIX = (
+    1.0, 0.0, 0.0, 0.0,
+    0.0, 1.0, 0.0, 0.0,
+    0.0, 0.0, 1.0, 0.0,
+    0.0, 0.0, 0.0, 1.0,
+)
+_VEC3_RE = re.compile(r'-?[\d.]+(?:e-?\d+)?', re.IGNORECASE)
 
 
 class Report:
@@ -54,8 +63,107 @@ def position(matrix: str) -> tuple[float, float, float]:
     return float(row[0]), float(row[1]), float(row[2])
 
 
+def _is_identity_matrix(matrix_text: str) -> bool:
+    values = matrix_of(matrix_text)
+    return len(values) == 16 and all(
+        abs(a - b) <= 1e-5 for a, b in zip(values, _IDENTITY_MATRIX)
+    )
+
+
+def _parse_vec3(text: str) -> tuple[float, float, float]:
+    nums = [float(x) for x in _VEC3_RE.findall(text or '')]
+    return (nums[0], nums[1], nums[2]) if len(nums) >= 3 else (0.0, 0.0, 0.0)
+
+
+def _check_meshes(
+    meshes: list[dict],
+    visible_meshes: set[int],
+    floor_meshes: set[int],
+    report: Report,
+) -> None:
+    non_unit: list[str] = []
+    welded_hard: list[str] = []
+    for mesh in meshes:
+        mesh_id = mesh['id']
+        if mesh_id not in visible_meshes:
+            continue
+        fields = {f['name']: f for f in mesh['fields']}
+        if 'VXMESH_PRELITMODE' in str(fields.get('flags', {}).get('value', '')):
+            continue
+        verts = fields.get('vertices', {}).get('items') or []
+        if not verts:
+            continue
+        positions: list[tuple[float, float, float]] = []
+        normals: list[tuple[float, float, float]] = []
+        has_bad_unit = False
+        has_zero_normal = False
+        for v in verts:
+            vfields = {vf['name']: vf.get('value', '') for vf in v.get('fields', [])}
+            positions.append(_parse_vec3(vfields.get('position', '')))
+            n = _parse_vec3(vfields.get('normal', ''))
+            normals.append(n)
+            length = math.sqrt(n[0] * n[0] + n[1] * n[1] + n[2] * n[2])
+            if length <= 1e-6:
+                has_zero_normal = True
+            elif abs(length - 1.0) > 0.05:
+                has_bad_unit = True
+        if has_bad_unit:
+            non_unit.append(mesh['name'])
+        if has_zero_normal and mesh_id in floor_meshes:
+            indices = fields.get('face_vertex_indices', {}).get('items') or []
+            vfaces: dict[int, list[tuple[float, float, float]]] = defaultdict(list)
+            for k in range(0, len(indices) - 2, 3):
+                a, b, c = indices[k], indices[k + 1], indices[k + 2]
+                if a >= len(positions) or b >= len(positions) or c >= len(positions):
+                    continue
+                pa, pb, pc = positions[a], positions[b], positions[c]
+                ux, uy, uz = pb[0] - pa[0], pb[1] - pa[1], pb[2] - pa[2]
+                vx, vy, vz = pc[0] - pa[0], pc[1] - pa[1], pc[2] - pa[2]
+                nx, ny, nz = uy * vz - uz * vy, uz * vx - ux * vz, ux * vy - uy * vx
+                ln = math.sqrt(nx * nx + ny * ny + nz * nz)
+                if ln > 1e-9:
+                    fn = (nx / ln, ny / ln, nz / ln)
+                    for vi in (a, b, c):
+                        vfaces[vi].append(fn)
+            for vi, fns in vfaces.items():
+                n = normals[vi]
+                if n[0] * n[0] + n[1] * n[1] + n[2] * n[2] <= 1e-6 and len(fns) > 1:
+                    if any(
+                        fa[0] * fb[0] + fa[1] * fb[1] + fa[2] * fb[2] < 0.2
+                        for i, fa in enumerate(fns)
+                        for fb in fns[i + 1 :]
+                    ):
+                        welded_hard.append(mesh['name'])
+                        break
+    if non_unit:
+        report.add(
+            'warning',
+            'mesh_non_unit_normals',
+            f'{len(non_unit)} visible mesh(es) have non-unit vertex normals: '
+            f'{", ".join(sorted(non_unit)[:10])}',
+        )
+    if welded_hard:
+        report.add(
+            'warning',
+            'mesh_welded_hard_edges',
+            f'{len(welded_hard)} visible floor mesh(es) have zero-normal vertices shared across '
+            'sharp edges, which Virtools BuildNormals() will over-smooth and darken: '
+            f'{", ".join(sorted(welded_hard)[:10])}',
+        )
+
+
 def check(level: Path, nmo: Nmo) -> Report:
     report = Report()
+    version_info = nmo.data('convert', 'version', str(level))
+    file_version = version_info.get('file_version', 0)
+    if file_version > 8:
+        report.add(
+            'error',
+            'unsupported_file_version',
+            f'file version is {file_version}, above Virtools 2.1 limit (8); '
+            'original Ballance refuses to load it',
+        )
+
     objects = nmo.data('object', 'list', str(level))['objects']
     names_by_class = defaultdict(list)
     for obj in objects:
@@ -73,7 +181,16 @@ def check(level: Path, nmo: Nmo) -> Report:
     for obj in nmo.data('object', 'export', '--class', 'CK3dObject', str(level))['objects']:
         fields = {f['name']: f.get('value') for f in obj['fields']}
         entities[obj['name']] = fields
-    mesh_vertices = {m['id']: m['vertices'] for m in nmo.data('mesh', 'list', str(level))['meshes']}
+    mesh_list = nmo.data('mesh', 'list', str(level))['meshes']
+    mesh_vertices = {m['id']: m['vertices'] for m in mesh_list}
+    for m in mesh_list:
+        if m['vertices'] > MAX_MESH_VERTICES:
+            report.add(
+                'error',
+                'mesh_vertex_limit',
+                f'mesh {m["name"]} has {m["vertices"]} vertices (CKMesh 16-bit limit is '
+                f'{MAX_MESH_VERTICES})',
+            )
 
     def members(name: str) -> list[str]:
         return [m['name'] for m in groups.get(name, [])]
@@ -84,7 +201,17 @@ def check(level: Path, nmo: Nmo) -> Report:
         return 'CK_OBJECT_INTERFACEOBJ' in str(entities.get(name, {}).get('visibility_flags', ''))
 
     # What the file holds
-    others = sorted({c for c in names_by_class if c not in LEVEL_CLASSES})
+    wrapper_classes = sorted(c for c in names_by_class if c in ('CKLevel', 'CKScene'))
+    if wrapper_classes:
+        report.add(
+            'warning',
+            'level_wrapper_classes',
+            f'level file contains {", ".join(wrapper_classes)}; Virtools 2.1 Object Load '
+            'merges levels instead of loading plain level objects',
+        )
+    others = sorted(
+        {c for c in names_by_class if c not in LEVEL_CLASSES and c not in ('CKLevel', 'CKScene')}
+    )
     if others:
         report.add(
             'info',
@@ -92,6 +219,48 @@ def check(level: Path, nmo: Nmo) -> Report:
             'the original levels hold only 3D objects, meshes, materials, textures '
             f'and groups; this one also has {", ".join(others)}',
         )
+
+    # Virtools 2.1 entity transform flag hygiene
+    worldaligned_moved = []
+    worldaligned_identity = []
+    for name, fields in entities.items():
+        if 'VX_MOVEABLE_WORLDALIGNED' in str(fields.get('moveable_flags', '')):
+            if _is_identity_matrix(str(fields.get('world_matrix', ''))):
+                worldaligned_identity.append(name)
+            else:
+                worldaligned_moved.append(name)
+    if worldaligned_moved:
+        report.add(
+            'error',
+            'worldaligned_transformed',
+            f'{len(worldaligned_moved)} transformed 3D object(s) keep VX_MOVEABLE_WORLDALIGNED, '
+            'which breaks transforms and culling in Virtools 2.1: '
+            f'{", ".join(sorted(worldaligned_moved)[:10])}',
+        )
+    elif worldaligned_identity:
+        report.add(
+            'warning',
+            'worldaligned_entity',
+            f'{len(worldaligned_identity)} 3D object(s) keep VX_MOVEABLE_WORLDALIGNED '
+            '(original levels clear it on every object): '
+            f'{", ".join(sorted(worldaligned_identity)[:10])}',
+        )
+
+    # Virtools 2.1 CKTexture OLDTEXONLY layout hygiene
+    if names_by_class.get('CKTexture'):
+        bad_textures = []
+        for tex in nmo.data('object', 'export', '--class', 'CKTexture', str(level))['objects']:
+            tfields = {f['name']: f.get('value') for f in tex['fields']}
+            if tfields.get('has_desired_video_format') and not tfields.get('has_transparent_color'):
+                bad_textures.append(tex['name'])
+        if bad_textures:
+            report.add(
+                'error',
+                'texture_missing_transparent_color',
+                f'{len(bad_textures)} texture(s) omit transparent_color before '
+                'desired_video_format in OLDTEXONLY, which Virtools 2.1 misreads: '
+                f'{", ".join(sorted(bad_textures)[:10])}',
+            )
 
     # Start, end
     for group, prefix in (('PS_Levelstart', 'PS_FourFlames'), ('PE_Levelende', 'PE_Balloon')):
@@ -183,17 +352,32 @@ def check(level: Path, nmo: Nmo) -> Report:
             sector_of[member['name']].append(group)
 
     elements = [n for n in names_by_class['CK3dObject'] if n.startswith('P_')]
+    variant_groups_by_kind: dict[str, list[str]] = defaultdict(list)
+    for group in groups:
+        for kind in ELEMENT_KINDS:
+            if re.fullmatch(re.escape(kind) + r'_Edit_[0-9a-f]+', group):
+                variant_groups_by_kind[kind].append(group)
+                break
     for name in elements:
         kind = element_kind(name)
         if kind is None:
             report.add('warning', 'unknown_element', f'{name} is no element kind the game knows')
             continue
         if name not in members(kind):
-            report.add(
-                'warning',
-                'element_not_in_kind',
-                f'{name} is not in {kind}, so the game does not make it',
-            )
+            variants = [g for g in variant_groups_by_kind.get(kind, []) if name in members(g)]
+            if variants:
+                report.add(
+                    'info',
+                    'element_runtime_variant',
+                    f'{name} is in runtime dynamics variant group {", ".join(variants)} '
+                    f'instead of {kind}',
+                )
+            else:
+                report.add(
+                    'warning',
+                    'element_not_in_kind',
+                    f'{name} is not in {kind}, so the game does not make it',
+                )
         if len(sector_of.get(name, [])) != 1:
             report.add(
                 'warning',
@@ -202,9 +386,10 @@ def check(level: Path, nmo: Nmo) -> Report:
                 f'{", ".join(sector_of.get(name, [])) or "none"}',
             )
     for kind in sorted(ELEMENT_KINDS):
-        for member in members(kind):
-            if element_kind(member) != kind:
-                report.add('warning', 'element_group_member', f'{kind} holds {member}')
+        for group in (kind, *sorted(variant_groups_by_kind.get(kind, []))):
+            for member in members(group):
+                if element_kind(member) != kind:
+                    report.add('warning', 'element_group_member', f'{group} holds {member}')
     missing_kinds = sorted(set(ELEMENT_KINDS) - groups.keys())
     if missing_kinds:
         report.add(
@@ -261,7 +446,29 @@ def check(level: Path, nmo: Nmo) -> Report:
                 f'{name} is visible; the original fall zones are hidden',
             )
 
+    # Visible mesh normal quality
+    if names_by_class.get('CKMesh'):
+        phys_floors = set(members('Phys_Floors'))
+        visible_meshes = {
+            fields['current_mesh']
+            for name, fields in entities.items()
+            if visible(name) and fields.get('current_mesh')
+        }
+        floor_meshes = {
+            fields['current_mesh']
+            for name, fields in entities.items()
+            if name in phys_floors and visible(name) and fields.get('current_mesh')
+        }
+        exported_meshes = nmo.data('object', 'export', '--class', 'CKMesh', str(level))['objects']
+        _check_meshes(exported_meshes, visible_meshes, floor_meshes, report)
+
     # The sky
     if 'SkyLayer' not in names_by_class['CK3dObject']:
         report.add('warning', 'no_sky_layer', 'no SkyLayer object; every original level has one')
+    elif visible('SkyLayer'):
+        report.add(
+            'warning',
+            'visible_sky_layer',
+            'SkyLayer is visible; original levels save it hidden so the Clouds option controls it',
+        )
     return report

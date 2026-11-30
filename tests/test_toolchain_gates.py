@@ -1,0 +1,395 @@
+"""Regressions for P1/P2 toolchain fixes: rails, SkyLayer, mesh sharing, fall zones, check gates."""
+
+from __future__ import annotations
+
+import json
+import math
+import os
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from ballance.core.nmo import Nmo
+from ballance.core.obj import read_obj, write_box
+from ballance.extract import check as level_check
+from ballance.kit.rails import Beam, Rails, Ring
+from ballance.route import (
+    assets as route_assets,
+    build,
+    falls,
+    layout as route_layout,
+    manifest as route_manifest,
+)
+from ballance.view import scene as view_scene
+
+
+def _area(points: list[tuple[float, float, float]]) -> float:
+    a, b, c = points
+    ux, uy, uz = b[0] - a[0], b[1] - a[1], b[2] - a[2]
+    vx, vy, vz = c[0] - a[0], c[1] - a[1], c[2] - a[2]
+    cx, cy, cz = uy * vz - uz * vy, uz * vx - ux * vz, ux * vy - uy * vx
+    return 0.5 * math.sqrt(cx * cx + cy * cy + cz * cz)
+
+
+class RailAndUndersideGeometryTests(unittest.TestCase):
+    def test_hairpin_produces_no_degenerate_triangles(self):
+        route = {
+            'start': {'heading': '+x'},
+            'sectors': [
+                [
+                    {'road': 10},
+                    {'rail': 20},
+                    {'rail_turn': 'right', 'hairpin': True},
+                    {'rail': 20},
+                    {'road': 10},
+                ]
+            ],
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp)
+            self.assertEqual(build.build(route, out, None, 'Hairpin'), 0)
+            tris = read_obj(out / 'rails1.obj')
+            self.assertTrue(tris)
+            degen = [t for t in tris if _area(t.points) <= 1e-9]
+            self.assertEqual(len(degen), 0)
+
+    def test_rails_deduplicates_identical_rings_and_keeps_unit_cap_normals(self):
+        rails = Rails()
+        r0 = Ring(0.0, 0.0, 0.0, 1.0, 0.0)
+        r1 = Ring(0.0, 0.0, 0.0, 1.0, 0.0)
+        r2 = Ring(10.0, 0.0, 0.0, 1.0, 0.0)
+        rails.runs.append([r0, r1, r2])
+        rails.runs.append(Beam([r0, r1, r2]))
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / 'rails.obj'
+            rails.write(path)
+            tris = read_obj(path)
+            self.assertTrue(tris)
+            self.assertEqual([t for t in tris if _area(t.points) <= 1e-9], [])
+            for t in tris:
+                for n in t.normals:
+                    self.assertAlmostEqual(math.sqrt(sum(v * v for v in n)), 1.0, places=5)
+
+    def test_underside_mesh_skips_degenerate_triangles(self):
+        obj = '\n'.join(
+            [
+                'usemtl Floor_Top_Flat',
+                'v 0 0 0',
+                'v 0 0 0',
+                'v 2 0 0',
+                'vn 0 1 0',
+                'f 1//1 2//1 3//1',
+                'v 0 0 0',
+                'v 2 0 0',
+                'v 0 0 2',
+                'f 4//1 5//1 6//1',
+            ]
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            src, dst = Path(tmp) / 'src.obj', Path(tmp) / 'under.obj'
+            src.write_text(obj + '\n', encoding='utf-8')
+            self.assertTrue(route_manifest.underside_mesh(src, dst))
+            tris = read_obj(dst)
+            self.assertEqual(len(tris), 1)
+            self.assertGreater(_area(tris[0].points), 1.0)
+
+
+class ManifestSharingAndSkyLayerTests(unittest.TestCase):
+    def test_skylayer_hidden_and_repeated_meshes_share_via_mesh_of(self):
+        route = {
+            'start': {'heading': '+x'},
+            'sectors': [
+                [
+                    {'road': 10},
+                    {
+                        'area': [25, 25],
+                        'elements': [
+                            {'kind': 'P_Extra_Point', 'at': [5, 0]},
+                            {'kind': 'P_Extra_Point', 'at': [15, 0]},
+                        ],
+                    },
+                    {'road': 10},
+                ],
+                [{'road': 10}],
+            ],
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            out = root / 'level'
+            self.assertEqual(build.build(route, out, None, 'Sharing'), 0)
+            manifest = json.loads((out / 'manifest.json').read_text(encoding='utf-8'))
+            self.assertEqual(manifest['document']['kind'], 'objects')
+            objects = manifest['scenes'][0]['objects']
+            by_name = {o['name']: o for o in objects}
+            # Repeated fallback markers all share the first owner's marker.obj via mesh.of.
+            self.assertEqual(by_name['P_Extra_Point_01']['mesh'], {'of': 'PS_FourFlames_01'})
+            self.assertEqual(by_name['P_Extra_Point_02']['mesh'], {'of': 'PS_FourFlames_01'})
+            self.assertEqual(by_name['PR_Resetpoint_02']['mesh'], {'of': 'PS_FourFlames_01'})
+            # Consumers (view.scene.load_project and falls) resolve mesh.of cleanly.
+            loaded = view_scene.load_project(out, hidden=True)
+            loaded_names = {o.name for o in loaded}
+            self.assertIn('P_Extra_Point_02', loaded_names)
+            self.assertIn('PR_Resetpoint_02', loaded_names)
+            self.assertTrue(falls.floor_points(objects, out))
+            self.assertTrue(falls.surface_cells(objects, out, 25))
+
+            # Distinct element meshes share per kind, and SkyLayer is saved hidden.
+            sky_dir = root / 'sky'
+            sky_dir.mkdir()
+            lay = route_layout.Layout(route)
+            ass = route_assets.Assets(sky_dir, [], [], None)
+            for kind in ('SkyLayer', 'P_Extra_Point', 'PR_Resetpoint'):
+                ass.meshes[kind] = f'{kind}.obj'
+                write_box(sky_dir / f'{kind}.obj', (-10, 10, -1, 1, -10, 10))
+            sky_manifest = route_manifest.build_manifest([], ass, lay, 'SkyTest', [], [])
+            sky_by_name = {o['name']: o for o in sky_manifest['scenes'][0]['objects']}
+            self.assertIs(sky_by_name['SkyLayer'].get('visible'), False)
+            self.assertEqual(sky_by_name['P_Extra_Point_02']['mesh'], {'of': 'P_Extra_Point_01'})
+            self.assertEqual(sky_by_name['PR_Resetpoint_02']['mesh'], {'of': 'PR_Resetpoint_01'})
+
+            if os.environ.get('NMO_TEST_CLI'):
+                nmo = Nmo(os.environ['NMO_TEST_CLI'])
+                lvl = out / 'Level_01.NMO'
+                nmo.run('patch', 'apply', '--project', str(out / 'manifest.json'), '-o', str(lvl))
+                meshes = nmo.data('mesh', 'list', str(lvl))['meshes']
+                objs = nmo.data('object', 'export', '--class', 'CK3dObject', str(lvl))['objects']
+                self.assertLess(len(meshes), len(objs))
+                report = level_check.check(lvl, nmo)
+                self.assertEqual(report.count('error'), 0, report.items)
+
+    def test_fall_boxes_chooses_optimal_axis_merge_preserving_volume(self):
+        # Two adjacent columns at different depths along X: Z-first merge uses fewer boxes.
+        pts = [(10, 0, z) for z in range(0, 125, 25)] + [(35, -10, z) for z in range(0, 125, 25)]
+        lows = {(int(x // 25), int(z // 25)): y for x, y, z in pts}
+        tops = {t: math.floor((y - 18) / 5) * 5 for t, y in lows.items()}
+        for (i, j), top in list(tops.items()):
+            for di in (-1, 0, 1):
+                for dj in (-1, 0, 1):
+                    if (i + di, j + dj) not in lows:
+                        tops[(i + di, j + dj)] = min(tops.get((i + di, j + dj), math.inf), top)
+        bx = falls._merge_tiles(tops, 25, 35, swap_axes=False)
+        bz = falls._merge_tiles(tops, 25, 35, swap_axes=True)
+        self.assertLess(len(bz), len(bx))
+        boxes = falls.fall_boxes(pts, tile_size=25, clearance=18, depth=35, quantum=5, margin=60)
+        self.assertEqual(len(boxes), len(bz) + 1)
+        vol = lambda bs: sum((b[1] - b[0]) * (b[3] - b[2]) * (b[5] - b[4]) for b in bs)
+        self.assertAlmostEqual(vol(bx), vol(bz))
+
+
+class CheckLevelGateTests(unittest.TestCase):
+    def _mock_nmo(self, **overrides):
+        identity = '(1, 0, 0, 0; 0, 1, 0, 0; 0, 0, 1, 0; 0, 0, 0, 1)'
+        moved = '(1, 0, 0, 0; 0, 1, 0, 0; 0, 0, 1, 0; 10, 0, 0, 1)'
+        state = {
+            'file_version': 8,
+            'objects': [
+                {'id': 1, 'name': 'PS_FourFlames_01', 'class_name': 'CK3dObject'},
+                {'id': 2, 'name': 'PE_Balloon_01', 'class_name': 'CK3dObject'},
+                {'id': 3, 'name': 'PR_Resetpoint_01', 'class_name': 'CK3dObject'},
+                {'id': 4, 'name': 'A01_Floor_01', 'class_name': 'CK3dObject'},
+                {'id': 5, 'name': 'Quader01', 'class_name': 'CK3dObject'},
+                {'id': 6, 'name': 'SkyLayer', 'class_name': 'CK3dObject'},
+                {'id': 7, 'name': 'P_Modul_17_01', 'class_name': 'CK3dObject'},
+                {'id': 20, 'name': 'Tex', 'class_name': 'CKTexture'},
+                {'id': 30, 'name': 'A01_Floor_01_Mesh', 'class_name': 'CKMesh'},
+            ],
+            'groups': {
+                'PS_Levelstart': [{'name': 'PS_FourFlames_01'}],
+                'PE_Levelende': [{'name': 'PE_Balloon_01'}],
+                'PR_Resetpoints': [{'name': 'PR_Resetpoint_01'}],
+                'Phys_Floors': [{'name': 'A01_Floor_01'}],
+                'DepthTestCubes': [{'name': 'Quader01'}],
+                'Sector_01': [{'name': 'P_Modul_17_01'}],
+                'P_Modul_17_Edit_0123456789abcdef': [{'name': 'P_Modul_17_01'}],
+            },
+            'entities': [
+                {
+                    'id': 1,
+                    'name': 'PS_FourFlames_01',
+                    'fields': [
+                        {'name': 'visibility_flags', 'value': 'CK_OBJECT_INTERFACEOBJ'},
+                        {'name': 'moveable_flags', 'value': 'VX_MOVEABLE_VISIBLE'},
+                        {'name': 'world_matrix', 'value': identity},
+                        {'name': 'current_mesh', 'value': 30},
+                    ],
+                },
+                {
+                    'id': 2,
+                    'name': 'PE_Balloon_01',
+                    'fields': [
+                        {'name': 'visibility_flags', 'value': 'CK_OBJECT_INTERFACEOBJ'},
+                        {'name': 'moveable_flags', 'value': 'VX_MOVEABLE_VISIBLE'},
+                        {'name': 'world_matrix', 'value': moved},
+                        {'name': 'current_mesh', 'value': 30},
+                    ],
+                },
+                {
+                    'id': 3,
+                    'name': 'PR_Resetpoint_01',
+                    'fields': [
+                        {'name': 'visibility_flags', 'value': 'CK_OBJECT_INTERFACEOBJ'},
+                        {'name': 'moveable_flags', 'value': 'VX_MOVEABLE_VISIBLE'},
+                        {'name': 'world_matrix', 'value': identity},
+                        {'name': 'current_mesh', 'value': 30},
+                    ],
+                },
+                {
+                    'id': 4,
+                    'name': 'A01_Floor_01',
+                    'fields': [
+                        {'name': 'visibility_flags', 'value': 'CK_OBJECT_INTERFACEOBJ'},
+                        {'name': 'moveable_flags', 'value': 'VX_MOVEABLE_VISIBLE'},
+                        {'name': 'world_matrix', 'value': identity},
+                        {'name': 'current_mesh', 'value': 30},
+                    ],
+                },
+                {
+                    'id': 5,
+                    'name': 'Quader01',
+                    'fields': [
+                        {'name': 'visibility_flags', 'value': '0'},
+                        {'name': 'moveable_flags', 'value': '0'},
+                        {'name': 'world_matrix', 'value': identity},
+                        {'name': 'current_mesh', 'value': 30},
+                    ],
+                },
+                {
+                    'id': 6,
+                    'name': 'SkyLayer',
+                    'fields': [
+                        {'name': 'visibility_flags', 'value': '0'},
+                        {'name': 'moveable_flags', 'value': '0'},
+                        {'name': 'world_matrix', 'value': identity},
+                        {'name': 'current_mesh', 'value': 30},
+                    ],
+                },
+                {
+                    'id': 7,
+                    'name': 'P_Modul_17_01',
+                    'fields': [
+                        {'name': 'visibility_flags', 'value': 'CK_OBJECT_INTERFACEOBJ'},
+                        {'name': 'moveable_flags', 'value': 'VX_MOVEABLE_VISIBLE'},
+                        {'name': 'world_matrix', 'value': moved},
+                        {'name': 'current_mesh', 'value': 30},
+                    ],
+                },
+            ],
+            'textures': [
+                {
+                    'id': 20,
+                    'name': 'Tex',
+                    'fields': [
+                        {'name': 'has_desired_video_format', 'value': 1},
+                        {'name': 'has_transparent_color', 'value': 1},
+                    ],
+                }
+            ],
+            'mesh_list': [{'id': 30, 'name': 'A01_Floor_01_Mesh', 'vertices': 100}],
+            'meshes': [
+                {
+                    'id': 30,
+                    'name': 'A01_Floor_01_Mesh',
+                    'fields': [
+                        {'name': 'flags', 'value': 'VXMESH_VISIBLE'},
+                        {
+                            'name': 'vertices',
+                            'items': [
+                                {
+                                    'fields': [
+                                        {'name': 'position', 'value': '(0, 0, 0)'},
+                                        {'name': 'normal', 'value': '(0, 1, 0)'},
+                                    ]
+                                },
+                                {
+                                    'fields': [
+                                        {'name': 'position', 'value': '(1, 0, 0)'},
+                                        {'name': 'normal', 'value': '(0, 1, 0)'},
+                                    ]
+                                },
+                                {
+                                    'fields': [
+                                        {'name': 'position', 'value': '(0, 0, 1)'},
+                                        {'name': 'normal', 'value': '(0, 1, 0)'},
+                                    ]
+                                },
+                            ],
+                        },
+                        {'name': 'face_vertex_indices', 'items': [0, 1, 2]},
+                    ],
+                }
+            ],
+        }
+        state.update(overrides)
+
+        class FakeNmo:
+            def data(self, *args):
+                if args[:2] == ('convert', 'version'):
+                    return {'file_version': state['file_version']}
+                if args[:2] == ('object', 'list'):
+                    return {'objects': state['objects']}
+                if args[:2] == ('group', 'list'):
+                    return {
+                        'groups': [
+                            {'id': i + 1, 'name': name}
+                            for i, name in enumerate(state['groups'].keys())
+                        ]
+                    }
+                if args[:2] == ('group', 'show'):
+                    idx = int(args[3]) - 1
+                    name = list(state['groups'].keys())[idx]
+                    return {'members': state['groups'][name]}
+                if args[:3] == ('object', 'export', '--class'):
+                    cls = args[3]
+                    if cls == 'CK3dObject':
+                        return {'objects': state['entities']}
+                    if cls == 'CKTexture':
+                        return {'objects': state['textures']}
+                    if cls == 'CKMesh':
+                        return {'objects': state['meshes']}
+                if args[:2] == ('mesh', 'list'):
+                    return {'meshes': state['mesh_list']}
+                raise AssertionError(f'unexpected call: {args}')
+
+        return FakeNmo(), state
+
+    def test_clean_level_with_runtime_variant_passes_without_warnings(self):
+        nmo, _ = self._mock_nmo()
+        report = level_check.check(Path('Level_01.NMO'), nmo)
+        self.assertEqual(report.count('error'), 0, report.items)
+        self.assertEqual(report.count('warning'), 0, report.items)
+        codes = {item['code'] for item in report.items}
+        self.assertIn('element_runtime_variant', codes)
+
+    def test_flags_virtools21_compat_and_geometry_defects(self):
+        nmo, state = self._mock_nmo(file_version=9)
+        state['objects'].append({'id': 99, 'name': 'Lvl', 'class_name': 'CKLevel'})
+        state['entities'][1]['fields'][1]['value'] = 'VX_MOVEABLE_VISIBLE|VX_MOVEABLE_WORLDALIGNED'
+        state['entities'][5]['fields'][0]['value'] = 'CK_OBJECT_INTERFACEOBJ'
+        state['textures'][0]['fields'][1]['value'] = 0
+        state['mesh_list'][0]['vertices'] = 70000
+        # Non-unit normal + welded 90-degree zero-normal edge on floor mesh.
+        state['meshes'][0]['fields'][1]['items'] = [
+            {'fields': [{'name': 'position', 'value': '(0, 0, 0)'}, {'name': 'normal', 'value': '(0, 0, 0)'}]},
+            {'fields': [{'name': 'position', 'value': '(1, 0, 0)'}, {'name': 'normal', 'value': '(0, 0, 0)'}]},
+            {'fields': [{'name': 'position', 'value': '(0, 0, 1)'}, {'name': 'normal', 'value': '(0, 0.5, 0)'}]},
+            {'fields': [{'name': 'position', 'value': '(0, -1, 0)'}, {'name': 'normal', 'value': '(0, 0, 0)'}]},
+        ]
+        state['meshes'][0]['fields'][2]['items'] = [0, 1, 2, 0, 3, 1]
+
+        report = level_check.check(Path('Bad.NMO'), nmo)
+        by_code = {item['code']: item['severity'] for item in report.items}
+        self.assertEqual(by_code.get('unsupported_file_version'), 'error')
+        self.assertEqual(by_code.get('level_wrapper_classes'), 'warning')
+        self.assertEqual(by_code.get('worldaligned_transformed'), 'error')
+        self.assertEqual(by_code.get('texture_missing_transparent_color'), 'error')
+        self.assertEqual(by_code.get('visible_sky_layer'), 'warning')
+        self.assertEqual(by_code.get('mesh_vertex_limit'), 'error')
+        self.assertEqual(by_code.get('mesh_non_unit_normals'), 'warning')
+        self.assertEqual(by_code.get('mesh_welded_hard_edges'), 'warning')
+
+
+if __name__ == '__main__':
+    unittest.main()
