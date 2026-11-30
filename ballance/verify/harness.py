@@ -25,6 +25,7 @@ from __future__ import annotations
 import json
 import math
 import os
+import shutil
 import subprocess
 import tempfile
 from pathlib import Path
@@ -572,7 +573,8 @@ def write(
                             'class': 'CKBeObject',
                             'scripts': [
                                 {'name': 'Test Start'},
-                                {'name': 'Loading_Manager'},
+                                # Loading_Manager runs when called, not at the start
+                                {'name': 'Loading_Manager', 'active': False},
                                 *([{'name': 'Probe Spawn'}] if probe_position is not None else []),
                                 *(
                                     [{'name': 'Probe Rehearsal'}]
@@ -719,30 +721,7 @@ def write(
             )
             run('patch', 'apply', str(work / 'shape.json'))
             scripted = work / 'shaped.cmo'
-        # Loading_Manager runs when called, not at the start
-        manager = str(ids['Loading_Manager'])
-        run(
-            'object',
-            'set-field',
-            '--id',
-            manager,
-            'has_single_activity',
-            'true',
-            str(scripted),
-            '-o',
-            str(work / 'called.cmo'),
-        )
-        run(
-            'object',
-            'set-field',
-            '--id',
-            manager,
-            'single_activity_flags',
-            '0',
-            str(work / 'called.cmo'),
-            '-o',
-            str(out),
-        )
+        shutil.copyfile(scripted, out)
 
 
 CACHE = Path(tempfile.gettempdir()) / 'ballance-harness'
