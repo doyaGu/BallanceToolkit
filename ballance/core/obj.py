@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from pathlib import Path
 from typing import NamedTuple
 
@@ -14,6 +15,22 @@ def decimal(value: float) -> str:
     # strtof rejects these underflows; they are geometrically zero. Nine
     # significant digits also preserve float32 vertices on large maps.
     return '0' if abs(value) < 1e-12 else f'{value:.9g}'
+
+
+def _unit(vector: Vec3, fallback: Vec3 = (0.0, 1.0, 0.0)) -> Vec3:
+    length = math.sqrt(vector[0] * vector[0] + vector[1] * vector[1] + vector[2] * vector[2])
+    if length > 1e-12:
+        return (vector[0] / length, vector[1] / length, vector[2] / length)
+    fallback_length = math.sqrt(
+        fallback[0] * fallback[0] + fallback[1] * fallback[1] + fallback[2] * fallback[2]
+    )
+    if fallback_length > 1e-12:
+        return (
+            fallback[0] / fallback_length,
+            fallback[1] / fallback_length,
+            fallback[2] / fallback_length,
+        )
+    return (0.0, 1.0, 0.0)
 
 
 class Triangle(NamedTuple):
@@ -75,8 +92,9 @@ def read_obj(path: Path) -> list[Triangle]:
 
 class Mesh:
     """Triangles to write as an OBJ, each wound to face a given way.  A corner
-    is (point, uv) or (point, uv, normal); a mesh whose corners have normals
-    writes them."""
+    is (point, uv) or (point, uv, normal); corners without an explicit normal
+    receive the oriented triangle face normal so hard edges never average
+    across adjacent faces on load."""
 
     def __init__(self) -> None:
         self.lines: list[str] = []
@@ -97,6 +115,8 @@ class Mesh:
         )
         if sum(normal[i] * facing[i] for i in range(3)) < 0:
             corners = (corners[0], corners[2], corners[1])
+            normal = (-normal[0], -normal[1], -normal[2])
+        face_normal = tuple(round(v, 6) for v in _unit(normal, facing))
         if material != self.material:
             self.lines.append(f'usemtl {material}')
             self.material = material
@@ -105,18 +125,17 @@ class Mesh:
             (x, y, z), (u, v) = corner[0], corner[1]
             point = 'v ' + ' '.join(map(decimal, (x, y, z)))
             uv = 'vt ' + ' '.join(map(decimal, (u, v)))
-            normal = 'vn ' + ' '.join(map(decimal, corner[2])) if len(corner) > 2 else None
-            key = (point, uv, normal)
+            corner_normal = corner[2] if len(corner) > 2 else face_normal
+            vn = 'vn ' + ' '.join(map(decimal, corner_normal))
+            key = (point, uv, vn)
             if key not in self.corners:
                 self.lines.append(point)
                 self.lines.append(uv)
-                if normal is not None:
-                    self.lines.append(normal)
+                self.lines.append(vn)
                 self.count += 1
                 self.corners[key] = self.count
             refs.append(self.corners[key])
-        form = '{0}/{0}/{0}' if len(corners[0]) > 2 else '{0}/{0}'
-        self.lines.append('f ' + ' '.join(form.format(r) for r in refs))
+        self.lines.append('f ' + ' '.join(f'{r}/{r}/{r}' for r in refs))
 
     def quad(self, material: str, facing: Vec3, *corners: tuple) -> None:
         self.triangle(material, facing, corners[0], corners[1], corners[2])

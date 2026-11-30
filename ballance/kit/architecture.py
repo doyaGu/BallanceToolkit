@@ -20,28 +20,23 @@ def bar(mesh, a, b, radius=0.16):
     norm = math.sqrt(sum(x * x for x in u))
     u = [x / norm for x in u]
     v = cross(direction, u)
-    rings = []
-    for point in (a, b):
-        rings.append(
-            [
-                tuple(
-                    point[j]
-                    + radius * (u[j] * math.cos(k * math.pi / 4) + v[j] * math.sin(k * math.pi / 4))
-                    for j in range(3)
-                )
-                for k in range(8)
-            ]
-        )
+    normals = [
+        tuple(u[j] * math.cos(k * math.pi / 4) + v[j] * math.sin(k * math.pi / 4) for j in range(3))
+        for k in range(8)
+    ]
+    rings = [
+        [tuple(point[j] + radius * normals[k][j] for j in range(3)) for k in range(8)]
+        for point in (a, b)
+    ]
     for k in range(8):
         n = (k + 1) % 8
-        facing = tuple(rings[0][k][j] - a[j] for j in range(3))
         mesh.quad(
             'Rail',
-            facing,
-            (rings[0][k], (0, 0)),
-            (rings[0][n], (1, 0)),
-            (rings[1][n], (1, length / 5)),
-            (rings[1][k], (0, length / 5)),
+            normals[k],
+            (rings[0][k], (0, 0), normals[k]),
+            (rings[0][n], (1, 0), normals[n]),
+            (rings[1][n], (1, length / 5), normals[n]),
+            (rings[1][k], (0, length / 5), normals[k]),
         )
 
 
