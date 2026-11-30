@@ -99,6 +99,7 @@ class Mesh:
     def __init__(self) -> None:
         self.lines: list[str] = []
         self.count = 0
+        self.face_count = 0
         self.material: str | None = None
         # each distinct corner (point, uv, normal) is written once and shared,
         # so a mesh's corners can outnumber the 65535 vertices a CKMesh holds
@@ -136,6 +137,7 @@ class Mesh:
                 self.corners[key] = self.count
             refs.append(self.corners[key])
         self.lines.append('f ' + ' '.join(f'{r}/{r}/{r}' for r in refs))
+        self.face_count += 1
 
     def quad(self, material: str, facing: Vec3, *corners: tuple) -> None:
         self.triangle(material, facing, corners[0], corners[1], corners[2])

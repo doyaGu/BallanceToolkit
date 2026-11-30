@@ -204,12 +204,12 @@ def fit(layout, assets, lamps, poles, rules=None):
                     brace_boxes = [inflate(bounds((anchor, end)), 0.5) for end in ends]
                     if clearance.conflicts(brace_boxes, actor['id']):
                         continue
-                    first_face = braces.count // 3
+                    first_face = braces.face_count
                     for end in ends:
                         bar(braces, anchor, end, 0.5)
                     chosen, brace = (
                         candidate,
-                        {'anchor': anchor, 'ends': ends, 'faces': [first_face, braces.count // 3]},
+                        {'anchor': anchor, 'ends': ends, 'faces': [first_face, braces.face_count]},
                     )
                     break
         if chosen is None and not rule['allow_omit']:

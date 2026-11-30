@@ -113,6 +113,9 @@ class SceneryTests(unittest.TestCase):
             self.assertTrue(assets.has('Scenery_Braces'))
             triangles = read_obj(Path(tmp) / assets.mesh('Scenery_Braces'))
             self.assertTrue(triangles)
+            braced = [b for b in layout.scenery_bindings if b['brace']]
+            self.assertEqual(len(braced), 1)
+            self.assertEqual(braced[0]['brace']['faces'], [0, len(triangles)])
             # The bracket remains above the ball's top on the lower rails.
             self.assertGreater(min(p[1] for t in triangles for p in t.points), -10.4)
             self.assertGreater(abs(pillars[0][2]), 6.25 + 2.34)
