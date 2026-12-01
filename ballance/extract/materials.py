@@ -58,7 +58,7 @@ TEXTURE_FORMATS = {
     '_16_ARGB4444': 'argb4444',
 }
 
-# A new CKMaterial's packed settings (RCKMaterial's constructor).
+# A new CKMaterial's render settings (RCKMaterial's constructor).
 DEFAULT_TEXTURE_BLEND = 4
 DEFAULT_SOURCE_BLEND = 2
 DEFAULT_DEST_BLEND = 1
@@ -73,7 +73,8 @@ def export(nmo: Nmo, path: Path, class_name: str) -> list[dict]:
 
 
 def color(field: dict) -> list[float]:
-    return [round(float(v), 6) for v in field['value'].strip('()').split(',')]
+    """A color field's r, g, b and a."""
+    return [round(float(channel['value']), 6) for channel in field['value']]
 
 
 def texture_entry(texture: dict) -> dict:
@@ -92,40 +93,36 @@ def texture_entry(texture: dict) -> dict:
 def material_entry(material: dict, textures: dict[int, dict]) -> dict:
     fields = material['fields']
     entry: dict = {'name': material['name']}
-    for key, field in (
-        ('diffuse', 'diffuse_color'),
-        ('ambient', 'ambient_color'),
-        ('specular', 'specular_color'),
-        ('emissive', 'emissive_color'),
-    ):
-        entry[key] = color(fields[field])
-    entry['specular_power'] = round(float(fields['specular_power']['value']), 4)
+    for key in ('diffuse', 'ambient', 'specular', 'emissive'):
+        entry[key] = color(fields[key])
+    entry['specular_power'] = round(float(fields['power']['value']), 4)
 
     texture_id = fields['texture_0']['value']
     if texture_id in textures:
         entry.update(texture_entry(textures[texture_id]))
 
-    modes = fields['packed_modes']['value']
-    flags = fields['packed_flags']['value']
+    def value(name: str) -> int:
+        return fields[name]['value']
+
     blend = {}
-    if (modes & 0xF) != DEFAULT_TEXTURE_BLEND:
-        blend['texture'] = TEXTURE_BLENDS[modes & 0xF]
-    # The blend factors and the alpha function only count while their flag
-    # bit is on; the manifest turns the bits on by giving them.
-    if flags & 0x08:
-        blend['source'] = BLEND_FACTORS[(modes >> 12) & 0xF]
-        blend['destination'] = BLEND_FACTORS[(modes >> 16) & 0xF]
-    elif ((modes >> 12) & 0xF, (modes >> 16) & 0xF) != (DEFAULT_SOURCE_BLEND, DEFAULT_DEST_BLEND):
+    if value('texture_blend') != DEFAULT_TEXTURE_BLEND:
+        blend['texture'] = TEXTURE_BLENDS[value('texture_blend')]
+    # The blend factors and the alpha function only count while blending or
+    # the alpha test is on; the manifest turns them on by giving them.
+    if value('alpha_blend'):
+        blend['source'] = BLEND_FACTORS[value('source_blend')]
+        blend['destination'] = BLEND_FACTORS[value('dest_blend')]
+    elif (value('source_blend'), value('dest_blend')) != (DEFAULT_SOURCE_BLEND, DEFAULT_DEST_BLEND):
         print(
             f'{material["name"]}: blend factors set while blending is off, dropped', file=sys.stderr
         )
     if blend:
         entry['blend'] = blend
-    if flags & 0x10:
-        entry['alpha'] = {'func': ALPHA_FUNCS[(flags >> 16) & 0xF], 'ref': flags >> 24}
-    if flags & 0x01:
+    if value('alpha_test'):
+        entry['alpha'] = {'func': ALPHA_FUNCS[value('alpha_func')], 'ref': value('alpha_ref')}
+    if value('two_sided'):
         entry['two_sided'] = True
-    if not flags & 0x02:
+    if not value('z_write'):
         entry['z_write'] = False
     return entry
 
