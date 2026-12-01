@@ -9,12 +9,22 @@ import json
 import re
 from pathlib import Path
 
+from ..core.nmo import compose_matrix, place
 from ..core.obj import Box, write_box, read_obj
 from ..core.path import number
 from ..core.project import mesh_owners, object_mesh
 from ..game.measures import FALL_BOTTOM, FALL_MARGIN, FALL_STEP, FALL_TILE, FALL_TOP
 
 Point3 = tuple[float, float, float]
+
+
+def _object_matrix(obj: dict) -> list[float]:
+    transform = obj.get('transform', {})
+    return compose_matrix(
+        transform.get('position', [0.0, 0.0, 0.0]),
+        transform.get('rotation_euler_deg', [0.0, 0.0, 0.0]),
+        transform.get('scale', [1.0, 1.0, 1.0]),
+    )
 
 
 def floor_points(objects: list[dict], out: Path) -> list[Point3]:
@@ -27,13 +37,11 @@ def floor_points(objects: list[dict], out: Path) -> list[Point3]:
         mesh = object_mesh(obj, owners)
         if not mesh:
             continue
-        px, py, pz = obj['transform']['position']
-        t = math.radians(obj['transform'].get('rotation_euler_deg', [0, 0, 0])[1])
-        c, s = math.cos(t), math.sin(t)
+        mat = _object_matrix(obj)
         for line in (out / mesh).read_text(encoding='utf-8').splitlines():
             if line.startswith('v '):
                 x, y, z = (float(v) for v in line.split()[1:4])
-                points.append((px + x * c + z * s, py + y, pz - x * s + z * c))
+                points.append(place(mat, (x, y, z)))
     return points
 
 
@@ -101,6 +109,8 @@ def fall_boxes(
     square that has floors, and of the squares round those (as deep as the
     deepest of their neighbours), the squares at one depth joined; and one
     under all of them, FALL_MARGIN beyond, for a ball thrown further."""
+    if not points:
+        raise ValueError('no physical floor surfaces found for death zones')
     lows: dict[tuple[int, int], float] = {}
     for x, y, z in points:
         tile = (math.floor(x / tile_size), math.floor(z / tile_size))
@@ -143,19 +153,25 @@ def surface_cells(objects, out, tile):
         mesh = object_mesh(obj, owners)
         if not mesh:
             continue
-        px, py, pz = obj['transform']['position']
-        angle = math.radians(obj['transform'].get('rotation_euler_deg', [0, 0, 0])[1])
-        c, s = math.cos(angle), math.sin(angle)
+        mat = _object_matrix(obj)
         for tri in read_obj(out / mesh):
-            pts = [(px + x * c + z * s, py + y, pz - x * s + z * c) for x, y, z in tri.points]
+            pts = [place(mat, p) for p in tri.points]
             x0, x1 = min(p[0] for p in pts) - 4, max(p[0] for p in pts) + 4
             z0, z1 = min(p[2] for p in pts) - 4, max(p[2] for p in pts) + 4
             low = min(p[1] for p in pts)
-            for i in range(math.floor(x0 / tile), math.floor(x1 / tile) + 1):
-                for j in range(math.floor(z0 / tile), math.floor(z1 / tile) + 1):
-                    lows[i, j] = min(lows.get((i, j), math.inf), low)
-            if len(lows) > 200000:
+            ix0, ix1 = math.floor(x0 / tile), math.floor(x1 / tile)
+            iz0, iz1 = math.floor(z0 / tile), math.floor(z1 / tile)
+            if (ix1 - ix0 + 1) * (iz1 - iz0 + 1) > 200000:
                 raise ValueError('death-zone footprint exceeds 200000 cells')
+            for i in range(ix0, ix1 + 1):
+                for j in range(iz0, iz1 + 1):
+                    key = (i, j)
+                    if key not in lows:
+                        if len(lows) >= 200000:
+                            raise ValueError('death-zone footprint exceeds 200000 cells')
+                        lows[key] = low
+                    elif low < lows[key]:
+                        lows[key] = low
     return [((i + 0.5) * tile, y, (j + 0.5) * tile) for (i, j), y in lows.items()]
 
 

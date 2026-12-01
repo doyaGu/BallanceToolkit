@@ -282,6 +282,7 @@ def pack_release(
     compress: int = 9,
     check: bool = True,
     strict: bool = False,
+    block_codes: tuple[str, ...] | set[str] | list[str] = (),
 ) -> dict:
     """Pack a built level folder into a validated, optionally compressed .nmo.
 
@@ -330,13 +331,15 @@ def pack_release(
             warnings = report.count('warning')
             notes = report.count('info')
             findings = report.items
-            if errors or (strict and warnings):
+            blocked_set = set(block_codes)
+            blocked = [item for item in findings if item['code'] in blocked_set]
+            if errors or (strict and warnings) or blocked:
                 lines = [
                     f"{item['severity']:7s} {item['code']}: {item['message']}" for item in findings
                 ]
                 raise ValueError(
-                    f'level check failed ({errors} errors, {warnings} warnings):\n'
-                    + '\n'.join(lines)
+                    f'level check failed ({errors} errors, {warnings} warnings, '
+                    f'{len(blocked)} blocked):\n' + '\n'.join(lines)
                 )
         staged.replace(output)
 

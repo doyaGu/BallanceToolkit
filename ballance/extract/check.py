@@ -20,6 +20,16 @@ from collections import defaultdict
 from pathlib import Path
 
 from ..core.nmo import Nmo, matrix_of, place
+from ..core.shadow import (
+    DEFAULT_CELL_SIZE,
+    TriEntry,
+    geometry_digest,
+    has_intra_vertical_overlap,
+    index_upward_triangles,
+    tri_y_at as _tri_y_at,
+    tris_bleed_upward,
+    xz_tri_intersection as _xz_tri_intersection,
+)
 from ..game.catalog import ELEMENT_KINDS, LEVEL_CLASSES, NAMED_GROUPS, SOUND_GROUPS, element_kind
 
 # A box: the 8 corners, or 24 vertices with a normal per face.
@@ -33,16 +43,17 @@ _IDENTITY_MATRIX = (
     0.0, 0.0, 1.0, 0.0,
     0.0, 0.0, 0.0, 1.0,
 )
-_VEC3_RE = re.compile(r'[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?')
-_NON_FINITE_RE = re.compile(r'\b(?:nan|inf|infinity)\b', re.IGNORECASE)
+_TOKEN_RE = re.compile(r'[^\s()\[\],;]+')
 
 
 class Report:
     def __init__(self) -> None:
         self.items: list[dict] = []
 
-    def add(self, severity: str, code: str, message: str) -> None:
-        self.items.append({'severity': severity, 'code': code, 'message': message})
+    def add(self, severity: str, code: str, message: str, **extra) -> None:
+        item = {'severity': severity, 'code': code, 'message': message}
+        item.update(extra)
+        self.items.append(item)
 
     def count(self, severity: str) -> int:
         return sum(1 for item in self.items if item['severity'] == severity)
@@ -61,7 +72,7 @@ def numbered(names: list[str], prefix: str) -> list[int] | None:
 
 def position(matrix: str) -> tuple[float, float, float] | None:
     vals = matrix_of(matrix)
-    if len(vals) < 15:
+    if len(vals) != 16:
         return None
     return vals[12], vals[13], vals[14]
 
@@ -74,13 +85,19 @@ def _is_identity_matrix(matrix_text: str) -> bool:
 
 
 def _parse_vec3(text: str) -> tuple[float, float, float] | None:
-    raw = text or ''
-    if _NON_FINITE_RE.search(raw):
+    tokens = _TOKEN_RE.findall(text or '')
+    if len(tokens) != 3:
         return None
-    nums = [float(x) for x in _VEC3_RE.findall(raw)]
-    if len(nums) != 3 or not all(math.isfinite(v) for v in nums):
-        return None
-    return (nums[0], nums[1], nums[2])
+    out: list[float] = []
+    for tok in tokens:
+        try:
+            v = float(tok)
+        except ValueError:
+            return None
+        if not math.isfinite(v):
+            return None
+        out.append(v)
+    return (out[0], out[1], out[2])
 
 
 def _check_meshes(
@@ -178,12 +195,26 @@ def _check_shadow_geometry(
     meshes_by_id: dict[int, dict],
     report: Report,
 ) -> None:
-    """Detect intra-mesh vertical floor overlaps and inter-mesh AABB upward shadow bleed."""
-    intra_overlaps: list[str] = []
-    # (name, full_bbox, upward_cells_dict[(ix,iz) -> (min_y, max_y)])
-    entity_cells: list[
-        tuple[str, tuple[float, float, float, float, float, float], dict[tuple[int, int], list[float]]]
+    """Detect intra-mesh vertical floor overlaps and inter-mesh AABB upward shadow
+    bleed using broad-phase XZ cell indexing + exact 2D XZ triangle intersection
+    and linear half-plane clipping, with O(1) pair deduplication memory."""
+    cell_size = DEFAULT_CELL_SIZE
+    intra_overlaps: list[tuple[str, str, str]] = []
+    bad_matrices: list[str] = []
+    bad_vertices: list[str] = []
+    # (name, full_bb, tris, grid, oversized_indices, mesh_sha256, world_sha256)
+    entity_data: list[
+        tuple[
+            str,
+            tuple[float, float, float, float, float, float],
+            list[TriEntry],
+            dict[tuple[int, int], list[int]],
+            list[int],
+            str,
+            str,
+        ]
     ] = []
+
     for name, fields in shadow_entities:
         mesh_id = fields.get('current_mesh')
         mesh = meshes_by_id.get(mesh_id) if mesh_id else None
@@ -191,78 +222,184 @@ def _check_shadow_geometry(
             continue
         mat = matrix_of(str(fields.get('world_matrix', '')))
         if len(mat) != 16:
-            mat = list(_IDENTITY_MATRIX)
+            bad_matrices.append(name)
+            continue
         mfields = {f['name']: f for f in mesh['fields']}
         verts = mfields.get('vertices', {}).get('items') or []
         indices = mfields.get('face_vertex_indices', {}).get('items') or []
         if not verts or not indices:
             continue
+        local_pts: list[tuple[float, float, float]] = []
         pts: list[tuple[float, float, float]] = []
+        invalid_vert = False
         for v in verts:
             vfields = {vf['name']: vf.get('value', '') for vf in v.get('fields', [])}
             p = _parse_vec3(vfields.get('position', ''))
-            pts.append(place(mat, p if p is not None else (0.0, 0.0, 0.0)))
+            if p is None:
+                invalid_vert = True
+                break
+            local_pts.append(p)
+            pts.append(place(mat, p))
+        if invalid_vert:
+            bad_vertices.append(f'{name} (mesh {mesh_id})')
+            continue
         xs = [p[0] for p in pts]
         ys = [p[1] for p in pts]
         zs = [p[2] for p in pts]
         full_bb = (min(xs), max(xs), min(ys), max(ys), min(zs), max(zs))
-        cells: dict[tuple[int, int], list[float]] = defaultdict(list)
-        for k in range(0, len(indices) - 2, 3):
-            a, b, c = indices[k], indices[k + 1], indices[k + 2]
-            if a >= len(pts) or b >= len(pts) or c >= len(pts):
-                continue
-            pa, pb, pc = pts[a], pts[b], pts[c]
-            ux, uy, uz = pb[0] - pa[0], pb[1] - pa[1], pb[2] - pa[2]
-            vx, vy, vz = pc[0] - pa[0], pc[1] - pa[1], pc[2] - pa[2]
-            nx, ny, nz = uy * vz - uz * vy, uz * vx - ux * vz, ux * vy - uy * vx
-            ln = math.sqrt(nx * nx + ny * ny + nz * nz)
-            if ln > 1e-6 and ny / ln > 0.5:
-                cx = (pa[0] + pb[0] + pc[0]) / 3.0
-                cy = (pa[1] + pb[1] + pc[1]) / 3.0
-                cz = (pa[2] + pb[2] + pc[2]) / 3.0
-                cells[(int(math.floor(cx / 2.0)), int(math.floor(cz / 2.0)))].append(cy)
-        if any(max(cys) - min(cys) > 2.5 for cys in cells.values()):
-            intra_overlaps.append(name)
-        if cells:
-            entity_cells.append((name, full_bb, cells))
 
+        raw_tris = [
+            (pts[indices[k]], pts[indices[k + 1]], pts[indices[k + 2]])
+            for k in range(0, len(indices) - 2, 3)
+            if indices[k] < len(pts) and indices[k + 1] < len(pts) and indices[k + 2] < len(pts)
+        ]
+        up_tris, tri_grid, oversized = index_upward_triangles(raw_tris, cell_size=cell_size)
+        if not up_tris:
+            continue
+        mesh_sha = geometry_digest(local_pts, indices)
+        world_sha = geometry_digest(pts, indices)
+        if has_intra_vertical_overlap(up_tris, tri_grid, oversized, cell_size=cell_size, gap=2.5):
+            intra_overlaps.append((name, mesh_sha, world_sha))
+        entity_data.append((name, full_bb, up_tris, tri_grid, oversized, mesh_sha, world_sha))
+
+    if bad_matrices:
+        report.add(
+            'warning',
+            'invalid_entity_matrix',
+            f'{len(bad_matrices)} Shadow entity(ies) have malformed or non-finite world_matrix: '
+            f'{", ".join(sorted(bad_matrices)[:10])}',
+            objects=sorted(bad_matrices),
+        )
+    if bad_vertices:
+        report.add(
+            'warning',
+            'invalid_mesh_vertex',
+            f'{len(bad_vertices)} Shadow mesh(es) have malformed or non-finite vertex positions: '
+            f'{", ".join(sorted(bad_vertices)[:10])}',
+            objects=sorted(bad_vertices),
+        )
     if intra_overlaps:
+        sorted_intra_entries = sorted(intra_overlaps)
+        sorted_intra = [n for n, _, _ in sorted_intra_entries]
         report.add(
             'warning',
             'shadow_vertical_overlap',
-            f'{len(intra_overlaps)} Shadow object(s) merge vertically overlapping upward surfaces '
+            f'{len(sorted_intra)} Shadow object(s) merge vertically overlapping upward surfaces '
             f'into one mesh (ball shadow bleeds between decks): '
-            f'{", ".join(sorted(intra_overlaps)[:10])}',
+            f'{", ".join(sorted_intra[:10])}',
+            objects=sorted_intra,
+            object_details=[
+                {'name': n, 'mesh_sha256': msha, 'world_sha256': wsha}
+                for n, msha, wsha in sorted_intra_entries
+            ],
         )
 
-    bleeds: list[str] = []
-    for i in range(len(entity_cells)):
-        na, bba, ca = entity_cells[i]
-        for j in range(i + 1, len(entity_cells)):
-            nb, bbb, cb = entity_cells[j]
-            if min(bba[1], bbb[1]) - max(bba[0], bbb[0]) <= 0.1 or min(bba[5], bbb[5]) - max(bba[4], bbb[4]) <= 0.1:
+    bleed_pairs: list[tuple[str, str, str, str, str, str]] = []
+    for i in range(len(entity_data)):
+        na, bba, trisa, grida, overa, msha_a, wsha_a = entity_data[i]
+        for j in range(i + 1, len(entity_data)):
+            nb, bbb, trisb, gridb, overb, msha_b, wsha_b = entity_data[j]
+            if (
+                min(bba[1], bbb[1]) - max(bba[0], bbb[0]) <= 1e-4
+                or min(bba[5], bbb[5]) - max(bba[4], bbb[4]) <= 1e-4
+            ):
                 continue
-            shared_keys = ca.keys() & cb.keys()
-            if not shared_keys:
+            # Quick entity-level AABB feasibility check before triangle tests.
+            can_ab = bba[3] > bbb[2] + 2.5 and bba[2] <= bbb[3] + 4.0
+            can_ba = bbb[3] > bba[2] + 2.5 and bbb[2] <= bba[3] + 4.0
+            if not (can_ab or can_ba):
                 continue
             bleed_ab = False
             bleed_ba = False
-            for k in shared_keys:
-                ya_hi, yb_hi = max(ca[k]), max(cb[k])
-                if ya_hi > yb_hi + 2.5 and bba[2] <= yb_hi + 4.0:
+
+            def _test_pair(ti: int, tj: int, cell: tuple[int, int] | None = None) -> None:
+                nonlocal bleed_ab, bleed_ba
+                ta, tba = trisa[ti]
+                tb, tbb = trisb[tj]
+                if (
+                    min(tba[1], tbb[1]) - max(tba[0], tbb[0]) <= 1e-4
+                    or min(tba[5], tbb[5]) - max(tba[4], tbb[4]) <= 1e-4
+                ):
+                    return
+                if cell is not None and (
+                    math.floor(max(tba[0], tbb[0]) / cell_size) != cell[0]
+                    or math.floor(max(tba[4], tbb[4]) / cell_size) != cell[1]
+                ):
+                    return
+                need_ab = can_ab and not bleed_ab and tba[3] > tbb[2] + 2.5 and bba[2] <= tbb[3] + 4.0
+                need_ba = can_ba and not bleed_ba and tbb[3] > tba[2] + 2.5 and bbb[2] <= tba[3] + 4.0
+                if not (need_ab or need_ba):
+                    return
+                poly = _xz_tri_intersection(ta, tb)
+                if not poly:
+                    return
+                if need_ab and tris_bleed_upward(poly, ta, tb, bba[2]):
                     bleed_ab = True
-                if yb_hi > ya_hi + 2.5 and bbb[2] <= ya_hi + 4.0:
+                if need_ba and tris_bleed_upward(poly, tb, ta, bbb[2]):
                     bleed_ba = True
+
+            for key in grida.keys() & gridb.keys():
+                ba = grida[key]
+                bb = gridb[key]
+                ay0 = min(trisa[ti][1][2] for ti in ba)
+                ay1 = max(trisa[ti][1][3] for ti in ba)
+                by0 = min(trisb[tj][1][2] for tj in bb)
+                by1 = max(trisb[tj][1][3] for tj in bb)
+                if not (
+                    (can_ab and not bleed_ab and ay1 > by0 + 2.5 and bba[2] <= by1 + 4.0)
+                    or (can_ba and not bleed_ba and by1 > ay0 + 2.5 and bbb[2] <= ay1 + 4.0)
+                ):
+                    continue
+                for ti in ba:
+                    for tj in bb:
+                        _test_pair(ti, tj, key)
+                        if (not can_ab or bleed_ab) and (not can_ba or bleed_ba):
+                            break
+                    if (not can_ab or bleed_ab) and (not can_ba or bleed_ba):
+                        break
+                if (not can_ab or bleed_ab) and (not can_ba or bleed_ba):
+                    break
+            if overa and not ((not can_ab or bleed_ab) and (not can_ba or bleed_ba)):
+                for ti in overa:
+                    for tj in range(len(trisb)):
+                        _test_pair(ti, tj)
+                        if (not can_ab or bleed_ab) and (not can_ba or bleed_ba):
+                            break
+            if overb and not ((not can_ab or bleed_ab) and (not can_ba or bleed_ba)):
+                overa_set = set(overa) if overa else set()
+                for tj in overb:
+                    for ti in range(len(trisa)):
+                        if ti in overa_set:
+                            continue
+                        _test_pair(ti, tj)
+                        if (not can_ab or bleed_ab) and (not can_ba or bleed_ba):
+                            break
+
             if bleed_ab:
-                bleeds.append(f'{na} over {nb}')
+                bleed_pairs.append((na, nb, msha_a, wsha_a, msha_b, wsha_b))
             if bleed_ba:
-                bleeds.append(f'{nb} over {na}')
-    if bleeds:
+                bleed_pairs.append((nb, na, msha_b, wsha_b, msha_a, wsha_a))
+
+    if bleed_pairs:
+        sorted_pairs = sorted(bleed_pairs)
+        labels = [f'{u} over {lo}' for u, lo, _, _, _, _ in sorted_pairs]
         report.add(
             'warning',
             'shadow_aabb_bleed',
-            f'{len(bleeds)} Shadow pair(s) have an upper mesh whose fmin.y dips into a lower '
-            f'overlapping surface (upward shadow bleed): {", ".join(sorted(bleeds)[:8])}',
+            f'{len(sorted_pairs)} Shadow pair(s) have an upper mesh whose fmin.y dips into a lower '
+            f'overlapping surface (upward shadow bleed): {", ".join(labels[:8])}',
+            pairs=[[u, lo] for u, lo, _, _, _, _ in sorted_pairs],
+            pair_details=[
+                {
+                    'upper': u,
+                    'lower': lo,
+                    'upper_mesh_sha256': um,
+                    'upper_world_sha256': uw,
+                    'lower_mesh_sha256': lm,
+                    'lower_world_sha256': lw,
+                }
+                for u, lo, um, uw, lm, lw in sorted_pairs
+            ],
         )
 
 
@@ -291,18 +428,18 @@ def check(level: Path, nmo: Nmo) -> Report:
             'members'
         ]
 
-    # Key entities by object ID so duplicate object names never collide or get overwritten;
-    # keep name -> first entity fields for marker pair checks and legacy test mocks without IDs.
+    # Key every exported CK3dObject by ID (or a synthetic negative key for ID-less
+    # mocks) so duplicate object names never collide or get overwritten and no
+    # entity-level check is ever skipped when IDs are omitted in tests.
     entities_by_id: dict[int, tuple[str, dict]] = {}
-    entities: dict[str, dict] = {}
     name_to_ids: dict[str, list[int]] = defaultdict(list)
-    for obj in nmo.data('object', 'export', '--class', 'CK3dObject', str(level))['objects']:
+    for idx, obj in enumerate(nmo.data('object', 'export', '--class', 'CK3dObject', str(level))['objects']):
         fields = {f['name']: f.get('value') for f in obj['fields']}
-        oid = obj.get('id')
-        if oid is not None:
-            entities_by_id[oid] = (obj['name'], fields)
-            name_to_ids[obj['name']].append(oid)
-        entities[obj['name']] = fields
+        raw_id = obj.get('id')
+        key = raw_id if raw_id is not None else -(idx + 1)
+        ename = obj.get('name') or ''
+        entities_by_id[key] = (ename, fields)
+        name_to_ids[ename].append(key)
     mesh_list = nmo.data('mesh', 'list', str(level))['meshes']
     mesh_vertices = {m['id']: m['vertices'] for m in mesh_list}
     for m in mesh_list:
@@ -317,24 +454,29 @@ def check(level: Path, nmo: Nmo) -> Report:
     def members(name: str) -> list[str]:
         return [m['name'] for m in groups.get(name, [])]
 
+    def resolve_member(m: dict) -> tuple[int, str, dict] | None:
+        mid = m.get('id')
+        if mid is not None:
+            rec = entities_by_id.get(mid)
+            return (mid, rec[0], rec[1]) if rec is not None else None
+        ids = name_to_ids.get(m.get('name') or '', ())
+        if len(ids) == 1:
+            rec = entities_by_id[ids[0]]
+            return (ids[0], rec[0], rec[1])
+        return None
+
     def member_ids(group_name: str) -> set[int]:
         ids: set[int] = set()
         for m in groups.get(group_name, []):
-            mid = m.get('id')
-            if mid is not None:
-                if mid in entities_by_id:
-                    ids.add(mid)
-            else:
-                ids.update(name_to_ids.get(m['name'], ()))
+            resolved = resolve_member(m)
+            if resolved is not None:
+                ids.add(resolved[0])
         return ids
 
     def fields_visible(fields: dict) -> bool:
         # The CKObject flag decides (CKObject::IsVisible; libnmo shows its bit
         # as CK_OBJECT_INTERFACEOBJ), whatever the moveable flag says.
         return 'CK_OBJECT_INTERFACEOBJ' in str(fields.get('visibility_flags', ''))
-
-    def visible(name: str) -> bool:
-        return fields_visible(entities.get(name, {}))
 
     # What the file holds
     wrapper_classes = sorted(c for c in names_by_class if c in ('CKLevel', 'CKScene'))
@@ -467,10 +609,22 @@ def check(level: Path, nmo: Nmo) -> Report:
             'PC_Checkpoints is empty or missing; original Ballance requires at least '
             'one checkpoint for the ESC pause menu to work',
         )
-    ps_name = members('PS_Levelstart')[0] if len(members('PS_Levelstart')) == 1 else 'PS_FourFlames_01'
-    if ps_name in entities and 'PR_Resetpoint_01' in entities:
-        p_ps = position(str(entities[ps_name].get('world_matrix', '')))
-        p_pr1 = position(str(entities['PR_Resetpoint_01'].get('world_matrix', '')))
+    def _group_member_fields(group_name: str, target_name: str) -> dict | None:
+        for m in groups.get(group_name, []):
+            if m.get('name') == target_name:
+                res = resolve_member(m)
+                if res is not None:
+                    return res[2]
+        return None
+
+    ps_members = groups.get('PS_Levelstart', [])
+    ps_entry = resolve_member(ps_members[0]) if len(ps_members) == 1 else None
+    ps_name = ps_entry[1] if ps_entry is not None else 'PS_FourFlames_01'
+    ps_fields = ps_entry[2] if ps_entry is not None else _group_member_fields('PS_Levelstart', ps_name)
+    pr1_fields = _group_member_fields('PR_Resetpoints', 'PR_Resetpoint_01')
+    if ps_fields is not None and pr1_fields is not None:
+        p_ps = position(str(ps_fields.get('world_matrix', '')))
+        p_pr1 = position(str(pr1_fields.get('world_matrix', '')))
         if p_ps is not None and p_pr1 is not None:
             if abs(p_ps[0] - p_pr1[0]) > CHECKPOINT_TOLERANCE or abs(p_ps[2] - p_pr1[2]) > CHECKPOINT_TOLERANCE:
                 report.add(
@@ -486,9 +640,11 @@ def check(level: Path, nmo: Nmo) -> Report:
                 )
     for n in range(1, len(checkpoints) + 1):
         pc, pr = f'PC_TwoFlames_{n:02d}', f'PR_Resetpoint_{n + 1:02d}'
-        if pc in entities and pr in entities:
-            p_pc = position(str(entities[pc].get('world_matrix', '')))
-            p_pr = position(str(entities[pr].get('world_matrix', '')))
+        pc_fields = _group_member_fields('PC_Checkpoints', pc)
+        pr_fields = _group_member_fields('PR_Resetpoints', pr)
+        if pc_fields is not None and pr_fields is not None:
+            p_pc = position(str(pc_fields.get('world_matrix', '')))
+            p_pr = position(str(pr_fields.get('world_matrix', '')))
             if p_pc is None or p_pr is None:
                 continue
             (cx, cy, cz), (rx, ry, rz) = p_pc, p_pr
@@ -506,8 +662,10 @@ def check(level: Path, nmo: Nmo) -> Report:
                 )
 
     # The start and the checkpoints are drawn with the level's own meshes.
-    for name in members('PS_Levelstart') + checkpoints:
-        mesh = entities.get(name, {}).get('current_mesh')
+    for m in groups.get('PS_Levelstart', []) + groups.get('PC_Checkpoints', []):
+        res = resolve_member(m)
+        name = m['name']
+        mesh = res[2].get('current_mesh') if res is not None else None
         if mesh_vertices.get(mesh, 0) <= PLACEHOLDER_VERTICES:
             report.add(
                 'warning',
@@ -597,16 +755,16 @@ def check(level: Path, nmo: Nmo) -> Report:
     # Floors, sounds, shadow
     if not members('Phys_Floors'):
         report.add('error', 'no_floors', 'Phys_Floors is missing or empty: the ball falls through')
-    sounding = set()
+    sounding_ids: set[int] = set()
     for group in SOUND_GROUPS:
-        sounding.update(members(group))
+        sounding_ids.update(member_ids(group))
     # The originals leave stoppers and hidden colliders silent on purpose.
-    silent = [
-        name
-        for group in ('Phys_Floors', 'Phys_FloorRails')
-        for name in members(group)
-        if name not in sounding and visible(name)
-    ]
+    silent = []
+    for group in ('Phys_Floors', 'Phys_FloorRails'):
+        for m in groups.get(group, []):
+            res = resolve_member(m)
+            if res is not None and res[0] not in sounding_ids and fields_visible(res[2]):
+                silent.append(res[1])
     if silent:
         report.add(
             'info',
@@ -658,15 +816,20 @@ def check(level: Path, nmo: Nmo) -> Report:
             'empty_depth_test_cubes',
             'DepthTestCubes is empty: a ball off the track falls forever',
         )
-    for name in members('DepthTestCubes'):
-        if visible(name):
+    for m in groups.get('DepthTestCubes', []):
+        name = m['name']
+        res = resolve_member(m)
+        if res is None:
+            continue
+        _, _, df = res
+        if fields_visible(df):
             report.add(
                 'warning',
                 'visible_depth_test_cube',
                 f'{name} is visible; the original fall zones are hidden',
             )
-        mesh_id = entities.get(name, {}).get('current_mesh')
-        if name in entities and (not mesh_id or mesh_vertices.get(mesh_id, 0) < 3):
+        mesh_id = df.get('current_mesh')
+        if not mesh_id or mesh_vertices.get(mesh_id, 0) < 3:
             report.add(
                 'warning',
                 'empty_depth_test_cube_mesh',
@@ -698,9 +861,10 @@ def check(level: Path, nmo: Nmo) -> Report:
             _check_shadow_geometry(shadow_entities, meshes_by_id, report)
 
     # The sky
+    sky_entities = [fields for _oid, (n, fields) in entities_by_id.items() if n == 'SkyLayer']
     if 'SkyLayer' not in names_by_class['CK3dObject']:
         report.add('warning', 'no_sky_layer', 'no SkyLayer object; every original level has one')
-    elif visible('SkyLayer'):
+    elif any(fields_visible(f) for f in sky_entities):
         report.add(
             'warning',
             'visible_sky_layer',

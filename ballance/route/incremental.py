@@ -35,7 +35,11 @@ def _with_origins(node):
     return node
 
 
-def keys(route: dict, elements: Path | None) -> list[str]:
+def keys(
+    route: dict,
+    elements: Path | None,
+    shadow_contexts: list | None = None,
+) -> list[str]:
     assets = None
     if elements is not None:
         index = elements / 'resource_index.json'
@@ -59,14 +63,19 @@ def keys(route: dict, elements: Path | None) -> list[str]:
         )
     }
     common.update(tools=project.tools_identity(), assets=assets, sector_count=len(route['sectors']))
-    return [
-        project._identity({'settings': common, 'prefix': expanded[:i]})
-        for i in range(1, len(route['sectors']) + 1)
-    ]
+    out_keys: list[str] = []
+    for i in range(1, len(route['sectors']) + 1):
+        payload = {'settings': common, 'prefix': expanded[:i]}
+        if shadow_contexts is not None and i - 1 < len(shadow_contexts):
+            ctx = shadow_contexts[i - 1]
+            if ctx:
+                payload['external_shadow_receivers'] = ctx
+        out_keys.append(project._identity(payload))
+    return out_keys
 
 
-def write(layout, route, out, elements, previous, writer):
-    fingerprints = keys(route, elements)
+def write(layout, route, out, elements, previous, writer, shadow_contexts=None):
+    fingerprints = keys(route, elements, shadow_contexts=shadow_contexts)
     cache = {}
     reason = 'No matching, intact sector cache.'
     if previous is not None:
@@ -83,7 +92,7 @@ def write(layout, route, out, elements, previous, writer):
         old = cache.get(str(index), {})
         pats = {
             stem: re.compile(rf'^{stem}{index}(?:_(\d+))?\.obj$')
-            for stem in ('sector', 'rails', 'ribs', 'railings')
+            for stem in ('sector', 'blocks', 'rails', 'ribs', 'railings')
         }
         files = old.get('files', {})
         intact = (
@@ -101,6 +110,10 @@ def write(layout, route, out, elements, previous, writer):
             sector.floor_files = sorted(
                 (n for n in files if pats['sector'].match(n)),
                 key=lambda n: _chunk_key('sector', index, n),
+            )
+            sector.block_files = sorted(
+                (n for n in files if pats['blocks'].match(n)),
+                key=lambda n: _chunk_key('blocks', index, n),
             )
             sector.rail_files = sorted(
                 (n for n in files if pats['rails'].match(n)),
@@ -120,6 +133,7 @@ def write(layout, route, out, elements, previous, writer):
             rebuilt.append(index)
         written = (
             list(sector.floor_files or [f'sector{index}.obj'])
+            + list(sector.block_files or ([f'blocks{index}.obj'] if (out / f'blocks{index}.obj').is_file() else []))
             + list(sector.rail_files or ([f'rails{index}.obj'] if (out / f'rails{index}.obj').is_file() else []))
             + list(sector.rib_files or ([f'ribs{index}.obj'] if (out / f'ribs{index}.obj').is_file() else []))
             + list(sector.railing_files or ([f'railings{index}.obj'] if (out / f'railings{index}.obj').is_file() else []))

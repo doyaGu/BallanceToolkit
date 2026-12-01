@@ -2,12 +2,91 @@
 
 import math
 
-from ..kit.floors import RISE
+from ..kit.floors import RISE, WALL
 from ..game.resources import resource, scenery_resource, catalog
 from ..core.geometry import at
+from ..core.nmo import compose_matrix, place
+from ..core.obj import Mesh, Triangle, read_obj
 from ..core.project import mesh_owners, object_mesh
 from .spaces import part_id
 from .modules import MODULE_FLOORS
+
+
+def surface_at(triangle: Triangle, x: float, z: float) -> float | None:
+    a, b, c = triangle.points
+    denominator = (b[2] - c[2]) * (a[0] - c[0]) + (c[0] - b[0]) * (a[2] - c[2])
+    if abs(denominator) < 1e-10:
+        return None
+    u = ((b[2] - c[2]) * (x - c[0]) + (c[0] - b[0]) * (z - c[2])) / denominator
+    v = ((c[2] - a[2]) * (x - c[0]) + (a[0] - c[0]) * (z - c[2])) / denominator
+    w = 1.0 - u - v
+    return u * a[1] + v * b[1] + w * c[1] if min(u, v, w) >= -1e-5 else None
+
+
+def surface_contact(box: tuple, triangles: list[Triangle]) -> bool:
+    """Verify the capital's 4 corners and center contact the parent floor's actual
+    top or underside (y - WALL) surface within the verifier's contact tolerances."""
+    if not triangles:
+        return True
+    x0, x1, _, top, z0, z1 = box
+    probes = [(x, z) for x in (x0, x1) for z in (z0, z1)] + [((x0 + x1) / 2.0, (z0 + z1) / 2.0)]
+    return all(
+        any(
+            y is not None
+            and (
+                y - 0.02 <= top <= y + RISE + 0.02
+                or y - WALL - 0.02 <= top <= y - WALL + RISE + 0.02
+            )
+            for y in (surface_at(t, x, z) for t in triangles)
+        )
+        for x, z in probes
+    )
+
+
+def _mesh_to_triangles(mesh: Mesh) -> list[Triangle]:
+    by_idx: list[tuple[float, float, float] | None] = [None] * (mesh.count + 1)
+    for (pt_line, _, _), idx in mesh.corners.items():
+        _, x, y, z = pt_line.split()
+        by_idx[idx] = (float(x), float(y), float(z))
+    tris: list[Triangle] = []
+    for line in mesh.lines:
+        if not line.startswith('f '):
+            continue
+        refs = [int(tok.split('/')[0]) for tok in line[2:].split()]
+        pts = [by_idx[r] for r in refs if by_idx[r] is not None]
+        for k in range(1, len(pts) - 1):
+            tris.append(Triangle(None, [pts[0], pts[k], pts[k + 1]], None, None))
+    return tris
+
+
+def part_surface_triangles(part, assets=None) -> list[Triangle]:
+    """Actual world-space triangles of a part's supporting floor surfaces."""
+    tris: list[Triangle] = []
+    for grid, piece in part.floors:
+        probe = Mesh()
+        grid.build(probe, pieces=[piece])
+        tris.extend(_mesh_to_triangles(probe))
+    for function, (x, z), *rest in part.extras:
+        probe = Mesh()
+        function(probe, x, z, *rest)
+        tris.extend(_mesh_to_triangles(probe))
+    if assets is not None:
+        for kind, _, position, turn in part.module_floors:
+            for floor in MODULE_FLOORS.get(kind, ()):
+                if floor.support:
+                    continue
+                mesh_path = assets.out / assets.mesh(floor.name)
+                if mesh_path.is_file():
+                    mat = compose_matrix(position, [0.0, turn, 0.0], [1.0, 1.0, 1.0])
+                    for t in read_obj(mesh_path):
+                        tris.append(Triangle(t.material, [place(mat, p) for p in t.points], None, None))
+        for kind, position, turn in part.marks:
+            mesh_path = assets.out / assets.mesh(kind)
+            if mesh_path.is_file():
+                mat = compose_matrix(position, [0.0, turn, 0.0], [1.0, 1.0, 1.0])
+                for t in read_obj(mesh_path):
+                    tris.append(Triangle(t.material, [place(mat, p) for p in t.points], None, None))
+    return tris
 
 
 def symmetric(positions, balloon):
@@ -27,7 +106,7 @@ def symmetric(positions, balloon):
     )
 
 
-def supported(box, regions):
+def supported(box, regions, surface_tris=None):
     x0, x1, _, top, z0, z1 = box
     candidates = [
         r
@@ -42,7 +121,7 @@ def supported(box, regions):
     # span several; require their union to cover the entire footprint.
     xs = sorted({x0, x1, *[max(x0, min(x1, r[k])) for r in candidates for k in (0, 1)]})
     zs = sorted({z0, z1, *[max(z0, min(z1, r[k])) for r in candidates for k in (4, 5)]})
-    return bool(candidates) and all(
+    covered = bool(candidates) and all(
         any(
             r[0] - 0.02 <= (a + b) / 2 <= r[1] + 0.02 and r[4] - 0.02 <= (c + d) / 2 <= r[5] + 0.02
             for r in candidates
@@ -50,6 +129,11 @@ def supported(box, regions):
         for a, b in zip(xs, xs[1:])
         for c, d in zip(zs, zs[1:])
     )
+    if not covered:
+        return False
+    if surface_tris:
+        return surface_contact(box, surface_tris)
+    return True
 
 
 def policy(settings, identifier, mode, parent):
@@ -101,8 +185,9 @@ def policy(settings, identifier, mode, parent):
     return result
 
 
-def candidates(layout, lamps, poles, solid_by_part, box_at, settings):
+def candidates(layout, lamps, poles, solid_by_part, box_at, settings, surface_by_part=None):
     """Assign stable accessory IDs before fitting, including omitted candidates."""
+    surface_by_part = surface_by_part or {}
     actors = []
     parts = {part_id(p): p for p in layout.parts}
     for i, position in enumerate(lamps):
@@ -133,7 +218,7 @@ def candidates(layout, lamps, poles, solid_by_part, box_at, settings):
                 (
                     key
                     for key, regions in solid_by_part.items()
-                    if supported(box_at(position, ('Pillar',))[0], regions)
+                    if supported(box_at(position, ('Pillar',))[0], regions, surface_by_part.get(key))
                 ),
                 None,
             )
@@ -201,6 +286,7 @@ def candidates(layout, lamps, poles, solid_by_part, box_at, settings):
             actor['turn'] = rule['yaw'] % 360
         actor['parent'], actor['rule'] = parent, rule
         actor['regions'] = solid_by_part.get(parent, [])
+        actor['surface_tris'] = surface_by_part.get(parent, [])
         actor['source'] = (
             parts[parent].origin.data() if parent in parts and parts[parent].origin else None
         )

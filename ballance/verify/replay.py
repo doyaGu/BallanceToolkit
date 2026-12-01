@@ -4,8 +4,10 @@ import csv
 import json
 import math
 import os
+import queue
 import selectors
 import subprocess
+import threading
 import time
 
 from .actions import ActionTrace
@@ -74,37 +76,67 @@ def run_control(command, folder, game, inputs, snapshots):
             text=False,
             bufsize=0,
         )
-        assert process.stdout is not None and process.stdin is not None
-        out_fd = process.stdout.fileno()
-        selector = selectors.DefaultSelector()
-        selector.register(out_fd, selectors.EVENT_READ)
-        buf = bytearray()
-        eof = False
-
-        def next_line() -> str:
-            nonlocal eof
-            while True:
-                nl = buf.find(b'\n')
-                if nl >= 0:
-                    raw = bytes(buf[: nl + 1])
-                    del buf[: nl + 1]
-                    return raw.decode('utf-8', errors='replace')
-                if eof:
-                    if buf:
-                        raw = bytes(buf)
-                        buf.clear()
-                        return raw.decode('utf-8', errors='replace')
-                    return ''
-                remaining = deadline - time.monotonic()
-                if remaining <= 0 or not selector.select(remaining):
-                    raise TimeoutError('native key replay timed out')
-                chunk = os.read(out_fd, 65536)
-                if not chunk:
-                    eof = True
-                else:
-                    buf.extend(chunk)
-
+        selector = None
+        reader_thread = None
+        chunks_q: queue.Queue[bytes] | None = None
         try:
+            assert process.stdout is not None and process.stdin is not None
+            out_fd = process.stdout.fileno()
+            buf = bytearray()
+            eof = False
+
+            if os.name == 'nt':
+                chunks_q = queue.Queue()
+
+                def _pump() -> None:
+                    assert chunks_q is not None
+                    while True:
+                        try:
+                            data = os.read(out_fd, 65536)
+                        except OSError:
+                            data = b''
+                        chunks_q.put(data)
+                        if not data:
+                            break
+
+                reader_thread = threading.Thread(target=_pump, daemon=True)
+                reader_thread.start()
+            else:
+                selector = selectors.DefaultSelector()
+                selector.register(out_fd, selectors.EVENT_READ)
+
+            def next_line() -> str:
+                nonlocal eof
+                while True:
+                    nl = buf.find(b'\n')
+                    if nl >= 0:
+                        raw = bytes(buf[: nl + 1])
+                        del buf[: nl + 1]
+                        return raw.decode('utf-8', errors='replace')
+                    if eof:
+                        if buf:
+                            raw = bytes(buf)
+                            buf.clear()
+                            return raw.decode('utf-8', errors='replace')
+                        return ''
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise TimeoutError('native key replay timed out')
+                    if chunks_q is not None:
+                        try:
+                            chunk = chunks_q.get(timeout=remaining)
+                        except queue.Empty as err:
+                            raise TimeoutError('native key replay timed out') from err
+                    else:
+                        assert selector is not None
+                        if not selector.select(remaining):
+                            raise TimeoutError('native key replay timed out')
+                        chunk = os.read(out_fd, 65536)
+                    if not chunk:
+                        eof = True
+                    else:
+                        buf.extend(chunk)
+
             expected = 0
             deaths = 0
             while True:
@@ -132,19 +164,39 @@ def run_control(command, folder, game, inputs, snapshots):
                 process.stdin.write(f'step 1 {inputs[frame]}\n'.encode('ascii'))
                 process.stdin.flush()
                 expected += 1
-            if buf:
-                log.write(buf.decode('utf-8', errors='replace'))
-                buf.clear()
-            tail, _ = process.communicate(timeout=max(1, deadline - time.monotonic()))
-            if tail:
-                log.write(tail.decode('utf-8', errors='replace'))
+
+            # Drain remaining raw bytes BEFORE decoding so multibyte UTF-8
+            # sequences straddling the final snapshot boundary stay intact.
+            trailing = bytearray(buf)
+            buf.clear()
+            if chunks_q is not None:
+                while not eof:
+                    remaining = max(0.1, deadline - time.monotonic())
+                    try:
+                        chunk = chunks_q.get(timeout=remaining)
+                    except queue.Empty:
+                        break
+                    if not chunk:
+                        eof = True
+                    else:
+                        trailing.extend(chunk)
+                process.wait(timeout=max(1, deadline - time.monotonic()))
+            else:
+                tail, _ = process.communicate(timeout=max(1, deadline - time.monotonic()))
+                if tail:
+                    trailing.extend(tail)
+            if trailing:
+                log.write(trailing.decode('utf-8', errors='replace'))
             if process.returncode:
                 raise RuntimeError(f'native replay exited with {process.returncode}')
         finally:
-            selector.close()
+            if selector is not None:
+                selector.close()
             if process.poll() is None:
                 process.kill()
                 process.communicate()
+            if reader_thread is not None:
+                reader_thread.join(timeout=1.0)
     (folder / 'observations.json').write_text(json.dumps(observations, indent=2) + '\n')
 
 

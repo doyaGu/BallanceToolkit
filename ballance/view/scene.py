@@ -14,7 +14,7 @@ import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 
-from ..core.nmo import Nmo, field_values, matrix_of, place, turn
+from ..core.nmo import Nmo, compose_matrix, field_values, matrix_of, place, turn
 from ..core.obj import Triangle, read_obj
 from ..core.project import mesh_owners, object_mesh
 
@@ -57,21 +57,23 @@ def _cached(path: Path, nmo: Nmo) -> Path:
             nmo.export_meshes(path, stage / 'meshes')
             groups_by_id: dict[int, list[str]] = {}
             groups_by_name: dict[str, list[str]] = {}
+            has_member_ids = False
             for group, members in nmo.groups(path).items():
                 for member in members:
                     mid = member.get('id')
                     if mid is not None:
+                        has_member_ids = True
                         groups_by_id.setdefault(mid, []).append(group)
-                    groups_by_name.setdefault(member['name'], []).append(group)
+                    else:
+                        groups_by_name.setdefault(member['name'], []).append(group)
             objects = []
             for obj in nmo.objects(path, 'CK3dObject'):
                 fields = field_values(obj)
                 oid = obj.get('id')
-                obj_groups = (
-                    groups_by_id.get(oid, [])
-                    if oid is not None and oid in groups_by_id
-                    else groups_by_name.get(obj['name'], [])
-                )
+                if oid is not None and has_member_ids:
+                    obj_groups = groups_by_id.get(oid, [])
+                else:
+                    obj_groups = groups_by_name.get(obj['name'], [])
                 objects.append(
                     {
                         'id': oid,
@@ -142,31 +144,9 @@ def load_project(folder: Path, hidden: bool = False) -> list[SceneObject]:
                 continue
             transform = obj.get('transform', {})
             pos = transform.get('position', [0, 0, 0])
-            rx, ry, rz = (math.radians(a) for a in transform.get('rotation_euler_deg', [0, 0, 0]))
-            sx, sy, sz = transform.get('scale', [1, 1, 1])
-            cx, sxx = math.cos(rx), math.sin(rx)
-            cy, syy = math.cos(ry), math.sin(ry)
-            cz, szz = math.cos(rz), math.sin(rz)
-            # Compose scale -> Rx -> Ry (left-handed: +90 deg takes X to -Z) -> Rz -> translate,
-            # matching scene_authoring.c (for pure Y rotation this reduces to (x*cy+z*syy, y, -x*syy+z*cy)).
-            m = [
-                sx * (cy * cz + syy * sxx * szz),
-                sx * (cx * szz),
-                sx * (-syy * cz + cy * sxx * szz),
-                0.0,
-                sy * (-cy * szz + syy * sxx * cz),
-                sy * (cx * cz),
-                sy * (syy * szz + cy * sxx * cz),
-                0.0,
-                sz * (syy * cx),
-                sz * (-sxx),
-                sz * (cy * cx),
-                0.0,
-                float(pos[0]),
-                float(pos[1]),
-                float(pos[2]),
-                1.0,
-            ]
+            rot = transform.get('rotation_euler_deg', [0, 0, 0])
+            scale = transform.get('scale', [1, 1, 1])
+            m = compose_matrix(pos, rot, scale)
             triangles = [
                 Triangle(
                     t.material,

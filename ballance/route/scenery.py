@@ -13,6 +13,7 @@ from ..game.measures import (
     BALLOON_STICKS,
     BALLOON_TOWERS,
     CHECKPOINT_TOWERS,
+    CLASH_HEADROOM,
     START_OPENING,
     START_TOWERS,
     STICK_HALF,
@@ -28,19 +29,19 @@ from . import attachments
 
 
 TOWER_ROOF = 18.0
-PILLAR_DROP = 328.0
 
 
 def on_floor(
     layout: Layout, x: float, z: float, half: float, y: float | None = None
 ) -> bool:
-    """Whether a square of half width half at (x, z) lies over a floor cell,
-    freeform floor extra, or the start's/checkpoint's floor.
+    """Whether a physical square of half width half at (x, z) collides with a
+    floor cell, freeform floor extra, or start/checkpoint floor.
 
-    When y is given (the lamp/pole datum), floors strictly above the tower roof
-    (floor bottom > y + TOWER_ROOF) or below the column shaft (< y - PILLAR_DROP)
-    do not block placement; floors at or below y still conflict with the tower
-    and its supporting column.
+    When y is given (the physical Tower base datum, spanning [y, y + TOWER_ROOF]),
+    only floors whose slab + ball headroom [fy - WALL, fy + CLASH_HEADROOM]
+    intersect [y, y + TOWER_ROOF] conflict; lower decks far below (traversed only
+    by the non-physical decorative Pillar column) and high overpasses above
+    y + TOWER_ROOF do not block the physical Tower.
     """
     for floors in (f for sector in layout.sectors for f in sector.floors):
         for (i, j), p_idx in floors.cells.items():
@@ -49,7 +50,7 @@ def on_floor(
                 if y is not None:
                     piece = floors.pieces[p_idx]
                     fy = piece.height(i, j)
-                    if fy - WALL > y + TOWER_ROOF or fy < y - PILLAR_DROP:
+                    if fy - WALL > y + TOWER_ROOF or fy + CLASH_HEADROOM < y:
                         continue
                 return True
     for part in layout.parts:
@@ -65,13 +66,15 @@ def on_floor(
             by0, by1 = min(p[1] for p in pts), max(p[1] for p in pts)
             bz0, bz1 = min(p[2] for p in pts), max(p[2] for p in pts)
             if bx0 - half < x < bx1 + half and bz0 - half < z < bz1 + half:
-                if y is None or not (by0 > y + TOWER_ROOF or by1 < y - PILLAR_DROP):
+                if y is None or not (by0 > y + TOWER_ROOF or by1 + CLASH_HEADROOM < y):
                     return True
     for marker in [(layout.start[0], layout.marker_y, layout.start[1])] + [
         m for m, _ in layout.checkpoints
     ]:
         if math.hypot(marker[0] - x, marker[2] - z) < START_OPENING + half + 2:
-            if y is None or not (marker[1] - WALL > y + TOWER_ROOF or marker[1] < y - PILLAR_DROP):
+            if y is None or not (
+                marker[1] - WALL > y + TOWER_ROOF or marker[1] + CLASH_HEADROOM < y
+            ):
                 return True
     return False
 
@@ -138,10 +141,12 @@ class _Clearance:
         self.floor_space = Space()
         self.occupied = Space()
         self.solid_by_part = {}
+        self.surface_by_part = {}
         for part in layout.parts:
             pid = part_id(part)
             solids, rooms = part_boxes(part, assets)
             self.solid_by_part[pid] = solids
+            self.surface_by_part[pid] = attachments.part_surface_triangles(part, assets)
             for box in solids:
                 self.floor_space.add(Volume(pid, 'floor solid', _inset(box)))
             for box in rooms:
@@ -161,14 +166,14 @@ class _Clearance:
         return result
 
     def conflicts(self, boxes, owner, parent=None, kinds=()):
+        # Physical Tower (Phys_Floors) must clear ALL floor solids and headroom,
+        # including its own parent's floor/module meshes. Decorative Pillar/Stick
+        # columns only check route_space (rails, passages, mechanisms, departure)
+        # and scenery separation.
         physical = [b for b, k in zip(boxes, kinds) if k == 'Tower'] if kinds else []
         return (
             self.space.query(boxes, margin=SCENERY_MARGIN, first=True)
-            or (
-                self.floor_space.query(physical, ignore=(parent,) if parent else (), first=True)
-                if physical
-                else []
-            )
+            or (self.floor_space.query(physical, first=True) if physical else [])
             or self.occupied.query(boxes, ignore=(owner,), first=True)
         )
 
@@ -191,7 +196,13 @@ def fit(layout, assets, lamps, poles, rules=None):
         raise ValueError('scenery rules must be an ID-to-rule object')
     clearance = _Clearance(layout, assets)
     actors = attachments.candidates(
-        layout, lamps, poles, clearance.solid_by_part, clearance.boxes, rules
+        layout,
+        lamps,
+        poles,
+        clearance.solid_by_part,
+        clearance.boxes,
+        rules,
+        surface_by_part=clearance.surface_by_part,
     )
     if len(poles) == 2 and not attachments.symmetric(poles, layout.balloon):
         raise ValueError('finish pole pair must be symmetric on opposite sides of the balloon')
@@ -207,7 +218,9 @@ def fit(layout, assets, lamps, poles, rules=None):
         def attached(candidate):
             if actor['role'] == 'pillar' or rule['mode'] == 'attached':
                 return attachments.supported(
-                    clearance.boxes(candidate, kinds, actor['turn'])[0], actor['regions']
+                    clearance.boxes(candidate, kinds, actor['turn'])[0],
+                    actor['regions'],
+                    actor.get('surface_tris'),
                 )
             return True
 
@@ -248,7 +261,9 @@ def fit(layout, assets, lamps, poles, rules=None):
             if chosen is None and rule['allow_brace']:
                 # The anchor itself must still be under the owning platform.
                 # A beam reaching toward an arbitrary old position is no attachment.
-                if not attachments.supported(original[0], actor['regions']):
+                if not attachments.supported(
+                    original[0], actor['regions'], actor.get('surface_tris')
+                ):
                     raise ValueError(
                         f'{actor["id"]}: brace anchor is not under parent {actor["parent"]}'
                     )
@@ -293,7 +308,7 @@ def fit(layout, assets, lamps, poles, rules=None):
             else 'kept'
         )
         binding = {
-            **actor,
+            **{k: v for k, v in actor.items() if k != 'surface_tris'},
             'kinds': list(kinds),
             'position': chosen,
             'brace': brace,

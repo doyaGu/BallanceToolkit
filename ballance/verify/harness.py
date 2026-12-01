@@ -523,6 +523,11 @@ def _probe_script(
         plan.link(script, (physics, 'output:Out1'), (impulse, 'input:In'))
 
 
+def _effective_data_dir() -> Path:
+    raw = os.environ.get('NMO_DATA_DIR')
+    return Path(raw).resolve() if raw else DATA_DIR.resolve()
+
+
 def write(
     out: Path,
     nmo: Nmo,
@@ -533,6 +538,7 @@ def write(
     probe_velocity=None,
     probe_delay_frames=0,
     probe_rehearsal_position=None,
+    data_dir: Path | None = None,
 ) -> None:
     """Write native gameplay, optionally with an isolated local contact probe.
 
@@ -542,8 +548,9 @@ def write(
     """
     if probe_position is not None and probe_physics is None:
         raise ValueError('a local probe requires native ball physics parameters')
+    resolved_data = data_dir.resolve() if data_dir is not None else _effective_data_dir()
     env = dict(os.environ)
-    env.setdefault('NMO_DATA_DIR', str(DATA_DIR))
+    env['NMO_DATA_DIR'] = str(resolved_data)
 
     def run(*args: str) -> str:
         result = subprocess.run([nmo.executable, *args], capture_output=True, text=True, env=env)
@@ -737,11 +744,20 @@ def write(
 CACHE = Path(tempfile.gettempdir()) / 'ballance-harness'
 
 
-def _cache_fingerprint(nmo: Nmo) -> str:
+def _cache_fingerprint(nmo: Nmo, data_dir: Path | None = None) -> str:
+    resolved_data = data_dir.resolve() if data_dir is not None else _effective_data_dir()
     h = hashlib.sha256()
-    for p in (Path(__file__), DATA_DIR / 'virtools_operation_types.json'):
-        if p.is_file():
-            h.update(p.read_bytes())
+    me = Path(__file__)
+    if me.is_file():
+        h.update(me.read_bytes())
+    h.update(f'data_dir:{resolved_data}\0'.encode('utf-8'))
+    if resolved_data.is_dir():
+        for tbl in sorted(resolved_data.glob('*.json')):
+            if tbl.is_file():
+                h.update(tbl.name.encode('utf-8'))
+                h.update(b'\0')
+                h.update(tbl.read_bytes())
+                h.update(b'\0')
     exe = Path(nmo.executable)
     if exe.is_file():
         st = exe.stat()
@@ -762,7 +778,8 @@ def setup_ms(sector: int) -> int:
 def ensure(nmo: Nmo, sector: int = 1, ball: str = 'Wood') -> Path:
     """The harness starting at sector with ball, keyed by harness/table/CLI
     fingerprint and published atomically so concurrent workers never race."""
-    tag = _cache_fingerprint(nmo)
+    data_dir = _effective_data_dir()
+    tag = _cache_fingerprint(nmo, data_dir=data_dir)
     name = (
         f'test_base_{tag}.cmo'
         if sector == 1 and ball == 'Wood'
@@ -771,5 +788,5 @@ def ensure(nmo: Nmo, sector: int = 1, ball: str = 'Wood') -> Path:
     path = CACHE / name
     if not path.is_file():
         path.parent.mkdir(parents=True, exist_ok=True)
-        write(path, nmo, sector, ball)
+        write(path, nmo, sector, ball, data_dir=data_dir)
     return path

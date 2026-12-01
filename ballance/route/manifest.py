@@ -9,7 +9,13 @@ from pathlib import Path
 
 from ..core.geometry import turn_of
 from ..core.obj import Mesh
-from ..game.catalog import LEVEL_GROUPS, RAIL_GROUPS, RAILING_GROUPS, STONE_FLOOR_GROUPS
+from ..game.catalog import (
+    LEVEL_GROUPS,
+    RAIL_GROUPS,
+    RAILING_GROUPS,
+    STONE_BLOCK_GROUPS,
+    STONE_FLOOR_GROUPS,
+)
 from ..game.measures import FIRST_RESET_ABOVE, RESET_ABOVE, SKY_BELOW
 from .assets import Assets
 from .layout import Layout
@@ -206,6 +212,8 @@ def _floors(manifest: Manifest, assets: Assets, layout: Layout) -> None:
         floor_files = sector.floor_files or [f'sector{index}.obj']
         for chunk_num, obj_name in enumerate(floor_files, start=2):
             manifest.add(f'A{index:02d}_Floor_{chunk_num:02d}', obj_name, [0, 0, 0], STONE_FLOOR_GROUPS)
+        for chunk_num, obj_name in enumerate(sector.block_files, start=1):
+            manifest.add(f'A{index:02d}_Block_{chunk_num:02d}', obj_name, [0, 0, 0], STONE_BLOCK_GROUPS)
         rail_files = sector.rail_files or ([f'rails{index}.obj'] if sector.rails.runs else [])
         for chunk_num, obj_name in enumerate(rail_files, start=1):
             manifest.add(f'A{index:02d}_Rail_{chunk_num:02d}', obj_name, [0, 0, 0], RAIL_GROUPS)

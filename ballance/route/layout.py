@@ -72,6 +72,7 @@ class Sector:
     decoration: Mesh = field(default_factory=Mesh)
     railings: list[list[tuple[float, float, float]]] = field(default_factory=list)
     floor_files: list[str] = field(default_factory=list)
+    block_files: list[str] = field(default_factory=list)
     rail_files: list[str] = field(default_factory=list)
     railing_files: list[str] = field(default_factory=list)
     rib_files: list[str] = field(default_factory=list)

@@ -12,22 +12,26 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from ballance.core.nmo import Nmo, matrix_of
+from ballance.core.nmo import Nmo, compose_matrix, matrix_of, place
 from ballance.core.obj import Mesh, read_obj, write_box
+from ballance.core import project as core_project
 from ballance.extract import check as level_check
 from ballance.game.resources import resource
-from ballance.kit import sculpt
+from ballance.kit import railings, sculpt
 from ballance.kit.floors import Floors
 from ballance.kit.rails import Beam, Rails, Ring
 from ballance.route import (
     assets as route_assets,
+    attachments as route_attachments,
     build,
     falls,
     incremental,
     layout as route_layout,
     manifest as route_manifest,
     props as route_props,
+    scenery as route_scenery,
 )
+from ballance.verify import harness as verify_harness
 from ballance.view import scene as view_scene
 
 
@@ -683,6 +687,549 @@ class BatchRemediationRegressionTests(unittest.TestCase):
             parts = resource(res_name)['parts']
             part = next(p for p in parts if p['name'] == part_name)
             self.assertNotIn('Shadow', part['groups'])
+
+    def test_cross_sector_single_slope_subdivides_and_clears_external_receiver(self):
+        # Single long sloping road rising from y=-5 to y=+5 (underside -10..0)
+        # passing over an external lower deck at x=15..25, y=-12 (top -12, ball top -8).
+        g = Floors((0.0, 0.0))
+        g.road(0.0, 0.0, 30.0, 5.0, -5.0, 5.0)
+        sec = route_layout.Sector(1)
+        sec.floors = [g]
+        ext_lower = [(15.0, 25.0, -17.0, -12.0, -2.5, 7.5)]
+        chunks = build.split_sector_floors(sec, external_receivers=ext_lower)
+        self.assertGreaterEqual(len(chunks), 2)
+        # Every chunk overlapping ext_lower in XZ must keep fmin.y > -12 + 4.0 (-8.0).
+        for ch in chunks:
+            bb = build._mesh_bbox(ch)
+            assert bb is not None
+            if min(bb[1], 25.0) - max(bb[0], 15.0) > 0.1 and min(bb[5], 7.5) - max(bb[4], -2.5) > 0.1:
+                self.assertGreater(bb[2], -8.0, f'chunk {bb} dips into lower deck ball band')
+
+    def test_shadow_checker_uses_exact_xz_triangle_intersection(self):
+        nmo, state = CheckLevelGateTests._mock_nmo(self)
+        state['groups']['Shadow'] = [{'id': 4, 'name': 'A01_Floor_01'}]
+        # 1) Huge lower triangle (0..100) + small upper triangle inside it at y=10
+        # whose centroids land in completely different cells -> MUST flag overlap!
+        state['meshes'][0]['fields'][1]['items'] = [
+            {'fields': [{'name': 'position', 'value': '(0, 0, 0)'}, {'name': 'normal', 'value': '(0, 1, 0)'}]},
+            {'fields': [{'name': 'position', 'value': '(0, 0, 100)'}, {'name': 'normal', 'value': '(0, 1, 0)'}]},
+            {'fields': [{'name': 'position', 'value': '(100, 0, 0)'}, {'name': 'normal', 'value': '(0, 1, 0)'}]},
+            {'fields': [{'name': 'position', 'value': '(5, 10, 5)'}, {'name': 'normal', 'value': '(0, 1, 0)'}]},
+            {'fields': [{'name': 'position', 'value': '(5, 10, 8)'}, {'name': 'normal', 'value': '(0, 1, 0)'}]},
+            {'fields': [{'name': 'position', 'value': '(8, 10, 5)'}, {'name': 'normal', 'value': '(0, 1, 0)'}]},
+        ]
+        state['meshes'][0]['fields'][2]['items'] = [0, 1, 2, 3, 4, 5]
+        rep1 = level_check.check(Path('DiffTriangulation.NMO'), nmo)
+        ov = [it for it in rep1.items if it['code'] == 'shadow_vertical_overlap']
+        self.assertEqual(len(ov), 1)
+        self.assertEqual(ov[0].get('objects'), ['A01_Floor_01'])
+
+        # 2) Two disjoint small triangles in the SAME 2x2 cell separated by dy=4 -> MUST NOT flag!
+        state['meshes'][0]['fields'][1]['items'] = [
+            {'fields': [{'name': 'position', 'value': '(0.0, 0, 0.0)'}, {'name': 'normal', 'value': '(0, 1, 0)'}]},
+            {'fields': [{'name': 'position', 'value': '(0.0, 0, 0.5)'}, {'name': 'normal', 'value': '(0, 1, 0)'}]},
+            {'fields': [{'name': 'position', 'value': '(0.5, 0, 0.0)'}, {'name': 'normal', 'value': '(0, 1, 0)'}]},
+            {'fields': [{'name': 'position', 'value': '(1.0, 4, 1.0)'}, {'name': 'normal', 'value': '(0, 1, 0)'}]},
+            {'fields': [{'name': 'position', 'value': '(1.0, 4, 1.5)'}, {'name': 'normal', 'value': '(0, 1, 0)'}]},
+            {'fields': [{'name': 'position', 'value': '(1.5, 4, 1.0)'}, {'name': 'normal', 'value': '(0, 1, 0)'}]},
+        ]
+        rep2 = level_check.check(Path('SameCellDisjoint.NMO'), nmo)
+        self.assertNotIn('shadow_vertical_overlap', {it['code'] for it in rep2.items})
+
+    def test_compose_matrix_and_load_project_match_c_authoring(self):
+        # Verify Euler [0, 90, 90] with non-uniform scale matches scene_authoring.c:
+        # local +X maps to -Z scaled by sx.
+        m = compose_matrix([10.0, 20.0, 30.0], [0.0, 90.0, 90.0], [2.0, 3.0, 4.0])
+        p = place(m, (1.0, 0.0, 0.0))
+        self.assertAlmostEqual(p[0], 10.0, places=5)
+        self.assertAlmostEqual(p[1], 20.0, places=5)
+        self.assertAlmostEqual(p[2], 28.0, places=5)
+        if os.environ.get('NMO_TEST_CLI'):
+            with tempfile.TemporaryDirectory() as tmp:
+                folder = Path(tmp)
+                write_box(folder / 'b.obj', (0.0, 1.0, 0.0, 1.0, 0.0, 1.0))
+                manifest = {
+                    'version': 1,
+                    'document': {'name': 'XformTest', 'kind': 'objects'},
+                    'scenes': [
+                        {
+                            'name': 'XformTest',
+                            'objects': [
+                                {
+                                    'name': 'Obj_01',
+                                    'class': 'CK3dObject',
+                                    'mesh': {'obj': 'b.obj'},
+                                    'transform': {
+                                        'position': [10.0, 20.0, 30.0],
+                                        'rotation_euler_deg': [30.0, 90.0, 45.0],
+                                        'scale': [2.0, 3.0, 4.0],
+                                    },
+                                    'groups': [],
+                                }
+                            ],
+                        }
+                    ],
+                }
+                (folder / 'manifest.json').write_text(json.dumps(manifest), encoding='utf-8')
+                nmo = Nmo(os.environ['NMO_TEST_CLI'])
+                out_nmo = folder / 'out.nmo'
+                nmo.run('patch', 'apply', '--project', str(folder / 'manifest.json'), '-o', str(out_nmo))
+                objs = nmo.objects(out_nmo, 'CK3dObject')
+                c_mat = matrix_of(
+                    next(f['value'] for f in objs[0]['fields'] if f['name'] == 'world_matrix')
+                )
+                py_mat = compose_matrix([10.0, 20.0, 30.0], [30.0, 90.0, 45.0], [2.0, 3.0, 4.0])
+                for a, b in zip(c_mat, py_mat):
+                    self.assertAlmostEqual(a, b, places=4)
+
+    def test_pack_release_block_codes_preserves_existing_output(self):
+        if not os.environ.get('NMO_TEST_CLI'):
+            self.skipTest('NMO_TEST_CLI not set')
+        route = {'start': {'heading': '+x'}, 'sectors': [[{'road': 10}]]}
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            proj = root / 'proj'
+            self.assertEqual(build.build(route, proj, None, 'Preserve'), 0)
+            target = root / 'release.nmo'
+            sentinel = b'ORIGINAL-GOOD-RELEASE-BYTES'
+            target.write_bytes(sentinel)
+            nmo = Nmo(os.environ['NMO_TEST_CLI'])
+            with self.assertRaisesRegex(ValueError, 'blocked'):
+                core_project.pack_release(
+                    proj, target, nmo, compress=0, check=True, strict=False, block_codes=('no_checkpoints',)
+                )
+            self.assertEqual(target.read_bytes(), sentinel)
+
+    def test_scenery_on_floor_ignores_distant_lower_deck_and_rejects_mid_slab_pillar(self):
+        lay = route_layout.Layout({'start': {'heading': '+x'}, 'sectors': [[{'area': [20, 20]}]]})
+        area_part = next(p for p in lay.parts if p.what == 'area')
+        tris = route_attachments.part_surface_triangles(area_part)
+        xs = [p[0] for t in tris for p in t.points]
+        zs = [p[2] for t in tris for p in t.points]
+        cx, cz = (min(xs) + max(xs)) / 2.0, (min(zs) + max(zs)) / 2.0
+        # Lower floor at y=0 does not block a Tower sitting 100 units above it.
+        self.assertFalse(route_scenery.on_floor(lay, cx, cz, 3.2, y=100.0))
+        self.assertTrue(route_scenery.on_floor(lay, cx, cz, 3.2, y=0.0))
+        # Pillar capital floating inside a flat floor slab (top=-2 between -5 and 0) fails contact.
+        regions = [(min(xs), max(xs), -5.0, 0.7, min(zs), max(zs))]
+        self.assertFalse(
+            route_attachments.supported(
+                (cx - 2.0, cx + 2.0, -330.0, -2.0, cz - 2.0, cz + 2.0), regions, tris
+            )
+        )
+        self.assertTrue(
+            route_attachments.supported(
+                (cx - 2.0, cx + 2.0, -330.0, -5.0, cz - 2.0, cz + 2.0), regions, tris
+            )
+        )
+
+    def test_props_negative_indices_uv_nan_and_eager_def_schema(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp)
+            obj = p / 'neg.obj'
+            obj.write_text('v 0 0 0\nv 1 0 0\nv 0 0 1\nf 1 2 3\nf -3 -2 -1\n', encoding='utf-8')
+            self.assertEqual(route_props._raw_obj_vertex_count(obj), 3)
+            bad_uv = p / 'bad_uv.obj'
+            bad_uv.write_text(
+                'usemtl Floor_Top_Flat\nv 0 0 0\nv 1 0 0\nv 0 0 1\nvt nan 0\nvn 0 1 0\n'
+                'f 1/1/1 2/1/1 3/1/1\n',
+                encoding='utf-8',
+            )
+            with self.assertRaisesRegex(ValueError, 'texture coordinate'):
+                route_props._validate_obj(bad_uv, {'Floor_Top_Flat'}, 'bad_uv')
+            with self.assertRaisesRegex(ValueError, 'uv_scale'):
+                route_props._validate_uv_scale(True, 'bool_scale')
+            with self.assertRaisesRegex(ValueError, 'uv_scale'):
+                route_props._validate_uv_scale(float('nan'), 'nan_scale')
+            # Unused prop_def with mutually exclusive obj + parts fails eagerly.
+            lay = route_layout.Layout({'start': {'heading': '+x'}, 'sectors': [[{'road': 10}]]})
+            with self.assertRaisesRegex(ValueError, 'exactly one'):
+                route_props.prepare(
+                    {'prop_defs': {'bad': {'obj': 'a.obj', 'parts': [{'box': [1, 1, 1]}]}}},
+                    lay,
+                    p,
+                    [],
+                )
+
+    def test_railings_reject_180_reversal_and_falls_empty_and_matrix_strictness(self):
+        with self.assertRaisesRegex(ValueError, '180'):
+            railings.centre_line([(0.0, 0.0, 0.0), (10.0, 0.0, 0.0), (0.0, 0.0, 0.0)])
+        with self.assertRaisesRegex(ValueError, 'no physical floor'):
+            falls.fall_boxes([])
+        self.assertEqual(matrix_of('1 0 0 0 0 1 0 0 0 0 1 0 0 0 0'), [])
+        self.assertEqual(matrix_of('1 0 0 0 0 nan 0 0 0 0 1 0 0 0 0 1'), [])
+
+    def test_harness_fingerprint_tracks_effective_nmo_data_dir(self):
+        nmo = Nmo('nmo')
+        with tempfile.TemporaryDirectory() as d1, tempfile.TemporaryDirectory() as d2:
+            (Path(d1) / 'virtools_operation_types.json').write_text('{"a": 1}', encoding='utf-8')
+            (Path(d2) / 'virtools_operation_types.json').write_text('{"a": 2}', encoding='utf-8')
+            old = os.environ.get('NMO_DATA_DIR')
+            try:
+                os.environ['NMO_DATA_DIR'] = d1
+                fp1 = verify_harness._cache_fingerprint(nmo)
+                os.environ['NMO_DATA_DIR'] = d2
+                fp2 = verify_harness._cache_fingerprint(nmo)
+                self.assertNotEqual(fp1, fp2)
+            finally:
+                if old is None:
+                    os.environ.pop('NMO_DATA_DIR', None)
+                else:
+                    os.environ['NMO_DATA_DIR'] = old
+
+    def test_check_flags_malformed_shadow_matrix_vertex_and_idless_entities(self):
+        nmo, state = CheckLevelGateTests._mock_nmo(self)
+        # Strip IDs from all entities & groups to verify ID-less mock entities still run checks.
+        for ent in state['entities']:
+            ent.pop('id', None)
+        for members in state['groups'].values():
+            for m in members:
+                m.pop('id', None)
+        state['entities'][1]['fields'][1]['value'] = 'VX_MOVEABLE_VISIBLE|VX_MOVEABLE_WORLDALIGNED'
+        state['entities'][3]['fields'][2]['value'] = '(1,0,0,0; 0,nan,0,0; 0,0,1,0; 0,0,0,1)'
+        state['groups']['Shadow'] = [{'name': 'A01_Floor_01'}]
+        rep = level_check.check(Path('BadMat.NMO'), nmo)
+        codes = {it['code'] for it in rep.items}
+        self.assertIn('worldaligned_transformed', codes)
+        self.assertIn('invalid_entity_matrix', codes)
+
+    def test_area_blocks_emit_outside_shadow_without_fragmenting_floor(self):
+        route = {
+            'start': {'heading': '+x'},
+            'sectors': [
+                [
+                    {'road': 10},
+                    {
+                        'area': [20, 20],
+                        'blocks': [[5, 5, 15], [5, -5, 10], [15, 5, 5]],
+                    },
+                    {'road': 10},
+                ]
+            ],
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / 'proj'
+            rc = build.build(route, out, None, 'BlocksTest')
+            self.assertEqual(rc, 0)
+            self.assertTrue((out / 'blocks1.obj').is_file())
+            manifest = json.loads((out / 'manifest.json').read_text(encoding='utf-8'))
+            objs = {o['name']: o for o in manifest['scenes'][0]['objects']}
+            self.assertIn('A01_Block_01', objs)
+            self.assertIn('Phys_Floors', objs['A01_Block_01']['groups'])
+            self.assertNotIn('Shadow', objs['A01_Block_01']['groups'])
+            floor_objs = [n for n in objs if n.startswith('A01_Floor_') and n != 'A01_Floor_01']
+            self.assertEqual(len(floor_objs), 1)
+
+    def test_builder_and_checker_share_exact_xz_overlap_on_large_plus_inner_triangle(self):
+        # Exact shared fixture: large lower triangle (0..20) + small inner upper
+        # triangle (2..4) at y=10 with different centroids.
+        def _stacked_extra(mesh, _x, _z):
+            mesh.triangle(
+                'Floor_Top_Flat',
+                (0.0, 1.0, 0.0),
+                ((0.0, 0.0, 0.0), (0.0, 0.0)),
+                ((0.0, 0.0, 20.0), (0.0, 1.0)),
+                ((20.0, 0.0, 0.0), (1.0, 0.0)),
+            )
+            mesh.triangle(
+                'Floor_Top_Flat',
+                (0.0, 1.0, 0.0),
+                ((2.0, 10.0, 2.0), (0.0, 0.0)),
+                ((2.0, 10.0, 4.0), (0.0, 1.0)),
+                ((4.0, 10.0, 2.0), (1.0, 0.0)),
+            )
+
+        def _mesh_to_mock(m, mid):
+            faces = build._extract_mesh_faces(m)
+            verts = []
+            idxs = []
+            for _mat, _keys, pts in faces:
+                base = len(verts)
+                for x, y, z in pts:
+                    verts.append({'fields': [{'name': 'position', 'value': f'({x}, {y}, {z})'}]})
+                for k in range(1, len(pts) - 1):
+                    idxs.extend([base, base + k, base + k + 1])
+            return {
+                'id': mid,
+                'fields': [
+                    {'name': 'vertices', 'items': verts},
+                    {'name': 'face_vertex_indices', 'items': idxs},
+                ],
+            }
+
+        # Confirm raw unsplit mesh triggers shadow_vertical_overlap in checker.
+        raw = Mesh()
+        _stacked_extra(raw, 0.0, 0.0)
+        ident = '(1,0,0,0; 0,1,0,0; 0,0,1,0; 0,0,0,1)'
+        rep_raw = level_check.Report()
+        level_check._check_shadow_geometry(
+            [('Raw', {'current_mesh': 1, 'world_matrix': ident})],
+            {1: _mesh_to_mock(raw, 1)},
+            rep_raw,
+        )
+        self.assertIn('shadow_vertical_overlap', {it['code'] for it in rep_raw.items})
+
+        # Feed the exact same fixture into split_sector_floors(): must split cleanly
+        # so the checker reports zero shadow_vertical_overlap on the resulting chunks.
+        sec = route_layout.Sector()
+        sec.extras.append((_stacked_extra, (0.0, 0.0)))
+        chunks = build.split_sector_floors(sec)
+        self.assertGreaterEqual(len(chunks), 2)
+        for ch in chunks:
+            self.assertFalse(build._mesh_has_vertical_overlap(ch))
+        ents = [(f'Chunk_{i}', {'current_mesh': i + 1, 'world_matrix': ident}) for i in range(len(chunks))]
+        meshes = {i + 1: _mesh_to_mock(ch, i + 1) for i, ch in enumerate(chunks)}
+        rep_split = level_check.Report()
+        level_check._check_shadow_geometry(ents, meshes, rep_split)
+        self.assertNotIn('shadow_vertical_overlap', {it['code'] for it in rep_split.items})
+
+    def test_shadow_aabb_bleed_detects_interior_sloped_overlap_via_half_plane_clip(self):
+        # Upper horizontal triangle at y=10 (fmin.y=10); lower same-XZ triangle
+        # slopes from y=0 to y=10. No vertex satisfies both (ya - yb > 2.5) and
+        # (10 <= yb + 4.0), but the interior strip yb in [6.0, 7.5) satisfies both.
+        ident = '(1,0,0,0; 0,1,0,0; 0,0,1,0; 0,0,0,1)'
+
+        def _tri_mesh(mid, pts):
+            return {
+                'id': mid,
+                'fields': [
+                    {
+                        'name': 'vertices',
+                        'items': [
+                            {'fields': [{'name': 'position', 'value': f'({x}, {y}, {z})'}]}
+                            for x, y, z in pts
+                        ],
+                    },
+                    {'name': 'face_vertex_indices', 'items': [0, 1, 2]},
+                ],
+            }
+
+        upper = _tri_mesh(1, [(0.0, 10.0, 0.0), (0.0, 10.0, 10.0), (10.0, 10.0, 0.0)])
+        lower_bleed = _tri_mesh(2, [(0.0, 0.0, 0.0), (0.0, 10.0, 10.0), (10.0, 0.0, 0.0)])
+        rep = level_check.Report()
+        level_check._check_shadow_geometry(
+            [
+                ('Upper', {'current_mesh': 1, 'world_matrix': ident}),
+                ('Lower', {'current_mesh': 2, 'world_matrix': ident}),
+            ],
+            {1: upper, 2: lower_bleed},
+            rep,
+        )
+        bleed_items = [it for it in rep.items if it['code'] == 'shadow_aabb_bleed']
+        self.assertEqual(len(bleed_items), 1)
+        self.assertEqual(bleed_items[0]['pairs'], [['Upper', 'Lower']])
+        details = bleed_items[0]['pair_details']
+        self.assertEqual(len(details), 1)
+        self.assertEqual(len(details[0]['upper_world_sha256']), 64)
+        self.assertEqual(len(details[0]['lower_world_sha256']), 64)
+
+        # Negative control: lower triangle maxes at y=5.5 (< 10 - 4.0), so zero bleed.
+        lower_safe = _tri_mesh(3, [(0.0, 0.0, 0.0), (0.0, 5.5, 10.0), (10.0, 0.0, 0.0)])
+        rep_safe = level_check.Report()
+        level_check._check_shadow_geometry(
+            [
+                ('Upper', {'current_mesh': 1, 'world_matrix': ident}),
+                ('LowerSafe', {'current_mesh': 3, 'world_matrix': ident}),
+            ],
+            {1: upper, 3: lower_safe},
+            rep_safe,
+        )
+        self.assertNotIn('shadow_aabb_bleed', {it['code'] for it in rep_safe.items})
+
+    def test_incremental_and_cold_build_match_across_sub_millimeter_receiver_threshold(self):
+        # Construct a 2-sector route where Sector 2 crosses beneath Sector 1's
+        # descending ramp (s1 ymin=-11.7) right across the shadow hazard boundary
+        # (-15.7001 -> 1 chunk vs -15.6999 -> 5 chunks), where both values
+        # rounded identically to -15.700 under 3-decimal quantization.
+        def _make_route(s2_drop: float) -> dict:
+            return {
+                'start': {'heading': '+x'},
+                'sectors': [
+                    [
+                        {'road': 20, 'drop': 6.0},
+                        {'road': 10},
+                    ],
+                    [
+                        {'road': 10},
+                        {'turn': 'right'},
+                        {'road': 15, 'drop': s2_drop},
+                        {'turn': 'right'},
+                        {'road': 30},
+                        {'turn': 'right'},
+                        {'road': 25},
+                    ],
+                ],
+            }
+
+        route_a = _make_route(9.7001)
+        route_b = _make_route(9.6999)
+        lay_a = route_layout.Layout(route_a)
+        lay_b = route_layout.Layout(route_b)
+        ext_a, ctx_a = build._level_shadow_receivers(lay_a, None)
+        ext_b, ctx_b = build._level_shadow_receivers(lay_b, None)
+        self.assertTrue(ctx_a[0] and ctx_b[0])
+        self.assertEqual(len(build.split_sector_floors(lay_a.sectors[0], external_receivers=ext_a[0])), 1)
+        self.assertGreater(len(build.split_sector_floors(lay_b.sectors[0], external_receivers=ext_b[0])), 1)
+        # Lossless hex encoding ensures sub-millimeter differences invalidate Sector 1's key.
+        self.assertNotEqual(
+            incremental.keys(route_a, None, shadow_contexts=ctx_a)[0],
+            incremental.keys(route_b, None, shadow_contexts=ctx_b)[0],
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp)
+            inc_out = p / 'inc'
+            cold_out = p / 'cold'
+            self.assertEqual(build.build(route_a, inc_out, None, 'SubMm'), 0)
+            self.assertEqual(build.build(route_b, inc_out, None, 'SubMm', incremental=True), 0)
+            self.assertEqual(build.build(route_b, cold_out, None, 'SubMm', incremental=False), 0)
+            inc_objs = sorted(f.name for f in inc_out.glob('sector1*.obj'))
+            cold_objs = sorted(f.name for f in cold_out.glob('sector1*.obj'))
+            self.assertEqual(inc_objs, cold_objs)
+            self.assertGreater(len(cold_objs), 1)
+            for name in cold_objs:
+                self.assertEqual(
+                    core_project.digest(inc_out / name),
+                    core_project.digest(cold_out / name),
+                    f'incremental vs cold mismatch on {name}',
+                )
+
+    def test_intra_shadow_check_dense_planar_mesh_uses_bounded_memory(self):
+        import tracemalloc
+
+        ident = '(1,0,0,0; 0,1,0,0; 0,0,1,0; 0,0,0,1)'
+        # 20x20 grid = 800 coplanar triangles packed inside one 8x8 cell ([0,4]x[0,4]),
+        # plus 1 elevated triangle outside their XZ ([5,6]x[5,6], y=10) so the bucket
+        # itself spans > 2.5u vertically without any overlap.
+        verts = []
+        idxs = []
+        n = 20
+        step = 4.0 / n
+        for iz in range(n + 1):
+            for ix in range(n + 1):
+                verts.append(
+                    {'fields': [{'name': 'position', 'value': f'({ix * step}, 0.0, {iz * step})'}]}
+                )
+        for iz in range(n):
+            for ix in range(n):
+                v00 = iz * (n + 1) + ix
+                v10 = v00 + 1
+                v01 = v00 + (n + 1)
+                v11 = v01 + 1
+                idxs.extend([v00, v01, v10, v10, v01, v11])
+        base = len(verts)
+        for pt in [(5.0, 10.0, 5.0), (5.0, 10.0, 6.0), (6.0, 10.0, 5.0)]:
+            verts.append({'fields': [{'name': 'position', 'value': f'({pt[0]}, {pt[1]}, {pt[2]})'}]})
+        idxs.extend([base, base + 1, base + 2])
+        mesh = {
+            'id': 1,
+            'fields': [
+                {'name': 'vertices', 'items': verts},
+                {'name': 'face_vertex_indices', 'items': idxs},
+            ],
+        }
+        tracemalloc.start()
+        try:
+            rep = level_check.Report()
+            level_check._check_shadow_geometry(
+                [('DensePlanar', {'current_mesh': 1, 'world_matrix': ident})],
+                {1: mesh},
+                rep,
+            )
+            _, peak = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
+        self.assertNotIn('shadow_vertical_overlap', {it['code'] for it in rep.items})
+        # Previous O(N^2) pair-set approach peaked > 50 MB for 800 triangles.
+        self.assertLess(peak, 4 * 1024 * 1024, f'unexpected peak memory: {peak} bytes')
+
+    def test_long_sloped_platform_triangle_geometrically_clips_with_uvs_to_eliminate_bleed(self):
+        from ballance.kit.shapes import platform_triangle
+
+        # Reproduces Codex counterexample: single long platform_triangle rising
+        # from y=0 (x=0) to y=10 (x=30), with a lower platform under the high
+        # end (x in [20, 30], y=-1).
+        upper_verts = [(0.0, 0.0, 0.0), (30.0, 10.0, 0.0), (30.0, 10.0, 10.0)]
+        lower_verts = [(20.0, -1.0, 0.0), (30.0, -1.0, 0.0), (30.0, -1.0, 10.0)]
+
+        s1 = route_layout.Sector()
+        s1.extras.append((platform_triangle, (0.0, 0.0), upper_verts, 5.0))
+        s2 = route_layout.Sector()
+        s2.extras.append((platform_triangle, (0.0, 0.0), lower_verts, 5.0))
+
+        # Measure original upward-face area & UV linear relationship on unsplit upper mesh.
+        orig_probe = Mesh()
+        platform_triangle(orig_probe, 0.0, 0.0, upper_verts, 5.0)
+        orig_up_area = 0.0
+        for _mat, _keys, pts in build._extract_mesh_faces(orig_probe):
+            for tri in build._face_upward_tris(pts):
+                orig_up_area += _area(list(tri))
+
+        s2_raw = build._sector_raw_fragments(s2)
+        ext_for_s1 = [bb for _, _, bb, _ in s2_raw]
+        s1_chunks = build.split_sector_floors(s1, external_receivers=ext_for_s1)
+        s2_chunks = build.split_sector_floors(s2)
+        self.assertGreaterEqual(len(s1_chunks), 2)
+
+        # Verify total upward area preserved and all clipped UVs remain finite & linear.
+        split_up_area = 0.0
+        for ch in s1_chunks:
+            for _mat, keys, pts in build._extract_mesh_faces(ch):
+                for key in keys:
+                    uv_toks = key[1].split()
+                    self.assertEqual(uv_toks[0], 'vt')
+                    u_val, v_val = float(uv_toks[1]), float(uv_toks[2])
+                    self.assertTrue(math.isfinite(u_val) and math.isfinite(v_val))
+                for tri in build._face_upward_tris(pts):
+                    split_up_area += _area(list(tri))
+        self.assertAlmostEqual(split_up_area, orig_up_area, places=3)
+
+        # Feed emitted chunks into extract.check and confirm ZERO shadow_aabb_bleed.
+        def _mesh_to_mock(m, mid):
+            faces = build._extract_mesh_faces(m)
+            verts = []
+            idxs = []
+            for _mat, _keys, pts in faces:
+                base = len(verts)
+                for x, y, z in pts:
+                    verts.append({'fields': [{'name': 'position', 'value': f'({x}, {y}, {z})'}]})
+                for k in range(1, len(pts) - 1):
+                    idxs.extend([base, base + k, base + k + 1])
+            return {
+                'id': mid,
+                'fields': [
+                    {'name': 'vertices', 'items': verts},
+                    {'name': 'face_vertex_indices', 'items': idxs},
+                ],
+            }
+
+        ident = '(1,0,0,0; 0,1,0,0; 0,0,1,0; 0,0,0,1)'
+        ents = []
+        meshes = {}
+        mid = 1
+        for i, ch in enumerate(s1_chunks):
+            ents.append((f'S1/{i}', {'current_mesh': mid, 'world_matrix': ident}))
+            meshes[mid] = _mesh_to_mock(ch, mid)
+            mid += 1
+        for i, ch in enumerate(s2_chunks):
+            ents.append((f'S2/{i}', {'current_mesh': mid, 'world_matrix': ident}))
+            meshes[mid] = _mesh_to_mock(ch, mid)
+            mid += 1
+        rep = level_check.Report()
+        level_check._check_shadow_geometry(ents, meshes, rep)
+        codes = {it['code'] for it in rep.items}
+        self.assertNotIn('shadow_aabb_bleed', codes, rep.items)
+        self.assertNotIn('shadow_vertical_overlap', codes, rep.items)
+
+    def test_geometry_digest_is_lossless_for_sub_1e4_vertex_perturbations(self):
+        from ballance.core import shadow as shadow_geom
+
+        pts_a = [(0.0, 0.0, 0.0), (1.0, 0.0, 0.0), (0.0, 0.0, 1.0)]
+        pts_b = [(0.0, 0.00001, 0.0), (1.0, 0.0, 0.0), (0.0, 0.0, 1.0)]
+        self.assertNotEqual(
+            shadow_geom.geometry_digest(pts_a, [0, 1, 2]),
+            shadow_geom.geometry_digest(pts_b, [0, 1, 2]),
+        )
 
 
 if __name__ == '__main__':

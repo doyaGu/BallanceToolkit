@@ -75,12 +75,53 @@ def field_values(obj: dict) -> dict:
     return {f['name']: f.get('value') for f in obj['fields']}
 
 
-_FLOAT_RE = re.compile(r'[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?')
+_MATRIX_TOKEN_RE = re.compile(r'[^\s()\[\],;]+')
 
 
 def matrix_of(text: str) -> Matrix:
-    """The numbers of an exported matrix, "(a, b, c, d; ...)"."""
-    return [float(n) for n in _FLOAT_RE.findall(text or '')]
+    """The 16 finite floats of an exported 4x4 matrix, or [] if malformed."""
+    tokens = _MATRIX_TOKEN_RE.findall(text or '')
+    if len(tokens) != 16:
+        return []
+    out: list[float] = []
+    for tok in tokens:
+        try:
+            v = float(tok)
+        except ValueError:
+            return []
+        if not math.isfinite(v):
+            return []
+        out.append(v)
+    return out
+
+
+def compose_matrix(
+    position: tuple[float, float, float] | list[float] = (0.0, 0.0, 0.0),
+    rotation_euler_deg: tuple[float, float, float] | list[float] = (0.0, 0.0, 0.0),
+    scale: tuple[float, float, float] | list[float] = (1.0, 1.0, 1.0),
+) -> Matrix:
+    """Compose a 4x4 Virtools world matrix matching src/project/scene_authoring.c."""
+    rx, ry, rz = (math.radians(float(v)) for v in rotation_euler_deg)
+    cx, sx = math.cos(rx), math.sin(rx)
+    cy, sy = math.cos(ry), math.sin(ry)
+    cz, sz = math.cos(rz), math.sin(rz)
+    r00 = cy * cz
+    r01 = cy * sz
+    r02 = -sy
+    r10 = sx * sy * cz - cx * sz
+    r11 = sx * sy * sz + cx * cz
+    r12 = sx * cy
+    r20 = cx * sy * cz + sx * sz
+    r21 = cx * sy * sz - sx * cz
+    r22 = cx * cy
+    sx0, sy0, sz0 = (float(v) for v in scale)
+    px, py, pz = (float(v) for v in position)
+    return [
+        sx0 * r00, sx0 * r01, sx0 * r02, 0.0,
+        sy0 * r10, sy0 * r11, sy0 * r12, 0.0,
+        sz0 * r20, sz0 * r21, sz0 * r22, 0.0,
+        px, py, pz, 1.0,
+    ]
 
 
 def place(m: Matrix, p: tuple[float, float, float]) -> tuple[float, float, float]:

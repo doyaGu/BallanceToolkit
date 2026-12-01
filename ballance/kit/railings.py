@@ -64,7 +64,9 @@ def centre_line(path: list[Point3]) -> list[Point3]:
             continue
         u, v = _unit(ab), _unit(cb)
         angle = math.acos(max(-1.0, min(1.0, _dot(u, v))))
-        if angle > math.pi - 1e-6 or angle <= 1e-6:
+        if angle <= 1e-6:
+            raise ValueError('railing path cannot reverse 180 degrees onto itself')
+        if angle > math.pi - 1e-6:
             line.append(b)
             continue
         # the arc touching both legs, BEND from its middle (clamped to half shortest leg)

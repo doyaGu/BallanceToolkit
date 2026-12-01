@@ -66,6 +66,9 @@ LEVEL_GROUPS = [
 
 # A stone floor: physics, stone rolling and hit sounds, the ball's shadow.
 STONE_FLOOR_GROUPS = ['Phys_Floors', 'Sound_RollID_01', 'Sound_HitID_01', 'Shadow']
+# Solid stone obstacle blocks standing on a floor: physics + stone sounds, no shadow
+# (avoids projecting phantom ball shadows onto tall block tops when rolling past).
+STONE_BLOCK_GROUPS = ['Phys_Floors', 'Sound_RollID_01', 'Sound_HitID_01']
 # A wood floor: physics, wood rolling and hit sounds, the ball's shadow.
 WOOD_FLOOR_GROUPS = ['Phys_Floors', 'Sound_RollID_02', 'Sound_HitID_02', 'Shadow']
 # Rails: physics and the metal sounds, no shadow, as the originals' have.

@@ -132,15 +132,45 @@ def _raw_obj_vertex_count(path: Path) -> int:
             for tok in parts[1:]:
                 segs = tok.split('/')
                 vi = int(segs[0])
-                vi = v_n + vi if vi < 0 else vi
+                vi = v_n + vi + 1 if vi < 0 else vi
+                if not 1 <= vi <= v_n:
+                    raise ValueError(f'OBJ {path.name}: vertex index {segs[0]} out of range 1..{v_n}')
                 ti = int(segs[1]) if len(segs) > 1 and segs[1] else 0
                 if ti < 0:
                     ti = vt_n + ti + 1
+                if ti != 0 and not 1 <= ti <= vt_n:
+                    raise ValueError(f'OBJ {path.name}: texcoord index {segs[1]} out of range 1..{vt_n}')
                 ni = int(segs[2]) if len(segs) > 2 and segs[2] else 0
                 if ni < 0:
                     ni = vn_n + ni + 1
+                if ni != 0 and not 1 <= ni <= vn_n:
+                    raise ValueError(f'OBJ {path.name}: normal index {segs[2]} out of range 1..{vn_n}')
                 seen.add((vi, ti, ni))
     return len(seen)
+
+
+def _validate_uv_scale(value, label: str) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f'prop {label!r}: uv_scale must be a finite positive number')
+    val = float(value)
+    if not math.isfinite(val) or val <= 0.0:
+        raise ValueError(f'prop {label!r}: uv_scale must be a finite positive number')
+    return val
+
+
+def _validate_def_schema(spec: dict, label: str) -> None:
+    has_obj = 'obj' in spec
+    has_parts = 'parts' in spec
+    if has_obj == has_parts:
+        raise ValueError(f'prop {label!r} must specify exactly one of "obj" or "parts"')
+    if has_obj:
+        if not isinstance(spec['obj'], str) or not spec['obj']:
+            raise ValueError(f'prop {label!r}: "obj" must be a non-empty path string')
+    else:
+        if not isinstance(spec['parts'], list) or not spec['parts']:
+            raise ValueError(f'prop {label!r}: "parts" must be a non-empty list')
+    if 'uv_scale' in spec:
+        _validate_uv_scale(spec['uv_scale'], label)
 
 
 def _validate_obj(
@@ -163,6 +193,10 @@ def _validate_obj(
         a, b, c = tri.points
         if not all(math.isfinite(coord) for pt in (a, b, c) for coord in pt):
             raise ValueError(f'prop {label!r}: non-finite vertex position in {path.name}')
+        if tri.uvs is not None and not all(
+            math.isfinite(coord) for uv in tri.uvs for coord in uv
+        ):
+            raise ValueError(f'prop {label!r}: non-finite texture coordinate in {path.name}')
         ux, uy, uz = b[0] - a[0], b[1] - a[1], b[2] - a[2]
         vx, vy, vz = c[0] - a[0], c[1] - a[1], c[2] - a[2]
         cx, cy, cz = uy * vz - uz * vy, uz * vx - ux * vz, ux * vy - uy * vx
@@ -267,13 +301,8 @@ def _materialize_def(
     external_cache: dict[Path, tuple[str, list[Triangle], set[str], int]],
     label: str,
 ) -> tuple[str, list[Triangle], set[str], int]:
-    has_obj = 'obj' in spec
-    has_parts = 'parts' in spec
-    if has_obj == has_parts:
-        raise ValueError(f'prop {label!r} must specify exactly one of "obj" or "parts"')
-    if has_obj:
-        if not isinstance(spec['obj'], str) or not spec['obj']:
-            raise ValueError(f'prop {label!r}: "obj" must be a non-empty path string')
+    _validate_def_schema(spec, label)
+    if 'obj' in spec:
         src = _resolve_source_obj(spec['obj'], route_dir, label)
         if src in external_cache:
             return external_cache[src]
@@ -284,7 +313,7 @@ def _materialize_def(
         entry = (filename, tris, mats, verts)
         external_cache[src] = entry
         return entry
-    uv_scale = float(spec.get('uv_scale', 0.2))
+    uv_scale = _validate_uv_scale(spec.get('uv_scale', 0.2), label)
     sculpt = build_from_spec(spec['parts'], uv_scale=uv_scale)
     filename = _unique_filename(out, stem, used_files)
     dst = out / filename
@@ -337,6 +366,7 @@ def prepare(
         extra = set(spec) - _DEF_KEYS
         if extra:
             raise ValueError(f'prop_defs.{def_name} has unknown keys: {sorted(extra)}')
+        _validate_def_schema(spec, f'prop_defs.{def_name}')
         validated_defs[def_name] = spec
 
     space = None
