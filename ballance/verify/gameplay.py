@@ -115,10 +115,13 @@ def inspect(folder: Path, specification: dict, sector=1, finish=None):
                 dependencies = [
                     dep
                     for dep in contract['after']
-                    if outcomes[dep]['status'] != 'skipped'
-                    and (
-                        outcomes[dep]['status'] != 'passed'
-                        or outcomes[dep]['frame'] > observed['frame']
+                    if dep not in outcomes
+                    or (
+                        outcomes[dep]['status'] != 'skipped'
+                        and (
+                            outcomes[dep]['status'] != 'passed'
+                            or outcomes[dep]['frame'] > observed['frame']
+                        )
                     )
                 ]
                 wrong = next(

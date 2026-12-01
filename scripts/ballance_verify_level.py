@@ -23,6 +23,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import subprocess
 import sys
 from pathlib import Path
 
@@ -62,7 +63,7 @@ def main() -> int:
         )
         if output:
             write(report, output)
-    except (OSError, RuntimeError, ValueError, KeyError) as error:
+    except (OSError, RuntimeError, ValueError, KeyError, subprocess.SubprocessError) as error:
         # Replace a previous successful report even when inputs cannot be
         # read. An old success must not survive a failed verification.
         report = {

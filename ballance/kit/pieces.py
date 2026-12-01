@@ -72,8 +72,8 @@ def strip(
     def at(a: float, c: float, y: float) -> tuple[float, float, float]:
         return (x + dx * a + abs(dz) * c, y, z + dz * a + abs(dx) * c)
 
-    squares = round(length / NARROW)
-    for k in range(squares):
+    full = int(length // NARROW)
+    for k in range(full):
         a0, a1 = k * NARROW, (k + 1) * NARROW
         mesh.quad(
             'Floor_Top_Flat',
@@ -81,6 +81,18 @@ def strip(
             (at(a0, -half, top), (0.0, 0.0)),
             (at(a1, -half, top), (0.0, 1.0)),
             (at(a1, half, top), (1.0, 1.0)),
+            (at(a0, half, top), (1.0, 0.0)),
+        )
+    rem = length - full * NARROW
+    if rem > 1e-6:
+        a0, a1 = full * NARROW, length
+        v_end = rem / NARROW
+        mesh.quad(
+            'Floor_Top_Flat',
+            UP,
+            (at(a0, -half, top), (0.0, 0.0)),
+            (at(a1, -half, top), (0.0, v_end)),
+            (at(a1, half, top), (1.0, v_end)),
             (at(a0, half, top), (1.0, 0.0)),
         )
     for c in (-half, half):

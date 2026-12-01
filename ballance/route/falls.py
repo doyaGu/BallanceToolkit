@@ -186,7 +186,8 @@ def write_fall_zones(objects: list[dict], out: Path, policy=None) -> list[str]:
     The audit lists exact invisible boxes in [x0,x1,y0,y1,z0,z1] order.
     """
     if policy is None:
-        boxes = fall_boxes(floor_points(objects, out))
+        cells = surface_cells(objects, out, FALL_TILE)
+        boxes = fall_boxes(cells if cells else floor_points(objects, out))
     else:
         if not isinstance(policy, dict) or set(policy) - {
             'tile',

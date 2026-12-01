@@ -91,8 +91,10 @@ def route_overlays(route: list[list], floor_y: Callable[[float, float], float]) 
             label += f' wait {point[4]}'
         elif len(point) > 3 and isinstance(point[3], str) and point[3].startswith('push:'):
             label += f' push {point[3][5:]}'
-        elif len(point) > 3 and point[3]:
+        elif len(point) > 3 and isinstance(point[3], (int, float)) and not isinstance(point[3], bool) and point[3]:
             label += f' hold {point[3]:g}'
+        elif len(point) > 3 and isinstance(point[3], str) and point[3]:
+            label += f' {point[3]}'
         elif len(point) > 2 and point[2] is not None:
             label += f' wait y {point[2]:g}'
         out.append(Text(p, ROUTE, label))
@@ -130,7 +132,8 @@ def sector_of(obj: SceneObject) -> str:
     """ "S2" for an object in Sector_02, or ""."""
     for group in obj.groups:
         if group.startswith('Sector_'):
-            return 'S' + group[len('Sector_') :].lstrip('0')
+            num = group[len('Sector_') :].lstrip('0') or '0'
+            return 'S' + num
     return ''
 
 

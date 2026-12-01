@@ -223,9 +223,12 @@ def release_states(folder, case):
     """Bind at the unperturbed rest location, then follow the same runtime ID."""
     snapshots = json.loads((folder / 'observations.json').read_text())
     first = next(
-        s for s in snapshots if s['frame'] == first_frame(case) - case['parameters']['phase_frames']
+        (s for s in snapshots if s['frame'] == first_frame(case) - case['parameters']['phase_frames']),
+        None,
     )
-    released = next(s for s in snapshots if s['frame'] == first_frame(case))
+    released = next((s for s in snapshots if s['frame'] == first_frame(case)), None)
+    if first is None or released is None:
+        raise ValueError(f'missing release observation snapshot in {folder / "observations.json"}')
     instances = target_instances(case)
     result = []
     for instance in instances.values():
@@ -366,6 +369,8 @@ def run_tolerance(source, specification, out, nmo, game, selected=None):
     report_path = out / 'tolerance.json'
     project.write_json(report_path, {'status': 'failed', 'reason': 'Tolerance run incomplete.'})
     Path(str(report_path) + '.evidence.json').unlink(missing_ok=True)
+    (out / 'tolerance.csv').unlink(missing_ok=True)
+    (out / 'tolerance.csv.evidence.json').unlink(missing_ok=True)
     if (
         project.inspect(source)['status'] != 'passed'
         or resource_check(source, game)['status'] == 'failed'
@@ -466,7 +471,8 @@ def run_tolerance(source, specification, out, nmo, game, selected=None):
     }
     project.write_json(report_path, report)
     evidence.attach(report_path, provenance)
-    with (out / 'tolerance.csv').open('w', newline='') as stream:
+    csv_tmp = out / '.tolerance.csv.tmp'
+    with csv_tmp.open('w', newline='') as stream:
         writer = csv.writer(stream)
         writer.writerow(
             ['experiment', 'sample', *AXES, 'outcome', 'observed_entry_speed', 'respawn_frames']
@@ -483,5 +489,6 @@ def run_tolerance(source, specification, out, nmo, game, selected=None):
                         sample['respawn_frames'],
                     ]
                 )
+    csv_tmp.replace(out / 'tolerance.csv')
     evidence.attach(out / 'tolerance.csv', provenance)
     return report

@@ -314,8 +314,16 @@ def run_case(source, level, folder, case, nmo, game, checkpoint, keys=None):
         shutil.rmtree(runtime_overlay)
     shutil.copyfile(level, folder / 'Level_01.NMO')
     copy_runtime(source, folder)
-    for name in ('steer.csv', 'physics.csv', 'validation.json', 'observations.json', 'keys.json'):
+    for name in (
+        'steer.csv',
+        'physics.csv',
+        'validation.json',
+        'observations.json',
+        'keys.json',
+        'runtime.log',
+    ):
         (folder / name).unlink(missing_ok=True)
+        (folder / f'{name}.evidence.json').unlink(missing_ok=True)
     base = folder / 'probe.cmo'
     harness.write(
         base,

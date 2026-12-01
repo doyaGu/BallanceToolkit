@@ -18,7 +18,7 @@ from ..game.measures import (
     STICK_HALF,
     TOWER_HALF,
 )
-from ..kit.floors import CELL
+from ..kit.floors import CELL, WALL
 from ..kit.architecture import bar
 from .layout import Layout
 from .clashes import part_boxes, _placed
@@ -27,17 +27,52 @@ from .spaces import route_space, part_id, SCENERY_MARGIN
 from . import attachments
 
 
-def on_floor(layout: Layout, x: float, z: float, half: float) -> bool:
+TOWER_ROOF = 18.0
+PILLAR_DROP = 328.0
+
+
+def on_floor(
+    layout: Layout, x: float, z: float, half: float, y: float | None = None
+) -> bool:
     """Whether a square of half width half at (x, z) lies over a floor cell,
-    or the start's or a checkpoint's floor."""
+    freeform floor extra, or the start's/checkpoint's floor.
+
+    When y is given (the lamp/pole datum), floors strictly above the tower roof
+    (floor bottom > y + TOWER_ROOF) or below the column shaft (< y - PILLAR_DROP)
+    do not block placement; floors at or below y still conflict with the tower
+    and its supporting column.
+    """
     for floors in (f for sector in layout.sectors for f in sector.floors):
-        for i, j in floors.cells:
+        for (i, j), p_idx in floors.cells.items():
             cx, cz = floors.ox + (i + 0.5) * CELL, floors.oz + (j + 0.5) * CELL
             if abs(cx - x) < half + CELL / 2 and abs(cz - z) < half + CELL / 2:
+                if y is not None:
+                    piece = floors.pieces[p_idx]
+                    fy = piece.height(i, j)
+                    if fy - WALL > y + TOWER_ROOF or fy < y - PILLAR_DROP:
+                        continue
                 return True
-    for marker in [(layout.start[0], 0.0, layout.start[1])] + [m for m, _ in layout.checkpoints]:
+    for part in layout.parts:
+        if not part.extras:
+            continue
+        for function, (ex, ez), *rest in part.extras:
+            probe = Mesh()
+            function(probe, ex, ez, *rest)
+            if not probe.corners:
+                continue
+            pts = [tuple(float(v) for v in pl.split()[1:4]) for pl, _, _ in probe.corners]
+            bx0, bx1 = min(p[0] for p in pts), max(p[0] for p in pts)
+            by0, by1 = min(p[1] for p in pts), max(p[1] for p in pts)
+            bz0, bz1 = min(p[2] for p in pts), max(p[2] for p in pts)
+            if bx0 - half < x < bx1 + half and bz0 - half < z < bz1 + half:
+                if y is None or not (by0 > y + TOWER_ROOF or by1 < y - PILLAR_DROP):
+                    return True
+    for marker in [(layout.start[0], layout.marker_y, layout.start[1])] + [
+        m for m, _ in layout.checkpoints
+    ]:
         if math.hypot(marker[0] - x, marker[2] - z) < START_OPENING + half + 2:
-            return True
+            if y is None or not (marker[1] - WALL > y + TOWER_ROOF or marker[1] < y - PILLAR_DROP):
+                return True
     return False
 
 
@@ -56,7 +91,7 @@ def towers(layout: Layout) -> list[list[float]]:
     for (px, pz), y, d, placed, sign, parent in spots:
         for i, (a, c, up) in enumerate(placed):
             x, z = at((px, pz), d, sign * a, c)
-            if not on_floor(layout, x, z, TOWER_HALF):
+            if not on_floor(layout, x, z, TOWER_HALF, y + up):
                 out.append([x, y + up, z])
                 layout.lamp_anchors[(x, y + up, z)] = (f'{parent}/lamp/{i}', parent)
     return out
@@ -81,16 +116,36 @@ def sticks(layout: Layout, offsets: list[list[float]] | None = None) -> list[lis
     out = []
     for a, c, up in BALLOON_STICKS if offsets is None else offsets:
         x, z = at((where[0], where[2]), d, -a, c)
-        if offsets is not None or not on_floor(layout, x, z, STICK_HALF):
+        if offsets is not None or not on_floor(layout, x, z, STICK_HALF, where[1] + up):
             out.append([x, where[1] + up, z])
     return out
+
+
+def _inset(box, eps=1e-3):
+    out = []
+    for k in (0, 2, 4):
+        lo, hi = box[k], box[k + 1]
+        if hi - lo > 2 * eps:
+            out.extend((lo + eps, hi - eps))
+        else:
+            out.extend((lo, hi))
+    return tuple(out)
 
 
 class _Clearance:
     def __init__(self, layout, assets):
         self.space = route_space(layout)
+        self.floor_space = Space()
         self.occupied = Space()
-        self.solid_by_part = {part_id(part): part_boxes(part, assets)[0] for part in layout.parts}
+        self.solid_by_part = {}
+        for part in layout.parts:
+            pid = part_id(part)
+            solids, rooms = part_boxes(part, assets)
+            self.solid_by_part[pid] = solids
+            for box in solids:
+                self.floor_space.add(Volume(pid, 'floor solid', _inset(box)))
+            for box in rooms:
+                self.floor_space.add(Volume(pid, 'floor headroom', _inset(box)))
         self.assets, self.meshes = assets, {}
 
     def boxes(self, position, kinds, turn=0):
@@ -105,9 +160,16 @@ class _Clearance:
             result.append(tuple(v + position[k // 2] for k, v in enumerate(self.meshes[key])))
         return result
 
-    def conflicts(self, boxes, owner):
-        return self.space.query(boxes, margin=SCENERY_MARGIN, first=True) or self.occupied.query(
-            boxes, ignore=(owner,), first=True
+    def conflicts(self, boxes, owner, parent=None, kinds=()):
+        physical = [b for b, k in zip(boxes, kinds) if k == 'Tower'] if kinds else []
+        return (
+            self.space.query(boxes, margin=SCENERY_MARGIN, first=True)
+            or (
+                self.floor_space.query(physical, ignore=(parent,) if parent else (), first=True)
+                if physical
+                else []
+            )
+            or self.occupied.query(boxes, ignore=(owner,), first=True)
         )
 
     def reserve(self, actor, boxes):
@@ -149,11 +211,13 @@ def fit(layout, assets, lamps, poles, rules=None):
                 )
             return True
 
-        conflicts = clearance.conflicts(original, actor['id'])
+        conflicts = clearance.conflicts(original, actor['id'], parent=actor['parent'], kinds=kinds)
         # Authored lamps also enter through this path. Previously only the
         # automatic generator filtered original positions over floor cells;
         # fitting checked candidates after movement but trusted the anchor.
-        if actor['role'] == 'lamp' and on_floor(layout, position[0], position[2], TOWER_HALF):
+        if actor['role'] == 'lamp' and on_floor(
+            layout, position[0], position[2], TOWER_HALF, position[1]
+        ):
             conflicts = conflicts or [{'kind': 'lamp over floor', 'owner': actor['parent']}]
         chosen, brace = None, None
         if not conflicts and attached(position):
@@ -174,11 +238,11 @@ def fit(layout, assets, lamps, poles, rules=None):
                 if not attached(candidate):
                     continue
                 if actor['role'] == 'lamp' and on_floor(
-                    layout, candidate[0], candidate[2], TOWER_HALF
+                    layout, candidate[0], candidate[2], TOWER_HALF, candidate[1]
                 ):
                     continue
                 boxes = clearance.boxes(candidate, kinds, actor['turn'])
-                if not clearance.conflicts(boxes, actor['id']):
+                if not clearance.conflicts(boxes, actor['id'], parent=actor['parent'], kinds=kinds):
                     chosen = candidate
                     break
             if chosen is None and rule['allow_brace']:
@@ -202,7 +266,7 @@ def fit(layout, assets, lamps, poles, rules=None):
                         continue
                     ends = [(anchor[0] + dx, anchor[1] - drop, anchor[2] + dz) for drop in (0, 4)]
                     brace_boxes = [inflate(bounds((anchor, end)), 0.5) for end in ends]
-                    if clearance.conflicts(brace_boxes, actor['id']):
+                    if clearance.conflicts(brace_boxes, actor['id'], parent=actor['parent']):
                         continue
                     first_face = braces.face_count
                     for end in ends:

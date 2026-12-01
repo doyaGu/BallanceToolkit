@@ -113,6 +113,36 @@ def _resolve_groups(collision: str, sound: str, shadow: str | bool) -> list[str]
     return groups
 
 
+def _raw_obj_vertex_count(path: Path) -> int:
+    """Count distinct (v_idx, vt_idx, vn_idx) index tuples matching libnmo's C OBJ importer."""
+    v_n = vt_n = vn_n = 0
+    seen: set[tuple[int, int, int]] = set()
+    for line in path.read_text(encoding='utf-8').splitlines():
+        parts = line.split()
+        if not parts:
+            continue
+        head = parts[0]
+        if head == 'v':
+            v_n += 1
+        elif head == 'vt':
+            vt_n += 1
+        elif head == 'vn':
+            vn_n += 1
+        elif head == 'f':
+            for tok in parts[1:]:
+                segs = tok.split('/')
+                vi = int(segs[0])
+                vi = v_n + vi if vi < 0 else vi
+                ti = int(segs[1]) if len(segs) > 1 and segs[1] else 0
+                if ti < 0:
+                    ti = vt_n + ti + 1
+                ni = int(segs[2]) if len(segs) > 2 and segs[2] else 0
+                if ni < 0:
+                    ni = vn_n + ni + 1
+                seen.add((vi, ti, ni))
+    return len(seen)
+
+
 def _validate_obj(
     path: Path, valid_materials: set[str], label: str
 ) -> tuple[list[Triangle], set[str], int]:
@@ -120,7 +150,6 @@ def _validate_obj(
     triangles = read_obj(path)
     if not triangles:
         raise ValueError(f'prop {label!r}: OBJ {path.name} contains no triangles')
-    corners: set[tuple] = set()
     used_materials: set[str] = set()
     degen = 0
     bad_normals = 0
@@ -132,22 +161,28 @@ def _validate_obj(
                 )
             used_materials.add(tri.material)
         a, b, c = tri.points
+        if not all(math.isfinite(coord) for pt in (a, b, c) for coord in pt):
+            raise ValueError(f'prop {label!r}: non-finite vertex position in {path.name}')
         ux, uy, uz = b[0] - a[0], b[1] - a[1], b[2] - a[2]
         vx, vy, vz = c[0] - a[0], c[1] - a[1], c[2] - a[2]
         cx, cy, cz = uy * vz - uz * vy, uz * vx - ux * vz, ux * vy - uy * vx
-        if cx * cx + cy * cy + cz * cz <= 1e-12:
+        if not (math.isfinite(cx) and math.isfinite(cy) and math.isfinite(cz)) or (
+            cx * cx + cy * cy + cz * cz <= 1e-12
+        ):
             degen += 1
         normals = tri.normals or (None, None, None)
-        uvs = tri.uvs or (None, None, None)
-        for pt, uv, nrm in zip(tri.points, uvs, normals):
-            corners.add((pt, uv, nrm))
+        for nrm in normals:
             if nrm is not None:
-                length = math.sqrt(nrm[0] * nrm[0] + nrm[1] * nrm[1] + nrm[2] * nrm[2])
-                if abs(length - 1.0) > 1e-3:
+                if not all(math.isfinite(coord) for coord in nrm):
                     bad_normals += 1
-    if len(corners) > MAX_CKMESH_VERTICES:
+                    continue
+                length = math.sqrt(nrm[0] * nrm[0] + nrm[1] * nrm[1] + nrm[2] * nrm[2])
+                if not math.isfinite(length) or abs(length - 1.0) > 1e-3:
+                    bad_normals += 1
+    vertex_count = _raw_obj_vertex_count(path)
+    if vertex_count > MAX_CKMESH_VERTICES:
         raise ValueError(
-            f'prop {label!r}: {len(corners)} vertices exceed CKMesh limit ({MAX_CKMESH_VERTICES})'
+            f'prop {label!r}: {vertex_count} vertices exceed CKMesh limit ({MAX_CKMESH_VERTICES})'
         )
     if degen:
         raise ValueError(f'prop {label!r}: {degen} degenerate zero-area triangle(s) in {path.name}')
@@ -155,7 +190,7 @@ def _validate_obj(
         raise ValueError(
             f'prop {label!r}: {bad_normals} non-unit vertex normal(s) in {path.name}'
         )
-    return triangles, used_materials, len(corners)
+    return triangles, used_materials, vertex_count
 
 
 def _world_tri_boxes(
@@ -293,6 +328,7 @@ def prepare(
     external_cache: dict[Path, tuple[str, list[Triangle], set[str], int]] = {}
     compiled_defs: dict[str, tuple[str, list[Triangle], set[str], int]] = {}
 
+    validated_defs: dict[str, dict] = {}
     for def_name, spec in raw_defs.items():
         if not isinstance(def_name, str) or not def_name:
             raise ValueError('prop_defs keys must be non-empty strings')
@@ -301,16 +337,7 @@ def prepare(
         extra = set(spec) - _DEF_KEYS
         if extra:
             raise ValueError(f'prop_defs.{def_name} has unknown keys: {sorted(extra)}')
-        compiled_defs[def_name] = _materialize_def(
-            spec,
-            def_name,
-            out,
-            valid_materials,
-            used_files,
-            route_dir,
-            external_cache,
-            label=f'prop_defs.{def_name}',
-        )
+        validated_defs[def_name] = spec
 
     space = None
     seen_names: set[str] = set()
@@ -336,8 +363,19 @@ def prepare(
             )
         if 'def' in item:
             def_name = item['def']
-            if def_name not in compiled_defs:
+            if def_name not in validated_defs:
                 raise ValueError(f'prop {name!r} references unknown prop_def: {def_name!r}')
+            if def_name not in compiled_defs:
+                compiled_defs[def_name] = _materialize_def(
+                    validated_defs[def_name],
+                    def_name,
+                    out,
+                    valid_materials,
+                    used_files,
+                    route_dir,
+                    external_cache,
+                    label=f'prop_defs.{def_name}',
+                )
             filename, tris, mats, verts = compiled_defs[def_name]
         else:
             spec = {k: item[k] for k in ('obj', 'parts', 'uv_scale') if k in item}
@@ -353,10 +391,24 @@ def prepare(
             )
 
         raw_pos = item.get('position', [0.0, 0.0, 0.0])
-        if not isinstance(raw_pos, (list, tuple)) or len(raw_pos) != 3:
-            raise ValueError(f'prop {name!r}: "position" must be [x, y, z]')
+        if (
+            not isinstance(raw_pos, (list, tuple))
+            or len(raw_pos) != 3
+            or any(
+                isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v)
+                for v in raw_pos
+            )
+        ):
+            raise ValueError(f'prop {name!r}: "position" must be finite [x, y, z]')
         position = [float(raw_pos[0]), float(raw_pos[1]), float(raw_pos[2])]
-        turn = float(item.get('turn', 0.0))
+        raw_turn = item.get('turn', 0.0)
+        if (
+            isinstance(raw_turn, bool)
+            or not isinstance(raw_turn, (int, float))
+            or not math.isfinite(raw_turn)
+        ):
+            raise ValueError(f'prop {name!r}: "turn" must be a finite number')
+        turn = float(raw_turn)
         visible = item.get('visible', True)
         if not isinstance(visible, bool):
             raise ValueError(f'prop {name!r}: "visible" must be boolean')

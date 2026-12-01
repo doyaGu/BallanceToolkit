@@ -3,6 +3,7 @@
 import csv
 import json
 import math
+import os
 import selectors
 import subprocess
 import time
@@ -70,19 +71,44 @@ def run_control(command, folder, game, inputs, snapshots):
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=log,
-            text=True,
-            bufsize=1,
+            text=False,
+            bufsize=0,
         )
+        assert process.stdout is not None and process.stdin is not None
+        out_fd = process.stdout.fileno()
         selector = selectors.DefaultSelector()
-        selector.register(process.stdout, selectors.EVENT_READ)
+        selector.register(out_fd, selectors.EVENT_READ)
+        buf = bytearray()
+        eof = False
+
+        def next_line() -> str:
+            nonlocal eof
+            while True:
+                nl = buf.find(b'\n')
+                if nl >= 0:
+                    raw = bytes(buf[: nl + 1])
+                    del buf[: nl + 1]
+                    return raw.decode('utf-8', errors='replace')
+                if eof:
+                    if buf:
+                        raw = bytes(buf)
+                        buf.clear()
+                        return raw.decode('utf-8', errors='replace')
+                    return ''
+                remaining = deadline - time.monotonic()
+                if remaining <= 0 or not selector.select(remaining):
+                    raise TimeoutError('native key replay timed out')
+                chunk = os.read(out_fd, 65536)
+                if not chunk:
+                    eof = True
+                else:
+                    buf.extend(chunk)
+
         try:
             expected = 0
             deaths = 0
             while True:
-                remaining = deadline - time.monotonic()
-                if remaining <= 0 or not selector.select(remaining):
-                    raise TimeoutError('native key replay timed out')
-                line = process.stdout.readline()
+                line = next_line()
                 if not line:
                     raise RuntimeError('native replay ended without its final snapshot')
                 try:
@@ -100,14 +126,18 @@ def run_control(command, folder, game, inputs, snapshots):
                     observations.append(state)
                 deaths = state['gameplay']['deaths']
                 if frame >= len(inputs):
-                    process.stdin.write('quit\n')
+                    process.stdin.write(b'quit\n')
                     process.stdin.flush()
                     break
-                process.stdin.write(f'step 1 {inputs[frame]}\n')
+                process.stdin.write(f'step 1 {inputs[frame]}\n'.encode('ascii'))
                 process.stdin.flush()
                 expected += 1
+            if buf:
+                log.write(buf.decode('utf-8', errors='replace'))
+                buf.clear()
             tail, _ = process.communicate(timeout=max(1, deadline - time.monotonic()))
-            log.write(tail)
+            if tail:
+                log.write(tail.decode('utf-8', errors='replace'))
             if process.returncode:
                 raise RuntimeError(f'native replay exited with {process.returncode}')
         finally:

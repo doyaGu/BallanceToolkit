@@ -110,7 +110,7 @@ def check(scene, layout, bindings=None):
             from ..route.scenery import on_floor
             from ..game.measures import TOWER_HALF
 
-            if on_floor(layout, position[0], position[2], TOWER_HALF):
+            if on_floor(layout, position[0], position[2], TOWER_HALF, position[1]):
                 problem('lamp over floor')
         if any(math.dist(obj.at, position) > 1e-4 for obj in members):
             problem('lamp and supporting column no longer share their attachment frame')

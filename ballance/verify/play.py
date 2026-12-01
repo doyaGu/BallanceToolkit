@@ -38,7 +38,7 @@ STALL = 60  # frames standing still worth telling of
 REACH = 4.0  # the ball takes a reward its middle comes this near
 REWARDS = ('P_Extra_Point', 'P_Extra_Life')
 EVENTS = ('Checkpoint reached', 'Level_Finish', 'Ball Off')
-SENT = re.compile(r'^\[(\d+)\]\s+Send Message#\d+ sends "([^"]+)" to All_Gameplay')
+SENT = re.compile(r'^\[(\d+)\]\s+.+?#\d+ sends "([^"]+)" to All_Gameplay')
 
 
 @dataclass
@@ -254,6 +254,10 @@ def play(folder: Path, frames: int, nmo: Nmo, game: Path, sector: int = 1) -> Pl
                 'run',
                 '--physics',
                 'ivp',
+                '--delta',
+                FRAME_MS,
+                '--seed',
+                '1',
                 '--write',
                 str(folder),
                 '--path',
@@ -273,6 +277,7 @@ def play(folder: Path, frames: int, nmo: Nmo, game: Path, sector: int = 1) -> Pl
             cwd=game,
             stdout=log,
             stderr=subprocess.STDOUT,
+            timeout=max(120, frames // 15 + 60),
             check=False,
         )
     evidence.attach(folder / 'run.log', provenance)

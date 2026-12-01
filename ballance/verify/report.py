@@ -10,9 +10,11 @@ from __future__ import annotations
 from dataclasses import asdict
 import json
 from pathlib import Path
+import subprocess
 
 from ..core import project, evidence
 from ..core.nmo import Nmo
+from ..extract.check import check as level_check
 from ..route.layout import Layout
 from ..route import motions
 from ..view.scene import load
@@ -130,6 +132,20 @@ def verify(
     if source.is_dir():
         checks['build'] = project.inspect(source)
         checks['resources'] = resource_check(source, game)
+    elif source.is_file():
+        lvl_report = level_check(source, nmo)
+        lvl_errors = lvl_report.count('error')
+        lvl_warnings = lvl_report.count('warning')
+        checks['level'] = {
+            'status': 'failed'
+            if (lvl_errors or (strict and lvl_warnings))
+            else 'review'
+            if lvl_warnings
+            else 'passed',
+            'errors': lvl_errors,
+            'warnings': lvl_warnings,
+            'findings': lvl_report.items,
+        }
     scene = load(source, nmo, hidden=True)
     findings = geometry_check(scene)
     checks['geometry'] = {
@@ -208,27 +224,37 @@ def verify(
                 checks['play'] = _play_report(
                     play(source, frames, nmo, game, sector), source, sector
                 )
+            except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as error:
+                checks['play'] = {'status': 'failed', 'error': str(error)}
+            else:
                 contract_path = source / 'gameplay_contracts.json'
                 if contract_path.is_file():
-                    checks['gameplay'] = gameplay_check(
-                        source,
-                        json.loads(contract_path.read_text()),
-                        sector,
-                        checks['play']['finished_frame'],
-                    )
-                if route_path.is_file():
-                    checks['landings'] = landing_check(
-                        source, layout, sector, checks['play']['finished_frame']
-                    )
-                    checks['mechanism_motion'] = motion_trace(
-                        source / 'physics.csv', layout, checks['play']['finished_frame']
-                    )
-                    if (source / 'physics.csv').is_file():
-                        checks['mechanism_motion']['trace_sha256'] = project.digest(
-                            source / 'physics.csv'
+                    try:
+                        checks['gameplay'] = gameplay_check(
+                            source,
+                            json.loads(contract_path.read_text()),
+                            sector,
+                            checks['play']['finished_frame'],
                         )
-            except (OSError, RuntimeError, ValueError) as error:
-                checks['play'] = {'status': 'failed', 'error': str(error)}
+                    except (OSError, RuntimeError, ValueError, KeyError) as error:
+                        checks['gameplay'] = {'status': 'failed', 'error': str(error)}
+                if route_path.is_file():
+                    try:
+                        checks['landings'] = landing_check(
+                            source, layout, sector, checks['play']['finished_frame']
+                        )
+                    except (OSError, RuntimeError, ValueError, KeyError) as error:
+                        checks['landings'] = {'status': 'failed', 'error': str(error)}
+                    try:
+                        checks['mechanism_motion'] = motion_trace(
+                            source / 'physics.csv', layout, checks['play']['finished_frame']
+                        )
+                        if (source / 'physics.csv').is_file():
+                            checks['mechanism_motion']['trace_sha256'] = project.digest(
+                                source / 'physics.csv'
+                            )
+                    except (OSError, RuntimeError, ValueError, KeyError) as error:
+                        checks['mechanism_motion'] = {'status': 'failed', 'error': str(error)}
     statuses = [c['status'] for c in checks.values()]
     played = checks['play']
     review = (
@@ -327,13 +353,21 @@ def summary(report: dict) -> list[str]:
             lines.extend(
                 f'  {c["id"]}: {c["reason"]}' for c in check['contracts'] if c['status'] == 'failed'
             )
+        elif name == 'level' and 'findings' in check:
+            detail = f'{check["errors"]} errors, {check["warnings"]} warnings'
+            lines.extend(
+                f'  {item["severity"]}: {item["code"]} — {item["message"]}'
+                for item in check['findings']
+                if item['severity'] in ('error', 'warning')
+            )
         elif name == 'resources' and 'count' in check:
             detail = (
                 f'{check["count"]} descriptions, {check["instances"]} instances, '
                 f'{len(check["findings"])} resource findings'
             )
             lines.extend(
-                f'  {f["resource"]}: {f.get("reason", f.get("file", f["kind"]))}'
+                f'  {f.get("resource") or f.get("object") or f.get("file") or f["kind"]}: '
+                f'{f.get("reason", f.get("file", f["kind"]))}'
                 for f in check['findings']
             )
         elif name == 'build':

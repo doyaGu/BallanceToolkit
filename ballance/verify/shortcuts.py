@@ -214,8 +214,9 @@ def run_shortcuts(source, specification, out, nmo, game):
         overlay = folder / '3D Entities'
         if overlay.exists():
             shutil.rmtree(overlay)
-        for name in ('steer.csv', 'physics.csv', 'validation.json'):
+        for name in ('steer.csv', 'physics.csv', 'validation.json', 'run.log', 'runtime.log'):
             (folder / name).unlink(missing_ok=True)
+            (folder / f'{name}.evidence.json').unlink(missing_ok=True)
         shutil.copyfile(level, folder / 'Level_01.NMO')
         shutil.copyfile(source / 'manifest.json', folder / 'manifest.json')
         copy_runtime(source, folder)

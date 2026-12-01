@@ -56,16 +56,27 @@ def centre_line(path: list[Point3]) -> list[Point3]:
     corners.append((path[-1][0], path[-1][1] - FOOT, path[-1][2]))
     line = [corners[0]]
     for a, b, c in zip(corners, corners[1:], corners[2:]):
-        u, v = _unit(_sub(a, b)), _unit(_sub(c, b))
+        ab = _sub(a, b)
+        cb = _sub(c, b)
+        la = math.sqrt(_dot(ab, ab))
+        lc = math.sqrt(_dot(cb, cb))
+        if la <= 1e-9 or lc <= 1e-9:
+            continue
+        u, v = _unit(ab), _unit(cb)
         angle = math.acos(max(-1.0, min(1.0, _dot(u, v))))
-        if angle > math.pi - 1e-6:
+        if angle > math.pi - 1e-6 or angle <= 1e-6:
             line.append(b)
             continue
-        # the arc touching both legs, BEND from its middle
-        back = BEND / math.tan(angle / 2)
+        # the arc touching both legs, BEND from its middle (clamped to half shortest leg)
+        max_back = 0.49 * min(la, lc)
+        back = min(BEND / math.tan(angle / 2), max_back)
+        eff_bend = back * math.tan(angle / 2)
         start, end = _add(b, u, back), _add(b, v, back)
-        middle = _add(b, _unit(_add(u, v)), BEND / math.sin(angle / 2))
+        middle = _add(b, _unit(_add(u, v)), eff_bend / math.sin(angle / 2))
         turn = math.pi - angle
+        if abs(math.sin(turn)) <= 1e-9:
+            line.append(b)
+            continue
         steps = max(1, round(BEND_STEPS * turn / (math.pi / 2)))
         r0, r1 = _sub(start, middle), _sub(end, middle)
         for k in range(steps + 1):

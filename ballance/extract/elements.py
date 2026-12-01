@@ -84,36 +84,47 @@ class Levels:
 
     def __init__(self, game: Path, nmo: Nmo) -> None:
         self.game = game.resolve()
-        self.files = sorted((game / '3D Entities' / 'Level').glob('Level_*.NMO'))
+        lvl_dir = self.game / '3D Entities' / 'Level'
+        self.files = sorted(
+            p for p in lvl_dir.iterdir() if p.is_file() and re.fullmatch(r'Level_.*\.nmo', p.name, re.I)
+        ) if lvl_dir.is_dir() else []
         self.by_name = {path.name.lower(): path for path in self.files}
         self.nmo = nmo
         self._objects: dict[Path, dict[str, dict]] = {}
 
     def objects(self, path: Path) -> dict[str, dict]:
         """The level's 3D objects' fields, by name."""
-        if path not in self._objects:
-            self._objects[path] = {
-                obj['name']: field_values(obj) for obj in self.nmo.objects(path, 'CK3dObject')
+        key = path.resolve()
+        if key not in self._objects:
+            self._objects[key] = {
+                obj['name']: field_values(obj) for obj in self.nmo.objects(key, 'CK3dObject')
             }
-        return self._objects[path]
+        return self._objects[key]
 
     def faces(self, path: Path, fields: dict) -> tuple[list[Face], str]:
         """An object's mesh placed by its world matrix, and the mesh's .mtl."""
         matrix = matrix_of(fields['world_matrix'])
+        det = (
+            matrix[0] * (matrix[5] * matrix[10] - matrix[6] * matrix[9])
+            - matrix[1] * (matrix[4] * matrix[10] - matrix[6] * matrix[8])
+            + matrix[2] * (matrix[4] * matrix[9] - matrix[5] * matrix[8])
+        )
         with tempfile.TemporaryDirectory() as work:
             self.nmo.export_mesh(path, fields['current_mesh'], Path(work))
             obj = next(Path(work).glob('*.obj'))
-            mtl = next(Path(work).glob('*.mtl')).read_text(encoding='utf-8')
-            faces = [
-                (
-                    t.material,
-                    [
-                        (place(matrix, p), uv, turn(matrix, n))
-                        for p, uv, n in zip(t.points, t.uvs, t.normals)
-                    ],
-                )
-                for t in read_obj(obj)
-            ]
+            mtl_path = next(Path(work).glob('*.mtl'), None)
+            mtl = mtl_path.read_text(encoding='utf-8') if mtl_path else ''
+            faces = []
+            for t in read_obj(obj):
+                uvs = t.uvs or [(0.0, 0.0)] * len(t.points)
+                normals = t.normals or [(0.0, 1.0, 0.0)] * len(t.points)
+                corners = [
+                    (place(matrix, p), uv, turn(matrix, n))
+                    for p, uv, n in zip(t.points, uvs, normals)
+                ]
+                if det < 0:
+                    corners = [corners[0], corners[2], corners[1]]
+                faces.append((t.material, corners))
         return faces, mtl
 
 
@@ -510,7 +521,7 @@ def closing_walls(cut: list[Face]) -> list[Face]:
         return [tuple(sorted((key(corners[k]), key(corners[(k + 1) % 3])))) for k in range(3)]
 
     def is_top(face):
-        return abs(face[1][0][2][1]) > 0.3
+        return sum(corner[2][1] for corner in face[1]) / len(face[1]) > 0.3
 
     used: dict[tuple, list] = {}
     walled = set()
@@ -597,14 +608,19 @@ def export_elements(levels: Levels, out: Path) -> dict[str, str]:
     """Writes every kind and cut to out; returns what each was taken from."""
     out.mkdir(parents=True, exist_ok=True)
     found: dict[str, str] = {}
-    centers: dict[str, tuple] = {}
-    for cut in CUTS:
-        path = levels.by_name.get(cut.level.lower())
-        if path is not None:
-            source = cut.take(levels, path, out, centers)
-            if source is not None:
-                for name in cut.output_names:
-                    found[name] = source
+    if hasattr(levels, 'game'):
+        from .resources import export_resources
+
+        found.update(export_resources(levels, out))
+    else:
+        centers: dict[str, tuple] = {}
+        for cut in CUTS:
+            path = levels.by_name.get(cut.level.lower())
+            if path is not None:
+                source = cut.take(levels, path, out, centers)
+                if source is not None:
+                    for name in cut.output_names:
+                        found[name] = source
     for path in levels.files:
         for name, fields in levels.objects(path).items():
             kind = kind_of(name)
@@ -615,10 +631,6 @@ def export_elements(levels: Levels, out: Path) -> dict[str, str]:
             found[kind] = f'{path.name}:{name}'
         if all(kind in found for kind in KINDS):
             break
-    if hasattr(levels, 'game'):
-        from .resources import export_resources
-
-        found.update(export_resources(levels, out))
     return found
 
 

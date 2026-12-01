@@ -10,8 +10,7 @@
           "groups": [
             "Phys_Floors",
             "Sound_RollID_01",
-            "Sound_HitID_01",
-            "Shadow"
+            "Sound_HitID_01"
           ],
           "visible": true,
           "support": false,
@@ -3183,8 +3182,7 @@
           "groups": [
             "Phys_Floors",
             "Sound_RollID_02",
-            "Sound_HitID_02",
-            "Shadow"
+            "Sound_HitID_02"
           ],
           "visible": true,
           "support": false,

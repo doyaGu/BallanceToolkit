@@ -4,9 +4,12 @@ was built in (its manifest.json and OBJ meshes)."""
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
+import os
 import re
+import shutil
 import tempfile
 from dataclasses import dataclass
 from pathlib import Path
@@ -43,31 +46,56 @@ def level_objects(path: Path, nmo: Nmo) -> list[dict]:
 
 
 def _cached(path: Path, nmo: Nmo) -> Path:
-    cache = (
-        Path(tempfile.gettempdir())
-        / 'ballance_map_view'
-        / f'{path.stem}-{int(path.stat().st_mtime)}'
-    )
-    if not (cache / 'objects.json').exists():
-        (cache / 'meshes').mkdir(parents=True, exist_ok=True)
-        nmo.export_meshes(path, cache / 'meshes')
-        groups: dict[str, list[str]] = {}
-        for group, members in nmo.groups(path).items():
-            for member in members:
-                groups.setdefault(member['name'], []).append(group)
-        objects = []
-        for obj in nmo.objects(path, 'CK3dObject'):
-            fields = field_values(obj)
-            objects.append(
-                {
-                    'name': obj['name'],
-                    'mesh': fields.get('current_mesh'),
-                    'matrix': matrix_of(fields.get('world_matrix') or ''),
-                    'visible': fields.get('visibility_flags') != 'CK_OBJECT_FLAGS(0x0)',
-                    'groups': groups.get(obj['name'], []),
-                }
-            )
-        (cache / 'objects.json').write_text(json.dumps(objects), encoding='utf-8')
+    digest = hashlib.sha256(path.read_bytes()).hexdigest()[:16]
+    root = Path(tempfile.gettempdir()) / 'ballance_map_view'
+    cache = root / f'{path.stem}-{digest}'
+    if not (cache / 'objects.json').is_file():
+        root.mkdir(parents=True, exist_ok=True)
+        stage = Path(tempfile.mkdtemp(prefix=f'.{path.stem}-', dir=root))
+        try:
+            (stage / 'meshes').mkdir(parents=True, exist_ok=True)
+            nmo.export_meshes(path, stage / 'meshes')
+            groups_by_id: dict[int, list[str]] = {}
+            groups_by_name: dict[str, list[str]] = {}
+            for group, members in nmo.groups(path).items():
+                for member in members:
+                    mid = member.get('id')
+                    if mid is not None:
+                        groups_by_id.setdefault(mid, []).append(group)
+                    groups_by_name.setdefault(member['name'], []).append(group)
+            objects = []
+            for obj in nmo.objects(path, 'CK3dObject'):
+                fields = field_values(obj)
+                oid = obj.get('id')
+                obj_groups = (
+                    groups_by_id.get(oid, [])
+                    if oid is not None and oid in groups_by_id
+                    else groups_by_name.get(obj['name'], [])
+                )
+                objects.append(
+                    {
+                        'id': oid,
+                        'name': obj['name'],
+                        'mesh': fields.get('current_mesh'),
+                        'matrix': matrix_of(fields.get('world_matrix') or ''),
+                        'visible': 'CK_OBJECT_INTERFACEOBJ'
+                        in str(fields.get('visibility_flags', '')),
+                        'groups': obj_groups,
+                    }
+                )
+            (stage / 'objects.json').write_text(json.dumps(objects), encoding='utf-8')
+            try:
+                os.replace(stage, cache)
+            except OSError:
+                # Another process populated the identical content-hashed cache concurrently.
+                if (cache / 'objects.json').is_file():
+                    shutil.rmtree(stage, ignore_errors=True)
+                else:
+                    shutil.rmtree(cache, ignore_errors=True)
+                    os.replace(stage, cache)
+        except Exception:
+            shutil.rmtree(stage, ignore_errors=True)
+            raise
     return cache
 
 
@@ -112,24 +140,39 @@ def load_project(folder: Path, hidden: bool = False) -> list[SceneObject]:
                 or not (folder / mesh).exists()
             ):
                 continue
-            pos = obj.get('transform', {}).get('position', [0, 0, 0])
-            angle = obj.get('transform', {}).get('rotation_euler_deg', [0, 0, 0])[1]
-            c, s = math.cos(math.radians(angle)), math.sin(math.radians(angle))
-
-            def turned(p, w):
-                # a turn about Y: 90 degrees takes X to -Z
-                return (
-                    p[0] * c + p[2] * s + pos[0] * w,
-                    p[1] + pos[1] * w,
-                    -p[0] * s + p[2] * c + pos[2] * w,
-                )
-
+            transform = obj.get('transform', {})
+            pos = transform.get('position', [0, 0, 0])
+            rx, ry, rz = (math.radians(a) for a in transform.get('rotation_euler_deg', [0, 0, 0]))
+            sx, sy, sz = transform.get('scale', [1, 1, 1])
+            cx, sxx = math.cos(rx), math.sin(rx)
+            cy, syy = math.cos(ry), math.sin(ry)
+            cz, szz = math.cos(rz), math.sin(rz)
+            # Compose scale -> Rx -> Ry (left-handed: +90 deg takes X to -Z) -> Rz -> translate,
+            # matching scene_authoring.c (for pure Y rotation this reduces to (x*cy+z*syy, y, -x*syy+z*cy)).
+            m = [
+                sx * (cy * cz + syy * sxx * szz),
+                sx * (cx * szz),
+                sx * (-syy * cz + cy * sxx * szz),
+                0.0,
+                sy * (-cy * szz + syy * sxx * cz),
+                sy * (cx * cz),
+                sy * (syy * szz + cy * sxx * cz),
+                0.0,
+                sz * (syy * cx),
+                sz * (-sxx),
+                sz * (cy * cx),
+                0.0,
+                float(pos[0]),
+                float(pos[1]),
+                float(pos[2]),
+                1.0,
+            ]
             triangles = [
                 Triangle(
                     t.material,
-                    [turned(p, 1) for p in t.points],
+                    [place(m, p) for p in t.points],
                     t.uvs,
-                    [turned(n, 0) for n in t.normals] if t.normals else t.normals,
+                    [turn(m, n) for n in t.normals] if t.normals else t.normals,
                 )
                 for t in read_obj(folder / mesh)
             ]

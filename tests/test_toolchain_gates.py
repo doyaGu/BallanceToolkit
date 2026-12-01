@@ -12,16 +12,21 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from ballance.core.nmo import Nmo
-from ballance.core.obj import read_obj, write_box
+from ballance.core.nmo import Nmo, matrix_of
+from ballance.core.obj import Mesh, read_obj, write_box
 from ballance.extract import check as level_check
+from ballance.game.resources import resource
+from ballance.kit import sculpt
+from ballance.kit.floors import Floors
 from ballance.kit.rails import Beam, Rails, Ring
 from ballance.route import (
     assets as route_assets,
     build,
     falls,
+    incremental,
     layout as route_layout,
     manifest as route_manifest,
+    props as route_props,
 )
 from ballance.view import scene as view_scene
 
@@ -259,7 +264,9 @@ class ManifestSharingAndSkyLayerTests(unittest.TestCase):
 class CheckLevelGateTests(unittest.TestCase):
     def _mock_nmo(self, **overrides):
         identity = '(1, 0, 0, 0; 0, 1, 0, 0; 0, 0, 1, 0; 0, 0, 0, 1)'
+        start_reset = '(1, 0, 0, 0; 0, 1, 0, 0; 0, 0, 1, 0; 0, 3.5, 0, 1)'
         moved = '(1, 0, 0, 0; 0, 1, 0, 0; 0, 0, 1, 0; 10, 0, 0, 1)'
+        cp_reset = '(1, 0, 0, 0; 0, 1, 0, 0; 0, 0, 1, 0; 10, 3.5, 0, 1)'
         state = {
             'file_version': 8,
             'objects': [
@@ -270,17 +277,23 @@ class CheckLevelGateTests(unittest.TestCase):
                 {'id': 5, 'name': 'Quader01', 'class_name': 'CK3dObject'},
                 {'id': 6, 'name': 'SkyLayer', 'class_name': 'CK3dObject'},
                 {'id': 7, 'name': 'P_Modul_17_01', 'class_name': 'CK3dObject'},
+                {'id': 8, 'name': 'PC_TwoFlames_01', 'class_name': 'CK3dObject'},
+                {'id': 9, 'name': 'PR_Resetpoint_02', 'class_name': 'CK3dObject'},
                 {'id': 20, 'name': 'Tex', 'class_name': 'CKTexture'},
                 {'id': 30, 'name': 'A01_Floor_01_Mesh', 'class_name': 'CKMesh'},
             ],
             'groups': {
-                'PS_Levelstart': [{'name': 'PS_FourFlames_01'}],
-                'PE_Levelende': [{'name': 'PE_Balloon_01'}],
-                'PR_Resetpoints': [{'name': 'PR_Resetpoint_01'}],
-                'Phys_Floors': [{'name': 'A01_Floor_01'}],
-                'DepthTestCubes': [{'name': 'Quader01'}],
-                'Sector_01': [{'name': 'P_Modul_17_01'}],
-                'P_Modul_17_Edit_0123456789abcdef': [{'name': 'P_Modul_17_01'}],
+                'PS_Levelstart': [{'id': 1, 'name': 'PS_FourFlames_01'}],
+                'PE_Levelende': [{'id': 2, 'name': 'PE_Balloon_01'}],
+                'PR_Resetpoints': [
+                    {'id': 3, 'name': 'PR_Resetpoint_01'},
+                    {'id': 9, 'name': 'PR_Resetpoint_02'},
+                ],
+                'PC_Checkpoints': [{'id': 8, 'name': 'PC_TwoFlames_01'}],
+                'Phys_Floors': [{'id': 4, 'name': 'A01_Floor_01'}],
+                'DepthTestCubes': [{'id': 5, 'name': 'Quader01'}],
+                'Sector_01': [{'id': 7, 'name': 'P_Modul_17_01'}],
+                'P_Modul_17_Edit_0123456789abcdef': [{'id': 7, 'name': 'P_Modul_17_01'}],
             },
             'entities': [
                 {
@@ -309,7 +322,7 @@ class CheckLevelGateTests(unittest.TestCase):
                     'fields': [
                         {'name': 'visibility_flags', 'value': 'CK_OBJECT_INTERFACEOBJ'},
                         {'name': 'moveable_flags', 'value': 'VX_MOVEABLE_VISIBLE'},
-                        {'name': 'world_matrix', 'value': identity},
+                        {'name': 'world_matrix', 'value': start_reset},
                         {'name': 'current_mesh', 'value': 30},
                     ],
                 },
@@ -350,6 +363,26 @@ class CheckLevelGateTests(unittest.TestCase):
                         {'name': 'visibility_flags', 'value': 'CK_OBJECT_INTERFACEOBJ'},
                         {'name': 'moveable_flags', 'value': 'VX_MOVEABLE_VISIBLE'},
                         {'name': 'world_matrix', 'value': moved},
+                        {'name': 'current_mesh', 'value': 30},
+                    ],
+                },
+                {
+                    'id': 8,
+                    'name': 'PC_TwoFlames_01',
+                    'fields': [
+                        {'name': 'visibility_flags', 'value': 'CK_OBJECT_INTERFACEOBJ'},
+                        {'name': 'moveable_flags', 'value': 'VX_MOVEABLE_VISIBLE'},
+                        {'name': 'world_matrix', 'value': moved},
+                        {'name': 'current_mesh', 'value': 30},
+                    ],
+                },
+                {
+                    'id': 9,
+                    'name': 'PR_Resetpoint_02',
+                    'fields': [
+                        {'name': 'visibility_flags', 'value': 'CK_OBJECT_INTERFACEOBJ'},
+                        {'name': 'moveable_flags', 'value': 'VX_MOVEABLE_VISIBLE'},
+                        {'name': 'world_matrix', 'value': cp_reset},
                         {'name': 'current_mesh', 'value': 30},
                     ],
                 },
@@ -468,6 +501,188 @@ class CheckLevelGateTests(unittest.TestCase):
         self.assertEqual(by_code.get('mesh_non_unit_normals'), 'warning')
         self.assertEqual(by_code.get('mesh_welded_hard_edges'), 'warning')
         self.assertEqual(by_code.get('shared_shadow_mesh'), 'warning')
+
+    def test_flags_no_checkpoints_missing_sector_01_shadow_overlaps_and_scientific_normals(self):
+        nmo, state = self._mock_nmo()
+        state['groups']['PR_Resetpoints'] = [{'id': 3, 'name': 'PR_Resetpoint_01'}]
+        state['groups']['PC_Checkpoints'] = []
+        del state['groups']['Sector_01']
+        state['groups']['Shadow'] = [{'id': 4, 'name': 'A01_Floor_01'}]
+        state['textures'][0]['fields'].append({'name': 'uses_texonly_identifier', 'value': 1})
+        # Two stacked upward triangles in A01_Floor_01 (dy=10) + huge scientific-notation normal 1e+06.
+        state['meshes'][0]['fields'][1]['items'] = [
+            {'fields': [{'name': 'position', 'value': '(0, 0, 0)'}, {'name': 'normal', 'value': '(0, 1, 0)'}]},
+            {'fields': [{'name': 'position', 'value': '(0, 0, 4)'}, {'name': 'normal', 'value': '(0, 1, 0)'}]},
+            {'fields': [{'name': 'position', 'value': '(4, 0, 0)'}, {'name': 'normal', 'value': '(0, 0, 1e+06)'}]},
+            {'fields': [{'name': 'position', 'value': '(0, 10, 0)'}, {'name': 'normal', 'value': '(0, 1, 0)'}]},
+            {'fields': [{'name': 'position', 'value': '(0, 10, 4)'}, {'name': 'normal', 'value': '(0, 1, 0)'}]},
+            {'fields': [{'name': 'position', 'value': '(4, 10, 0)'}, {'name': 'normal', 'value': '(0, 1, 0)'}]},
+        ]
+        state['meshes'][0]['fields'][2]['items'] = [0, 1, 2, 3, 4, 5]
+        report = level_check.check(Path('Stacked.NMO'), nmo)
+        by_code = {item['code']: item['severity'] for item in report.items}
+        self.assertEqual(by_code.get('no_checkpoints'), 'warning')
+        self.assertEqual(by_code.get('missing_sector_01'), 'error')
+        self.assertEqual(by_code.get('texture_uses_texonly'), 'error')
+        self.assertEqual(by_code.get('mesh_non_unit_normals'), 'warning')
+        self.assertEqual(by_code.get('shadow_vertical_overlap'), 'warning')
+
+
+class BatchRemediationRegressionTests(unittest.TestCase):
+    def test_matrix_of_parses_positive_and_uppercase_exponents(self):
+        raw = (
+            '[[1E+00, 0, 0, 1.5e+02], '
+            '[0, 1.0e+00, 0, -2.5E-02], '
+            '[0, 0, 1, 3.0E+01], '
+            '[0, 0, 0, 1]]'
+        )
+        m = matrix_of(raw)
+        self.assertEqual(len(m), 16)
+        self.assertAlmostEqual(m[3], 150.0)
+        self.assertAlmostEqual(m[7], -0.025)
+        self.assertAlmostEqual(m[11], 30.0)
+
+    def test_mesh_split_preserves_triangles_and_caps_vertices(self):
+        mesh = Mesh()
+        for k in range(20):
+            x = float(k * 5)
+            mesh.quad(
+                'Floor_Top_Flat',
+                (0.0, 1.0, 0.0),
+                ((x, 0.0, 0.0), (0.0, 0.0)),
+                ((x + 4.0, 0.0, 0.0), (1.0, 0.0)),
+                ((x + 4.0, 0.0, 4.0), (1.0, 1.0)),
+                ((x, 0.0, 4.0), (0.0, 1.0)),
+            )
+        chunks = mesh.split(max_vertices=12)
+        self.assertGreater(len(chunks), 3)
+        self.assertEqual(sum(c.face_count for c in chunks), mesh.face_count)
+        for chunk in chunks:
+            self.assertLessEqual(len(chunk.corners), 12)
+
+    def test_default_fall_zones_cover_long_rail_interior(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp)
+            rail = Mesh()
+            # A single 120-unit straight quad at y=-30 (only vertices at x=0 and x=120).
+            rail.quad(
+                'Rail_Environment',
+                (0.0, 1.0, 0.0),
+                ((0.0, -30.0, -1.0), (0.0, 0.0)),
+                ((120.0, -30.0, -1.0), (1.0, 0.0)),
+                ((120.0, -30.0, 1.0), (1.0, 1.0)),
+                ((0.0, -30.0, 1.0), (0.0, 1.0)),
+            )
+            rail.write(out / 'rail.obj')
+            # High platform above the middle of the rail (x=50..70, y=0).
+            write_box(out / 'deck.obj', (50.0, 70.0, -5.0, 0.0, -10.0, 10.0))
+            objects = [
+                {
+                    'name': 'A01_Rail_01',
+                    'mesh': {'obj': 'rail.obj'},
+                    'transform': {'position': [0.0, 0.0, 0.0]},
+                    'groups': ['Phys_FloorRails'],
+                },
+                {
+                    'name': 'A01_Floor_01',
+                    'mesh': {'obj': 'deck.obj'},
+                    'transform': {'position': [0.0, 0.0, 0.0]},
+                    'groups': ['Phys_Floors'],
+                },
+            ]
+            falls.write_fall_zones(objects, out)
+            audit = json.loads((out / 'death_zones.json').read_text(encoding='utf-8'))
+            # No death box overlapping (x=60, z=0) may have top above -30 (rail height).
+            for box in audit['boxes']:
+                if box[0] <= 60.0 <= box[1] and box[4] <= 0.0 <= box[5]:
+                    self.assertLess(box[3], -30.0)
+
+    def test_fall_into_area_with_fan_and_on_grid_rail_elevation_return(self):
+        route = {
+            'start': {'heading': '+x'},
+            'sectors': [
+                [
+                    {'road': 10},
+                    {'rail': 10},
+                    {'fall': 10, 'forward': 10},
+                    {
+                        'area': [15, 15],
+                        'elements': [{'kind': 'P_Modul_18', 'at': [7.5, 0]}],
+                    },
+                    {'rail': 15, 'rise': 10},
+                    {'road': 10},
+                ],
+                [{'road': 10}],
+            ],
+        }
+        lay = route_layout.Layout(route)
+        # Ensure P_Modul_18 punched a 2x2 hole in the area's own grid (not stale pre-fall grid).
+        hole_grids = [g for s in lay.sectors for g in s.floors if g.holes]
+        self.assertEqual(len(hole_grids), 1)
+        self.assertEqual(len(hole_grids[0].holes), 4)
+
+    def test_split_sector_floors_isolates_multi_piece_grid_and_aabb_bleed(self):
+        # Single grid with two pieces plus a separate upper grid overlapping the lower one.
+        g_low = Floors((0.0, 0.0))
+        g_low.area(0.0, 0.0, 10.0, 10.0, 0.0)
+        g_low.area(10.0, 0.0, 20.0, 10.0, 0.0)
+        g_high = Floors((0.0, 0.0))
+        g_high.area(0.0, 0.0, 10.0, 10.0, 12.0)
+        sec = route_layout.Sector(1)
+        sec.floors = [g_low, g_high]
+        chunks = build.split_sector_floors(sec)
+        # g_high must not merge with g_low's overlapping piece (and g_low's y=0 pieces stay safe).
+        self.assertGreaterEqual(len(chunks), 2)
+        for chunk in chunks:
+            ys = [
+                float(pl.split()[2])
+                for pl, _, _ in chunk.corners
+            ]
+            # No chunk may span both y=0 and y=12 decks.
+            self.assertLess(max(ys) - min(ys), 8.0)
+
+    def test_incremental_chunk_key_sorts_numerically_past_99(self):
+        names = ['sector1_100.obj', 'sector1_2.obj', 'sector1_10.obj', 'sector1.obj']
+        ordered = sorted(names, key=lambda n: incremental._chunk_key('sector', 1, n))
+        self.assertEqual(ordered, ['sector1.obj', 'sector1_2.obj', 'sector1_10.obj', 'sector1_100.obj'])
+
+    def test_tunnel_shell_rejects_vertical_segment_cleanly(self):
+        with self.assertRaisesRegex(ValueError, 'vertical'):
+            sculpt.SculptMesh().tunnel_shell('Floor_Top_Flat', (0.0, 0.0, 0.0), (0.0, 10.0, 0.0), 3.0, 2.0, 2.0)
+
+    def test_props_rejects_nan_and_counts_raw_obj_corners(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            bad = Path(tmp) / 'nan.obj'
+            bad.write_text(
+                'usemtl Floor_Top_Flat\nv nan 0 0\nv 1 0 0\nv 0 0 1\nvn 0 1 0\nf 1//1 2//1 3//1\n',
+                encoding='utf-8',
+            )
+            with self.assertRaisesRegex(ValueError, 'finite'):
+                route_props._validate_obj(bad, {'Floor_Top_Flat'}, 'nan_prop')
+            obj = Path(tmp) / 'cube.obj'
+            # 3 positions, 2 normals -> 4 unique (v, vt, vn) index tuples across 2 triangles.
+            obj.write_text(
+                '\n'.join(
+                    [
+                        'v 0 0 0',
+                        'v 1 0 0',
+                        'v 0 1 0',
+                        'vn 0 0 1',
+                        'vn 0 0 -1',
+                        'f 1//1 2//1 3//1',
+                        'f 1//2 2//1 3//1',
+                    ]
+                )
+                + '\n',
+                encoding='utf-8',
+            )
+            self.assertEqual(route_props._raw_obj_vertex_count(obj), 4)
+
+    def test_overhanging_catalog_shells_exclude_shadow_group(self):
+        for res_name, part_name in (('FanTower', 'Floor_FanTower'), ('Twist', 'Modul11')):
+            parts = resource(res_name)['parts']
+            part = next(p for p in parts if p['name'] == part_name)
+            self.assertNotIn('Shadow', part['groups'])
 
 
 if __name__ == '__main__':

@@ -89,7 +89,7 @@ def part_boxes(part: Part, assets: Assets) -> tuple[list[Box], list[Box]]:
             box = (
                 grid.ox + a0 * CELL,
                 grid.ox + a1 * CELL,
-                high + RISE - WALL,
+                low - WALL,
                 high + RISE,
                 grid.oz + b0 * CELL,
                 grid.oz + b1 * CELL,
@@ -222,33 +222,48 @@ def _name(part: Part) -> str:
     return f"sector {part.sector}'s {part.what}"
 
 
-def _neighbours(parts: list[Part], a: Part, b: Part) -> bool:
-    """Whether one part goes on from the other (or a branch comes back to
-    it) with only rails and falls between them."""
+def _before_map(parts: list[Part]) -> dict[int, list[int]]:
     before: dict[int, list[int]] = {}
     for part in parts:
         if part.after is not None:
             before.setdefault(part.step, []).append(part.after)
         if part.joins is not None:
             before.setdefault(part.joins, []).append(part.step)
+    return before
+
+
+def _neighbours(
+    parts: list[Part], a: Part, b: Part, before: dict[int, list[int]] | None = None
+) -> bool:
+    """Whether one part goes on from the other (or a branch comes back to
+    it) with only rails and falls between them."""
+    if a is b:
+        return True
+    if before is None:
+        before = _before_map(parts)
     for later, earlier in ((a, b), (b, a)):
         steps = list(before.get(later.step, []))
+        seen: set[int] = set()
         while steps:
             step = steps.pop()
             if step == earlier.step:
                 return True
+            if step in seen:
+                continue
+            seen.add(step)
             if parts[step].what in FLOWN:
                 steps += before.get(step, [])
-    return a is b
+    return False
 
 
 def clashes(layout: Layout, assets: Assets) -> list[str]:
     """What is in the ball's way, one line for each pair of pieces."""
     boxes = [(part, *part_boxes(part, assets)) for part in layout.parts]
+    before = _before_map(layout.parts)
     found = []
     for part, solid, _ in boxes:
         for other, _, room in boxes:
-            if _neighbours(layout.parts, part, other):
+            if _neighbours(layout.parts, part, other, before):
                 continue
             hits = [(a, b) for a in solid for b in room if _overlap(a, b) > CLASH_OVERLAP]
             if hits:

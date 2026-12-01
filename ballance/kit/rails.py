@@ -80,7 +80,7 @@ class Rails:
     def __init__(self) -> None:
         self.runs: list[list[Ring]] = []
 
-    def write(self, path: Path) -> None:
+    def build_mesh(self) -> Mesh:
         mesh = Mesh()
         for run in self.runs:
             if isinstance(run, Beam):
@@ -88,7 +88,10 @@ class Rails:
                 continue
             for side in (-1.0, 1.0):
                 _tube(mesh, run, side)
-        mesh.write(path)
+        return mesh
+
+    def write(self, path: Path) -> None:
+        self.build_mesh().write(path)
 
 
 def _clean_run(run: list[Ring]) -> list[Ring]:

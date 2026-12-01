@@ -744,6 +744,7 @@ def lay_area(layout: Layout, sector: int, part: Sector, piece: dict, track: Trac
     if track.floor == 'fall':
         layout.floors = part.grid(p)
     layout.floors.area(*rect(p, d, along, across), h)
+    track.element_floors = layout.floors
     if piece.get('railings'):
         if min(along, across) < 2 * RAILING_ARM + NARROW - 1e-6:
             raise ValueError(
@@ -1639,6 +1640,7 @@ def _lay_piece(layout: Layout, sector: int, part: Sector, piece: dict, track: Tr
             )
             layout.connections.append(ports.connect(before, after, grid=True))
     freeform.prepare_grid(layout, part, track, piece)
+    track.element_floors = None
     floors = layout.floors
     start, heading = track.p, track.d
     rail = 'rail' in piece or 'rail_turn' in piece
@@ -1691,12 +1693,12 @@ def _lay_piece(layout: Layout, sector: int, part: Sector, piece: dict, track: Tr
         and not ('fall' in piece or 'cradle' in piece or 'fan' in piece or 'tower' in piece)
         and track.run is not None
     ):
-        if not on_grid(floors, track.p):
-            # a rail off the grid (one that went by beams 8 apart) meets
-            # the floor on a grid of its own
-            layout.floors = floors = part.grid(track.p)
+        # Always start a fresh floor grid after a rail so loops returning on-grid
+        # at a different elevation never collide or fuse stacked decks.
+        layout.floors = floors = part.grid(track.p)
         if 'road' in piece and piece.get('width') == 'wide':
             dock_wide(layout, sector, part, track)
+            floors = layout.floors
         elif not ('area' in piece or 'road' in piece):
             raise ValueError('a rail ends at a narrow road, a wide one or an area')
         else:
@@ -1709,8 +1711,9 @@ def _lay_piece(layout: Layout, sector: int, part: Sector, piece: dict, track: Tr
     if kind is None:
         raise ValueError(f'unknown piece {piece}')
     ramp = PIECES[kind](layout, sector, part, piece, track)
+    element_floors = track.element_floors or layout.floors
     for element in piece.get('elements', []):
-        place_element(layout, sector, floors, piece, element, start, heading, ramp)
+        place_element(layout, sector, element_floors, piece, element, start, heading, ramp)
 
 
 def on_grid(floors, p: Point) -> bool:
@@ -1760,10 +1763,13 @@ def place_element(
     Level_08's and Level_12's are.  A fan (P_Modul_18) stands in a housing
     set into an area's flat inside, two cells square, its rim flush with the
     floor."""
+    if ramp is None:
+        raise ValueError(f'elements cannot stand on this piece: {piece}')
     a, c = (float(v) for v in element['at'])
     y0, y1, length = ramp
     x, z = at(start, heading, a, c)
-    floor = y0 + (y1 - y0) * min(max(a / length, 0.0), 1.0)
+    frac = 0.0 if length <= 0 else min(max(a / length, 0.0), 1.0)
+    floor = y0 + (y1 - y0) * frac
     kind = element['kind']
     if kind == 'P_Modul_18':
         if 'area' not in piece:

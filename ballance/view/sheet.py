@@ -62,6 +62,10 @@ def frame(scene: list[SceneObject], route: list, box: tuple | None, heights: tup
         x0, x1, z0, z1 = box
     else:
         pts = floors + [(p[0], 0, p[1]) for p in route]
+        if not pts:
+            pts = [p for obj in scene for t in obj.triangles for p in t.points]
+        if not pts:
+            raise ValueError('scene contains no geometry or route points to frame')
         x0, x1 = min(p[0] for p in pts) - 5, max(p[0] for p in pts) + 5
         z0, z1 = min(p[2] for p in pts) - 5, max(p[2] for p in pts) + 5
     inside = [p for p in floors if x0 <= p[0] <= x1 and z0 <= p[2] <= z1]

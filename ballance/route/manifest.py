@@ -8,6 +8,7 @@ from ..game.resources import resource, elements as resource_elements
 from pathlib import Path
 
 from ..core.geometry import turn_of
+from ..core.obj import Mesh
 from ..game.catalog import LEVEL_GROUPS, RAIL_GROUPS, RAILING_GROUPS, STONE_FLOOR_GROUPS
 from ..game.measures import FIRST_RESET_ABOVE, RESET_ABOVE, SKY_BELOW
 from .assets import Assets
@@ -150,7 +151,7 @@ def build_manifest(
         manifest.add(
             'SkyLayer',
             assets.mesh('SkyLayer'),
-            [(x0 + x1) / 2, -SKY_BELOW, (z0 + z1) / 2],
+            [(x0 + x1) / 2, layout.min_y() - SKY_BELOW, (z0 + z1) / 2],
             [],
             visible=False,
         )
@@ -193,26 +194,37 @@ def _markers(manifest: Manifest, assets: Assets, layout: Layout) -> None:
 
 def _floors(manifest: Manifest, assets: Assets, layout: Layout) -> None:
     for index, sector in enumerate(layout.sectors, start=1):
-        if sector.decoration.count:
-            manifest.add(f'Support_Ribs_{index:02d}', f'ribs{index}.obj', [0, 0, 0], [])
+        rib_files = sector.rib_files or ([f'ribs{index}.obj'] if sector.decoration.count else [])
+        for chunk_num, obj_name in enumerate(rib_files, start=1):
+            rname = (
+                f'Support_Ribs_{index:02d}'
+                if chunk_num == 1
+                else f'Support_Ribs_{index:02d}_{chunk_num:02d}'
+            )
+            manifest.add(rname, obj_name, [0, 0, 0], [])
             manifest.materials.add('Rail')
         floor_files = sector.floor_files or [f'sector{index}.obj']
         for chunk_num, obj_name in enumerate(floor_files, start=2):
             manifest.add(f'A{index:02d}_Floor_{chunk_num:02d}', obj_name, [0, 0, 0], STONE_FLOOR_GROUPS)
-        if sector.rails.runs:
-            manifest.add(f'A{index:02d}_Rail_01', f'rails{index}.obj', [0, 0, 0], RAIL_GROUPS)
+        rail_files = sector.rail_files or ([f'rails{index}.obj'] if sector.rails.runs else [])
+        for chunk_num, obj_name in enumerate(rail_files, start=1):
+            manifest.add(f'A{index:02d}_Rail_{chunk_num:02d}', obj_name, [0, 0, 0], RAIL_GROUPS)
             manifest.materials.add('Rail')
-        if sector.railings:
+        railing_files = sector.railing_files or (
+            [f'railings{index}.obj'] if sector.railings else []
+        )
+        for chunk_num, obj_name in enumerate(railing_files, start=1):
             manifest.add(
-                f'A{index:02d}_Railing_01', f'railings{index}.obj', [0, 0, 0], RAILING_GROUPS
+                f'A{index:02d}_Railing_{chunk_num:02d}', obj_name, [0, 0, 0], RAILING_GROUPS
             )
             manifest.materials.add('Rail')
+    fan_housing_groups = resource('FanHousing')['parts'][0]['groups']
     for index, (sector, position) in enumerate(layout.housings, start=1):
         manifest.add(
             f'A{sector:02d}_Floor_Modul_18_{index:02d}',
             assets.mesh('Floor_Modul_18'),
             position,
-            STONE_FLOOR_GROUPS,
+            fan_housing_groups,
         )
     if layout.housings and assets.has('Floor_Modul_18'):
         manifest.materials.update(('Modul18_Top', 'Modul18_Gitter'))
@@ -319,8 +331,9 @@ def _add_underside(
 def underside_mesh(source: Path, out: Path, below: float = UNDERSIDE_BELOW) -> bool:
     """Writes to out the faces of the OBJ at source that face up, moved below
     down and turned to face down, in Floor_Side; False if none face up."""
-    points, normals, lines = [], [], ['usemtl Floor_Side']
-    count = 0
+    points: list[tuple[float, float, float]] = []
+    normals: list[tuple[float, float, float]] = []
+    mesh = Mesh()
     material = ''
     for line in source.read_text(encoding='utf-8').splitlines():
         head, *rest = line.split() or ['']
@@ -338,11 +351,17 @@ def underside_mesh(source: Path, out: Path, below: float = UNDERSIDE_BELOW) -> b
                 return len(items) + k if k < 0 else k - 1
 
             corners = [points[index(r[0], points)] for r in refs]
+            if len(corners) < 3:
+                continue
             if len(refs[0]) > 2 and refs[0][2]:
                 up = sum(normals[index(r[2], normals)][1] for r in refs) / len(refs)
             else:
                 a, b, c = corners[:3]
-                up = (b[2] - a[2]) * (c[0] - a[0]) - (b[0] - a[0]) * (c[2] - a[2])
+                ux, uy, uz = b[0] - a[0], b[1] - a[1], b[2] - a[2]
+                vx, vy, vz = c[0] - a[0], c[1] - a[1], c[2] - a[2]
+                nx, ny, nz = uy * vz - uz * vy, uz * vx - ux * vz, ux * vy - uy * vx
+                nlen = (nx * nx + ny * ny + nz * nz) ** 0.5
+                up = (ny / nlen) if nlen > 1e-12 else 0.0
             if up <= 0.5 or not material.startswith(STONE_TOPS):
                 continue
             for k in range(1, len(corners) - 1):
@@ -353,15 +372,16 @@ def underside_mesh(source: Path, out: Path, below: float = UNDERSIDE_BELOW) -> b
                 cx, cy, cz = uy * vz - uz * vy, uz * vx - ux * vz, ux * vy - uy * vx
                 if cx * cx + cy * cy + cz * cz <= 1e-12:
                     continue
-                for x, y, z in (a, b, c):
-                    lines.append(f'v {x:.6f} {y - below:.6f} {z:.6f}')
-                    lines.append(f'vt {x / 5.0:.6f} {z / 5.0:.6f}')
-                    lines.append('vn 0 -1 0')
-                lines.append('f -3/-3/-3 -2/-2/-2 -1/-1/-1')
-                count += 1
-    if not count:
+                mesh.triangle(
+                    'Floor_Side',
+                    (0.0, -1.0, 0.0),
+                    ((a[0], a[1] - below, a[2]), (a[0] / 5.0, a[2] / 5.0), (0.0, -1.0, 0.0)),
+                    ((b[0], b[1] - below, b[2]), (b[0] / 5.0, b[2] / 5.0), (0.0, -1.0, 0.0)),
+                    ((c[0], c[1] - below, c[2]), (c[0] / 5.0, c[2] / 5.0), (0.0, -1.0, 0.0)),
+                )
+    if mesh.face_count == 0:
         return False
-    out.write_text('\n'.join(lines) + '\n', encoding='utf-8')
+    mesh.write(out)
     return True
 
 
@@ -381,10 +401,14 @@ def _pads(manifest: Manifest, assets: Assets, layout: Layout) -> None:
     pads = [('A01_Floor_01', [sx, layout.marker_y, sz], turn_of(layout.heading), 'Floor_Start')]
     for index, (marker, d) in enumerate(layout.checkpoints, start=2):
         pads.append((f'A{index:02d}_Floor_01', list(marker), turn_of(d), 'Floor_Checkpoint'))
+    pad_groups = {
+        'Floor_Start': resource('StartPad')['parts'][0]['groups'],
+        'Floor_Checkpoint': resource('CheckpointPad')['parts'][0]['groups'],
+    }
     for name, position, turn, kind in pads:
         game = assets.has(kind)
         manifest.add(
-            name, assets.mesh(kind), position, STONE_FLOOR_GROUPS, turn=turn if game else 0
+            name, assets.mesh(kind), position, pad_groups[kind], turn=turn if game else 0
         )
         if game:
             _add_underside(manifest, assets, name, kind, position, turn)

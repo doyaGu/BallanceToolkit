@@ -22,6 +22,7 @@ the arrays, and an edit plan for the scripts.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import os
@@ -721,10 +722,33 @@ def write(
             )
             run('patch', 'apply', str(work / 'shape.json'))
             scripted = work / 'shaped.cmo'
-        shutil.copyfile(scripted, out)
+        out.parent.mkdir(parents=True, exist_ok=True)
+        fd, tmp_name = tempfile.mkstemp(prefix='.harness-', suffix='.cmo', dir=out.parent)
+        os.close(fd)
+        tmp_path = Path(tmp_name)
+        try:
+            shutil.copyfile(scripted, tmp_path)
+            os.replace(tmp_path, out)
+        except Exception:
+            tmp_path.unlink(missing_ok=True)
+            raise
 
 
 CACHE = Path(tempfile.gettempdir()) / 'ballance-harness'
+
+
+def _cache_fingerprint(nmo: Nmo) -> str:
+    h = hashlib.sha256()
+    for p in (Path(__file__), DATA_DIR / 'virtools_operation_types.json'):
+        if p.is_file():
+            h.update(p.read_bytes())
+    exe = Path(nmo.executable)
+    if exe.is_file():
+        st = exe.stat()
+        h.update(f'{exe.resolve()}:{st.st_size}:{st.st_mtime_ns}'.encode('utf-8'))
+    else:
+        h.update(str(nmo.executable).encode('utf-8'))
+    return h.hexdigest()[:12]
 
 
 def setup_ms(sector: int) -> int:
@@ -736,12 +760,16 @@ def setup_ms(sector: int) -> int:
 
 
 def ensure(nmo: Nmo, sector: int = 1, ball: str = 'Wood') -> Path:
-    """The harness starting at sector with ball, written to CACHE the first
-    time and when this module has changed since."""
-    path = CACHE / (
-        'test_base.cmo' if sector == 1 and ball == 'Wood' else f'test_base_{sector}_{ball}.cmo'
+    """The harness starting at sector with ball, keyed by harness/table/CLI
+    fingerprint and published atomically so concurrent workers never race."""
+    tag = _cache_fingerprint(nmo)
+    name = (
+        f'test_base_{tag}.cmo'
+        if sector == 1 and ball == 'Wood'
+        else f'test_base_{sector}_{ball}_{tag}.cmo'
     )
-    if not path.is_file() or path.stat().st_mtime < Path(__file__).stat().st_mtime:
+    path = CACHE / name
+    if not path.is_file():
         path.parent.mkdir(parents=True, exist_ok=True)
         write(path, nmo, sector, ball)
     return path

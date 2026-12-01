@@ -313,6 +313,7 @@ def pack_release(
                 str(staged),
                 str(raw),
             )
+            nmo.run('validate', 'all', str(staged))
         else:
             nmo.run('validate', 'all', str(raw))
             staged = raw

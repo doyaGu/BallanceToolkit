@@ -199,13 +199,17 @@ def bordered_sweep(mesh, a, b, wa, wb, pa, pb, va, vb, top):
 
     bands = (0, 1, 2, 3)
     ba, bb = boundaries(wa), boundaries(wb)
-    knots = sorted(
+    raw_knots = sorted(
         {
             *bands,
             *(coordinate(u, ba, bands) for u, _ in pa),
             *(coordinate(u, bb, bands) for u, _ in pb),
         }
     )
+    knots = []
+    for k in raw_knots:
+        if not knots or k - knots[-1] > 1e-9:
+            knots.append(k)
 
     def height(profile, u):
         return coordinate(u, [p[0] for p in profile], [p[1] for p in profile])
@@ -400,6 +404,12 @@ def bordered_outline(outline, width, openings):
         mr = tuple(right[j] - e[j] * width for j in (0, 1))
         il = tuple(ml[j] + n[j] * width for j in (0, 1))
         ir = tuple(mr[j] + n[j] * width for j in (0, 1))
+        if (il[0] - ia[0]) * e[0] + (il[1] - ia[1]) * e[1] < -1e-6 or (ib[0] - ir[0]) * e[0] + (
+            ib[1] - ir[1]
+        ) * e[1] < -1e-6:
+            raise ValueError(
+                'polygon port intrudes into an acute corner border miter; move the port away from the corner'
+            )
         contour.extend([il, ml, mr, ir])
         patch(
             [a, left, il, ia],

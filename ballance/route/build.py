@@ -7,7 +7,7 @@ import json
 import sys
 from pathlib import Path
 
-from ..core.obj import Mesh
+from ..core.obj import MAX_MESH_VERTICES, Mesh
 from ..core import project
 from ..game.materials import load_presets
 from ..kit.railings import railing
@@ -91,119 +91,191 @@ def _union_bbox(
 
 
 def split_sector_floors(sector: Sector) -> list[Mesh]:
-    """Partition a sector's floors into shadow-safe non-vertically-overlapping chunks.
+    """Partition a sector's floors into shadow-safe, vertex-bounded chunks.
 
     Virtools TT Simple Shadow / TT RealShadowMapping test each Shadow entity's
     world AABB and project planar XZ UVs onto every vertex of its mesh. Keeping
     vertically overlapping or elevation-separated fragments in distinct meshes
-    prevents ball shadows from bleeding onto upper/lower decks.
+    (splitting multi-piece Floors grids per Piece and checking AABB bleed
+    order-independently against all fragments) prevents ball shadows from
+    bleeding onto upper/lower decks while respecting the 65,535-vertex CKMesh cap.
     """
-    fragments: list[tuple[object, tuple[float, float, float, float, float, float]]] = []
+    # Each fragment: (spec, bbox, vertex_count)
+    fragments: list[tuple[tuple, tuple[float, float, float, float, float, float], int]] = []
     for floors in sector.floors:
-        probe = Mesh()
-        floors.build(probe)
-        bb = _mesh_bbox(probe)
-        if bb is not None:
-            fragments.append((('floors', floors), bb))
+        pieces = getattr(floors, 'pieces', None)
+        if pieces and len(pieces) > 1:
+            for piece in pieces:
+                probe = Mesh()
+                floors.build(probe, pieces=[piece])
+                bb = _mesh_bbox(probe)
+                if bb is not None:
+                    fragments.append((('floor_piece', (floors, piece)), bb, probe.count))
+        else:
+            probe = Mesh()
+            floors.build(probe)
+            bb = _mesh_bbox(probe)
+            if bb is not None:
+                fragments.append((('floors', floors), bb, probe.count))
     for extra in sector.extras:
         function, (x, z), *rest = extra
         probe = Mesh()
         function(probe, x, z, *rest)
         bb = _mesh_bbox(probe)
         if bb is not None:
-            fragments.append((('extra', extra), bb))
+            fragments.append((('extra', extra), bb, probe.count))
 
     if not fragments:
         return [Mesh()]
 
-    # Fast path: if all fragments share a compact vertical band and have zero
-    # vertical XZ overlap, keep a single sector<N>.obj mesh.
-    any_vertical_overlap = any(
-        _vertical_overlap(fragments[i][1], fragments[j][1])
-        for i in range(len(fragments))
-        for j in range(i + 1, len(fragments))
-    )
+    # Build a 2D spatial grid index (cell = 20u) for fast XZ neighbor lookups.
+    cell_size = 20.0
+    grid: dict[tuple[int, int], list[int]] = {}
+    for fi, (_, bb, _) in enumerate(fragments):
+        ix0 = int((bb[0] - SHADOW_PAD) // cell_size)
+        ix1 = int((bb[1] + SHADOW_PAD) // cell_size)
+        iz0 = int((bb[4] - SHADOW_PAD) // cell_size)
+        iz1 = int((bb[5] + SHADOW_PAD) // cell_size)
+        for ix in range(ix0, ix1 + 1):
+            for iz in range(iz0, iz1 + 1):
+                grid.setdefault((ix, iz), []).append(fi)
 
-    all_y_top = [bb[3] for _, bb in fragments]
-    all_y_bot = [bb[2] for _, bb in fragments]
+    def _near_indices(bb: tuple[float, float, float, float, float, float]) -> set[int]:
+        ix0 = int((bb[0] - SHADOW_PAD) // cell_size)
+        ix1 = int((bb[1] + SHADOW_PAD) // cell_size)
+        iz0 = int((bb[4] - SHADOW_PAD) // cell_size)
+        iz1 = int((bb[5] + SHADOW_PAD) // cell_size)
+        out_set: set[int] = set()
+        for ix in range(ix0, ix1 + 1):
+            for iz in range(iz0, iz1 + 1):
+                out_set.update(grid.get((ix, iz), ()))
+        return out_set
+
+    def _emit_items(items: list[tuple]) -> Mesh:
+        mesh = Mesh()
+        for kind, item in items:
+            if kind == 'floors':
+                item.build(mesh)
+            elif kind == 'floor_piece':
+                floors_obj, piece_obj = item
+                floors_obj.build(mesh, pieces=[piece_obj])
+            else:
+                fn, (x, z), *rest = item
+                fn(mesh, x, z, *rest)
+        return mesh
+
+    # Fast path: compact vertical band, under 65k vertex cap, and zero vertical XZ overlap.
+    all_y_top = [bb[3] for _, bb, _ in fragments]
+    all_y_bot = [bb[2] for _, bb, _ in fragments]
+    total_verts = sum(vc for _, _, vc in fragments)
     if (
-        not any_vertical_overlap
+        total_verts <= MAX_MESH_VERTICES
         and (max(all_y_top) - min(all_y_top)) <= SHADOW_HEIGHT_BAND
         and (max(all_y_bot) - min(all_y_bot)) <= SHADOW_HEIGHT_BAND
     ):
-        mesh = Mesh()
-        for kind, item in (frag[0] for frag in fragments):
-            if kind == 'floors':
-                item.build(mesh)
-            else:
-                fn, (x, z), *rest = item
-                fn(mesh, x, z, *rest)
-        return [mesh]
+        any_vertical_overlap = False
+        for i, (_, bi, _) in enumerate(fragments):
+            for j in _near_indices(bi):
+                if j > i and _vertical_overlap(bi, fragments[j][1]):
+                    any_vertical_overlap = True
+                    break
+            if any_vertical_overlap:
+                break
+        if not any_vertical_overlap:
+            return [_emit_items([spec for spec, _, _ in fragments])]
 
-    # Greedy shadow-safe packing: keep fragments together only if they never
-    # overlap vertically in XZ and stay within tight top & bottom height bands so
-    # a tall ramp can never drag an upper deck's fmin.y below a lower deck.
-    chunks: list[tuple[list[tuple[object, tuple[float, float, float, float, float, float]]], tuple[float, float, float, float, float, float]]] = []
-    for frag in fragments:
-        _, fbb = frag
+    # Order-independent shadow-safe packing:
+    # Each chunk caches (frag_indices, bb, top_lo, top_hi, bot_lo, bot_hi, est_verts).
+    chunks: list[list] = []
+    chunk_of: dict[int, int] = {}
+    for fi, (_spec, fbb, fverts) in enumerate(fragments):
         placed = False
-        for idx, (items, cbb) in enumerate(chunks):
-            if any(_vertical_overlap(fbb, mbb) for _, mbb in items):
+        for idx, ch in enumerate(chunks):
+            c_indices, cbb, top_lo, top_hi, bot_lo, bot_hi, cverts = ch
+            if cverts + fverts > MAX_MESH_VERTICES:
                 continue
-            cand_top_lo = min(min(mbb[3] for _, mbb in items), fbb[3])
-            cand_top_hi = max(max(mbb[3] for _, mbb in items), fbb[3])
-            cand_bot_lo = min(min(mbb[2] for _, mbb in items), fbb[2])
-            cand_bot_hi = max(max(mbb[2] for _, mbb in items), fbb[2])
-            if (cand_top_hi - cand_top_lo) > SHADOW_HEIGHT_BAND or (cand_bot_hi - cand_bot_lo) > SHADOW_HEIGHT_BAND:
+            ntop_lo, ntop_hi = min(top_lo, fbb[3]), max(top_hi, fbb[3])
+            nbot_lo, nbot_hi = min(bot_lo, fbb[2]), max(bot_hi, fbb[2])
+            if (ntop_hi - ntop_lo) > SHADOW_HEIGHT_BAND or (nbot_hi - nbot_lo) > SHADOW_HEIGHT_BAND:
+                continue
+            if any(_vertical_overlap(fbb, fragments[mi][1]) for mi in c_indices):
                 continue
             cand_bb = _union_bbox(cbb, fbb)
-            if any(
-                _aabb_shadow_hazard(cand_bb, obb)
-                and not _aabb_shadow_hazard(cbb, obb)
-                and not _aabb_shadow_hazard(fbb, obb)
-                for oidx, (_, obb) in enumerate(chunks)
-                if oidx != idx
-            ):
+            # Check against BOTH other formed chunks AND all remaining unplaced fragments
+            # overlapping cand_bb in XZ so packing order cannot introduce upward shadow bleed.
+            hazard = False
+            checked_chunks: set[int] = {idx}
+            for oidx, och in enumerate(chunks):
+                if oidx == idx:
+                    continue
+                obb = och[1]
+                if (
+                    _aabb_shadow_hazard(cand_bb, obb)
+                    and not _aabb_shadow_hazard(cbb, obb)
+                    and not _aabb_shadow_hazard(fbb, obb)
+                ):
+                    hazard = True
+                    break
+                checked_chunks.add(oidx)
+            if not hazard:
+                for ofi in _near_indices(cand_bb):
+                    if ofi == fi or chunk_of.get(ofi) in checked_chunks:
+                        continue
+                    obb = fragments[ofi][1]
+                    if (
+                        _aabb_shadow_hazard(cand_bb, obb)
+                        and not _aabb_shadow_hazard(cbb, obb)
+                        and not _aabb_shadow_hazard(fbb, obb)
+                    ):
+                        hazard = True
+                        break
+            if hazard:
                 continue
-            items.append(frag)
-            chunks[idx] = (items, cand_bb)
+            c_indices.append(fi)
+            ch[1] = cand_bb
+            ch[2], ch[3], ch[4], ch[5] = ntop_lo, ntop_hi, nbot_lo, nbot_hi
+            ch[6] = cverts + fverts
+            chunk_of[fi] = idx
             placed = True
             break
         if not placed:
-            chunks.append(([frag], fbb))
+            chunk_of[fi] = len(chunks)
+            chunks.append([[fi], fbb, fbb[3], fbb[3], fbb[2], fbb[2], fverts])
 
-    meshes: list[Mesh] = []
-    for items, _ in chunks:
-        mesh = Mesh()
-        for kind, item in (frag[0] for frag in items):
-            if kind == 'floors':
-                item.build(mesh)
-            else:
-                fn, (x, z), *rest = item
-                fn(mesh, x, z, *rest)
-        meshes.append(mesh)
-    return meshes
+    return [_emit_items([fragments[i][0] for i in ch[0]]) for ch in chunks]
+
+
+def _write_chunked(
+    meshes: list[Mesh], stem: str, index: int, out: Path, max_vertices: int = MAX_MESH_VERTICES
+) -> list[str]:
+    """Write meshes guaranteed <= max_vertices as <stem><N>.obj, <stem><N>_02.obj, ..."""
+    split_all: list[Mesh] = []
+    for mesh in meshes:
+        split_all.extend(mesh.split(max_vertices))
+    files: list[str] = []
+    for chunk_idx, chunk in enumerate(split_all, start=1):
+        fname = f'{stem}{index}.obj' if chunk_idx == 1 else f'{stem}{index}_{chunk_idx:02d}.obj'
+        chunk.write(out / fname)
+        files.append(fname)
+    return files
 
 
 def write_sector(sector: Sector, index: int, out: Path) -> None:
-    """The sector's floors, split into shadow-safe non-overlapping chunks as
-    sector<N>.obj (plus sector<N>_02.obj, ... when vertically overlapping),
-    its rails as rails<N>.obj and its railings as railings<N>.obj."""
-    floor_meshes = split_sector_floors(sector)
-    sector.floor_files = []
-    for chunk_idx, mesh in enumerate(floor_meshes, start=1):
-        fname = f'sector{index}.obj' if chunk_idx == 1 else f'sector{index}_{chunk_idx:02d}.obj'
-        mesh.write(out / fname)
-        sector.floor_files.append(fname)
+    """The sector's floors, rails, ribs, and railings, chunked to avoid vertical
+    shadow overlap and respect CKMesh's 16-bit (65,535) vertex limit."""
+    sector.floor_files = _write_chunked(split_sector_floors(sector), 'sector', index, out)
+    sector.rail_files = []
+    sector.rib_files = []
+    sector.railing_files = []
     if sector.rails.runs:
-        sector.rails.write(out / f'rails{index}.obj')
+        sector.rail_files = _write_chunked([sector.rails.build_mesh()], 'rails', index, out)
     if sector.decoration.count:
-        sector.decoration.write(out / f'ribs{index}.obj')
+        sector.rib_files = _write_chunked([sector.decoration], 'ribs', index, out)
     if sector.railings:
         mesh = Mesh()
         for path in sector.railings:
             railing(mesh, path)
-        mesh.write(out / f'railings{index}.obj')
+        sector.railing_files = _write_chunked([mesh], 'railings', index, out)
 
 
 def build(
@@ -264,6 +336,11 @@ def _build(
     gameplay = compile_contracts(route, layout)
     from ..game.resources import resource
 
+    if len(layout.sectors) < 2:
+        layout.warn(
+            'level has 0 checkpoints (only 1 sector); original Ballance needs at least '
+            'one checkpoint for the ESC pause menu to work'
+        )
     if layout.last_ball not in resource('Balloon')['needs_ball']:
         # Every original level turns the ball back to wood before the
         # balloon; none lets a paper or stone ball reach its bridge.

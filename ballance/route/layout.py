@@ -56,6 +56,7 @@ class Track:
     step: int | None = None  # the last Part laid on it
     free_port: Port | None = None
     slope: float | None = None
+    element_floors: Floors | None = None
 
 
 @dataclass
@@ -71,6 +72,9 @@ class Sector:
     decoration: Mesh = field(default_factory=Mesh)
     railings: list[list[tuple[float, float, float]]] = field(default_factory=list)
     floor_files: list[str] = field(default_factory=list)
+    rail_files: list[str] = field(default_factory=list)
+    railing_files: list[str] = field(default_factory=list)
+    rib_files: list[str] = field(default_factory=list)
 
     def grid(self, origin: Point) -> Floors:
         """A new grid of floors, corner at origin."""
@@ -178,6 +182,8 @@ class Layout:
         ]
 
     def _lay(self, sectors: list[list[dict]]) -> None:
+        if not sectors:
+            raise ValueError('route must contain at least one sector')
         d = self.heading
         marker = self.start
         edge = self.marker_y + ROAD_ABOVE_MARKER
@@ -559,4 +565,27 @@ class Layout:
     def bounds(self) -> tuple[float, float, float, float]:
         xs = [point[0] for point in self.points]
         zs = [point[1] for point in self.points]
+        for _, _, pos in self.elements:
+            xs.append(pos[0])
+            zs.append(pos[2])
+        for pos in self.pillars:
+            xs.append(pos[0])
+            zs.append(pos[2])
         return min(xs), max(xs), min(zs), max(zs)
+
+    def min_y(self) -> float:
+        ys = [self.marker_y]
+        for marker, _ in self.checkpoints:
+            ys.append(marker[1])
+        if self.balloon is not None:
+            ys.append(self.balloon[0][1])
+        for _, _, pos in self.elements:
+            ys.append(pos[1])
+        for _, _, pos, _ in self.modules:
+            ys.append(pos[1])
+        for part in self.parts:
+            if part.end is not None:
+                ys.append(part.end[1])
+            for _, piece in part.floors:
+                ys.append(min(piece.y0, piece.y1))
+        return min(ys)

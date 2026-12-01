@@ -443,9 +443,10 @@ class SculptMesh:
             return
         fwd = _scale(axis, 1.0 / length)
         up = (0.0, 1.0, 0.0)
-        right = _norm(_cross(up, fwd))
-        if _length(right) < 1e-5:
+        raw_right = _cross(up, fwd)
+        if _length(raw_right) < 1e-5:
             raise ValueError('tunnel_shell cannot run purely vertically')
+        right = _norm(raw_right)
         up = _norm(_cross(fwd, right))
 
         # Inner and outer U-arch polyline in (right, up), left foot -> crown -> right foot.

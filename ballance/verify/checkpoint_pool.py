@@ -68,8 +68,9 @@ def sector_worker(nmo, game, folder, level, sector, workers=1, cache=None):
             yield worker
             worker.close()
         finally:
-            if process.returncode is None:
+            if process.poll() is None:
                 process.kill()
+                process.wait()
 
 
 def migrate_inventory(nmo, game, folder, workers, cache):

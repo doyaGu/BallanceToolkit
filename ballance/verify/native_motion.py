@@ -95,6 +95,9 @@ def probe(name, game, out, nmo, frames=1600, *, recovery=False):
     start = place(start, instance['position'], instance['yaw'])
     target = place(target, instance['position'], instance['yaw'])
     out.mkdir(parents=True, exist_ok=True)
+    for stale in ('steer.csv', 'physics.csv', 'validation.json', 'runtime.log'):
+        (out / stale).unlink(missing_ok=True)
+        (out / f'{stale}.evidence.json').unlink(missing_ok=True)
     level = out / 'Level_01.NMO'
     sector = marker['sector']
     before = digest(source)
@@ -121,6 +124,10 @@ def probe(name, game, out, nmo, frames=1600, *, recovery=False):
         'run',
         '--physics',
         'ivp',
+        '--delta',
+        '16.667',
+        '--seed',
+        '1',
         '--write',
         str(out),
         '--path',
@@ -138,7 +145,14 @@ def probe(name, game, out, nmo, frames=1600, *, recovery=False):
         str(base),
     ]
     with (out / 'runtime.log').open('w') as log:
-        subprocess.run(command, cwd=game, stdout=log, stderr=subprocess.STDOUT, check=True)
+        subprocess.run(
+            command,
+            cwd=game,
+            stdout=log,
+            stderr=subprocess.STDOUT,
+            timeout=max(120, frames // 15 + 60),
+            check=True,
+        )
     with (out / 'steer.csv').open() as stream:
         first_pose = next(csv.DictReader(stream), None)
     spawn_observed = bool(

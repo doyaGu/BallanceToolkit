@@ -15,6 +15,26 @@ from pathlib import Path
 from ..core import project
 
 
+def _chunk_key(stem: str, index: int, name: str) -> tuple[int, str]:
+    m = re.fullmatch(rf'{re.escape(stem)}{index}(?:_(\d+))?\.obj', name)
+    return (0 if not m or not m.group(1) else int(m.group(1)), name)
+
+
+def _with_origins(node):
+    if isinstance(node, list):
+        return [_with_origins(x) for x in node]
+    if isinstance(node, dict):
+        data = {k: _with_origins(v) for k, v in node.items()}
+        origin = getattr(node, 'origin', None)
+        if origin is not None:
+            data['__origin__'] = {
+                'entity_id': origin.entity_id,
+                'source': getattr(origin, 'source', None),
+            }
+        return data
+    return node
+
+
 def keys(route: dict, elements: Path | None) -> list[str]:
     assets = None
     if elements is not None:
@@ -22,7 +42,7 @@ def keys(route: dict, elements: Path | None) -> list[str]:
         assets = project.digest(index) if index.is_file() else 'unrecorded'
     from .templates import expand
 
-    expanded = expand(route)
+    expanded = _with_origins(expand(route))
     common = {
         k: v
         for k, v in route.items()
@@ -61,13 +81,15 @@ def write(layout, route, out, elements, previous, writer):
     records, reused, rebuilt = [], [], []
     for index, (sector, key) in enumerate(zip(layout.sectors, fingerprints), 1):
         old = cache.get(str(index), {})
-        fixed_names = {f'{stem}{index}.obj' for stem in ('rails', 'ribs', 'railings')}
-        floor_pat = re.compile(rf'^sector{index}(?:_\d{{2}})?\.obj$')
+        pats = {
+            stem: re.compile(rf'^{stem}{index}(?:_(\d+))?\.obj$')
+            for stem in ('sector', 'rails', 'ribs', 'railings')
+        }
         files = old.get('files', {})
         intact = (
             old.get('key') == key
             and f'sector{index}.obj' in files
-            and all(name in fixed_names or floor_pat.match(name) for name in files)
+            and all(any(p.match(name) for p in pats.values()) for name in files)
             and all(
                 (previous / name).is_file() and project.digest(previous / name) == digest
                 for name, digest in files.items()
@@ -77,14 +99,31 @@ def write(layout, route, out, elements, previous, writer):
             for name in files:
                 shutil.copyfile(previous / name, out / name)
             sector.floor_files = sorted(
-                (name for name in files if floor_pat.match(name)),
-                key=lambda n: (0, '') if n == f'sector{index}.obj' else (1, n),
+                (n for n in files if pats['sector'].match(n)),
+                key=lambda n: _chunk_key('sector', index, n),
+            )
+            sector.rail_files = sorted(
+                (n for n in files if pats['rails'].match(n)),
+                key=lambda n: _chunk_key('rails', index, n),
+            )
+            sector.rib_files = sorted(
+                (n for n in files if pats['ribs'].match(n)),
+                key=lambda n: _chunk_key('ribs', index, n),
+            )
+            sector.railing_files = sorted(
+                (n for n in files if pats['railings'].match(n)),
+                key=lambda n: _chunk_key('railings', index, n),
             )
             reused.append(index)
         else:
             writer(sector, index, out)
             rebuilt.append(index)
-        written = list(sector.floor_files or [f'sector{index}.obj']) + sorted(fixed_names)
+        written = (
+            list(sector.floor_files or [f'sector{index}.obj'])
+            + list(sector.rail_files or ([f'rails{index}.obj'] if (out / f'rails{index}.obj').is_file() else []))
+            + list(sector.rib_files or ([f'ribs{index}.obj'] if (out / f'ribs{index}.obj').is_file() else []))
+            + list(sector.railing_files or ([f'railings{index}.obj'] if (out / f'railings{index}.obj').is_file() else []))
+        )
         records.append(
             (
                 str(index),

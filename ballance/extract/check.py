@@ -19,7 +19,7 @@ import re
 from collections import defaultdict
 from pathlib import Path
 
-from ..core.nmo import Nmo, matrix_of
+from ..core.nmo import Nmo, matrix_of, place
 from ..game.catalog import ELEMENT_KINDS, LEVEL_CLASSES, NAMED_GROUPS, SOUND_GROUPS, element_kind
 
 # A box: the 8 corners, or 24 vertices with a normal per face.
@@ -33,7 +33,8 @@ _IDENTITY_MATRIX = (
     0.0, 0.0, 1.0, 0.0,
     0.0, 0.0, 0.0, 1.0,
 )
-_VEC3_RE = re.compile(r'-?[\d.]+(?:e-?\d+)?', re.IGNORECASE)
+_VEC3_RE = re.compile(r'[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?')
+_NON_FINITE_RE = re.compile(r'\b(?:nan|inf|infinity)\b', re.IGNORECASE)
 
 
 class Report:
@@ -48,19 +49,21 @@ class Report:
 
 
 def numbered(names: list[str], prefix: str) -> list[int] | None:
-    """The numbers of names prefix_NN, or None when one does not follow it."""
+    """The numbers of names prefix_NN (two-digit zero-padded), or None."""
     numbers = []
     for name in names:
-        match = re.fullmatch(re.escape(prefix) + r'_(\d+)', name)
+        match = re.fullmatch(re.escape(prefix) + r'_(\d{2})', name)
         if match is None:
             return None
         numbers.append(int(match.group(1)))
     return sorted(numbers)
 
 
-def position(matrix: str) -> tuple[float, float, float]:
-    row = matrix.strip('()').split(';')[3].split(',')
-    return float(row[0]), float(row[1]), float(row[2])
+def position(matrix: str) -> tuple[float, float, float] | None:
+    vals = matrix_of(matrix)
+    if len(vals) < 15:
+        return None
+    return vals[12], vals[13], vals[14]
 
 
 def _is_identity_matrix(matrix_text: str) -> bool:
@@ -70,9 +73,14 @@ def _is_identity_matrix(matrix_text: str) -> bool:
     )
 
 
-def _parse_vec3(text: str) -> tuple[float, float, float]:
-    nums = [float(x) for x in _VEC3_RE.findall(text or '')]
-    return (nums[0], nums[1], nums[2]) if len(nums) >= 3 else (0.0, 0.0, 0.0)
+def _parse_vec3(text: str) -> tuple[float, float, float] | None:
+    raw = text or ''
+    if _NON_FINITE_RE.search(raw):
+        return None
+    nums = [float(x) for x in _VEC3_RE.findall(raw)]
+    if len(nums) != 3 or not all(math.isfinite(v) for v in nums):
+        return None
+    return (nums[0], nums[1], nums[2])
 
 
 def _check_meshes(
@@ -97,16 +105,29 @@ def _check_meshes(
         normals: list[tuple[float, float, float]] = []
         has_bad_unit = False
         has_zero_normal = False
+        has_nonzero_normal = False
         for v in verts:
             vfields = {vf['name']: vf.get('value', '') for vf in v.get('fields', [])}
-            positions.append(_parse_vec3(vfields.get('position', '')))
+            pos = _parse_vec3(vfields.get('position', ''))
             n = _parse_vec3(vfields.get('normal', ''))
+            positions.append(pos if pos is not None else (0.0, 0.0, 0.0))
+            if n is None:
+                normals.append((0.0, 0.0, 0.0))
+                has_bad_unit = True
+                continue
             normals.append(n)
             length = math.sqrt(n[0] * n[0] + n[1] * n[1] + n[2] * n[2])
             if length <= 1e-6:
                 has_zero_normal = True
-            elif abs(length - 1.0) > 0.05:
-                has_bad_unit = True
+            else:
+                has_nonzero_normal = True
+                if abs(length - 1.0) > 0.05:
+                    has_bad_unit = True
+        # Mixed stored normals with stray (0,0,0) vertices on floor/rail meshes won't
+        # trigger BuildNormals() on load and render black in Virtools (retail flame
+        # markers PS_FourFlames/PC_TwoFlames intentionally keep (0,0,0) on unlit quads).
+        if has_zero_normal and has_nonzero_normal and mesh_id in floor_meshes:
+            has_bad_unit = True
         if has_bad_unit:
             non_unit.append(mesh['name'])
         if has_zero_normal and mesh_id in floor_meshes:
@@ -127,7 +148,7 @@ def _check_meshes(
                         vfaces[vi].append(fn)
             for vi, fns in vfaces.items():
                 n = normals[vi]
-                if n[0] * n[0] + n[1] * n[1] + n[2] * n[2] <= 1e-6 and len(fns) > 1:
+                if n[0] * n[0] + n[1] * n[1] + n[2] * n[2] <= 1e-12 and len(fns) > 1:
                     if any(
                         fa[0] * fb[0] + fa[1] * fb[1] + fa[2] * fb[2] < 0.2
                         for i, fa in enumerate(fns)
@@ -139,7 +160,7 @@ def _check_meshes(
         report.add(
             'warning',
             'mesh_non_unit_normals',
-            f'{len(non_unit)} visible mesh(es) have non-unit vertex normals: '
+            f'{len(non_unit)} visible mesh(es) have non-unit or non-finite vertex normals: '
             f'{", ".join(sorted(non_unit)[:10])}',
         )
     if welded_hard:
@@ -152,22 +173,115 @@ def _check_meshes(
         )
 
 
+def _check_shadow_geometry(
+    shadow_entities: list[tuple[str, dict]],
+    meshes_by_id: dict[int, dict],
+    report: Report,
+) -> None:
+    """Detect intra-mesh vertical floor overlaps and inter-mesh AABB upward shadow bleed."""
+    intra_overlaps: list[str] = []
+    # (name, full_bbox, upward_cells_dict[(ix,iz) -> (min_y, max_y)])
+    entity_cells: list[
+        tuple[str, tuple[float, float, float, float, float, float], dict[tuple[int, int], list[float]]]
+    ] = []
+    for name, fields in shadow_entities:
+        mesh_id = fields.get('current_mesh')
+        mesh = meshes_by_id.get(mesh_id) if mesh_id else None
+        if mesh is None:
+            continue
+        mat = matrix_of(str(fields.get('world_matrix', '')))
+        if len(mat) != 16:
+            mat = list(_IDENTITY_MATRIX)
+        mfields = {f['name']: f for f in mesh['fields']}
+        verts = mfields.get('vertices', {}).get('items') or []
+        indices = mfields.get('face_vertex_indices', {}).get('items') or []
+        if not verts or not indices:
+            continue
+        pts: list[tuple[float, float, float]] = []
+        for v in verts:
+            vfields = {vf['name']: vf.get('value', '') for vf in v.get('fields', [])}
+            p = _parse_vec3(vfields.get('position', ''))
+            pts.append(place(mat, p if p is not None else (0.0, 0.0, 0.0)))
+        xs = [p[0] for p in pts]
+        ys = [p[1] for p in pts]
+        zs = [p[2] for p in pts]
+        full_bb = (min(xs), max(xs), min(ys), max(ys), min(zs), max(zs))
+        cells: dict[tuple[int, int], list[float]] = defaultdict(list)
+        for k in range(0, len(indices) - 2, 3):
+            a, b, c = indices[k], indices[k + 1], indices[k + 2]
+            if a >= len(pts) or b >= len(pts) or c >= len(pts):
+                continue
+            pa, pb, pc = pts[a], pts[b], pts[c]
+            ux, uy, uz = pb[0] - pa[0], pb[1] - pa[1], pb[2] - pa[2]
+            vx, vy, vz = pc[0] - pa[0], pc[1] - pa[1], pc[2] - pa[2]
+            nx, ny, nz = uy * vz - uz * vy, uz * vx - ux * vz, ux * vy - uy * vx
+            ln = math.sqrt(nx * nx + ny * ny + nz * nz)
+            if ln > 1e-6 and ny / ln > 0.5:
+                cx = (pa[0] + pb[0] + pc[0]) / 3.0
+                cy = (pa[1] + pb[1] + pc[1]) / 3.0
+                cz = (pa[2] + pb[2] + pc[2]) / 3.0
+                cells[(int(math.floor(cx / 2.0)), int(math.floor(cz / 2.0)))].append(cy)
+        if any(max(cys) - min(cys) > 2.5 for cys in cells.values()):
+            intra_overlaps.append(name)
+        if cells:
+            entity_cells.append((name, full_bb, cells))
+
+    if intra_overlaps:
+        report.add(
+            'warning',
+            'shadow_vertical_overlap',
+            f'{len(intra_overlaps)} Shadow object(s) merge vertically overlapping upward surfaces '
+            f'into one mesh (ball shadow bleeds between decks): '
+            f'{", ".join(sorted(intra_overlaps)[:10])}',
+        )
+
+    bleeds: list[str] = []
+    for i in range(len(entity_cells)):
+        na, bba, ca = entity_cells[i]
+        for j in range(i + 1, len(entity_cells)):
+            nb, bbb, cb = entity_cells[j]
+            if min(bba[1], bbb[1]) - max(bba[0], bbb[0]) <= 0.1 or min(bba[5], bbb[5]) - max(bba[4], bbb[4]) <= 0.1:
+                continue
+            shared_keys = ca.keys() & cb.keys()
+            if not shared_keys:
+                continue
+            bleed_ab = False
+            bleed_ba = False
+            for k in shared_keys:
+                ya_hi, yb_hi = max(ca[k]), max(cb[k])
+                if ya_hi > yb_hi + 2.5 and bba[2] <= yb_hi + 4.0:
+                    bleed_ab = True
+                if yb_hi > ya_hi + 2.5 and bbb[2] <= ya_hi + 4.0:
+                    bleed_ba = True
+            if bleed_ab:
+                bleeds.append(f'{na} over {nb}')
+            if bleed_ba:
+                bleeds.append(f'{nb} over {na}')
+    if bleeds:
+        report.add(
+            'warning',
+            'shadow_aabb_bleed',
+            f'{len(bleeds)} Shadow pair(s) have an upper mesh whose fmin.y dips into a lower '
+            f'overlapping surface (upward shadow bleed): {", ".join(sorted(bleeds)[:8])}',
+        )
+
+
 def check(level: Path, nmo: Nmo) -> Report:
     report = Report()
     version_info = nmo.data('convert', 'version', str(level))
     file_version = version_info.get('file_version', 0)
-    if file_version > 8:
+    if file_version < 2 or file_version > 8:
         report.add(
             'error',
             'unsupported_file_version',
-            f'file version is {file_version}, above Virtools 2.1 limit (8); '
+            f'file version is {file_version}, outside Virtools 2.1 range (2..8); '
             'original Ballance refuses to load it',
         )
 
     objects = nmo.data('object', 'list', str(level))['objects']
     names_by_class = defaultdict(list)
     for obj in objects:
-        names_by_class[obj['class_name']].append(obj['name'])
+        names_by_class[obj['class_name']].append(obj.get('name') or '')
 
     groups: dict[str, list[dict]] = {}
     for group in nmo.data('group', 'list', str(level))['groups']:
@@ -177,9 +291,17 @@ def check(level: Path, nmo: Nmo) -> Report:
             'members'
         ]
 
-    entities = {}
+    # Key entities by object ID so duplicate object names never collide or get overwritten;
+    # keep name -> first entity fields for marker pair checks and legacy test mocks without IDs.
+    entities_by_id: dict[int, tuple[str, dict]] = {}
+    entities: dict[str, dict] = {}
+    name_to_ids: dict[str, list[int]] = defaultdict(list)
     for obj in nmo.data('object', 'export', '--class', 'CK3dObject', str(level))['objects']:
         fields = {f['name']: f.get('value') for f in obj['fields']}
+        oid = obj.get('id')
+        if oid is not None:
+            entities_by_id[oid] = (obj['name'], fields)
+            name_to_ids[obj['name']].append(oid)
         entities[obj['name']] = fields
     mesh_list = nmo.data('mesh', 'list', str(level))['meshes']
     mesh_vertices = {m['id']: m['vertices'] for m in mesh_list}
@@ -195,10 +317,24 @@ def check(level: Path, nmo: Nmo) -> Report:
     def members(name: str) -> list[str]:
         return [m['name'] for m in groups.get(name, [])]
 
-    def visible(name: str) -> bool:
+    def member_ids(group_name: str) -> set[int]:
+        ids: set[int] = set()
+        for m in groups.get(group_name, []):
+            mid = m.get('id')
+            if mid is not None:
+                if mid in entities_by_id:
+                    ids.add(mid)
+            else:
+                ids.update(name_to_ids.get(m['name'], ()))
+        return ids
+
+    def fields_visible(fields: dict) -> bool:
         # The CKObject flag decides (CKObject::IsVisible; libnmo shows its bit
         # as CK_OBJECT_INTERFACEOBJ), whatever the moveable flag says.
-        return 'CK_OBJECT_INTERFACEOBJ' in str(entities.get(name, {}).get('visibility_flags', ''))
+        return 'CK_OBJECT_INTERFACEOBJ' in str(fields.get('visibility_flags', ''))
+
+    def visible(name: str) -> bool:
+        return fields_visible(entities.get(name, {}))
 
     # What the file holds
     wrapper_classes = sorted(c for c in names_by_class if c in ('CKLevel', 'CKScene'))
@@ -223,7 +359,7 @@ def check(level: Path, nmo: Nmo) -> Report:
     # Virtools 2.1 entity transform flag hygiene
     worldaligned_moved = []
     worldaligned_identity = []
-    for name, fields in entities.items():
+    for _oid, (name, fields) in entities_by_id.items():
         if 'VX_MOVEABLE_WORLDALIGNED' in str(fields.get('moveable_flags', '')):
             if _is_identity_matrix(str(fields.get('world_matrix', ''))):
                 worldaligned_identity.append(name)
@@ -237,7 +373,7 @@ def check(level: Path, nmo: Nmo) -> Report:
             'which breaks transforms and culling in Virtools 2.1: '
             f'{", ".join(sorted(worldaligned_moved)[:10])}',
         )
-    elif worldaligned_identity:
+    if worldaligned_identity:
         report.add(
             'warning',
             'worldaligned_entity',
@@ -249,10 +385,21 @@ def check(level: Path, nmo: Nmo) -> Report:
     # Virtools 2.1 CKTexture OLDTEXONLY layout hygiene
     if names_by_class.get('CKTexture'):
         bad_textures = []
+        texonly_textures = []
+        missing_ext_filename = []
         for tex in nmo.data('object', 'export', '--class', 'CKTexture', str(level))['objects']:
             tfields = {f['name']: f.get('value') for f in tex['fields']}
             if tfields.get('has_desired_video_format') and not tfields.get('has_transparent_color'):
                 bad_textures.append(tex['name'])
+            if tfields.get('uses_texonly_identifier'):
+                texonly_textures.append(tex['name'])
+            if 'EXTERNAL' in str(tfields.get('save_options', '')).upper():
+                slots = next(
+                    (f.get('items') for f in tex['fields'] if f['name'] == 'slot_filenames'),
+                    None,
+                )
+                if slots is not None and not any(slots):
+                    missing_ext_filename.append(tex['name'])
         if bad_textures:
             report.add(
                 'error',
@@ -260,6 +407,20 @@ def check(level: Path, nmo: Nmo) -> Report:
                 f'{len(bad_textures)} texture(s) omit transparent_color before '
                 'desired_video_format in OLDTEXONLY, which Virtools 2.1 misreads: '
                 f'{", ".join(sorted(bad_textures)[:10])}',
+            )
+        if texonly_textures:
+            report.add(
+                'error',
+                'texture_uses_texonly',
+                f'{len(texonly_textures)} texture(s) use CK_STATESAVE_TEXONLY instead of '
+                f'OLDTEXONLY, which Virtools 2.1 ignores: {", ".join(sorted(texonly_textures)[:10])}',
+            )
+        if missing_ext_filename:
+            report.add(
+                'warning',
+                'texture_missing_filename',
+                f'{len(missing_ext_filename)} external texture(s) have empty slot_filenames: '
+                f'{", ".join(sorted(missing_ext_filename)[:10])}',
             )
 
     # Start, end
@@ -299,13 +460,38 @@ def check(level: Path, nmo: Nmo) -> Report:
             'checkpoint_numbers',
             f'checkpoints must be PC_TwoFlames_01..{len(checkpoints):02d}: {sorted(checkpoints)}',
         )
+    if not checkpoints:
+        report.add(
+            'warning',
+            'no_checkpoints',
+            'PC_Checkpoints is empty or missing; original Ballance requires at least '
+            'one checkpoint for the ESC pause menu to work',
+        )
+    ps_name = members('PS_Levelstart')[0] if len(members('PS_Levelstart')) == 1 else 'PS_FourFlames_01'
+    if ps_name in entities and 'PR_Resetpoint_01' in entities:
+        p_ps = position(str(entities[ps_name].get('world_matrix', '')))
+        p_pr1 = position(str(entities['PR_Resetpoint_01'].get('world_matrix', '')))
+        if p_ps is not None and p_pr1 is not None:
+            if abs(p_ps[0] - p_pr1[0]) > CHECKPOINT_TOLERANCE or abs(p_ps[2] - p_pr1[2]) > CHECKPOINT_TOLERANCE:
+                report.add(
+                    'warning',
+                    'resetpoint_off_start',
+                    f'PR_Resetpoint_01 is not at {ps_name}: sector 1 spawns away from start',
+                )
+            elif p_pr1[1] <= p_ps[1]:
+                report.add(
+                    'warning',
+                    'resetpoint_below_start',
+                    f'PR_Resetpoint_01 is not above {ps_name}',
+                )
     for n in range(1, len(checkpoints) + 1):
         pc, pr = f'PC_TwoFlames_{n:02d}', f'PR_Resetpoint_{n + 1:02d}'
         if pc in entities and pr in entities:
-            (cx, cy, cz), (rx, ry, rz) = (
-                position(entities[pc]['world_matrix']),
-                position(entities[pr]['world_matrix']),
-            )
+            p_pc = position(str(entities[pc].get('world_matrix', '')))
+            p_pr = position(str(entities[pr].get('world_matrix', '')))
+            if p_pc is None or p_pr is None:
+                continue
+            (cx, cy, cz), (rx, ry, rz) = p_pc, p_pr
             if abs(cx - rx) > CHECKPOINT_TOLERANCE or abs(cz - rz) > CHECKPOINT_TOLERANCE:
                 report.add(
                     'warning',
@@ -332,15 +518,24 @@ def check(level: Path, nmo: Nmo) -> Report:
             )
 
     # Sector and element groups
+    if sectors >= 1 and 'Sector_01' not in groups:
+        report.add(
+            'error',
+            'missing_sector_01',
+            'Sector_01 group is missing; without it Ballance never initializes the finish balloon',
+        )
     sector_of = defaultdict(list)
     for group, held in groups.items():
         match = re.fullmatch(r'Sector_(\d+)', group)
         if match is None:
             continue
-        number = int(match.group(1))
-        if sectors and number > sectors:
+        raw_num = match.group(1)
+        number = int(raw_num)
+        if number < 1 or len(raw_num) != 2 or (sectors and number > sectors):
             report.add(
-                'warning', 'sector_out_of_range', f'{group} is past the last sector ({sectors})'
+                'warning',
+                'sector_out_of_range',
+                f'{group} must be two-digit Sector_01..Sector_{max(sectors, 1):02d}',
             )
         for member in held:
             if element_kind(member['name']) is None:
@@ -427,26 +622,26 @@ def check(level: Path, nmo: Nmo) -> Report:
 
     # Shadow-group objects must own their CKMesh exclusively: TT Simple Shadow
     # and TT RealShadowMapping mutate the CKMesh directly (adding the shadow
-    # channel and rewriting planar XZ UVs on every vertex), so any other visible
-    # object sharing that mesh receives ghost ball shadows.
-    shadow_members = set(members('Shadow'))
-    if shadow_members:
-        visible_by_mesh: dict[int, list[str]] = defaultdict(list)
-        for name, fields in entities.items():
+    # channel and rewriting planar XZ UVs on every vertex), so any other entity
+    # sharing that mesh (even if initially hidden) risks ghost ball shadows.
+    shadow_ids = member_ids('Shadow')
+    if shadow_ids:
+        entities_by_mesh: dict[int, list[tuple[int, str]]] = defaultdict(list)
+        for oid, (name, fields) in entities_by_id.items():
             mesh_id = fields.get('current_mesh')
-            if mesh_id and visible(name):
-                visible_by_mesh[mesh_id].append(name)
+            if mesh_id:
+                entities_by_mesh[mesh_id].append((oid, name))
         shared_shadow = [
-            sorted(names)
-            for names in visible_by_mesh.values()
-            if len(names) > 1 and any(n in shadow_members for n in names)
+            sorted(name for _, name in peers)
+            for peers in entities_by_mesh.values()
+            if len(peers) > 1 and any(oid in shadow_ids for oid, _ in peers)
         ]
         if shared_shadow:
             summary = '; '.join(', '.join(names) for names in sorted(shared_shadow)[:5])
             report.add(
                 'warning',
                 'shared_shadow_mesh',
-                f'{len(shared_shadow)} Shadow mesh(es) are shared across multiple visible objects, '
+                f'{len(shared_shadow)} Shadow mesh(es) are shared across multiple objects, '
                 f'causing the ball shadow to bleed onto every instance: {summary}',
             )
 
@@ -470,22 +665,37 @@ def check(level: Path, nmo: Nmo) -> Report:
                 'visible_depth_test_cube',
                 f'{name} is visible; the original fall zones are hidden',
             )
+        mesh_id = entities.get(name, {}).get('current_mesh')
+        if name in entities and (not mesh_id or mesh_vertices.get(mesh_id, 0) < 3):
+            report.add(
+                'warning',
+                'empty_depth_test_cube_mesh',
+                f'{name} has no valid geometry; the fall zone will not catch the ball',
+            )
 
-    # Visible mesh normal quality
+    # Visible mesh normal quality + Shadow vertical overlap / AABB bleed checks
     if names_by_class.get('CKMesh'):
-        phys_floors = set(members('Phys_Floors'))
+        phys_floor_ids = member_ids('Phys_Floors')
         visible_meshes = {
             fields['current_mesh']
-            for name, fields in entities.items()
-            if visible(name) and fields.get('current_mesh')
+            for _oid, (_name, fields) in entities_by_id.items()
+            if fields_visible(fields) and fields.get('current_mesh')
         }
         floor_meshes = {
             fields['current_mesh']
-            for name, fields in entities.items()
-            if name in phys_floors and visible(name) and fields.get('current_mesh')
+            for oid, (_name, fields) in entities_by_id.items()
+            if oid in phys_floor_ids and fields_visible(fields) and fields.get('current_mesh')
         }
         exported_meshes = nmo.data('object', 'export', '--class', 'CKMesh', str(level))['objects']
         _check_meshes(exported_meshes, visible_meshes, floor_meshes, report)
+        if shadow_ids:
+            meshes_by_id = {m['id']: m for m in exported_meshes}
+            shadow_entities = [
+                (name, fields)
+                for oid, (name, fields) in entities_by_id.items()
+                if oid in shadow_ids and fields_visible(fields)
+            ]
+            _check_shadow_geometry(shadow_entities, meshes_by_id, report)
 
     # The sky
     if 'SkyLayer' not in names_by_class['CK3dObject']:

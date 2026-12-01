@@ -90,6 +90,9 @@ def read_obj(path: Path) -> list[Triangle]:
     return triangles
 
 
+MAX_MESH_VERTICES = 65535
+
+
 class Mesh:
     """Triangles to write as an OBJ, each wound to face a given way.  A corner
     is (point, uv) or (point, uv, normal); corners without an explicit normal
@@ -102,7 +105,7 @@ class Mesh:
         self.face_count = 0
         self.material: str | None = None
         # each distinct corner (point, uv, normal) is written once and shared,
-        # so a mesh's corners can outnumber the 65535 vertices a CKMesh holds
+        # so a mesh's corners can stay under the 65535 vertices a CKMesh holds
         self.corners: dict[tuple, int] = {}
 
     def triangle(self, material: str, facing: Vec3, *corners: tuple) -> None:
@@ -143,6 +146,50 @@ class Mesh:
         self.triangle(material, facing, corners[0], corners[1], corners[2])
         self.triangle(material, facing, corners[0], corners[2], corners[3])
 
+    def split(self, max_vertices: int = MAX_MESH_VERTICES) -> list[Mesh]:
+        """Partition this mesh into chunks each strictly within CKMesh's 16-bit vertex limit."""
+        if self.count <= max_vertices:
+            return [self]
+        if max_vertices < 3:
+            raise ValueError('max_vertices must be at least 3')
+        # Reverse index -> (point_line, uv_line, vn_line)
+        by_idx: list[tuple[str, str, str] | None] = [None] * (self.count + 1)
+        for key, idx in self.corners.items():
+            by_idx[idx] = key
+        chunks: list[Mesh] = []
+        cur = Mesh()
+        cur_mat: str | None = None
+        for line in self.lines:
+            if line.startswith('usemtl '):
+                cur_mat = line[7:]
+                continue
+            if not line.startswith('f '):
+                continue
+            refs = [int(tok.split('/')[0]) for tok in line[2:].split()]
+            keys = [by_idx[r] for r in refs]
+            new_verts = sum(1 for k in keys if k is not None and k not in cur.corners)
+            if cur.face_count > 0 and cur.count + new_verts > max_vertices:
+                chunks.append(cur)
+                cur = Mesh()
+            if cur_mat is not None and cur_mat != cur.material:
+                cur.lines.append(f'usemtl {cur_mat}')
+                cur.material = cur_mat
+            out_refs = []
+            for key in keys:
+                assert key is not None
+                if key not in cur.corners:
+                    cur.lines.append(key[0])
+                    cur.lines.append(key[1])
+                    cur.lines.append(key[2])
+                    cur.count += 1
+                    cur.corners[key] = cur.count
+                out_refs.append(cur.corners[key])
+            cur.lines.append('f ' + ' '.join(f'{r}/{r}/{r}' for r in out_refs))
+            cur.face_count += 1
+        if cur.face_count > 0 or not chunks:
+            chunks.append(cur)
+        return chunks
+
     def write(self, path: Path) -> None:
         path.write_text('\n'.join(self.lines) + '\n', encoding='utf-8')
 
@@ -156,7 +203,7 @@ def write_boxes(path: Path, boxes: list[Box]) -> None:
     lines = []
     for k, (x0, x1, y0, y1, z0, z1) in enumerate(boxes):
         corners = [(x, y, z) for x in (x0, x1) for y in (y0, y1) for z in (z0, z1)]
-        lines += [f'v {x:g} {y:g} {z:g}' for x, y, z in corners]
+        lines += ['v ' + ' '.join(map(decimal, c)) for c in corners]
         lines += ['f ' + ' '.join(str(8 * k + i) for i in face) for face in faces]
     path.write_text('\n'.join(lines) + '\n', encoding='utf-8')
 

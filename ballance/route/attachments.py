@@ -32,7 +32,7 @@ def supported(box, regions):
     candidates = [
         r
         for r in regions
-        if r[2] - 0.02 <= top <= r[2] + RISE + 0.02
+        if r[2] - 0.02 <= top <= r[3] + RISE + 0.02
         and r[0] <= x1 + 0.02
         and r[1] >= x0 - 0.02
         and r[4] <= z1 + 0.02

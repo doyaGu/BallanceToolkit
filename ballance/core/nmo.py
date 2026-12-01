@@ -75,9 +75,12 @@ def field_values(obj: dict) -> dict:
     return {f['name']: f.get('value') for f in obj['fields']}
 
 
+_FLOAT_RE = re.compile(r'[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?')
+
+
 def matrix_of(text: str) -> Matrix:
     """The numbers of an exported matrix, "(a, b, c, d; ...)"."""
-    return [float(n) for n in re.findall(r'-?[\d.]+(?:e-?\d+)?', text or '')]
+    return [float(n) for n in _FLOAT_RE.findall(text or '')]
 
 
 def place(m: Matrix, p: tuple[float, float, float]) -> tuple[float, float, float]:
