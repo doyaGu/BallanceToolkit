@@ -23,15 +23,178 @@ from .layout import Layout, Sector
 from .manifest import build_manifest, level_object
 
 
-def write_sector(sector: Sector, index: int, out: Path) -> None:
-    """The sector's floors, with the pieces off their grid, as sector<N>.obj,
-    its rails as rails<N>.obj and its railings as railings<N>.obj."""
-    mesh = Mesh()
+SHADOW_PAD = 2.5
+SHADOW_VERTICAL_GAP = 2.5
+SHADOW_HEIGHT_BAND = 8.0
+SHADOW_BALL_HEIGHT = 4.0  # Ball diameter (wmax.y - y_surface in TT Simple Shadow)
+
+
+def _mesh_bbox(mesh: Mesh) -> tuple[float, float, float, float, float, float] | None:
+    if not mesh.corners:
+        return None
+    xs: list[float] = []
+    ys: list[float] = []
+    zs: list[float] = []
+    for point_line, _, _ in mesh.corners:
+        _, x, y, z = point_line.split()
+        xs.append(float(x))
+        ys.append(float(y))
+        zs.append(float(z))
+    return (min(xs), max(xs), min(ys), max(ys), min(zs), max(zs))
+
+
+def _xz_overlap(
+    a: tuple[float, float, float, float, float, float],
+    b: tuple[float, float, float, float, float, float],
+    pad: float = SHADOW_PAD,
+) -> bool:
+    return (min(a[1], b[1]) - max(a[0], b[0]) > -pad) and (
+        min(a[5], b[5]) - max(a[4], b[4]) > -pad
+    )
+
+
+def _vertical_overlap(
+    a: tuple[float, float, float, float, float, float],
+    b: tuple[float, float, float, float, float, float],
+) -> bool:
+    return _xz_overlap(a, b) and (
+        abs(a[3] - b[3]) > SHADOW_VERTICAL_GAP or abs(a[2] - b[2]) > SHADOW_VERTICAL_GAP
+    )
+
+
+def _aabb_shadow_hazard(
+    a: tuple[float, float, float, float, float, float],
+    b: tuple[float, float, float, float, float, float],
+) -> bool:
+    """True if overlapping chunks let a ball on the lower bleed shadow upward onto the higher."""
+    if not _xz_overlap(a, b):
+        return False
+    if a[3] > b[3] + SHADOW_VERTICAL_GAP and a[2] <= b[3] + SHADOW_BALL_HEIGHT:
+        return True
+    if b[3] > a[3] + SHADOW_VERTICAL_GAP and b[2] <= a[3] + SHADOW_BALL_HEIGHT:
+        return True
+    return False
+
+
+def _union_bbox(
+    a: tuple[float, float, float, float, float, float],
+    b: tuple[float, float, float, float, float, float],
+) -> tuple[float, float, float, float, float, float]:
+    return (
+        min(a[0], b[0]),
+        max(a[1], b[1]),
+        min(a[2], b[2]),
+        max(a[3], b[3]),
+        min(a[4], b[4]),
+        max(a[5], b[5]),
+    )
+
+
+def split_sector_floors(sector: Sector) -> list[Mesh]:
+    """Partition a sector's floors into shadow-safe non-vertically-overlapping chunks.
+
+    Virtools TT Simple Shadow / TT RealShadowMapping test each Shadow entity's
+    world AABB and project planar XZ UVs onto every vertex of its mesh. Keeping
+    vertically overlapping or elevation-separated fragments in distinct meshes
+    prevents ball shadows from bleeding onto upper/lower decks.
+    """
+    fragments: list[tuple[object, tuple[float, float, float, float, float, float]]] = []
     for floors in sector.floors:
-        floors.build(mesh)
-    for function, (x, z), *rest in sector.extras:
-        function(mesh, x, z, *rest)
-    mesh.write(out / f'sector{index}.obj')
+        probe = Mesh()
+        floors.build(probe)
+        bb = _mesh_bbox(probe)
+        if bb is not None:
+            fragments.append((('floors', floors), bb))
+    for extra in sector.extras:
+        function, (x, z), *rest = extra
+        probe = Mesh()
+        function(probe, x, z, *rest)
+        bb = _mesh_bbox(probe)
+        if bb is not None:
+            fragments.append((('extra', extra), bb))
+
+    if not fragments:
+        return [Mesh()]
+
+    # Fast path: if all fragments share a compact vertical band and have zero
+    # vertical XZ overlap, keep a single sector<N>.obj mesh.
+    any_vertical_overlap = any(
+        _vertical_overlap(fragments[i][1], fragments[j][1])
+        for i in range(len(fragments))
+        for j in range(i + 1, len(fragments))
+    )
+
+    all_y_top = [bb[3] for _, bb in fragments]
+    all_y_bot = [bb[2] for _, bb in fragments]
+    if (
+        not any_vertical_overlap
+        and (max(all_y_top) - min(all_y_top)) <= SHADOW_HEIGHT_BAND
+        and (max(all_y_bot) - min(all_y_bot)) <= SHADOW_HEIGHT_BAND
+    ):
+        mesh = Mesh()
+        for kind, item in (frag[0] for frag in fragments):
+            if kind == 'floors':
+                item.build(mesh)
+            else:
+                fn, (x, z), *rest = item
+                fn(mesh, x, z, *rest)
+        return [mesh]
+
+    # Greedy shadow-safe packing: keep fragments together only if they never
+    # overlap vertically in XZ and stay within tight top & bottom height bands so
+    # a tall ramp can never drag an upper deck's fmin.y below a lower deck.
+    chunks: list[tuple[list[tuple[object, tuple[float, float, float, float, float, float]]], tuple[float, float, float, float, float, float]]] = []
+    for frag in fragments:
+        _, fbb = frag
+        placed = False
+        for idx, (items, cbb) in enumerate(chunks):
+            if any(_vertical_overlap(fbb, mbb) for _, mbb in items):
+                continue
+            cand_top_lo = min(min(mbb[3] for _, mbb in items), fbb[3])
+            cand_top_hi = max(max(mbb[3] for _, mbb in items), fbb[3])
+            cand_bot_lo = min(min(mbb[2] for _, mbb in items), fbb[2])
+            cand_bot_hi = max(max(mbb[2] for _, mbb in items), fbb[2])
+            if (cand_top_hi - cand_top_lo) > SHADOW_HEIGHT_BAND or (cand_bot_hi - cand_bot_lo) > SHADOW_HEIGHT_BAND:
+                continue
+            cand_bb = _union_bbox(cbb, fbb)
+            if any(
+                _aabb_shadow_hazard(cand_bb, obb)
+                and not _aabb_shadow_hazard(cbb, obb)
+                and not _aabb_shadow_hazard(fbb, obb)
+                for oidx, (_, obb) in enumerate(chunks)
+                if oidx != idx
+            ):
+                continue
+            items.append(frag)
+            chunks[idx] = (items, cand_bb)
+            placed = True
+            break
+        if not placed:
+            chunks.append(([frag], fbb))
+
+    meshes: list[Mesh] = []
+    for items, _ in chunks:
+        mesh = Mesh()
+        for kind, item in (frag[0] for frag in items):
+            if kind == 'floors':
+                item.build(mesh)
+            else:
+                fn, (x, z), *rest = item
+                fn(mesh, x, z, *rest)
+        meshes.append(mesh)
+    return meshes
+
+
+def write_sector(sector: Sector, index: int, out: Path) -> None:
+    """The sector's floors, split into shadow-safe non-overlapping chunks as
+    sector<N>.obj (plus sector<N>_02.obj, ... when vertically overlapping),
+    its rails as rails<N>.obj and its railings as railings<N>.obj."""
+    floor_meshes = split_sector_floors(sector)
+    sector.floor_files = []
+    for chunk_idx, mesh in enumerate(floor_meshes, start=1):
+        fname = f'sector{index}.obj' if chunk_idx == 1 else f'sector{index}_{chunk_idx:02d}.obj'
+        mesh.write(out / fname)
+        sector.floor_files.append(fname)
     if sector.rails.runs:
         sector.rails.write(out / f'rails{index}.obj')
     if sector.decoration.count:

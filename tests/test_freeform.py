@@ -286,9 +286,18 @@ class RouteTests(unittest.TestCase):
             {'rail_path': {'segments': [{'arc': {'radius': 20, 'angle': 360, 'rise': 12}}]}}
         )
         with tempfile.TemporaryDirectory() as tmp:
-            self.assertEqual(build(authored, Path(tmp), None, 'Helix'), 0)
-            vertices = [p for tri in read_obj(Path(tmp) / 'sector1.obj') for p in tri.points]
+            folder = Path(tmp)
+            self.assertEqual(build(authored, folder, None, 'Helix'), 0)
+            floor_objs = sorted(folder.glob('sector1*.obj'))
+            # Vertically stacked entry/exit decks split into distinct Shadow floor chunks.
+            self.assertGreaterEqual(len(floor_objs), 2)
+            vertices = [p for obj in floor_objs for tri in read_obj(obj) for p in tri.points]
             self.assertTrue(any(p[1] > 10 for p in vertices))
+            # Each individual floor chunk stays within one deck height (no shadow bleed).
+            for obj in floor_objs:
+                ys = [p[1] for tri in read_obj(obj) for p in tri.points]
+                if ys:
+                    self.assertLessEqual(max(ys) - min(ys), 10.0, obj.name)
 
     def test_polygon_path_cannot_cut_across_a_notch(self):
         spec = {

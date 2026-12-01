@@ -159,6 +159,83 @@ class ManifestSharingAndSkyLayerTests(unittest.TestCase):
                 self.assertLess(len(meshes), len(objs))
                 report = level_check.check(lvl, nmo)
                 self.assertEqual(report.count('error'), 0, report.items)
+                self.assertNotIn(
+                    'shared_shadow_mesh',
+                    {item['code'] for item in report.items},
+                    report.items,
+                )
+
+    def test_shadow_objects_never_share_meshes_and_overpasses_split_floor_chunks(self):
+        # Multiple checkpoints share Floor_Checkpoint.obj in assets, and a helix returns
+        # vertically above its entry floor: Shadow objects must own independent meshes,
+        # and stacked decks must split into separate sector1*.obj floor objects.
+        authored = {
+            'start': {'heading': '+x'},
+            'sectors': [
+                [
+                    {'road': 10},
+                    {'rail_path': {'segments': [{'arc': {'radius': 20, 'angle': 360, 'rise': 12}}]}},
+                    {'road': 10},
+                ],
+                [{'road': 10}],
+                [{'road': 10}],
+            ],
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            out = root / 'helix_cp'
+            self.assertEqual(build.build(authored, out, None, 'ShadowSafety'), 0)
+            manifest = json.loads((out / 'manifest.json').read_text(encoding='utf-8'))
+            objects = manifest['scenes'][0]['objects']
+            # 1) Zero Shadow-group objects use mesh.of
+            shadow_objs = [o for o in objects if 'Shadow' in o.get('groups', [])]
+            self.assertGreaterEqual(len(shadow_objs), 4)
+            for obj in shadow_objs:
+                self.assertIn('obj', obj['mesh'], f'{obj["name"]} must not share a Shadow CKMesh')
+                self.assertNotIn('of', obj['mesh'])
+            # Non-Shadow repeated markers still share via mesh.of
+            by_name = {o['name']: o for o in objects}
+            self.assertIn('of', by_name['PR_Resetpoint_02']['mesh'])
+            # 2) Sector 1 floor split into >= 2 non-overlapping Shadow chunks
+            s1_floors = [o for o in shadow_objs if o['name'].startswith('A01_Floor_')]
+            self.assertGreaterEqual(len(s1_floors), 2)
+            # 3) Incremental rebuild preserves all split floor chunks cleanly
+            self.assertEqual(build.build(authored, out, None, 'ShadowSafety', incremental=True), 0)
+            manifest2 = json.loads((out / 'manifest.json').read_text(encoding='utf-8'))
+            s1_floors2 = [
+                o['name']
+                for o in manifest2['scenes'][0]['objects']
+                if o['name'].startswith('A01_Floor_')
+            ]
+            self.assertEqual([o['name'] for o in s1_floors], s1_floors2)
+
+            # 4) Explicit duplicated Shadow assets (e.g. Floor_Checkpoint) never emit mesh.of
+            cp_dir = root / 'cp_assets'
+            cp_dir.mkdir()
+            lay = route_layout.Layout(authored)
+            ass = route_assets.Assets(cp_dir, [], [], None)
+            ass.meshes['Floor_Checkpoint'] = 'Floor_Checkpoint.obj'
+            write_box(cp_dir / 'Floor_Checkpoint.obj', (-5, 5, -5, 0, -5, 5))
+            cp_manifest = route_manifest.build_manifest([], ass, lay, 'CPTest', [], [])
+            cp_floors = [
+                o for o in cp_manifest['scenes'][0]['objects']
+                if o['name'] in ('A02_Floor_01', 'A03_Floor_01')
+            ]
+            self.assertEqual(len(cp_floors), 2)
+            for obj in cp_floors:
+                self.assertEqual(obj['mesh'], {'obj': 'Floor_Checkpoint.obj'})
+
+            if os.environ.get('NMO_TEST_CLI'):
+                nmo = Nmo(os.environ['NMO_TEST_CLI'])
+                lvl = out / 'Level_01.NMO'
+                nmo.run('patch', 'apply', '--project', str(out / 'manifest.json'), '-o', str(lvl))
+                report = level_check.check(lvl, nmo)
+                self.assertEqual(report.count('error'), 0, report.items)
+                self.assertNotIn(
+                    'shared_shadow_mesh',
+                    {item['code'] for item in report.items},
+                    report.items,
+                )
 
     def test_fall_boxes_chooses_optimal_axis_merge_preserving_volume(self):
         # Two adjacent columns at different depths along X: Z-first merge uses fewer boxes.
@@ -366,6 +443,7 @@ class CheckLevelGateTests(unittest.TestCase):
     def test_flags_virtools21_compat_and_geometry_defects(self):
         nmo, state = self._mock_nmo(file_version=9)
         state['objects'].append({'id': 99, 'name': 'Lvl', 'class_name': 'CKLevel'})
+        state['groups']['Shadow'] = [{'name': 'A01_Floor_01'}]
         state['entities'][1]['fields'][1]['value'] = 'VX_MOVEABLE_VISIBLE|VX_MOVEABLE_WORLDALIGNED'
         state['entities'][5]['fields'][0]['value'] = 'CK_OBJECT_INTERFACEOBJ'
         state['textures'][0]['fields'][1]['value'] = 0
@@ -389,6 +467,7 @@ class CheckLevelGateTests(unittest.TestCase):
         self.assertEqual(by_code.get('mesh_vertex_limit'), 'error')
         self.assertEqual(by_code.get('mesh_non_unit_normals'), 'warning')
         self.assertEqual(by_code.get('mesh_welded_hard_edges'), 'warning')
+        self.assertEqual(by_code.get('shared_shadow_mesh'), 'warning')
 
 
 if __name__ == '__main__':

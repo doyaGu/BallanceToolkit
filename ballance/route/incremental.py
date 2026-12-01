@@ -8,6 +8,7 @@ Later sectors may depend on an earlier exit even if their own JSON is unchanged.
 """
 
 import json
+import re
 import shutil
 from pathlib import Path
 
@@ -60,12 +61,13 @@ def write(layout, route, out, elements, previous, writer):
     records, reused, rebuilt = [], [], []
     for index, (sector, key) in enumerate(zip(layout.sectors, fingerprints), 1):
         old = cache.get(str(index), {})
-        names = [f'{stem}{index}.obj' for stem in ('sector', 'rails', 'ribs', 'railings')]
+        fixed_names = {f'{stem}{index}.obj' for stem in ('rails', 'ribs', 'railings')}
+        floor_pat = re.compile(rf'^sector{index}(?:_\d{{2}})?\.obj$')
         files = old.get('files', {})
         intact = (
             old.get('key') == key
             and f'sector{index}.obj' in files
-            and set(files) <= set(names)
+            and all(name in fixed_names or floor_pat.match(name) for name in files)
             and all(
                 (previous / name).is_file() and project.digest(previous / name) == digest
                 for name, digest in files.items()
@@ -74,17 +76,22 @@ def write(layout, route, out, elements, previous, writer):
         if intact:
             for name in files:
                 shutil.copyfile(previous / name, out / name)
+            sector.floor_files = sorted(
+                (name for name in files if floor_pat.match(name)),
+                key=lambda n: (0, '') if n == f'sector{index}.obj' else (1, n),
+            )
             reused.append(index)
         else:
             writer(sector, index, out)
             rebuilt.append(index)
+        written = list(sector.floor_files or [f'sector{index}.obj']) + sorted(fixed_names)
         records.append(
             (
                 str(index),
                 {
                     'key': key,
                     'files': {
-                        name: project.digest(out / name) for name in names if (out / name).is_file()
+                        name: project.digest(out / name) for name in written if (out / name).is_file()
                     },
                 },
             )

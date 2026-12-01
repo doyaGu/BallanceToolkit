@@ -293,7 +293,10 @@ def bind_objects(layout, manifest):
         names = []
         if parent:
             if parent.floors or parent.extras:
-                names.append(f'A{parent.sector:02d}_Floor_02')
+                sec = layout.sectors[parent.sector - 1]
+                chunk_count = max(1, len(sec.floor_files))
+                for chunk_idx in range(chunk_count):
+                    names.append(f'A{parent.sector:02d}_Floor_{chunk_idx + 2:02d}')
             for module, _, position, _ in parent.module_floors:
                 for floor in MODULE_FLOORS[module]:
                     if floor.support:

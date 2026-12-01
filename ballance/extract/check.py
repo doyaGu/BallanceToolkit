@@ -425,6 +425,31 @@ def check(level: Path, nmo: Nmo) -> Report:
             'info', 'missing_groups', f'no {", ".join(missing_named)} (one load-time error each)'
         )
 
+    # Shadow-group objects must own their CKMesh exclusively: TT Simple Shadow
+    # and TT RealShadowMapping mutate the CKMesh directly (adding the shadow
+    # channel and rewriting planar XZ UVs on every vertex), so any other visible
+    # object sharing that mesh receives ghost ball shadows.
+    shadow_members = set(members('Shadow'))
+    if shadow_members:
+        visible_by_mesh: dict[int, list[str]] = defaultdict(list)
+        for name, fields in entities.items():
+            mesh_id = fields.get('current_mesh')
+            if mesh_id and visible(name):
+                visible_by_mesh[mesh_id].append(name)
+        shared_shadow = [
+            sorted(names)
+            for names in visible_by_mesh.values()
+            if len(names) > 1 and any(n in shadow_members for n in names)
+        ]
+        if shared_shadow:
+            summary = '; '.join(', '.join(names) for names in sorted(shared_shadow)[:5])
+            report.add(
+                'warning',
+                'shared_shadow_mesh',
+                f'{len(shared_shadow)} Shadow mesh(es) are shared across multiple visible objects, '
+                f'causing the ball shadow to bleed onto every instance: {summary}',
+            )
+
     # The fall zone
     if 'DepthTestCubes' not in groups:
         report.add(

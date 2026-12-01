@@ -70,6 +70,7 @@ class Sector:
     rails: Rails = field(default_factory=Rails)
     decoration: Mesh = field(default_factory=Mesh)
     railings: list[list[tuple[float, float, float]]] = field(default_factory=list)
+    floor_files: list[str] = field(default_factory=list)
 
     def grid(self, origin: Point) -> Floors:
         """A new grid of floors, corner at origin."""

@@ -89,6 +89,13 @@ class Manifest:
         self.mesh_owners: dict[str, str] = {}
 
     def add(self, name: str, mesh: str, *args, **kwargs) -> None:
+        # Virtools TT Simple Shadow / TT RealShadowMapping mutate the receiver's
+        # CKMesh directly (adding the shadow channel & rewriting vertex UVs), so
+        # Shadow-group objects must never share a CKMesh via mesh.of.
+        groups = args[1] if len(args) >= 2 else kwargs.get('groups', ())
+        if 'Shadow' in groups:
+            self.objects.append(level_object(name, mesh, *args, **kwargs))
+            return
         owner = self.mesh_owners.get(mesh)
         if owner is None:
             self.mesh_owners[mesh] = name
@@ -189,7 +196,9 @@ def _floors(manifest: Manifest, assets: Assets, layout: Layout) -> None:
         if sector.decoration.count:
             manifest.add(f'Support_Ribs_{index:02d}', f'ribs{index}.obj', [0, 0, 0], [])
             manifest.materials.add('Rail')
-        manifest.add(f'A{index:02d}_Floor_02', f'sector{index}.obj', [0, 0, 0], STONE_FLOOR_GROUPS)
+        floor_files = sector.floor_files or [f'sector{index}.obj']
+        for chunk_num, obj_name in enumerate(floor_files, start=2):
+            manifest.add(f'A{index:02d}_Floor_{chunk_num:02d}', obj_name, [0, 0, 0], STONE_FLOOR_GROUPS)
         if sector.rails.runs:
             manifest.add(f'A{index:02d}_Rail_01', f'rails{index}.obj', [0, 0, 0], RAIL_GROUPS)
             manifest.materials.add('Rail')
