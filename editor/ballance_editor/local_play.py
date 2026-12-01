@@ -7,11 +7,12 @@ probe state never enters the authored route or full-level verification.
 import json
 import math
 import os
-import re
 from pathlib import Path
-import select
+import queue
+import re
 import shutil
 import subprocess
+import threading
 import time
 import uuid
 
@@ -30,6 +31,8 @@ class LocalPlay:
         self.process = None
         self.log = None
         self.buffer = b''
+        self._queue = None
+        self._reader = None
         self.token = None
         self.bindings = {}
         self.last = None
@@ -78,19 +81,53 @@ class LocalPlay:
             self.process.stdin.close()
             self.process.stdout.close()
             self.process = None
+        if self._reader is not None:
+            self._reader.join(timeout=1)
+            self._reader = None
+        self._queue = None
+        self.buffer = b''
         if self.log:
             self.log.close()
             self.log = None
         self.token = None
         self.last = None
 
+    def _start_reader(self):
+        stdout = self.process.stdout
+        out_queue = queue.Queue()
+
+        def pump():
+            try:
+                while True:
+                    if hasattr(stdout, 'read1'):
+                        chunk = stdout.read1(65536)
+                    else:
+                        chunk = stdout.read(65536)
+                    if not chunk:
+                        break
+                    out_queue.put(chunk)
+            except (OSError, ValueError):
+                pass
+            finally:
+                out_queue.put(b'')
+
+        reader = threading.Thread(target=pump, daemon=True)
+        reader.start()
+        self._queue = out_queue
+        self._reader = reader
+
     def _read(self):
+        if self._queue is None:
+            self._start_reader()
         deadline = time.monotonic() + 30
         while b'\n' not in self.buffer:
             remaining = deadline - time.monotonic()
-            if remaining <= 0 or not select.select([self.process.stdout], [], [], remaining)[0]:
+            if remaining <= 0:
                 raise RuntimeError('Local engine timed out; reset the probe')
-            chunk = os.read(self.process.stdout.fileno(), 65536)
+            try:
+                chunk = self._queue.get(timeout=remaining)
+            except queue.Empty:
+                raise RuntimeError('Local engine timed out; reset the probe') from None
             if not chunk:
                 raise RuntimeError(
                     'Local engine stopped; reset the probe and inspect local-play/runtime.log'
@@ -180,9 +217,16 @@ class LocalPlay:
                 stderr=self.log,
             )
             self.buffer = b''
+            self._start_reader()
             self._read()
             warmup = math.ceil((6000 + harness.setup_ms(sector)) / FRAME_MS) + 2
             data = self._step(warmup)
+            while (
+                data['frame'] < warmup
+                and not data['gameplay']['deaths']
+                and not data['gameplay']['finished']
+            ):
+                data = self._step(warmup - data['frame'])
             self._bind_bodies(objects, data['entities'])
             self.origin_frame = data['frame']
             self.token = uuid.uuid4().hex

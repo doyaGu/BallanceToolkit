@@ -11,6 +11,8 @@ import json
 import os
 import shutil
 import subprocess
+import threading
+import time
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -331,13 +333,82 @@ class Sim:
         stem = self.pipes / f'{os.getpid()}_{Sim.count}'
         into, out = f'{stem}.in', f'{stem}.out'
         os.mkfifo(into)
-        os.mkfifo(out)
-        self.send(f'fork {into} {out}')
-        stdin, stdout = open(into, 'w', encoding='utf-8'), open(out, encoding='utf-8')
-        os.unlink(into)
-        os.unlink(out)
-        copy = Sim(stdin, stdout, self.pipes)
-        self.receive()
+        try:
+            os.mkfifo(out)
+        except BaseException:
+            Path(into).unlink(missing_ok=True)
+            raise
+        try:
+            self.send(f'fork {into} {out}')
+            aborted = threading.Event()
+            opened: dict[str, object] = {}
+
+            def open_fifos() -> None:
+                try:
+                    stdin = open(into, 'w', encoding='utf-8')
+                    if aborted.is_set():
+                        stdin.close()
+                        return
+                    opened['stdin'] = stdin
+                    stdout = open(out, encoding='utf-8')
+                    if aborted.is_set():
+                        stdout.close()
+                        stdin.close()
+                        opened.clear()
+                        return
+                    opened['stdout'] = stdout
+                except BaseException as exc:
+                    opened['error'] = exc
+
+            opener = threading.Thread(target=open_fifos, daemon=True)
+            opener.start()
+            deadline = time.monotonic() + 10.0
+            while opener.is_alive():
+                if self.process is not None and self.process.poll() is not None:
+                    aborted.set()
+                    break
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    aborted.set()
+                    break
+                opener.join(min(0.05, remaining))
+            if opener.is_alive():
+                for path, flags in (
+                    (into, os.O_RDONLY | os.O_NONBLOCK),
+                    (out, os.O_WRONLY | os.O_NONBLOCK),
+                    (out, os.O_RDONLY | os.O_NONBLOCK),
+                ):
+                    try:
+                        fd = os.open(path, flags)
+                    except OSError:
+                        pass
+                    else:
+                        os.close(fd)
+                opener.join(1.0)
+                for key in ('stdout', 'stdin'):
+                    stream = opened.pop(key, None)
+                    if stream is not None:
+                        stream.close()  # type: ignore[union-attr]
+                if self.process is not None and self.process.poll() is not None:
+                    raise RuntimeError('control process exited during fork')
+                raise TimeoutError('timed out waiting for forked child')
+            if 'error' in opened:
+                for key in ('stdout', 'stdin'):
+                    stream = opened.pop(key, None)
+                    if stream is not None:
+                        stream.close()  # type: ignore[union-attr]
+                raise opened['error']  # type: ignore[misc]
+            stdin = opened['stdin']
+            stdout = opened['stdout']
+        finally:
+            Path(into).unlink(missing_ok=True)
+            Path(out).unlink(missing_ok=True)
+        copy = Sim(stdin, stdout, self.pipes)  # type: ignore[arg-type]
+        try:
+            self.receive()
+        except BaseException:
+            copy.close()
+            raise
         return copy
 
     count = 0

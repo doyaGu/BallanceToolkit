@@ -20,7 +20,12 @@ class HarnessStartupTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             base = Path(tmp) / 'test_base.cmo'
             harness.write(base, nmo)
-            output = nmo.run('behavior', 'run', '-n', '1', str(base))
+            try:
+                output = nmo.run('behavior', 'run', '-n', '1', str(base))
+            except RuntimeError as exc:
+                if 'requires Engine' in str(exc):
+                    self.skipTest(str(exc))
+                raise
             self.assertIn('[0]  activate Test Start', output)
             self.assertNotIn('[0]  activate Loading_Manager', output)
 

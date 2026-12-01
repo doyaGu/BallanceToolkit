@@ -150,11 +150,16 @@ class SimPool(PoolConnection):
                 sim.send(command)
             return
         batch = []
+        batched = set()
+        deferred = []
         for sim, command in pairs:
             if sim.closed:
                 raise ValueError('pool branch is closed')
-            if sim.handle is not None and sim.job is None:
+            if sim.handle is not None and sim.job is None and id(sim) not in batched:
+                batched.add(id(sim))
                 batch.append((sim, command))
+            elif id(sim) in batched:
+                deferred.append((sim, command))
             else:
                 sim.send(command)
         if not batch:
@@ -166,6 +171,8 @@ class SimPool(PoolConnection):
         jobs = self.submit_batch(items)
         for (sim, _), entry in zip(batch, jobs):
             sim.job = entry['job']
+        for sim, command in deferred:
+            sim.queued.append(command)
 
     def wait_sims(self, sims):
         """Wait until at least one PoolSim's active job finishes; return (sim, error) pairs."""
@@ -545,8 +552,6 @@ class PoolSim(Sim):
         cmd_list = list(commands)
         if not cmd_list:
             return self.state
-        if len(cmd_list) == 1:
-            return self.run(cmd_list[0])
         if self.closed:
             raise ValueError('pool branch is closed')
         source = self._source()
@@ -555,10 +560,17 @@ class PoolSim(Sim):
             self._accept(result)
             self.state = _state(self.latest)
             return self.state
-        self.job = self.pool.request(
+        job = self.pool.request(
             'submit', action='advance', node=source.node, commands=cmd_list,
         )['job']
-        return self.receive()
+        self.job = job
+        try:
+            result = self.pool.request('wait', job=job)
+        finally:
+            self.job = None
+        self._accept(result)
+        self.state = _state(self.latest)
+        return self.state
 
     def close(self):
         self.pool.close_many([self])

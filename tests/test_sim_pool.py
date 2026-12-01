@@ -542,6 +542,70 @@ class SimPoolTests(unittest.TestCase):
         sim.close()
         pool.close.assert_called_once()
 
+    def test_submit_sims_defers_duplicate_sim_entries_after_batch(self):
+        pool = SimPool(None, 4)
+        pool.close = Mock()
+        submitted = []
+
+        def fake_request(op, **args):
+            if op == 'root':
+                return dict(node=1, state=snapshot(0))
+            if op == 'submit_batch':
+                submitted.append(args['items'])
+                return dict(jobs=[dict(job=30 + i, worker=i) for i in range(len(args['items']))])
+            return {}
+
+        pool.request = Mock(side_effect=fake_request)
+        parent = PoolSim(pool, snapshot(0))
+        child = parent.fork()
+        pool.submit_sims([(child, 'step 2 0'), (child, 'step 3 0')])
+        self.assertEqual(child.job, 30)
+        self.assertEqual(list(child.queued), ['step 3 0'])
+        self.assertEqual(len(submitted), 1)
+        self.assertEqual(submitted[0], [dict(action='advance', node=1, commands=['step 2 0'])])
+        child.close()
+        parent.close()
+        pool.close.assert_called_once()
+
+    def test_run_many_preserves_unconsumed_send_replies(self):
+        from ballance.autoplay.pool import _Handle
+
+        pool = SimPool(None, 4)
+        pool.close = Mock()
+        next_job = 50
+        submitted = []
+
+        def fake_request(op, **args):
+            nonlocal next_job
+            if op == 'submit':
+                submitted.append(args)
+                next_job += 1
+                return dict(job=next_job)
+            if op == 'wait':
+                if args['job'] == 51:
+                    return dict(node=2, state=snapshot(1))
+                if args['job'] == 52:
+                    return dict(node=3, state=snapshot(5))
+                if args['job'] == 53:
+                    return dict(node=4, state=snapshot(7))
+            if op == 'release':
+                return {}
+            raise AssertionError((op, args))
+
+        pool.request = Mock(side_effect=fake_request)
+        sim = PoolSim(pool, snapshot(0), _Handle(1))
+        sim.send('step 1 0')
+        st = sim.run_many(['step 4 1'])
+        self.assertEqual(st.frame, 5)
+        self.assertEqual(sim.handle.node, 3)
+        self.assertEqual(submitted[1]['commands'], ['step 4 1'])
+        st2 = sim.run_many(['step 1 0', 'step 1 0'])
+        self.assertEqual(st2.frame, 7)
+        self.assertEqual(sim.handle.node, 4)
+        self.assertEqual(sim.receive().frame, 1)
+        sim.close()
+        pool.close.assert_called_once()
+
 
 @unittest.skipUnless(
     os.environ.get('NMO_TEST_PHYSICS') == '1'
