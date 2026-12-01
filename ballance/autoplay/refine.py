@@ -31,7 +31,7 @@ from .steer import SteerPoint, format_points, parse as parse_points, simplify
 
 Point3 = tuple[float, float, float]
 HOLD = 8  # frames keys are held for between choices
-MAX_STEP_HOLD = 12  # refined step lengths recognized as plain rolling
+MAX_STEP_HOLD = 10000  # coalesced step runs recognized as plain rolling
 MAX_IDLE_ABSORB = 60  # grounded idle settle frames absorbed between plain commands
 AFTER = 90  # max frames a copy steers on for, to see what the keys come to
 MIN_AFTER = 48  # floor on lookahead rollout near stretch ends
@@ -180,16 +180,20 @@ def _boundary_candidates(
     if n0 > delta:
         raw_prefixes.append([(n0 - delta, m0), (n1 + delta, m1)])
         raw_prefixes.append([(n0 - delta, m0), (n1, m1)])
-    elif m0 == 0 and n0 == delta:
-        raw_prefixes.append([(n1 + delta, m1)])
+    else:
+        raw_prefixes.append([(n1 + n0, m1)])
         raw_prefixes.append([(n1, m1)])
     if n1 > delta:
         raw_prefixes.append([(n0 + delta, m0), (n1 - delta, m1)])
+    elif idx + 2 == len(runs):
+        raw_prefixes.append([(n0 + n1, m0)])
     raw_prefixes.append([(n0 + delta, m0), (n1, m1)])
     if diagonal and m0 != 0 and m1 != 0 and (m0 & m1) == 0 and (m0 | m1) in KEYS:
         diag = m0 | m1
         if n0 > delta:
             raw_prefixes.append([(n0 - delta, m0), (delta, diag), (n1, m1)])
+        if n0 <= 2 * delta:
+            raw_prefixes.append([(n0, diag), (n1, m1)])
         if n1 > delta:
             raw_prefixes.append([(n0, m0), (delta, diag), (n1 - delta, m1)])
         if n0 > delta and n1 > delta:
@@ -205,33 +209,33 @@ def _boundary_candidates(
     return tails
 
 
-def _initial_tail_batches(
-    non_empty: list[tuple[int, list[str]]], start_frame: int, frame_limit: int | None,
-) -> tuple[list[list[str]], list[int]]:
-    """Batch safe leading step runs into a single C advance job when frame_limit is known."""
-    safe_budget = max(0, (frame_limit - start_frame) - 180) if frame_limit is not None else 0
-    init_seqs: list[list[str]] = []
-    init_pos: list[int] = []
-    for _, tail in non_empty:
-        split = 1
-        if safe_budget > 0 and len(tail) > 2:
-            acc_f = 0
-            cand_split = 0
-            for cmd in tail[:-1]:
-                parsed = _parse_step(cmd)
-                if parsed is None or acc_f + parsed[0] > safe_budget:
-                    break
-                acc_f += parsed[0]
-                cand_split += 1
-            if cand_split >= 2:
-                split = cand_split
-        init_seqs.append(tail[:split])
-        init_pos.append(split - 1)
-    return init_seqs, init_pos
+def _clamp_tail_for_probe(tail: list[str], max_frames: int | None) -> tuple[list[str], bool]:
+    """Truncate pure-step tails at max_frames so slow probes stop early."""
+    if max_frames is None:
+        return tail, False
+    if max_frames <= 0:
+        return [], True
+    out: list[str] = []
+    acc = 0
+    for idx, cmd in enumerate(tail):
+        parsed = _parse_step(cmd)
+        if parsed is None:
+            out.extend(tail[idx:])
+            return out, False
+        frames, mask = parsed
+        if acc + frames <= max_frames:
+            out.append(cmd)
+            acc += frames
+        else:
+            if max_frames > acc:
+                out.append(f'step {max_frames - acc} {mask}')
+            return out, True
+    return out, False
 
 
 def _replay_tail_exact(
-    sim: Sim, tail: list[str], deaths: int, reached: Callable,
+    sim: Sim, tail: list[str], deaths: int, reached: Callable, *,
+    frame_limit: int | None = None,
 ) -> tuple[Sim, object, int] | None:
     """Replay a tail one command at a time; return (sim, state, used_len) on first reach."""
     exact = sim.fork()
@@ -242,7 +246,13 @@ def _replay_tail_exact(
                 exact.close()
                 return None
             if reached(st_e):
+                if frame_limit is not None and st_e.frame >= frame_limit:
+                    exact.close()
+                    return None
                 return exact, st_e, eidx + 1
+            if frame_limit is not None and st_e.frame >= frame_limit:
+                exact.close()
+                return None
         exact.close()
         return None
     except BaseException:
@@ -285,6 +295,19 @@ def _replay_incumbent_sector(
     finally:
         if inc_sim is not None:
             inc_sim.close()
+
+
+def _replay_or_bridge_incumbent_sector(
+    cur_sim: Sim, inc_cmds: list[str], target_cp: int | None, start_at: Point3 | None,
+) -> tuple[Sim | None, list[str], int] | None:
+    """Replay incumbent sector commands, bridging back to start_at first if nearby."""
+    inc_res = _replay_incumbent_sector(cur_sim, inc_cmds, target_cp)
+    if inc_res is not None:
+        return inc_res
+    if start_at is not None and math.dist(cur_sim.state.at, start_at) < BRIDGE_NEAR:
+        bridge_cmd = f'steer 160 0 {start_at[0]:.2f},{start_at[2]:.2f}'
+        return _replay_incumbent_sector(cur_sim, [bridge_cmd] + inc_cmds, target_cp)
+    return None
 
 
 def places(trace: Path) -> dict[int, Point3]:
@@ -395,6 +418,7 @@ class Refiner:
         log: Callable[[str], None] = print, hold: int = HOLD, beam: int = BEAM,
         guide_commands: list[str] | None = None, *, multiscale: bool = False,
         diagonal: bool = True,
+        guide_spans: list[tuple[Point3, Point3, str]] | None = None,
     ) -> None:
         """start(trace=None) begins the game the commands are for; the
         commands are those after the ones start gives itself.
@@ -411,7 +435,9 @@ class Refiner:
         self.keys = KEYS if diagonal else CARDINAL_KEYS
         self.probes = 0
         self.road: list[Point3] = []
+        self._initial_guide_spans = list(guide_spans) if guide_spans is not None else None
         self.steer_guides: list[tuple[float, float, list[SteerPoint]]] = []
+        self.guide_spans: list[tuple[Point3, Point3, str]] = []
         self.cmd_spans: list[tuple[float, float, str]] = []
 
     def _along(self, at: Point3, hint: float, far: bool = False) -> float:
@@ -712,13 +738,39 @@ class Refiner:
             point.hold = -1 if rush else 0
         return ('' if rush else f'pace={SAFE_PACE:g} ') + format_points(pts)
 
+    def _road_tangent(self, k: float) -> tuple[float, float] | None:
+        """Unit 2D horizontal tangent along self.road starting at road point k."""
+        if not self.road:
+            return None
+        lo = max(0, min(len(self.road) - 1, int(k)))
+        hi = min(len(self.road) - 1, lo + 5)
+        if hi == lo:
+            return None
+        dx = self.road[hi][0] - self.road[lo][0]
+        dz = self.road[hi][2] - self.road[lo][2]
+        length = math.hypot(dx, dz)
+        return (dx / length, dz / length) if length > 1e-6 else None
+
     def _score_probe(
         self, probe: Probe, k: float, end_k: float, target_at: Point3,
-        target_vel: Point3, last: bool, conservative: bool, speed_cap: float = 0.42,
+        target_vel: Point3, last: bool, conservative: bool, speed_cap: float = 0.42, *,
+        target_cp: int | None = None, cp_k: float | None = None,
+        exit_dir: tuple[float, float] | None = None,
+        branch_frame: int = 0, step_hold: int = HOLD,
     ) -> tuple[bool, float, float]:
         if probe.finished:
             return (True, float(-probe.frame), probe.speed)
         prog, off = self._along_offset(probe.at, k)
+        if target_cp is not None and probe.checkpoints >= target_cp:
+            has_vel = any(abs(v) > 1e-6 for v in probe.velocity)
+            exit_vel = (
+                (probe.velocity[0] * exit_dir[0] + probe.velocity[2] * exit_dir[1])
+                if (exit_dir is not None and has_vel)
+                else probe.speed
+            )
+            if cp_k is not None and prog > cp_k + 3.0:
+                return (True, float(-(branch_frame + step_hold)), prog)
+            return (True, float(-probe.frame), exit_vel)
         drop = max(0.0, self._road_y(prog) - probe.at[1] - 2.5)
         excess_off = max(0.0, off - 3.0)
         if conservative:
@@ -787,7 +839,6 @@ class Refiner:
                 best_sim = None
                 to_close.append(copy)
 
-        parallel = isinstance(sim, PoolSim) and sim.pool.workers > 1
         non_empty: list[tuple[int, list[str]]] = []
         for idx, tail in enumerate(tails):
             if not tail:
@@ -801,56 +852,73 @@ class Refiner:
             non_empty.append((idx, tail))
 
         try:
-            if non_empty:
-                if parallel:
-                    init_seqs, init_pos = _initial_tail_batches(
-                        non_empty, sim.state.frame, frame_limit,
+            if isinstance(sim, PoolSim):
+                probe_items: list[tuple[int, list[str], list[str], bool]] = []
+                for idx, tail in non_empty:
+                    max_f = (frame_limit - sim.state.frame - 1) if frame_limit is not None else None
+                    probed, clamped = _clamp_tail_for_probe(tail, max_f)
+                    if probed:
+                        probe_items.append((idx, tail, probed, clamped))
+                if probe_items:
+                    states = sim.pool.probe_commands_many(
+                        [(sim, probed) for _, _, probed, _ in probe_items]
                     )
-                    if any(len(seq) > 1 for seq in init_seqs):
-                        copies = sim.fork_and_submit_many_seqs(init_seqs)
-                    else:
-                        copies = sim.fork_and_submit_many([seq[0] for seq in init_seqs])
-                    active = [
-                        (idx, cp, tail, pos, sim.state.deaths)
-                        for (idx, tail), cp, pos in zip(non_empty, copies, init_pos)
-                    ]
-                    batched_first = {
-                        idx for (idx, _), seq in zip(non_empty, init_seqs) if len(seq) > 1
-                    }
-                    already_sent = True
-                else:
-                    for idx, tail in non_empty:
-                        copy = sim.fork()
-                        active.append((idx, copy, tail, 0, copy.state.deaths))
-                    batched_first = set()
-                    already_sent = False
+                    deaths = sim.state.deaths
+                    for (idx, tail, _, clamped), st in zip(probe_items, states):
+                        if not reached(st):
+                            continue
+                        if len(tail) == 1 and not clamped and st.deaths == deaths:
+                            if frame_limit is not None and st.frame >= frame_limit:
+                                continue
+                            results[idx] = st.frame
+                            if best_frame is None or st.frame < best_frame:
+                                if keep_best_sim and target_cp is not None and not st.finished:
+                                    exact = sim.fork()
+                                    try:
+                                        st_ex = exact.run(tail[0])
+                                    except BaseException:
+                                        exact.close()
+                                        raise
+                                    if st_ex.deaths != deaths or not reached(st_ex):
+                                        exact.close()
+                                        continue
+                                    if best_sim is not None:
+                                        best_sim.close()
+                                    best_sim = exact
+                                else:
+                                    if best_sim is not None:
+                                        best_sim.close()
+                                        best_sim = None
+                                best_frame = st.frame
+                                best_idx = idx
+                                best_used_len = 1
+                        else:
+                            cur_limit = best_frame if best_frame is not None else frame_limit
+                            exact_res = _replay_tail_exact(
+                                sim, tail, deaths, reached, frame_limit=cur_limit,
+                            )
+                            if exact_res is not None:
+                                exact_sim, exact_state, used_len = exact_res
+                                to_close: list[Sim] = []
+                                record_reach(idx, exact_state, exact_sim, used_len, to_close)
+                                _close_many(to_close)
+                if keep_best_sim and best_idx is not None and best_sim is None and not tails[best_idx]:
+                    if target_cp is not None and not sim.state.finished:
+                        best_sim = sim.fork()
+                return results, best_idx, best_sim, best_used_len
+            for idx, tail in non_empty:
+                copy = sim.fork()
+                active.append((idx, copy, tail, 0, copy.state.deaths))
+            already_sent = False
             while active:
                 if not already_sent:
-                    if parallel:
-                        sim.pool.submit_sims([(cp, tail[pos]) for _, cp, tail, pos, _ in active])
-                    else:
-                        for _, copy, tail, pos, _ in active:
-                            copy.send(tail[pos])
+                    for _, copy, tail, pos, _ in active:
+                        copy.send(tail[pos])
                 already_sent = False
-                if parallel:
-                    _wait_all([cp for _, cp, _, _, _ in active])
                 next_active: list[tuple[int, Sim, list[str], int, int]] = []
                 to_close: list[Sim] = []
                 for idx, copy, tail, pos, deaths in active:
                     state = copy.receive()
-                    was_batched = idx in batched_first
-                    if was_batched:
-                        batched_first.discard(idx)
-                    if was_batched and (reached(state) or state.deaths != deaths):
-                        # Multi-command chunk crossed target_cp/finished early or died
-                        # (possibly AFTER reaching target_cp). Replay sequentially to match
-                        # exact one-command-at-a-time semantics.
-                        to_close.append(copy)
-                        exact_res = _replay_tail_exact(sim, tail, deaths, reached)
-                        if exact_res is not None:
-                            exact_sim, exact_state, used_len = exact_res
-                            record_reach(idx, exact_state, exact_sim, used_len, to_close)
-                        continue
                     if state.deaths != deaths:
                         to_close.append(copy)
                         continue
@@ -877,9 +945,11 @@ class Refiner:
         finally:
             _close_many([copy for _, copy, _, _, _ in active])
 
-    def _arrives_many(self, sim: Sim, tails: list[list[str]]) -> list[int | None]:
+    def _arrives_many(
+        self, sim: Sim, tails: list[list[str]], *, frame_limit: int | None = None,
+    ) -> list[int | None]:
         """Evaluate multiple continuation command lists in parallel copies."""
-        results, _, _, _ = self._eval_tails(sim, tails)
+        results, _, _, _ = self._eval_tails(sim, tails, frame_limit=frame_limit)
         return results
 
     def _arrives(self, sim: Sim, rest: list[str]) -> int | None:
@@ -916,34 +986,76 @@ class Refiner:
         ranked = sorted(scored, key=lambda item: item[0], reverse=True)
         chosen: list[tuple[int, int, Probe]] = []
         seen_pairs: set[tuple[int, int]] = set()
-        seen_keys: set[int] = set()
         # Slot 0: overall best score (fastest progress).
-        _, _, b0, k0, p0 = ranked[0]
+        top_sc, _, b0, k0, p0 = ranked[0]
         chosen.append((b0, k0, p0))
         seen_pairs.add((b0, k0))
-        seen_keys.add(k0)
         if self.beam == 1:
             return chosen
-        # Remaining slots: prefer centerline-disciplined or action-diverse runners-up
-        # so multi-step corner entries survive alongside the greedy fast branch.
+        # Remaining slots: prefer centerline-disciplined / diverse parent lines while
+        # avoiding near-identical converged probe endpoints.
         by_line = sorted(
             ranked[1:],
             key=lambda item: (item[0][0], item[0][1] - 0.45 * item[1], item[0][2]),
             reverse=True,
         )
+        n_parents = len({item[2] for item in scored})
+        if n_parents <= 1:
+            for _, _, bi, ki, pi in by_line:
+                if len(chosen) >= self.beam:
+                    break
+                if (bi, ki) in seen_pairs:
+                    continue
+                chosen.append((bi, ki, pi))
+                seen_pairs.add((bi, ki))
+            return chosen
+
+        def too_similar(p1: Probe, p2: Probe) -> bool:
+            return (
+                p1.finished == p2.finished
+                and p1.checkpoints == p2.checkpoints
+                and math.dist(p1.at, p2.at) < 1.2
+                and math.dist(p1.velocity, p2.velocity) < 0.06
+            )
+
+        parent_counts: dict[int, int] = {b0: 1}
+        parent_cap = max(2, math.ceil(self.beam / n_parents))
+        top_term, top_score = top_sc[0], top_sc[1]
+
+        # Pass 1: preserve one competitive non-similar child per unrepresented parent.
+        for sc, _, bi, ki, pi in by_line:
+            if len(chosen) >= self.beam:
+                break
+            if (bi, ki) in seen_pairs or bi in parent_counts:
+                continue
+            if sc[0] != top_term or top_score - sc[1] > 4.0:
+                continue
+            if any(too_similar(pi, p_kept) for _, _, p_kept in chosen):
+                continue
+            chosen.append((bi, ki, pi))
+            seen_pairs.add((bi, ki))
+            parent_counts[bi] = 1
+
+        # Pass 2: allow up to parent_cap non-similar children per parent.
+        for _, _, bi, ki, pi in by_line:
+            if len(chosen) >= self.beam:
+                break
+            if (bi, ki) in seen_pairs or parent_counts.get(bi, 0) >= parent_cap:
+                continue
+            if any(too_similar(pi, p_kept) for _, _, p_kept in chosen):
+                continue
+            chosen.append((bi, ki, pi))
+            seen_pairs.add((bi, ki))
+            parent_counts[bi] = parent_counts.get(bi, 0) + 1
+
+        # Pass 3: fill any remaining slots so the beam width stays utilized.
         for _, _, bi, ki, pi in by_line:
             if len(chosen) >= self.beam:
                 break
             if (bi, ki) in seen_pairs:
                 continue
-            if ki in seen_keys and any(
-                (b2, k2) not in seen_pairs and k2 not in seen_keys
-                for _, _, b2, k2, _ in by_line
-            ):
-                continue
             chosen.append((bi, ki, pi))
             seen_pairs.add((bi, ki))
-            seen_keys.add(ki)
         return chosen
 
     @staticmethod
@@ -992,16 +1104,20 @@ class Refiner:
         self, bi: int, branch: _Branch, tries: list[Probe], end_k: float,
         target_at: Point3, target_vel: Point3, last: bool, conservative: bool, *,
         speed_cap: float = 0.42, max_drop: float | None = None,
+        target_cp: int | None = None, cp_k: float | None = None,
+        exit_dir: tuple[float, float] | None = None, step_hold: int = HOLD,
     ) -> list[tuple[tuple[bool, float, float], float, int, int, Probe]]:
         """Deduplicate probes by key mask for one branch, keeping each key's best score."""
         best_by_key: dict[int, tuple[tuple[bool, float, float], float, Probe]] = {}
+        branch_frame = branch.sim.state.frame
         for p in tries:
             prog_p, off = self._along_offset(p.at, branch.k)
             if max_drop is not None and not p.finished and self._road_y(prog_p) - p.at[1] > max_drop:
                 continue
             sc = self._score_probe(
                 p, branch.k, end_k, target_at, target_vel, last, conservative,
-                speed_cap=speed_cap,
+                speed_cap=speed_cap, target_cp=target_cp, cp_k=cp_k,
+                exit_dir=exit_dir, branch_frame=branch_frame, step_hold=step_hold,
             )
             prev_best = best_by_key.get(p.keys)
             if prev_best is None or sc > prev_best[0]:
@@ -1021,7 +1137,7 @@ class Refiner:
             ]
             if orig_road is not None:
                 roads.insert(0, orig_road)
-            return roads, orig_road
+            return list(dict.fromkeys(roads)), orig_road
         roads = [self._seen(k, True)]
         if orig_road is not None:
             roads.append(orig_road)
@@ -1029,11 +1145,12 @@ class Refiner:
                 roads.append(self._seen(k, False))
         else:
             roads.append(self._seen(k, False))
-        return roads, orig_road
+        return list(dict.fromkeys(roads)), orig_road
 
     def _drive_leg(
         self, start_sim: Sim, best: int, *, beam: int, hold: int,
         target_cp: int | None = None, start_k: float | None = None,
+        cp_k: float | None = None, exit_dir: tuple[float, float] | None = None,
         quiet: bool = False,
     ) -> tuple[Sim | None, list[str], int] | None:
         """Drive continuously from start_sim until target_cp (or finished) with beam search.
@@ -1064,7 +1181,7 @@ class Refiner:
         total_rollbacks = 0
         bridges_used = 0
         recover = 0
-        found: tuple[int, list[str], Sim | None] | None = None
+        found: tuple[int, float, list[str], Sim | None] | None = None
         end_k = float(len(self.road) - 1)
         zero_vel = (0.0, 0.0, 0.0)
         end_at = self.road[-1]
@@ -1076,16 +1193,29 @@ class Refiner:
                 return st.finished
             return st.checkpoints >= target_cp or st.finished
 
+        def win_alignment(st) -> float:
+            has_vel = any(abs(v) > 1e-6 for v in st.velocity)
+            if exit_dir is not None and has_vel:
+                return st.velocity[0] * exit_dir[0] + st.velocity[2] * exit_dir[1]
+            return st.speed
+
         def record_win(win_sim: Sim, win_keys: list[str]) -> None:
             nonlocal found
-            limit = found[0] if found is not None else best
-            if win_sim.state.frame < limit:
-                if found is not None and found[2] is not None:
-                    found[2].close()
+            align = win_alignment(win_sim.state)
+            if found is None:
+                better = win_sim.state.frame < best
+            else:
+                better = (
+                    win_sim.state.frame < found[0]
+                    or (win_sim.state.frame == found[0] and align > found[1])
+                )
+            if better:
+                if found is not None and found[3] is not None:
+                    found[3].close()
                 keep = win_sim if target_cp is not None and not win_sim.state.finished else None
                 if keep is None:
                     win_sim.close()
-                found = (win_sim.state.frame, list(win_keys), keep)
+                found = (win_sim.state.frame, align, list(win_keys), keep)
             else:
                 win_sim.close()
 
@@ -1216,6 +1346,7 @@ class Refiner:
                     scored.extend(self._score_branch_probes(
                         bi, branch, branch_tries[idx_m], end_k, end_at, zero_vel, True, conservative,
                         speed_cap=0.38, max_drop=4.5,
+                        target_cp=target_cp, cp_k=cp_k, exit_dir=exit_dir, step_hold=step_hold,
                     ))
 
                 if not scored:
@@ -1310,7 +1441,7 @@ class Refiner:
                         f'arrives at {found[0]} (saved {best - found[0]} frames, '
                         f'{total_rollbacks} rollbacks, {bridges_used} bridges)'
                     )
-                win_frame, win_cmds, win_sim = found
+                win_frame, _, win_cmds, win_sim = found
                 found = None
                 return win_sim, win_cmds, win_frame
             if not quiet:
@@ -1322,7 +1453,7 @@ class Refiner:
             return None
         finally:
             self.beam = saved_beam
-            extra = [found[2]] if (found is not None and found[2] is not None) else []
+            extra = [found[3]] if (found is not None and found[3] is not None) else []
             _close_many(
                 [b.sim for b in branches]
                 + [snap_sim for snap_sim, _, _, _ in backups]
@@ -1391,59 +1522,90 @@ class Refiner:
                     prev_i = split_i
                 leg_incumbent.append(self.commands[prev_i:])
             seen_cfg = _sector_configs(step_hold, width)
+            cp_ks: list[float | None] = []
+            if cp_positions:
+                hint_cp = cur_k
+                for pos in cp_positions:
+                    k_cp = self._along(pos, hint_cp, far=True)
+                    cp_ks.append(k_cp)
+                    hint_cp = max(hint_cp, k_cp)
+            cp_ks.append(None)
             improved_any = False
             for idx, target_cp in enumerate(leg_targets):
                 cur_sim.rebase()  # every candidate of this sector descends from here
                 base_dur = max(120, leg_ends[idx] - leg_starts[idx])
                 leg_limit = best if target_cp is None else (cur_sim.state.frame + base_dur + 180)
                 leg_win: tuple[Sim | None, list[str], int, str] | None = None
-                # When re-refining from an identical sector start state, seed with the
-                # incumbent sector trajectory so Pass 2 can never regress a winning sector.
-                if (
-                    idx < len(leg_incumbent)
-                    and idx < len(leg_start_at)
-                    and cur_sim.state.frame == leg_starts[idx]
-                    and math.dist(cur_sim.state.at, leg_start_at[idx]) < 0.05
-                ):
-                    inc_res = _replay_incumbent_sector(cur_sim, leg_incumbent[idx], target_cp)
+                cp_k = cp_ks[idx] if idx < len(cp_ks) else None
+                exit_dir = self._road_tangent(cp_k) if cp_k is not None else None
+                has_push = idx < len(leg_incumbent) and any('push' in cmd for cmd in leg_incumbent[idx])
+                start_at = leg_start_at[idx] if idx < len(leg_start_at) else None
+                if has_push:
+                    inc_res = _replay_or_bridge_incumbent_sector(
+                        cur_sim, leg_incumbent[idx], target_cp, start_at,
+                    )
                     if inc_res is not None:
                         keep_sim, inc_used, inc_frame = inc_res
-                        leg_win = (keep_sim, inc_used, inc_frame, 'kept')
-                        leg_limit = min(leg_limit, inc_frame)
-                try:
-                    for cand_hold, cand_beam in seen_cfg:
-                        res = self._drive_leg(
-                            cur_sim.fork(), leg_limit,
-                            beam=cand_beam, hold=cand_hold,
-                            target_cp=target_cp, start_k=cur_k, quiet=True,
-                        )
-                        if res is not None:
-                            w_sim, w_cmds, w_frame = res
-                            if leg_win is not None and leg_win[0] is not None:
-                                leg_win[0].close()
-                            leg_win = (w_sim, w_cmds, w_frame, f'hold={cand_hold}, beam={cand_beam}')
-                            leg_limit = w_frame
-                            improved_any = True
-                    if leg_win is None and step_hold < 8 and (8, width) not in seen_cfg:
-                        res = self._drive_leg(
-                            cur_sim.fork(), leg_limit,
-                            beam=width, hold=8,
-                            target_cp=target_cp, start_k=cur_k, quiet=True,
-                        )
-                        if res is not None:
-                            w_sim, w_cmds, w_frame = res
-                            leg_win = (w_sim, w_cmds, w_frame, f'hold=8, beam={width}')
-                            leg_limit = w_frame
-                            improved_any = True
-                except BaseException:
-                    if leg_win is not None and leg_win[0] is not None:
-                        leg_win[0].close()
-                    raise
+                        leg_win = (keep_sim, inc_used, inc_frame, 'push kept')
+                else:
+                    inc_tried = False
+                    # When re-refining from an identical sector start state, seed with the
+                    # incumbent sector trajectory so Pass 2 can never regress a winning sector.
+                    if (
+                        idx < len(leg_incumbent)
+                        and start_at is not None
+                        and cur_sim.state.frame == leg_starts[idx]
+                        and math.dist(cur_sim.state.at, start_at) < 0.05
+                    ):
+                        inc_tried = True
+                        inc_res = _replay_incumbent_sector(cur_sim, leg_incumbent[idx], target_cp)
+                        if inc_res is not None:
+                            keep_sim, inc_used, inc_frame = inc_res
+                            leg_win = (keep_sim, inc_used, inc_frame, 'kept')
+                            leg_limit = min(leg_limit, inc_frame)
+                    try:
+                        for cand_hold, cand_beam in seen_cfg:
+                            res = self._drive_leg(
+                                cur_sim.fork(), leg_limit,
+                                beam=cand_beam, hold=cand_hold,
+                                target_cp=target_cp, start_k=cur_k,
+                                cp_k=cp_k, exit_dir=exit_dir, quiet=True,
+                            )
+                            if res is not None:
+                                w_sim, w_cmds, w_frame = res
+                                if leg_win is not None and leg_win[0] is not None:
+                                    leg_win[0].close()
+                                leg_win = (w_sim, w_cmds, w_frame, f'hold={cand_hold}, beam={cand_beam}')
+                                leg_limit = w_frame
+                                improved_any = True
+                        if leg_win is None and step_hold < 8 and (8, width) not in seen_cfg:
+                            res = self._drive_leg(
+                                cur_sim.fork(), leg_limit,
+                                beam=width, hold=8,
+                                target_cp=target_cp, start_k=cur_k,
+                                cp_k=cp_k, exit_dir=exit_dir, quiet=True,
+                            )
+                            if res is not None:
+                                w_sim, w_cmds, w_frame = res
+                                leg_win = (w_sim, w_cmds, w_frame, f'hold=8, beam={width}')
+                                leg_limit = w_frame
+                                improved_any = True
+                        if leg_win is None and idx < len(leg_incumbent) and not inc_tried:
+                            inc_res = _replay_or_bridge_incumbent_sector(
+                                cur_sim, leg_incumbent[idx], target_cp, start_at,
+                            )
+                            if inc_res is not None:
+                                keep_sim, inc_used, inc_frame = inc_res
+                                leg_win = (keep_sim, inc_used, inc_frame, 'incumbent fallback')
+                    except BaseException:
+                        if leg_win is not None and leg_win[0] is not None:
+                            leg_win[0].close()
+                        raise
                 if leg_win is None:
                     self.log(f'  sector-chained beam drive: stalled on sector {idx + 1}')
                     return None
                 w_sim, w_cmds, w_frame, tag = leg_win
-                if self.multiscale:
+                if self.multiscale and sum(1 for c in w_cmds if _parse_step(c) is not None) >= 2:
                     polished = self._polish_leg(
                         cur_sim, w_cmds, w_frame, target_cp=target_cp, scales=(4, 2, 1),
                     )
@@ -1493,12 +1655,107 @@ class Refiner:
         best_sim: Sim | None = None
         improved = False
         deaths = start_sim.state.deaths
+
+        def reached_fn(st) -> bool:
+            if target_cp is None:
+                return st.finished
+            return st.checkpoints >= target_cp or st.finished
+
         try:
             for delta in scales:
                 cur_sim = start_sim.fork()
                 try:
                     idx = 0
                     while idx + 1 < len(best_runs):
+                        if isinstance(cur_sim, PoolSim) and cur_sim.pool.workers > 8:
+                            groups: list[tuple[int, list[str], list[list[str]]]] = []
+                            total_tails = 0
+                            for off in range(4):
+                                if idx + off + 1 >= len(best_runs):
+                                    break
+                                if off > 0 and _parse_step(best_runs[idx + off - 1]) is None:
+                                    break
+                                cands_off = _boundary_candidates(
+                                    best_runs, idx + off, delta, diagonal=self.diagonal,
+                                )
+                                if off > 0 and total_tails + len(cands_off) > cur_sim.pool.workers:
+                                    break
+                                groups.append((off, best_runs[idx : idx + off], cands_off))
+                                total_tails += len(cands_off)
+                            if len(groups) > 1 and total_tails > 0:
+                                all_entries: list[tuple[int, list[str], list[str]]] = []
+                                group_slices: list[tuple[int, int, int]] = []
+                                max_f = best - 1 - cur_sim.state.frame
+                                for off, prefix, cands_off in groups:
+                                    start_pos = len(all_entries)
+                                    for cand in cands_off:
+                                        full_tail = prefix + cand
+                                        probed, _ = _clamp_tail_for_probe(full_tail, max_f)
+                                        if probed:
+                                            all_entries.append((off, full_tail, probed))
+                                    group_slices.append((off, start_pos, len(all_entries)))
+                                states = (
+                                    cur_sim.pool.probe_commands_many(
+                                        [(cur_sim, probed) for _, _, probed in all_entries]
+                                    )
+                                    if all_entries
+                                    else []
+                                )
+                                def advance_cur(step_slice: list[str], more_after: bool) -> bool:
+                                    if len(step_slice) > 1 and more_after:
+                                        st = cur_sim.run_many(step_slice)
+                                        return (
+                                            st.deaths != deaths
+                                            or st.finished
+                                            or (target_cp is not None and st.checkpoints >= target_cp)
+                                        )
+                                    for cmd in step_slice:
+                                        st = cur_sim.run(cmd)
+                                        if (
+                                            st.deaths != deaths
+                                            or st.finished
+                                            or (target_cp is not None and st.checkpoints >= target_cp)
+                                        ):
+                                            return True
+                                    return False
+
+                                advanced = False
+                                broke = False
+                                for off, g_start, g_end in group_slices:
+                                    reaching_tails = [
+                                        all_entries[k][1]
+                                        for k in range(g_start, g_end)
+                                        if reached_fn(states[k])
+                                    ]
+                                    if not reaching_tails:
+                                        continue
+                                    results, win_idx, win_sim, win_used = self._eval_tails(
+                                        cur_sim, reaching_tails, target_cp=target_cp,
+                                        frame_limit=best, keep_best_sim=(target_cp is not None),
+                                    )
+                                    if win_idx is not None:
+                                        win_frame = results[win_idx]
+                                        assert win_frame is not None and win_frame < best
+                                        if best_sim is not None:
+                                            best_sim.close()
+                                        best = win_frame
+                                        best_sim = win_sim
+                                        best_runs = best_runs[:idx] + reaching_tails[win_idx][:win_used]
+                                        improved = True
+                                        step_slice = best_runs[idx : min(len(best_runs), idx + off + 1)]
+                                        broke = advance_cur(step_slice, idx + off + 1 < len(best_runs))
+                                        idx += off + 1
+                                        advanced = True
+                                        break
+                                if broke:
+                                    break
+                                if not advanced:
+                                    step_slice = best_runs[idx : idx + len(groups)]
+                                    broke = advance_cur(step_slice, idx + len(groups) < len(best_runs))
+                                    idx += len(groups)
+                                    if broke:
+                                        break
+                                continue
                         cands = _boundary_candidates(
                             best_runs, idx, delta, diagonal=self.diagonal,
                         )
@@ -1609,6 +1866,7 @@ class Refiner:
             return None, absorbable, cp_frames, cp_splits, cp_positions
         self.road = road(places(trace), first, ended)
         self._build_steer_guides(spans)
+        self.guide_spans = list(spans)
         if (
             self.guide_commands is not None
             and len(self.steer_guides) * 2 < sum(
@@ -1617,18 +1875,25 @@ class Refiner:
         ):
             # Preserve proven outer-line steer guides across multi-pass refinement
             # after Pass 1 has replaced most steer commands with step commands.
-            gsim = self.start()
-            try:
-                gspans = []
-                for gcmd in self.guide_commands:
-                    gb = gsim.state
-                    ga = gsim.run(gcmd)
-                    gspans.append((gb.at, ga.at, gcmd))
+            if self._initial_guide_spans:
                 saved_spans = self.cmd_spans
-                self._build_steer_guides(gspans)
+                self._build_steer_guides(self._initial_guide_spans)
                 self.cmd_spans = saved_spans
-            finally:
-                gsim.close()
+                self.guide_spans = list(self._initial_guide_spans)
+            else:
+                gsim = self.start(trace=self.work / 'refine_guide.csv')
+                try:
+                    gspans = []
+                    for gcmd in self.guide_commands:
+                        gb = gsim.state
+                        ga = gsim.run(gcmd)
+                        gspans.append((gb.at, ga.at, gcmd))
+                    saved_spans = self.cmd_spans
+                    self._build_steer_guides(gspans)
+                    self.cmd_spans = saved_spans
+                    self.guide_spans = list(gspans)
+                finally:
+                    gsim.close()
         return best, absorbable, cp_frames, cp_splits, cp_positions
 
     def run(self) -> tuple[list[str], int | None]:
@@ -1638,15 +1903,16 @@ class Refiner:
         best, absorbable, cp_frames, cp_splits, cp_positions = self._trace_route()
         if best is None:
             return self.commands, None
-        if self.beam >= 2 and not any('push' in cmd for cmd in self.commands):
+        if self.beam >= 2:
+            has_push = any('push' in cmd for cmd in self.commands)
             driven = (
                 self.drive_sectors(
                     best, cp_frames, cp_splits=cp_splits, cp_positions=cp_positions,
                 )
                 if cp_frames
-                else self.drive(best)
+                else (None if has_push else self.drive(best))
             )
-            if driven is None and cp_frames and self.hold >= 8:
+            if driven is None and cp_frames and self.hold >= 8 and not has_push:
                 driven = self.drive(best)
             if driven is not None:
                 return driven
@@ -1752,7 +2018,9 @@ class Refiner:
                     add_tail(bridge)
                 if not tails:
                     return
-                results = self._arrives_many(branch.sim, tails)
+                results = self._arrives_many(
+                    branch.sim, tails, frame_limit=(found[0] if found else best),
+                )
                 handed.extend(results)
                 for arrives, prefix in zip(results, tail_parts):
                     if arrives is not None and arrives < (found[0] if found else best):
@@ -1802,6 +2070,7 @@ class Refiner:
                             roads.append(self._seam_road(ends[-1], target_at, rush=True))
                         if was[at].startswith('steer') and not (conservative and 'rush' in was[at]):
                             roads.append(was[at].split(' ', 3)[3])
+                        roads = list(dict.fromkeys(roads))
                         step_ban = banned.get(len(branch.keys), ())
                         cand_keys = tuple(mask for mask in self.keys if mask not in step_ban) or self.keys
                         req_start = len(primary_reqs)

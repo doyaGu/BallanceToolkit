@@ -2941,6 +2941,960 @@ class RouteOptimizationTests(unittest.TestCase):
         # Every single TrackSim created during the solve must be closed cleanly (zero leaks).
         self.assertTrue(all(s.closed for s in live_sims))
 
+    def test_try_mechanisms_direct_arrival_populates_attempt_fields(self):
+        from collections import deque
+        from ballance.autoplay.seek import Node
+
+        terrain = ground((0, 12, 0, 4, 0.0))
+        guide = Guide(terrain, (10.5, 0.0, 1.5))
+        start_state = State(0, 0, 0, False, 'Wood', (1.5, 2.0, 1.5), (0.0, 0.0, 0.0), {}, None)
+        goal_state = State(45, 0, 1, False, 'Wood', (10.5, 2.0, 1.5), (0.2, 0.0, 0.0), {}, None)
+
+        class FakeSim:
+            def __init__(self, st):
+                self.state = st
+                self.closed = False
+
+            def fork(self):
+                return FakeSim(self.state)
+
+            def close(self):
+                self.closed = True
+
+        class FakeSeeker:
+            def __init__(self, sim):
+                self.root_sim = sim
+                self.root = Node(None, 'start', (), sim.state, ('start',), 0.0, sim)
+                self.nodes = {('start',): self.root}
+                self.tries = 7
+                self.objective = ReachFloor('switch_part', (5.5, 0.0, 1.5))
+
+            def seek(self, cap):
+                goal_sim = FakeSim(goal_state)
+                n = Node(
+                    self.root, 'clear_1', ('steer 30 0 10.5,1.5',),
+                    goal_state, ('clear_1',), 0.0, goal_sim, done=True,
+                )
+                self.nodes[('clear_1',)] = n
+                return n
+
+            def close(self, keep=None, keep_set=()):
+                for node in self.nodes.values():
+                    if node is not keep and node not in keep_set and node.sim is not None:
+                        node.sim.close()
+                        node.sim = None
+
+        sim = FakeSim(start_state)
+        solver = Solver.__new__(Solver)
+        solver.goals = ['PC_TwoFlames_01']
+        solver.ground = SimpleNamespace(marks={'PC_TwoFlames_01': (10.5, 0.0, 1.5)})
+        solver.log = lambda _: None
+        solver.ways = lambda there: guide.ways
+        created_seekers = []
+
+        def fake_seeker(sector, there, entry, n, *, retry=False, guide=None, objective=None):
+            sk = FakeSeeker(entry)
+            created_seekers.append(sk)
+            return sk
+
+        solver._seeker = fake_seeker
+        pending = deque([ReachFloor('switch_part', (5.5, 0.0, 1.5))])
+        attempt = solver._try_mechanisms(
+            1, start_state, sim, tries=100, at_checkpoint=False, prepared=(pending, [], []),
+        )
+        self.assertIsNotNone(attempt)
+        self.assertEqual(attempt.extra_goals, [])
+        self.assertEqual(attempt.approach, [])
+        self.assertEqual(attempt.approach_labels, [])
+        self.assertIsNone(attempt.entry)
+        self.assertEqual(attempt.prior_tries, 0)
+        self.assertIsNone(attempt.seeker.objective)
+        attempt.close()
+
+    def test_make_legs_shortens_all_selected_exits(self):
+        from ballance.autoplay.seek import Node
+
+        class DummySim:
+            def __init__(self):
+                self.closed = False
+
+            def close(self):
+                self.closed = True
+
+        s0 = State(0, 0, 0, False, 'Wood', (1.0, 2.0, 1.0), (0.0, 0.0, 0.0), {}, None)
+        s1 = State(100, 0, 1, False, 'Wood', (10.0, 2.0, 1.0), (0.1, 0.0, 0.0), {}, None)
+        s2 = State(115, 0, 1, False, 'Wood', (10.0, 2.0, 1.0), (0.4, 0.0, 0.0), {}, None)
+        sim1, sim2 = DummySim(), DummySim()
+        root = Node(None, 'start', (), s0, ('start',), 0.0, DummySim())
+        n1 = Node(root, 'exit1', ('cmd1',), s1, ('exit1',), 0.0, sim1, done=True)
+        n2 = Node(root, 'exit2', ('cmd2',), s2, ('exit2',), 0.0, sim2, done=True)
+        shortened_nodes = []
+
+        class SpySeeker:
+            def __init__(self):
+                self.tries = 5
+
+            def select_exits(self, keep_k, next_dir=None):
+                return [n1, n2]
+
+            def close(self, keep=None, keep_set=()):
+                pass
+
+            def shorten(self, node):
+                shortened_nodes.append(node)
+                faster_state = State(
+                    node.state.frame - 10, 0, 1, False, 'Wood',
+                    node.state.at, node.state.velocity, {}, None,
+                )
+                return Node(root, node.label, node.commands, faster_state, node.key, 0.0, DummySim(), done=True)
+
+        from ballance.autoplay.solve import _Attempt
+        solver = Solver.__new__(Solver)
+        attempt = _Attempt(SpySeeker(), goal=n1)
+        legs = solver._make_legs(1, s0, attempt, race=False, shorten=True, keep_k=2)
+        self.assertEqual(len(legs), 2)
+        self.assertEqual(shortened_nodes, [n1, n2])
+        self.assertEqual([leg.frames for leg, _ in legs], [90, 105])
+        self.assertTrue(sim1.closed)
+        self.assertTrue(sim2.closed)
+        self.assertIsNone(n1.sim)
+        self.assertIsNone(n2.sim)
+        attempt.close()
+
+    def test_seeker_sure_and_shorten_use_pool_probe_commands_many(self):
+        from unittest.mock import Mock
+        from ballance.autoplay.pool import PoolSim, SimPool, _Handle
+        from ballance.autoplay.seek import Node, Step
+
+        def snap(frame, x, deaths=0, checkpoints=0):
+            return dict(
+                frame=frame,
+                gameplay=dict(deaths=deaths, checkpoints=checkpoints, finished=False),
+                ball=dict(name='Ball_Wood', position=[float(x), 2.0, 0.0],
+                          velocity=[0.5, 0.0, 0.0]),
+            )
+
+        terrain = ground((0, 30, 0, 4, 0.0))
+        guide = Guide(terrain, (20.5, 0.0, 1.5))
+
+        pool = SimPool(None, 4)
+        pool.close = Mock()
+        actions_seen = []
+        jobs = {}
+        next_job = 10
+        next_node = 2
+
+        def fake_eval_cmds(node, cmds):
+            # Step 0 starts near x=1.5; 'cut'/'rush' jumps directly to x=21.0 at frame 40,
+            # while slow step 'go_slow' advances +10 per command cleanly.
+            x = 1.5 if node == 1 else (11.5 if node == 2 else 1.5)
+            f = 0 if node == 1 else (20 if node == 2 else 0)
+            cp = 0
+            deaths = 0
+            for cmd in cmds:
+                if 'die' in cmd:
+                    deaths += 1
+                elif 'rush' in cmd or 'cut' in cmd:
+                    f += 30
+                    x += 20.0
+                elif cmd.startswith('step '):
+                    cnt = int(cmd.split()[1])
+                    f += cnt
+                    x += 0.2 * cnt
+                elif 'steer' in cmd:
+                    f += 20
+                    x += 10.0
+                if x >= 20.0:
+                    cp = 1
+            return snap(f, x, deaths=deaths, checkpoints=cp)
+
+        def fake_request(op, **args):
+            nonlocal next_job, next_node
+            if op == 'root':
+                return dict(node=1, state=snap(0, 1.5))
+            if op == 'submit_batch':
+                out = []
+                for idx, item in enumerate(args['items']):
+                    actions_seen.append(item['action'])
+                    jid = next_job
+                    next_job += 1
+                    jobs[jid] = item
+                    out.append(dict(job=jid, worker=idx % 4))
+                return dict(jobs=out)
+            if op == 'wait_any':
+                res = []
+                for jid in args['jobs']:
+                    item = jobs.pop(jid)
+                    st = fake_eval_cmds(item['node'], item['commands'])
+                    if item['action'] == 'probe':
+                        res.append(dict(job=jid, ok=True, state=st))
+                    else:
+                        next_node += 1
+                        res.append(dict(job=jid, ok=True, node=next_node, state=st))
+                return dict(results=res)
+            if op == 'submit':
+                actions_seen.append(args['action'])
+                jid = next_job
+                next_job += 1
+                jobs[jid] = dict(node=args['node'], commands=args['commands'])
+                return dict(job=jid, worker=0)
+            if op == 'wait':
+                item = jobs.pop(args['job'])
+                next_node += 1
+                return dict(ok=True, node=next_node, state=fake_eval_cmds(item['node'], item['commands']))
+            if op in ('release', 'release_batch', 'cancel'):
+                return {}
+            raise AssertionError(op)
+
+        pool.request = Mock(side_effect=fake_request)
+        root_sim = PoolSim(pool, snap(0, 1.5), _Handle(1))
+        seeker = Seeker.__new__(Seeker)
+        seeker.seed = 1
+        seeker.tries = 0
+        seeker.at_once = 8
+        seeker.objective = None
+        seeker.base = guide
+        seeker.guide = guide
+        seeker.guides = {(): guide}
+        seeker.began = {}
+        seeker.turns = {}
+        seeker.parts = {}
+        seeker.switches = {}
+        seeker.pushers = {}
+        seeker.restless = set()
+        seeker.oscillators = {}
+        seeker.trafos = []
+        seeker.goal_pool = 1
+        seeker.racing = False
+        seeker.root_sim = root_sim
+        seeker.root = Node(None, 'start', (), root_sim.state, ('start',), 0.0, root_sim)
+        seeker.nodes = {('start',): seeker.root}
+        seeker.arrivals = []
+        seeker.moved = lambda st: ()
+        seeker.lies = lambda moved: ()
+        seeker.guided = lambda st, cells, rush=False, tight=False, pace=1.0: (
+            ['steer 30 0 20.5,1.5,,rush'] if rush else ['steer 50 0 11.5,1.5']
+        )
+
+        # Build a 3-step goal path arriving at frame 60, then verify sure() + shorten() use action='probe'.
+        n1 = seeker._node(seeker.root, 's1', ('steer 20 0 11.5,1.5',), _state(snap(20, 11.5)), None)
+        n2 = seeker._node(n1, 's2', ('steer 20 0 16.5,1.5',), _state(snap(40, 16.5)), None)
+        n3 = seeker._node(n2, 's3', ('steer 20 0 20.5,1.5',), _state(snap(60, 20.5, checkpoints=1)), None)
+        n3.done = True
+
+        sure_ok = seeker.sure(n3, times=4)
+        self.assertEqual(sure_ok, 4)
+        self.assertIn('probe', actions_seen)
+        self.assertNotIn('advance', actions_seen)
+
+        actions_seen.clear()
+        shorter = seeker.shorten(n3, passes=1)
+        self.assertIn('probe', actions_seen)
+        self.assertLess(shorter.state.frame, 60)
+        self.assertEqual(shorter.commands, ('steer 30 0 20.5,1.5,,rush',))
+        if shorter.sim is not None:
+            shorter.sim.close()
+        root_sim.close()
+        pool.close.assert_called_once()
+
+    def test_refiner_score_probe_prefers_fast_checkpoint_and_aligned_exit(self):
+        from ballance.autoplay.refine import Refiner
+        from ballance.autoplay.sim import Probe
+
+        with TemporaryDirectory() as tmp:
+            ref = Refiner(lambda: None, [], Path(tmp), log=lambda _: None)
+            ref.road = [(float(i), 2.0, 0.0) for i in range(40)]
+            cp_k = 10.0
+            exit_dir = (1.0, 0.0)
+            target_at = (39.0, 2.0, 0.0)
+            target_vel = (0.5, 0.0, 0.0)
+
+            # after-phase checkpoint hit right at cp_k (prog=10) beats a non-cp probe with larger prog (18)!
+            p_after_cp = Probe(1, 100, 0, 1, False, (10.0, 2.0, 0.0), 0.25, velocity=(0.25, 0.0, 0.0))
+            p_missed_far = Probe(1, 120, 0, 0, False, (18.0, 2.0, 0.0), 0.40, velocity=(0.40, 0.0, 0.0))
+            sc_cp = ref._score_probe(
+                p_after_cp, 8.0, 39.0, target_at, target_vel, True, False,
+                target_cp=1, cp_k=cp_k, exit_dir=exit_dir, branch_frame=80, step_hold=8,
+            )
+            sc_miss = ref._score_probe(
+                p_missed_far, 8.0, 39.0, target_at, target_vel, True, False,
+                target_cp=1, cp_k=cp_k, exit_dir=exit_dir, branch_frame=80, step_hold=8,
+            )
+            self.assertGreater(sc_cp, sc_miss)
+            self.assertEqual(sc_cp, (True, -100.0, 0.25))
+
+            # hold-phase checkpoint hit (prog > cp_k + 3.0) scores by -(branch_frame + step_hold).
+            p_hold_cp = Probe(1, 200, 0, 1, False, (16.0, 2.0, 0.0), 0.30, velocity=(0.30, 0.0, 0.0))
+            sc_hold = ref._score_probe(
+                p_hold_cp, 8.0, 39.0, target_at, target_vel, True, False,
+                target_cp=1, cp_k=cp_k, exit_dir=exit_dir, branch_frame=80, step_hold=8,
+            )
+            self.assertEqual(sc_hold, (True, -88.0, 16.0))
+            self.assertGreater(sc_hold, sc_cp)
+
+            # Equal-frame after-phase hits tie-break by exit_dir alignment (when velocity non-zero),
+            # and fall back to probe.speed when velocity is zero.
+            p_aligned = Probe(1, 100, 0, 1, False, (10.0, 2.0, 0.0), 0.50, velocity=(0.45, 0.0, 0.1))
+            p_cross = Probe(4, 100, 0, 1, False, (10.0, 2.0, 0.0), 0.50, velocity=(0.10, 0.0, 0.45))
+            sc_a = ref._score_probe(
+                p_aligned, 8.0, 39.0, target_at, target_vel, True, False,
+                target_cp=1, cp_k=cp_k, exit_dir=exit_dir, branch_frame=80, step_hold=8,
+            )
+            sc_c = ref._score_probe(
+                p_cross, 8.0, 39.0, target_at, target_vel, True, False,
+                target_cp=1, cp_k=cp_k, exit_dir=exit_dir, branch_frame=80, step_hold=8,
+            )
+            self.assertGreater(sc_a, sc_c)
+
+            p_zero_vel = Probe(1, 100, 0, 1, False, (10.0, 2.0, 0.0), 0.42)
+            sc_zv = ref._score_probe(
+                p_zero_vel, 8.0, 39.0, target_at, target_vel, True, False,
+                target_cp=1, cp_k=cp_k, exit_dir=exit_dir, branch_frame=80, step_hold=8,
+            )
+            self.assertEqual(sc_zv, (True, -100.0, 0.42))
+
+    def test_refiner_pick_beam_candidates_preserves_parallel_parents_and_dedups_endpoints(self):
+        from ballance.autoplay.refine import Refiner
+        from ballance.autoplay.sim import DOWN, LEFT, Probe, RIGHT, UP
+
+        with TemporaryDirectory() as tmp:
+            ref = Refiner(lambda: None, [], Path(tmp), log=lambda _: None, beam=3)
+            # Parent 0 pressing UP leads cleanly.
+            p0_up = Probe(UP, 100, 0, 0, False, (10.0, 2.0, 0.0), 0.5, velocity=(0.5, 0.0, 0.0))
+            # Parent 1 pressing UP reaches a meaningfully distinct endpoint (z=2.0) nearly tied in score!
+            p1_up_distinct = Probe(UP, 100, 0, 0, False, (9.5, 2.0, 2.0), 0.48, velocity=(0.45, 0.0, 0.1))
+            # Parent 1 pressing UP+RIGHT is near-identical to p0_up -> should be deduped while distinct exists.
+            p1_dup = Probe(UP | RIGHT, 100, 0, 0, False, (10.2, 2.0, 0.1), 0.49, velocity=(0.49, 0.0, 0.0))
+            # Parent 0 pressing LEFT is another distinct third slot; DOWN is bad.
+            p0_left = Probe(LEFT, 100, 0, 0, False, (9.0, 2.0, -2.2), 0.40, velocity=(0.35, 0.0, -0.1))
+            p0_down = Probe(DOWN, 100, 0, 0, False, (2.0, 2.0, 0.0), 0.05, velocity=(0.05, 0.0, 0.0))
+
+            scored = [
+                ((False, 10.0, 0.50), 0.0, 0, UP, p0_up),
+                ((False, 9.8, 0.49), 0.1, 1, UP | RIGHT, p1_dup),
+                ((False, 9.5, 0.48), 0.5, 1, UP, p1_up_distinct),
+                ((False, 8.8, 0.40), 0.8, 0, LEFT, p0_left),
+                ((False, 1.5, 0.05), 0.0, 0, DOWN, p0_down),
+            ]
+            picks = ref._pick_beam_candidates(scored)
+            picked_pairs = [(bi, ki) for bi, ki, _ in picks]
+            self.assertEqual(len(picks), 3)
+            self.assertIn((0, UP), picked_pairs)
+            self.assertIn((1, UP), picked_pairs)
+            self.assertNotIn((1, UP | RIGHT), picked_pairs)
+            self.assertNotIn((0, DOWN), picked_pairs)
+
+    def test_refiner_drive_sectors_preserves_push_sector_and_falls_back_to_incumbent(self):
+        from ballance.autoplay.refine import Refiner
+        from ballance.autoplay.sim import DOWN, Probe, UP
+
+        class TwoSectorSim:
+            def __init__(self, frame=0, x=0.0, cp=0, deaths=0, finished=False, *, stall_s2=False):
+                self.state = State(frame, deaths, cp, finished, 'Wood', (x, 2.0, 0.0), (0.3, 0.0, 0.0), {}, None)
+                self.stall_s2 = stall_s2
+                self._queue: list[State] = []
+
+            def rebase(self):
+                pass
+
+            def fork(self):
+                return TwoSectorSim(
+                    self.state.frame, self.state.at[0], self.state.checkpoints,
+                    self.state.deaths, self.state.finished, stall_s2=self.stall_s2,
+                )
+
+            def _apply(self, cmd: str) -> State:
+                f, (x, y, z) = self.state.frame, self.state.at
+                cp, d, fin = self.state.checkpoints, self.state.deaths, self.state.finished
+                if cmd == 's1_slow':
+                    f, x, cp = f + 60, 20.0, 1
+                elif cmd == 'steer 40 0 40,0,,push:10':
+                    f, x, fin = f + 50, 40.0, True
+                elif cmd == 's2_slow':
+                    f, x, fin = f + 60, 40.0, True
+                elif cmd.startswith('step '):
+                    _, cnt_s, mask_s = cmd.split()
+                    cnt, mask = int(cnt_s), int(mask_s)
+                    if cp >= 1 and self.stall_s2:
+                        # Beam driving stalls/dies on sector 2 so incumbent fallback must kick in!
+                        f += cnt
+                        d += 1
+                    else:
+                        step_dx = (5.0 if mask == UP else 0.2) * cnt / 8.0
+                        x += step_dx
+                        f += cnt
+                        if cp == 0 and x >= 20.0:
+                            cp = 1
+                        if cp >= 1 and x >= 40.0:
+                            fin = True
+                self.state = State(f, d, cp, fin, 'Wood', (x, y, z), (0.5, 0.0, 0.0), {}, None)
+                return self.state
+
+            def run(self, cmd: str) -> State:
+                return self._apply(cmd)
+
+            def send(self, cmd: str) -> None:
+                self._queue.append(self._apply(cmd))
+
+            def send_step(self, frames: int, keys: int = 0) -> None:
+                self.send(f'step {frames} {keys}')
+
+            def receive(self) -> State:
+                return self._queue.pop(0)
+
+            def probe(self, hold: int, after: int, keys: tuple[int, ...], points: str):
+                x, y, z = self.state.at
+                cp = self.state.checkpoints
+                out = []
+                for k in keys:
+                    if cp >= 1 and self.stall_s2:
+                        out.append(Probe(k, self.state.frame + hold + 10, 1, cp, False, (x, y, z), 0.0))
+                        continue
+                    dx = 6.0 if k == UP else (0.5 if k == DOWN else 1.5)
+                    nx = x + dx
+                    ncp = 1 if (cp == 0 and nx >= 20.0) else cp
+                    fin = cp >= 1 and nx >= 40.0
+                    out.append(Probe(k, self.state.frame + hold + 10, 0, ncp, fin, (nx, y, z), 0.5))
+                return out
+
+            def close(self):
+                pass
+
+        road_pts = [(float(i), 2.0, 0.0) for i in range(41)]
+
+        # Case A: Sector 1 improved by beam drive, Sector 2 has 'push' command -> preserved and total < best.
+        with TemporaryDirectory() as tmp:
+            cmds_a = ['s1_slow', 'steer 40 0 40,0,,push:10']
+            ref_a = Refiner(lambda: TwoSectorSim(), cmds_a, Path(tmp), log=lambda _: None, hold=8, beam=2)
+            ref_a.road = road_pts
+            res_a = ref_a.drive_sectors(
+                best=110, cp_frames=[60], cp_splits=[1], cp_positions=[(20.0, 2.0, 0.0)],
+            )
+            self.assertIsNotNone(res_a)
+            out_a, frame_a = res_a
+            self.assertLess(frame_a, 110)
+            self.assertEqual(out_a[-1], 'steer 40 0 40,0,,push:10')
+
+        # Case B: Sector 1 improves (from 60f down to ~16f), Sector 2 beam stalls -> incumbent fallback keeps gain!
+        with TemporaryDirectory() as tmp:
+            cmds_b = ['s1_slow', 's2_slow']
+            ref_b = Refiner(
+                lambda: TwoSectorSim(stall_s2=True), cmds_b, Path(tmp), log=lambda _: None, hold=8, beam=2,
+            )
+            ref_b.road = road_pts
+            res_b = ref_b.drive_sectors(
+                best=120, cp_frames=[60], cp_splits=[1], cp_positions=[(20.0, 2.0, 0.0)],
+            )
+            self.assertIsNotNone(res_b)
+            out_b, frame_b = res_b
+            self.assertLess(frame_b, 120)
+            self.assertEqual(out_b[-1], 's2_slow')
+
+    def test_refiner_eval_tails_pool_probe_skips_dead_replay_and_clamps_budget(self):
+        from unittest.mock import Mock
+        from ballance.autoplay.pool import PoolSim, SimPool, _Handle
+        from ballance.autoplay.refine import Refiner
+
+        def snap(frame, cp=0, deaths=0):
+            return dict(
+                frame=frame,
+                gameplay=dict(deaths=deaths, checkpoints=cp, finished=False),
+                ball=dict(name='Ball_Wood', position=[float(frame), 2.0, 0.0],
+                          velocity=[0.5, 0.0, 0.0]),
+            )
+
+        pool = SimPool(None, 8)
+        pool.close = Mock()
+        probed_batches = []
+        sequential_submits = []
+        jobs = {}
+        next_job = 10
+        next_node = 2
+
+        def fake_request(op, **args):
+            nonlocal next_job, next_node
+            if op == 'root':
+                return dict(node=1, state=snap(100))
+            if op == 'submit_batch':
+                probed_batches.append(args['items'])
+                out = []
+                for idx, item in enumerate(args['items']):
+                    jid = next_job
+                    next_job += 1
+                    jobs[jid] = item['commands']
+                    out.append(dict(job=jid, worker=idx % 8))
+                return dict(jobs=out)
+            if op == 'wait_any':
+                res = []
+                for jid in args['jobs']:
+                    cmds = jobs.pop(jid)
+                    # Mask 4 dies without reaching cp; mask 1 reaches cp=1 cleanly; mask 2 hits budget miss.
+                    total = sum(int(c.split()[1]) for c in cmds)
+                    last_mask = int(cmds[-1].split()[2])
+                    if last_mask == 4:
+                        st = snap(100 + total, cp=0, deaths=1)
+                    elif last_mask == 1:
+                        st = snap(100 + total, cp=1, deaths=0)
+                    else:
+                        st = snap(100 + total, cp=0, deaths=0)
+                    res.append(dict(job=jid, ok=True, state=st))
+                return dict(results=res)
+            if op == 'submit':
+                sequential_submits.append(args['commands'])
+                jid = next_job
+                next_job += 1
+                jobs[jid] = args['commands']
+                return dict(job=jid, worker=0)
+            if op == 'wait':
+                cmds = jobs.pop(args['job'])
+                next_node += 1
+                total = sum(int(c.split()[1]) for c in cmds)
+                return dict(ok=True, node=next_node, state=snap(100 + total, cp=1, deaths=0))
+            if op in ('release', 'release_batch', 'cancel'):
+                return {}
+            raise AssertionError(op)
+
+        pool.request = Mock(side_effect=fake_request)
+        root_sim = PoolSim(pool, snap(100), _Handle(1))
+        with TemporaryDirectory() as tmp:
+            ref = Refiner(lambda: root_sim, [], Path(tmp), log=lambda _: None)
+            # frame_limit=120 from start_frame=100 -> max_f=19!
+            tails = [
+                ['step 8 4'],               # dead non-reaching -> skipped with ZERO sequential replay
+                ['step 15 2', 'step 15 1'], # exceeds max_f=19 -> clamped to ['step 15 2', 'step 4 1']
+                ['step 10 1'],              # clean single-cmd winner at frame 110
+            ]
+            results, win_idx, win_sim, win_used = ref._eval_tails(
+                root_sim, tails, target_cp=1, frame_limit=120, keep_best_sim=True,
+            )
+            self.assertEqual(len(probed_batches), 1)
+            self.assertTrue(all(it['action'] == 'probe' for it in probed_batches[0]))
+            # Verify clamped budget: tail 1 total probe frames <= 19 (frame_limit - 1 - 100).
+            self.assertEqual(probed_batches[0][1]['commands'], ['step 15 2', 'step 4 1'])
+            # Dead non-reaching tail[0] never triggers sequential advance replay; only exact replay
+            # for tail[1] (which reached cp on clipped cmd? 100+4 -> wait) or fork check runs.
+            self.assertNotIn(['step 8 4'], sequential_submits)
+            self.assertEqual(win_idx, 2)
+            self.assertEqual(results[0], None)
+            self.assertEqual(results[2], 110)
+            self.assertEqual(win_used, 1)
+            self.assertIsNotNone(win_sim)
+            win_sim.close()
+        root_sim.close()
+        pool.close.assert_called_once()
+
+    def test_refiner_polish_leg_speculative_multiboundary_deterministic(self):
+        from unittest.mock import Mock
+        from ballance.autoplay.pool import PoolSim, SimPool, _Handle
+        from ballance.autoplay.refine import Refiner
+        from ballance.autoplay.sim import DOWN, LEFT, RIGHT, UP
+
+        # Deterministic step physics: finishing requires reaching x >= 24.0 while keeping |z| <= 2.0.
+        # UP advances x by +1.0/f; LEFT shifts z by +0.2/f (and RIGHT by -0.2/f).
+        # Starting commands waste frames shifting +z then -z and using slow DOWN:
+        # Polish at scales=(4, 2, 1) removes wasted steering/slow steps identically for workers=4 vs workers=12!
+        def sim_run_cmds(start_st, cmds):
+            f, (x, y, z) = start_st.frame, start_st.at
+            d, fin = start_st.deaths, start_st.finished
+            for cmd in cmds:
+                parts = cmd.split()
+                if parts[0] != 'step':
+                    continue
+                cnt, mask = int(parts[1]), int(parts[2])
+                for _ in range(cnt):
+                    f += 1
+                    if d > 0 or fin:
+                        continue
+                    if mask & UP:
+                        x += 1.0
+                    elif mask & DOWN:
+                        x += 0.25
+                    else:
+                        x += 0.5
+                    if mask & LEFT:
+                        z += 0.25
+                    if mask & RIGHT:
+                        z -= 0.25
+                    if abs(z) > 2.5:
+                        d += 1
+                    elif x >= 24.0:
+                        fin = True
+                        break
+            return dict(
+                frame=f,
+                gameplay=dict(deaths=d, checkpoints=0, finished=fin),
+                ball=dict(name='Ball_Wood', position=[x, y, z], velocity=[0.5, 0.0, 0.0]),
+            )
+
+        def run_with_workers(workers):
+            pool = SimPool(None, workers)
+            pool.close = Mock()
+            snap0 = dict(
+                frame=0,
+                gameplay=dict(deaths=0, checkpoints=0, finished=False),
+                ball=dict(name='Ball_Wood', position=[0.0, 2.0, 0.0], velocity=[0.0, 0.0, 0.0]),
+            )
+            node_states = {1: _state(snap0)}
+            jobs = {}
+            next_job = 10
+            next_node = 2
+            batch_sizes = []
+
+            def fake_request(op, **args):
+                nonlocal next_job, next_node
+                if op == 'root':
+                    return dict(node=1, state=snap0)
+                if op == 'submit_batch':
+                    batch_sizes.append(len(args['items']))
+                    out = []
+                    for idx, item in enumerate(args['items']):
+                        jid = next_job
+                        next_job += 1
+                        jobs[jid] = item
+                        out.append(dict(job=jid, worker=idx % workers))
+                    return dict(jobs=out)
+                if op == 'wait_any':
+                    res = []
+                    for jid in args['jobs']:
+                        item = jobs.pop(jid)
+                        st = sim_run_cmds(node_states[item['node']], item['commands'])
+                        if item['action'] == 'probe':
+                            res.append(dict(job=jid, ok=True, state=st))
+                        else:
+                            next_node += 1
+                            node_states[next_node] = _state(st)
+                            res.append(dict(job=jid, ok=True, node=next_node, state=st))
+                    return dict(results=res)
+                if op == 'submit':
+                    jid = next_job
+                    next_job += 1
+                    jobs[jid] = dict(node=args['node'], commands=args['commands'])
+                    return dict(job=jid, worker=0)
+                if op == 'wait':
+                    item = jobs.pop(args['job'])
+                    next_node += 1
+                    st = sim_run_cmds(node_states[item['node']], item['commands'])
+                    node_states[next_node] = _state(st)
+                    return dict(ok=True, node=next_node, state=st)
+                if op in ('release', 'release_batch', 'cancel'):
+                    return {}
+                raise AssertionError(op)
+
+            pool.request = Mock(side_effect=fake_request)
+            start_sim = PoolSim(pool, snap0, _Handle(1))
+            base_cmds = [
+                f'step 4 {LEFT}',
+                f'step 4 {RIGHT}',
+                f'step 8 {DOWN}',
+                f'step 10 {UP}',
+                f'step 8 {UP}',
+                f'step 12 {UP}',
+            ]
+            # Verify baseline frame first:
+            base_end = sim_run_cmds(_state(snap0), base_cmds)
+            self.assertTrue(base_end['gameplay']['finished'])
+            base_frame = base_end['frame']
+            with TemporaryDirectory() as tmp:
+                ref = Refiner(lambda: start_sim, [], Path(tmp), log=lambda _: None)
+                res = ref._polish_leg(start_sim, base_cmds, base_frame, scales=(4, 2, 1))
+            start_sim.close()
+            pool.close.assert_called_once()
+            return res, base_frame, batch_sizes
+
+        res_4, base_f, _ = run_with_workers(4)
+        res_12, _, batches_12 = run_with_workers(12)
+        self.assertIsNotNone(res_4)
+        self.assertIsNotNone(res_12)
+        _, cmds_4, frame_4 = res_4
+        _, cmds_12, frame_12 = res_12
+        self.assertLess(frame_4, base_f)
+        self.assertEqual((cmds_4, frame_4), (cmds_12, frame_12))
+        # Speculative multi-boundary batching sends bigger batches on workers=12 (> 8).
+        self.assertTrue(any(sz > 6 for sz in batches_12))
+
+    def test_refiner_reuses_guide_spans_without_retracing_guide_commands(self):
+        from ballance.autoplay.refine import Refiner
+
+        with TemporaryDirectory() as tmp:
+            work = Path(tmp)
+
+            class TraceSim:
+                def __init__(self, trace: Path, steer_mode: bool):
+                    self.trace = trace
+                    self.steer_mode = steer_mode
+                    self.state = State(0, 0, 0, False, 'Wood', (0.0, 2.0, 0.0), (0.0, 0.0, 0.0), {}, None)
+                    self._rows: list[tuple[int, float, float, float]] = [(0, 0.0, 2.0, 0.0)]
+
+                def run(self, cmd: str) -> State:
+                    f, (x, y, z) = self.state.frame, self.state.at
+                    if self.steer_mode:
+                        for s in range(1, 11):
+                            self._rows.append((f + s, x + 2.0 * s, y, 0.0))
+                        f += 10
+                        x += 20.0
+                    else:
+                        for s in range(1, 6):
+                            self._rows.append((f + s, x + 4.0 * s, y, 0.0))
+                        f += 5
+                        x += 20.0
+                    fin = x >= 60.0
+                    self.state = State(f, 0, 0, fin, 'Wood', (x, y, z), (0.5, 0.0, 0.0), {}, None)
+                    return self.state
+
+                def close(self):
+                    lines = ['frame,id,name,' + ','.join(f'm{i}' for i in range(16))]
+                    for fr, x, y, z in self._rows:
+                        lines.append(f'{fr},1,Ball_Wood,1,0,0,0,0,1,0,0,0,0,1,0,{x},{y},{z},1')
+                    self.trace.write_text('\n'.join(lines) + '\n', encoding='utf-8')
+
+            guide_cmds = [
+                'steer 10 0 20,0',
+                'steer 10 0 40,0',
+                'steer 10 0 60,0',
+            ]
+            ref0 = Refiner(lambda trace=None: TraceSim(trace, True), guide_cmds, work, log=lambda _: None)
+            best0, _, _, _, _ = ref0._trace_route()
+            self.assertEqual(best0, 30)
+            self.assertEqual(len(ref0.steer_guides), 3)
+            self.assertEqual(len(ref0.guide_spans), 3)
+
+            traces_started = []
+
+            def start_pass1(trace=None):
+                traces_started.append(trace.name if trace is not None else None)
+                return TraceSim(trace, False)
+
+            step_cmds = ['step 5 1', 'step 5 1', 'step 5 1']
+            ref1 = Refiner(
+                start_pass1, step_cmds, work, log=lambda _: None,
+                guide_commands=guide_cmds, guide_spans=ref0.guide_spans,
+            )
+            best1, _, _, _, _ = ref1._trace_route()
+            self.assertEqual(best1, 15)
+            # Only refine.csv was traced; refine_guide.csv was never started!
+            self.assertEqual(traces_started, ['refine.csv'])
+            self.assertEqual(len(ref1.steer_guides), 3)
+            self.assertLess(ref1.steer_guides[-1][1], float(len(ref1.road)))
+
+    def test_try_mechanisms_skips_unreachable_unknown_mechanism_with_zero_tries(self):
+        from collections import deque
+        from ballance.autoplay.seek import Node
+
+        # Two disconnected islands separated by >60 units of empty void (CELL=1.0).
+        terrain = ground((0, 8, 0, 4, 0.0), (70, 78, 0, 4, 0.0))
+        ways = Ways(terrain)
+        start_state = State(0, 0, 0, False, 'Stone', (2.5, 2.0, 2.0), (0.0, 0.0, 0.0), {}, None)
+        far_pusher = SlidePusher(Pusher('P_Modul_01_99:P_Modul_01_Pusher', (1.0, 0.0)), 99, (76.5, 1.1, 2.0), run_back=3.0)
+        near_pusher = SlidePusher(Pusher('P_Modul_01_01:P_Modul_01_Pusher', (1.0, 0.0)), 1, (7.0, 1.1, 2.0), run_back=2.0)
+
+        class DummySim:
+            def __init__(self, st):
+                self.state = st
+                self.closed = False
+
+            def fork(self):
+                return DummySim(self.state)
+
+            def close(self):
+                self.closed = True
+
+        solver = Solver.__new__(Solver)
+        solver.goals = ['PC_TwoFlames_01']
+        solver.ground = SimpleNamespace(marks={'PC_TwoFlames_01': (15.0, 0.0, 3.0)})
+        solver.log = lambda _: None
+        solver.ways = lambda there: ways
+        seeker_calls = []
+
+        def spy_seeker(sector, there, entry, n, *, retry=False, guide=None, objective=None):
+            seeker_calls.append(objective)
+            raise AssertionError('unreachable mechanism should never construct a Seeker')
+
+        solver._seeker = spy_seeker
+        sim = DummySim(start_state)
+        attempt = solver._try_mechanisms(
+            1, start_state, sim, tries=2000, at_checkpoint=False,
+            prepared=(deque([far_pusher]), [], []),
+        )
+        self.assertIsNone(attempt)
+        self.assertEqual(seeker_calls, [])
+
+        # Queue unreachable far_pusher BEFORE reachable near_pusher: far_pusher is deferred/skipped
+        # with ZERO Seeker calls, near_pusher clears, and final search receives cleared state.
+        seeker_calls.clear()
+
+        class ClearSim(DummySim):
+            def __init__(self, st, tag='root'):
+                super().__init__(st)
+                self.tag = tag
+
+            def fork(self):
+                return ClearSim(self.state, self.tag)
+
+        class FakeSeeker:
+            def __init__(self, entry, objective):
+                self.root_sim = entry
+                self.objective = objective
+                self.tries = 5
+                self.nodes = {}
+
+            def seek(self, cap):
+                nxt_st = State(
+                    self.root_sim.state.frame + 20, 0, 1 if self.objective is None else 0,
+                    False, 'Stone', (7.5, 2.0, 2.0), (0.2, 0.0, 0.0), {}, None,
+                )
+                nxt_sim = ClearSim(nxt_st, tag='cleared' if self.objective is not None else 'won')
+                return Node(None, 'ok', ('steer 20 0 7.5,2',), nxt_st, ('ok',), 0.0, nxt_sim, done=True)
+
+            def close(self, keep=None, keep_set=()):
+                pass
+
+        solver._mechanism_search = lambda obj, there, st: SimpleNamespace(
+            part=obj.part if isinstance(obj, ReachFloor) else obj.pusher.part,
+            kind='return' if isinstance(obj, ReachFloor) else 'pusher',
+            ways=ways, actions=[obj], limit=100, flight_doubt=0.0,
+        )
+
+        def fake_seeker2(sector, there, entry, n, *, retry=False, guide=None, objective=None):
+            seeker_calls.append((objective, getattr(entry, 'tag', 'root')))
+            return FakeSeeker(entry, objective)
+
+        solver._seeker = fake_seeker2
+        sim2 = ClearSim(start_state, tag='root')
+        attempt2 = solver._try_mechanisms(
+            1, start_state, sim2, tries=2000, at_checkpoint=False,
+            prepared=(deque([far_pusher, near_pusher]), [], []),
+        )
+        self.assertIsNotNone(attempt2)
+        # Seeker never called for far_pusher; near_pusher + its exit ReachFloor + final search ran.
+        self.assertTrue(all(obj is not far_pusher for obj, _ in seeker_calls))
+        self.assertEqual(seeker_calls[0][0], near_pusher)
+        self.assertEqual(seeker_calls[0][1], 'root')
+        self.assertIsNone(seeker_calls[-1][0])
+        self.assertEqual(seeker_calls[-1][1], 'cleared')
+        attempt2.close()
+
+    def test_drive_sectors_falls_back_to_coarser_hold_and_bridged_incumbent_on_stall(self):
+        from ballance.autoplay.refine import Refiner
+        from ballance.autoplay.sim import Probe, UP
+
+        class FallbackSectorSim:
+            def __init__(
+                self, frame=0, x=0.0, z=0.0, cp=0, deaths=0, finished=False, *,
+                require_hold8: bool = False,
+            ):
+                self.state = State(frame, deaths, cp, finished, 'Wood', (x, 2.0, z), (0.3, 0.0, 0.0), {}, None)
+                self.require_hold8 = require_hold8
+                self._queue: list[State] = []
+
+            def rebase(self):
+                pass
+
+            def fork(self):
+                return FallbackSectorSim(
+                    self.state.frame, self.state.at[0], self.state.at[2],
+                    self.state.checkpoints, self.state.deaths, self.state.finished,
+                    require_hold8=self.require_hold8,
+                )
+
+            def _apply(self, cmd: str) -> State:
+                f, (x, y, z) = self.state.frame, self.state.at
+                cp, d, fin = self.state.checkpoints, self.state.deaths, self.state.finished
+                if cmd == 's1_slow':
+                    f, x, z, cp = f + 80, 20.0, 0.0, 1
+                elif cmd == 'steer 160 0 20.00,0.00':
+                    # Bridge smoothly realigns z from shifted exit z=1.0 back onto centerline z=0.0!
+                    f, x, z = f + 6, 20.0, 0.0
+                elif cmd == 's2_need_center':
+                    if abs(z) > 0.2:
+                        f, d = f + 10, d + 1
+                    else:
+                        f, x, fin = f + 50, 40.0, True
+                elif cmd.startswith('step '):
+                    _, cnt_s, mask_s = cmd.split()
+                    cnt, mask = int(cnt_s), int(mask_s)
+                    if cp >= 1:
+                        if self.require_hold8 and cnt == 8 and mask == UP:
+                            x += 4.0
+                            f += cnt
+                            if x >= 40.0:
+                                fin = True
+                        else:
+                            # hold=4 (or Case B) stalls on sector 2!
+                            f += cnt
+                            d += 1
+                    else:
+                        dx = 5.0 if mask == UP else 0.2
+                        x += dx
+                        z = 1.0  # Faster beam exit leaves ball offset z=1.0 vs baseline z=0.0
+                        f += cnt
+                        if x >= 20.0:
+                            cp = 1
+                self.state = State(f, d, cp, fin, 'Wood', (x, y, z), (0.5, 0.0, 0.0), {}, None)
+                return self.state
+
+            def run(self, cmd: str) -> State:
+                return self._apply(cmd)
+
+            def send(self, cmd: str) -> None:
+                self._queue.append(self._apply(cmd))
+
+            def send_step(self, frames: int, keys: int = 0) -> None:
+                self.send(f'step {frames} {keys}')
+
+            def receive(self) -> State:
+                return self._queue.pop(0)
+
+            def probe(self, hold: int, after: int, keys: tuple[int, ...], points: str):
+                x, y, z = self.state.at
+                cp = self.state.checkpoints
+                out = []
+                for k in keys:
+                    if cp >= 1 and not (self.require_hold8 and hold == 8 and k == UP):
+                        out.append(Probe(k, self.state.frame + hold + 10, 1, cp, False, (x, y, z), 0.0))
+                        continue
+                    dx = 5.0 if k == UP else 0.5
+                    nx = x + dx
+                    ncp = 1 if (cp == 0 and nx >= 20.0) else cp
+                    fin = cp >= 1 and nx >= 40.0
+                    out.append(Probe(k, self.state.frame + hold + 10, 0, ncp, fin, (nx, y, z), 0.5))
+                return out
+
+            def close(self):
+                pass
+
+        road_pts = [(float(i), 2.0, 0.0) for i in range(41)]
+
+        # Case A: Sector 2 dies on hold=4/6 but succeeds on coarser fallback hold=8.
+        with TemporaryDirectory() as tmp:
+            ref_a = Refiner(
+                lambda: FallbackSectorSim(require_hold8=True),
+                ['s1_slow', 's2_need_center'], Path(tmp), log=lambda _: None, hold=4, beam=2,
+            )
+            ref_a.road = road_pts
+            res_a = ref_a.drive_sectors(
+                best=130, cp_frames=[80], cp_splits=[1], cp_positions=[(20.0, 2.0, 0.0)],
+            )
+            self.assertIsNotNone(res_a)
+            cmds_a, frame_a = res_a
+            self.assertLess(frame_a, 130)
+            self.assertIn(f'step 8 {UP}', cmds_a)
+
+        # Case B: Sector 2 dies on hold=8 (no valid hold), and raw incumbent replay dies at z=1.0,
+        # so bridged incumbent replay rescues sector 2 and preserves sector 1's frame savings.
+        with TemporaryDirectory() as tmp:
+            ref_b = Refiner(
+                lambda: FallbackSectorSim(require_hold8=False),
+                ['s1_slow', 's2_need_center'], Path(tmp), log=lambda _: None, hold=8, beam=2,
+            )
+            ref_b.road = road_pts
+            res_b = ref_b.drive_sectors(
+                best=130, cp_frames=[80], cp_splits=[1], cp_positions=[(20.0, 2.0, 0.0)],
+            )
+            self.assertIsNotNone(res_b)
+            cmds_b, frame_b = res_b
+            self.assertLess(frame_b, 130)
+            self.assertEqual(cmds_b[-2:], ['steer 160 0 20.00,0.00', 's2_need_center'])
+
 
 if __name__ == '__main__':
     unittest.main()

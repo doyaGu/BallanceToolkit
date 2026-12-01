@@ -569,6 +569,7 @@ class Seeker:
             if name.startswith('P_Trafo_')
         ]
         self.corners: dict[int, np.ndarray | None] = {}
+        self._began_boxes: dict[int, tuple] = {}
         self.built = 0  # guides worked out for other arrangements
         self.wandered: dict[int, set] = {}  # where bodies were found having moved by themselves
         if self.restless is None or self.oscillators is None:
@@ -685,10 +686,16 @@ class Seeker:
         return self.corners[body]
 
     def _began_box(self, body: int) -> tuple:
+        cache = getattr(self, '_began_boxes', None)
+        if cache is not None and body in cache:
+            return cache[body]
         there = self._corners(body) @ np.array(self.began_turns[body]).reshape(3, 3) + np.array(
             self.began[body][1]
         )
-        return tuple(round(float(v) / 2.0) for v in (*there.min(axis=0), *there.max(axis=0)))
+        box = tuple(round(float(v) / 2.0) for v in (*there.min(axis=0), *there.max(axis=0)))
+        if cache is not None:
+            cache[body] = box
+        return box
 
     def lies(self, moved: frozenset) -> frozenset:
         """Of what has been moved, the parts of the level: what a guide is for."""
@@ -1400,8 +1407,11 @@ class Seeker:
         """The node's game, waiting: made again from its parent's if let go."""
         if node.sim is None:
             sim = self.sim_of(node.parent).fork()
-            for command in node.commands:
-                sim.run(command)
+            if isinstance(sim, PoolSim) and len(node.commands) > 1:
+                sim.run_many(node.commands)
+            else:
+                for command in node.commands:
+                    sim.run(command)
             node.sim = sim
         return node.sim
 
@@ -2386,98 +2396,20 @@ class Seeker:
                             if made:
                                 label = f'{tag} {cells:.0f}'
                                 tried.append((i, j, [Step(label, (made[0],))] + steps[j:]))
-                ppool = _parallel_pool(sims[0])
                 for first in range(0, len(tried), self.at_once):
                     chunk = tried[first : first + self.at_once]
                     group = []
-                    pool_pending: dict[Sim, tuple[int, int, int, list[Step]]] = {}
                     going = []
                     try:
-                        if ppool is not None:
-                            by_parent: dict[int, list[tuple[int, int, int, list[Step]]]] = {}
-                            for idx, (i, j, rest) in enumerate(chunk):
-                                by_parent.setdefault(i, []).append((idx, i, j, rest))
-                            for i, entries in by_parent.items():
-                                copies = sims[i].fork_and_submit_many(
-                                    [rest[0].commands[0] for _, _, _, rest in entries]
-                                )
-                                for entry, copy in zip(entries, copies):
-                                    pool_pending[copy] = entry
-                            found_map: dict[int, tuple[int, int, list[Step]]] = {}
-                            going_map: dict[int, tuple[int, list[Step], Sim]] = {}
-                            while pool_pending:
-                                done = ppool.wait_sims(list(pool_pending))
-                                to_close = []
-                                fatal_err = None
-                                for copy, err in done:
-                                    idx, i, j, rest = pool_pending.pop(copy)
-                                    if err is not None:
-                                        to_close.append(copy)
-                                        if fatal_err is None:
-                                            fatal_err = err
-                                        continue
-                                    if fatal_err is not None:
-                                        to_close.append(copy)
-                                        continue
-                                    state = copy.receive()
-                                    alive = state.deaths == self.root.state.deaths
-                                    if alive and self._arrived(state):
-                                        if state.frame < best - BETTER:
-                                            found_map[idx] = (state.frame, i, rest[:1])
-                                        to_close.append(copy)
-                                    elif alive and j < len(steps):
-                                        was = sims[j].state
-                                        if (
-                                            state.ball == was.ball
-                                            and state.frame < was.frame - BETTER
-                                            and math.dist(state.at, was.at) < SAME_PLACE
-                                        ):
-                                            going_map[idx] = (i, rest, copy)
-                                            continue
-                                        to_close.append(copy)
-                                    else:
-                                        to_close.append(copy)
-                                if to_close:
-                                    try:
-                                        ppool.close_many(to_close)
-                                    except Exception:
-                                        if fatal_err is None:
-                                            raise
-                                if fatal_err is not None:
-                                    for _, _, copy in going_map.values():
-                                        pool_pending[copy] = (0, 0, 0, [])
-                                    raise fatal_err
-                            for idx in sorted(found_map):
-                                found.append(found_map[idx])
-                            first_cmds: list[tuple[Sim, str]] = []
-                            for idx in sorted(going_map):
-                                i, rest, copy = going_map[idx]
-                                going.append((i, rest, copy))
-                                cmds = [c for step in rest[1:] for c in step.commands]
-                                if cmds:
-                                    first_cmds.append((copy, cmds[0]))
-                                    copy.queued.extend(cmds[1:])
-                            if first_cmds:
-                                ppool.submit_sims(first_cmds)
-                        else:
-                            for i, j, rest in chunk:
-                                copy = sims[i].fork()
-                                group.append((i, j, rest, copy))
-                            for _, _, rest, copy in group:
-                                copy.send(rest[0].commands[0])
-                            while group:
-                                i, j, rest, copy = group.pop(0)
-                                # the stretch alone first: only one that ends where the way was,
-                                # sooner (or at the goal), has the rest of the way played after it
-                                try:
-                                    state = copy.receive()
-                                except BaseException:
-                                    try:
-                                        copy.close()
-                                    except Exception:
-                                        pass
-                                    raise
-                                alive = state.deaths == self.root.state.deaths
+                        if isinstance(sims[0], PoolSim):
+                            pool = sims[0].pool
+                            root_deaths = self.root.state.deaths
+                            states = pool.probe_commands_many(
+                                [(sims[i], [rest[0].commands[0]]) for i, _, rest in chunk]
+                            )
+                            going_specs: list[tuple[int, int, list[Step]]] = []
+                            for (i, j, rest), state in zip(chunk, states):
+                                alive = state.deaths == root_deaths
                                 if alive and self._arrived(state):
                                     if state.frame < best - BETTER:
                                         found.append((state.frame, i, rest[:1]))
@@ -2488,12 +2420,85 @@ class Seeker:
                                         and state.frame < was.frame - BETTER
                                         and math.dist(state.at, was.at) < SAME_PLACE
                                     ):
-                                        going.append((i, rest, copy))
-                                        for step in rest[1:]:
-                                            for command in step.commands:
-                                                copy.send(command)
-                                        continue
-                                copy.close()
+                                        going_specs.append((i, j, rest))
+                            if going_specs:
+                                tail_reqs = [
+                                    (sims[i], [c for s in rest for c in s.commands])
+                                    for i, _, rest in going_specs
+                                ]
+                                tail_states = pool.probe_commands_many(tail_reqs)
+                                verify_specs = [
+                                    (i, rest)
+                                    for (i, _, rest), st in zip(going_specs, tail_states)
+                                    if self._arrived(st)
+                                ]
+                                if verify_specs:
+                                    by_parent: dict[int, list[tuple[list[Step], list[str]]]] = {}
+                                    for i, rest in verify_specs:
+                                        cmds = [c for s in rest for c in s.commands]
+                                        if cmds:
+                                            by_parent.setdefault(i, []).append((rest, cmds))
+                                    plays: list[tuple[Sim, list[Step]]] = []
+                                    play_meta: list[tuple[int, list[Step]]] = []
+                                    try:
+                                        for i, items in by_parent.items():
+                                            if pool.workers > 1:
+                                                copies = sims[i].fork_and_submit_many(
+                                                    [cmds[0] for _, cmds in items]
+                                                )
+                                                for copy, (rest, cmds) in zip(copies, items):
+                                                    copy.queued.extend(cmds[1:])
+                                                    plays.append((copy, rest))
+                                                    play_meta.append((i, rest))
+                                            else:
+                                                for rest, cmds in items:
+                                                    copy = sims[i].fork()
+                                                    plays.append((copy, rest))
+                                                    play_meta.append((i, rest))
+                                                    for cmd in cmds:
+                                                        copy.send(cmd)
+                                    except BaseException:
+                                        _close_sims([copy for copy, _ in plays])
+                                        raise
+                                    results = self._read_many(plays)
+                                    for (i, rest), came in zip(play_meta, results):
+                                        if came and came[0] < best - BETTER:
+                                            found.append((came[0], i, rest[: came[1]]))
+                            continue
+                        for i, j, rest in chunk:
+                            copy = sims[i].fork()
+                            group.append((i, j, rest, copy))
+                        for _, _, rest, copy in group:
+                            copy.send(rest[0].commands[0])
+                        while group:
+                            i, j, rest, copy = group.pop(0)
+                            # the stretch alone first: only one that ends where the way was,
+                            # sooner (or at the goal), has the rest of the way played after it
+                            try:
+                                state = copy.receive()
+                            except BaseException:
+                                try:
+                                    copy.close()
+                                except Exception:
+                                    pass
+                                raise
+                            alive = state.deaths == self.root.state.deaths
+                            if alive and self._arrived(state):
+                                if state.frame < best - BETTER:
+                                    found.append((state.frame, i, rest[:1]))
+                            elif alive and j < len(steps):
+                                was = sims[j].state
+                                if (
+                                    state.ball == was.ball
+                                    and state.frame < was.frame - BETTER
+                                    and math.dist(state.at, was.at) < SAME_PLACE
+                                ):
+                                    going.append((i, rest, copy))
+                                    for step in rest[1:]:
+                                        for command in step.commands:
+                                            copy.send(command)
+                                    continue
+                            copy.close()
                         results = self._read_many([(copy, rest[1:]) for _, rest, copy in going])
                         for (i, rest, _), came in zip(going, results):
                             if came and came[0] < best - BETTER:
@@ -2502,7 +2507,6 @@ class Seeker:
                     finally:
                         leftover_sims = [
                             *[copy for _, _, _, copy in group],
-                            *pool_pending.keys(),
                             *[copy for _, _, copy in going],
                         ]
                         if leftover_sims:
@@ -2631,33 +2635,39 @@ class Seeker:
                 ):
                     off.insert(at, Step('wait', (f'step {chance.randint(1, 3)} 0',)))
                 offs.append(off)
-            ppool = _parallel_pool(self.root_sim)
-            if ppool is not None and offs:
-                first_cmds = []
-                cmd_lists = []
-                for off in offs:
-                    cmds = [c for step in off for c in step.commands]
-                    cmd_lists.append(cmds)
-                    first_cmds.append(cmds[0] if cmds else None)
-                if all(first_cmds):
-                    copies = self.root_sim.fork_and_submit_many(first_cmds)
-                    for copy, off, cmds in zip(copies, offs, cmd_lists):
-                        copy.queued.extend(cmds[1:])
-                        plays.append((copy, off))
-                else:
-                    for off in offs:
-                        copy = self.root_sim.fork()
-                        plays.append((copy, off))
-                        for step in off:
-                            for command in step.commands:
-                                copy.send(command)
-            else:
-                for off in offs:
-                    copy = self.root_sim.fork()
-                    plays.append((copy, off))
-                    for step in off:
-                        for command in step.commands:
-                            copy.send(command)
+            if isinstance(self.root_sim, PoolSim) and offs:
+                cmd_lists = [[c for step in off for c in step.commands] for off in offs]
+                if all(cmd_lists):
+                    states = self.root_sim.pool.probe_commands_many(
+                        [(self.root_sim, cmds) for cmds in cmd_lists]
+                    )
+                    root_deaths = self.root.state.deaths
+                    passed = 0
+                    verify: list[list[Step]] = []
+                    for st, off in zip(states, offs):
+                        if st.deaths == root_deaths and self._arrived(st):
+                            passed += 1
+                        elif st.deaths != root_deaths and self._arrived(st):
+                            verify.append(off)
+                    if verify:
+                        for off in verify:
+                            cmds = [c for step in off for c in step.commands]
+                            if self.root_sim.pool.workers > 1:
+                                copy = self.root_sim.fork_and_submit_many([cmds[0]])[0]
+                                copy.queued.extend(cmds[1:])
+                            else:
+                                copy = self.root_sim.fork()
+                                for cmd in cmds:
+                                    copy.send(cmd)
+                            plays.append((copy, off))
+                        passed += sum(result is not None for result in self._read_many(plays))
+                    return passed
+            for off in offs:
+                copy = self.root_sim.fork()
+                plays.append((copy, off))
+                for step in off:
+                    for command in step.commands:
+                        copy.send(command)
         except BaseException:
             try:
                 _close_sims([copy for copy, _ in plays])

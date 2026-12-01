@@ -380,6 +380,168 @@ class SimPoolTests(unittest.TestCase):
         pool.close.assert_called_once()
         other.close.assert_called_once()
 
+    def test_probe_commands_many_batches_and_preserves_order_and_cancels_on_error(self):
+        from ballance.autoplay.pool import _Handle
+
+        # 1) Multi-worker batching, reordering, error cancellation, and validation.
+        pool = SimPool(None, 8)
+        pool.close = Mock()
+        other = SimPool(None, 8)
+        other.close = Mock()
+        batches = []
+        jobs_meta = {}
+        cancelled = []
+        next_job = 100
+        fail_first = False
+
+        def fake_request(op, **args):
+            nonlocal next_job
+            if op == 'root':
+                return dict(node=1, state=snapshot(0))
+            if op == 'submit_batch':
+                batches.append(args['items'])
+                out = []
+                for idx, item in enumerate(args['items']):
+                    jid = next_job
+                    next_job += 1
+                    jobs_meta[jid] = item
+                    out.append(dict(job=jid, worker=idx % 8))
+                return dict(jobs=out)
+            if op == 'wait_any':
+                if fail_first:
+                    return dict(results=[dict(job=args['jobs'][0], ok=False, error='boom')])
+                jids = list(reversed(args['jobs']))
+                chunk = jids[: max(1, len(jids) // 2)]
+                results = []
+                for jid in chunk:
+                    item = jobs_meta[jid]
+                    total = sum(int(cmd.split()[1]) for cmd in item['commands'])
+                    st = dict(
+                        frame=item['node'] * 100 + total,
+                        gameplay=dict(deaths=0, checkpoints=1 if total >= 10 else 0, finished=False),
+                        ball=dict(name='Ball_Wood', position=[float(total), 2.0, 0.0],
+                                  velocity=[0.5, 0.0, 0.0]),
+                    )
+                    results.append(dict(job=jid, ok=True, state=st))
+                return dict(results=results)
+            if op == 'cancel':
+                cancelled.append(args['job'])
+                return {}
+            if op in ('release', 'release_batch'):
+                return {}
+            raise AssertionError(op)
+
+        pool.request = Mock(side_effect=fake_request)
+        other.request = Mock(side_effect=fake_request)
+        sim_a = PoolSim(pool, snapshot(0), _Handle(1))
+        sim_b = PoolSim(pool, snapshot(0), _Handle(2))
+        sim_other = PoolSim(other, snapshot(0), _Handle(1))
+
+        self.assertEqual(pool.probe_commands_many([]), [])
+        states = pool.probe_commands_many([
+            (sim_a, ['step 4 1', 'step 6 2']),
+            (sim_b, ['step 5 0']),
+            (sim_a, ['step 3 4']),
+        ])
+        self.assertEqual(len(batches), 1)
+        self.assertEqual(len(batches[0]), 3)
+        self.assertTrue(all(item['action'] == 'probe' for item in batches[0]))
+        self.assertEqual(batches[0][0]['commands'], ['step 4 1', 'step 6 2'])
+        self.assertEqual([st.frame for st in states], [110, 205, 103])
+        self.assertEqual([st.checkpoints for st in states], [1, 0, 0])
+
+        with self.assertRaises(ValueError):
+            pool.probe_commands_many([(sim_other, ['step 2 1'])])
+        with self.assertRaises(ValueError):
+            pool.probe_commands_many([(sim_a, [])])
+
+        fail_first = True
+        with self.assertRaises(ValueError):
+            pool.probe_commands_many([
+                (sim_a, ['step 1 0']),
+                (sim_b, ['step 2 0']),
+                (sim_a, ['step 3 0']),
+            ])
+        self.assertEqual(len(cancelled), 2)
+        sim_a.close()
+        sim_b.close()
+        sim_other.close()
+        pool.close.assert_called_once()
+        other.close.assert_called_once()
+
+        # 2) Single-worker synchronous exchange('probe', ...).
+        single = SimPool(None, 1)
+        single.close = Mock()
+        single_calls = []
+
+        def single_req(op, **args):
+            single_calls.append((op, args))
+            if op == 'probe':
+                total = sum(int(cmd.split()[1]) for cmd in args['commands'])
+                return dict(state=snapshot(total))
+            if op in ('release', 'release_batch'):
+                return {}
+            raise AssertionError(op)
+
+        single.request = Mock(side_effect=single_req)
+        s_sim = PoolSim(single, snapshot(0), _Handle(5))
+        single_out = single.probe_commands_many([(s_sim, ['step 2 1', 'step 3 2'])])
+        self.assertEqual([st.frame for st in single_out], [5])
+        self.assertEqual(single_calls[0][0], 'probe')
+        self.assertEqual(single_calls[0][1], dict(node=5, commands=['step 2 1', 'step 3 2']))
+        s_sim.close()
+        single.close.assert_called_once()
+
+    def test_run_many_advances_in_one_job_and_rebase_ignores_root_limit(self):
+        from ballance.autoplay.pool import _Handle
+
+        pool = SimPool(None, 4)
+        pool.close = Mock()
+        submitted = []
+        released = []
+
+        def fake_request(op, **args):
+            if op == 'submit':
+                submitted.append(args)
+                return dict(job=77)
+            if op == 'wait':
+                assert args['job'] == 77
+                return dict(node=9, state=snapshot(8))
+            if op == 'release':
+                released.append(args['node'])
+                return {}
+            if op == 'release_batch':
+                released.extend(args['nodes'])
+                return {}
+            raise AssertionError(op)
+
+        pool.request = Mock(side_effect=fake_request)
+        sim = PoolSim(pool, snapshot(0), _Handle(1))
+        self.assertEqual(sim.run_many([]).frame, 0)
+        self.assertEqual(submitted, [])
+
+        st = sim.run_many(['step 4 1', 'step 4 2'])
+        self.assertEqual(st.frame, 8)
+        self.assertEqual(sim.handle.node, 9)
+        self.assertEqual(released, [1])
+        self.assertEqual(
+            submitted,
+            [dict(action='advance', node=1, commands=['step 4 1', 'step 4 2'])],
+        )
+
+        # rebase ignores non-fatal root_limit and raises on real errors.
+        pool.exchange = Mock(return_value=dict(ok=False, error='root_limit'))
+        sim.rebase()
+        self.assertEqual(sim.handle.node, 9)
+        self.assertFalse(pool.broken)
+
+        pool.exchange = Mock(return_value=dict(ok=False, error='boom'))
+        with self.assertRaises(ValueError):
+            sim.rebase()
+
+        sim.close()
+        pool.close.assert_called_once()
+
 
 @unittest.skipUnless(
     os.environ.get('NMO_TEST_PHYSICS') == '1'

@@ -315,6 +315,68 @@ class SimPool(PoolConnection):
                     break
         return results
 
+    def probe_commands_many(self, requests):
+        """Run many (sim, commands) speculative probes in one pool batch RPC.
+
+        Each request executes commands against the branch's current state without
+        capturing a child node or evicting the worker's LRU cache, returning a
+        State object in exact input request order.
+        """
+        if not requests:
+            return []
+        source_nodes = {}
+        resolved = []
+        for sim, cmds in requests:
+            if sim.pool is not self:
+                raise ValueError('probe_commands_many: sim belongs to a different pool')
+            cmd_list = list(cmds)
+            if not cmd_list:
+                raise ValueError('probe_commands_many: commands must not be empty')
+            sid = id(sim)
+            node = source_nodes.get(sid)
+            if node is None:
+                node = sim._source().node
+                source_nodes[sid] = node
+            resolved.append((node, cmd_list))
+        if self.workers <= 1:
+            return [
+                _state(self.request('probe', node=node, commands=cmd_list)['state'])
+                for node, cmd_list in resolved
+            ]
+        items = [
+            dict(action='probe', node=node, commands=cmd_list)
+            for node, cmd_list in resolved
+        ]
+        results = [None] * len(resolved)
+        jobs = self.submit_batch(items)
+        pending = {
+            entry['job']: req_idx
+            for req_idx, entry in enumerate(jobs)
+        }
+        try:
+            while pending:
+                batch = self.wait_any(list(pending))
+                first_error = None
+                for item in batch:
+                    req_idx = pending.pop(item['job'])
+                    if not item['ok']:
+                        if first_error is None:
+                            first_error = ValueError(f'probe: {item}')
+                    else:
+                        results[req_idx] = _state(item['state'])
+                if first_error is not None:
+                    raise first_error
+        finally:
+            for job in pending:
+                if self.broken:
+                    break
+                try:
+                    self.request('cancel', job=job)
+                except (OSError, ValueError, RuntimeError):
+                    self.broken = True
+                    break
+        return results
+
 
 class PoolSim(Sim):
     """One independently advanceable branch. Send and receive follow the ordinary Sim FIFO."""
@@ -386,7 +448,14 @@ class PoolSim(Sim):
         Earlier roots stay installed until no live branch or job still needs them.
         """
         if self.pool.workers > 1:
-            self.pool.request('root', node=self._source().node)
+            reply = self.pool.exchange('root', node=self._source().node)
+            if not reply['ok']:
+                err = reply.get('error')
+                if err == 'root_limit':
+                    return
+                if err in ('worker_retired', 'pool_unavailable', 'rollback_failed'):
+                    self.pool.broken = True
+                raise ValueError(f'root: {reply}')
 
     def fork(self):
         source = self._source()
@@ -470,6 +539,26 @@ class PoolSim(Sim):
         if not keys:
             return []
         return self.pool.probe_many([(self, hold, after, keys, points)])[0]
+
+    def run_many(self, commands):
+        """Execute a non-empty command sequence in one pool advance job and return final State."""
+        cmd_list = list(commands)
+        if not cmd_list:
+            return self.state
+        if len(cmd_list) == 1:
+            return self.run(cmd_list[0])
+        if self.closed:
+            raise ValueError('pool branch is closed')
+        source = self._source()
+        if self.pool.workers <= 1:
+            result = self.pool.request('advance', node=source.node, commands=cmd_list)
+            self._accept(result)
+            self.state = _state(self.latest)
+            return self.state
+        self.job = self.pool.request(
+            'submit', action='advance', node=source.node, commands=cmd_list,
+        )['job']
+        return self.receive()
 
     def close(self):
         self.pool.close_many([self])

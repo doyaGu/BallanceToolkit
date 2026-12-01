@@ -198,14 +198,15 @@ def ground(
 
 def ground_with(
     scene: list[SceneObject], fixed: list[SceneObject], loose: list[SceneObject],
-    radius: float = RADIUS,
+    radius: float = RADIUS, *, full: Terrain | None = None,
 ) -> tuple[Terrain, dict[tuple, str], dict[tuple, str]]:
     """The ground of a level whose mechanisms have parts that move (loose:
     what the game says can), told apart from what stays (fixed).  The ground
     is what is there with the loose parts away, and their tops as they
     stand.  Returns it, the nodes a loose part stands in the way of (node:
     the part's name) and the nodes that are on one."""
-    bare, full = ground(scene, fixed, radius), ground(scene, list(fixed) + list(loose), radius)
+    bare = ground(scene, fixed, radius)
+    full = full if full is not None else ground(scene, list(fixed) + list(loose), radius)
     boxes = []
     for obj in loose:
         points = [p for t in obj.triangles for p in t.points]

@@ -156,7 +156,10 @@ def main() -> int:
         )
 
     if args.route:
-        probe = Sim.start(nmo, args.game, args.level, args.work / 'refine', args.first, ball)
+        probe = Sim.start(
+            nmo, args.game, args.level, args.work / 'refine', args.first, ball,
+            backend=args.backend, workers=1,
+        )
         try:
             opening = list(probe.opening)
         finally:
@@ -202,6 +205,7 @@ def main() -> int:
             if whole:
                 arrived(state.frame)
     guide_commands = list(commands)
+    saved_guide_spans = None
     hold_schedule = (8, 4, 2, 1) if args.multiscale else (8, 4)
     for n in range(args.refine):
         began = time.time()
@@ -210,8 +214,11 @@ def main() -> int:
             start, commands, args.work, hold=hold, beam=args.beam,
             guide_commands=guide_commands if n > 0 else None,
             multiscale=args.multiscale, diagonal=args.diagonal,
+            guide_spans=saved_guide_spans if n > 0 else None,
         )
         refined, frame = refiner.run()
+        if saved_guide_spans is None and refiner.steer_guides and refiner.guide_spans:
+            saved_guide_spans = refiner.guide_spans
         if frame is not None and refined == commands and args.multiscale:
             polished, p_frame = refiner.polish(commands, frame)
             if p_frame is not None and p_frame < frame:
@@ -231,7 +238,10 @@ def main() -> int:
             )
             return 1
         if refined == commands:
-            break
+            next_hold = hold_schedule[min(n + 1, len(hold_schedule) - 1)]
+            if n + 1 >= args.refine or next_hold >= hold:
+                break
+            continue
         commands = refined
         _write_route(route, opening, commands)
         if args.first == 1:

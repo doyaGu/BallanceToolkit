@@ -269,6 +269,7 @@ class Solver:
         self._regular_ways: dict[frozenset, Ways] = {}
         self._idle_cache: dict[tuple, tuple[set[int], dict]] = {}
         self._goal_balls_cache: dict[int, frozenset[str] | None] = {}
+        self._static_guides: dict[int, Guide] = {}
         self._terrain_search = True
         names = sorted(marks)
         self.goals = [n for n in names if n.startswith('PC_TwoFlames_')] + [
@@ -296,7 +297,7 @@ class Solver:
         key = frozenset(p.name for p in loose)
         if key not in self._ways:
             fixed = [p for p in self.parts if p.name not in key]
-            terrain, in_way, on_top = ground_with(self.scene, fixed, loose)
+            terrain, in_way, on_top = ground_with(self.scene, fixed, loose, full=self.ground)
             self._ways[key] = Ways(
                 terrain, self.fans, self.trafos, in_way, on_top,
                 [(part_kind(p.name), p.at) for p in loose],
@@ -308,6 +309,19 @@ class Solver:
             self._regular_ways[key] = ways.regular()
         return self._regular_ways[key]
 
+    def _static_guide(self, sector: int) -> Guide:
+        cache = getattr(self, '_static_guides', None)
+        if cache is not None and sector in cache:
+            return cache[sector]
+        if not hasattr(self, '_static_ways'):
+            self._static_ways = Ways(self.ground, self.fans, self.trafos)
+        guide = Guide(self._static_ways, self.ground.marks[self.goals[sector]])
+        if cache is None:
+            cache = {}
+            self._static_guides = cache
+        cache[sector] = guide
+        return guide
+
     def _sector_goal_balls(self, sector: int) -> frozenset[str] | None:
         """Disallow arrival balls that soft-lock the following sector on unavoidable slopes."""
         goals = getattr(self, 'goals', ())
@@ -316,11 +330,9 @@ class Solver:
         cache = getattr(self, '_goal_balls_cache', None)
         if cache is not None and sector in cache:
             return cache[sector]
-        checkpoint = self.ground.marks[goals[sector - 1]]
-        next_goal = self.ground.marks[goals[sector]]
-        if not hasattr(self, '_static_ways'):
-            self._static_ways = Ways(self.ground, self.fans, self.trafos)
-        next_guide = Guide(self._static_ways, next_goal)
+        cp = self.ground.marks[goals[sector - 1]]
+        checkpoint = (cp[0], cp[1] + BALL_UP, cp[2])
+        next_guide = self._static_guide(sector)
         costs = {ball: next_guide.remaining(checkpoint, ball) for ball in BALLS}
         best = min(costs.values())
         if best >= NOWHERE:
@@ -370,11 +382,13 @@ class Solver:
         goals = getattr(self, 'goals', ())
         if sector >= len(goals):
             return None
-        checkpoint = state.at if state is not None else self.ground.marks[goals[sector - 1]]
+        if state is not None:
+            checkpoint = state.at
+        else:
+            cp = self.ground.marks[goals[sector - 1]]
+            checkpoint = (cp[0], cp[1] + BALL_UP, cp[2])
         next_goal = self.ground.marks[goals[sector]]
-        if not hasattr(self, '_static_ways'):
-            self._static_ways = Ways(self.ground, self.fans, self.trafos)
-        next_guide = Guide(self._static_ways, next_goal)
+        next_guide = self._static_guide(sector)
         ball = (state.ball if state is not None and state.ball else START_BALLS.get(self.level, 'Wood'))
         way = next_guide.ahead(checkpoint, ball, 14.0)
         if len(way) < 2:
@@ -469,11 +483,14 @@ class Solver:
                             f'frame {entry.frame}, speed {entry.final_state.speed:.2f}, '
                             f'ball {entry.final_state.ball}'
                         )
-                    exits = self._find_leg_candidates(
-                        sector, entry.sim, at_checkpoint, tries=tries, seeds=seeds,
-                        again_times=again_times, shorten=shorten, sure=sure, race=race,
-                        keep_k=keep_k, next_dir=next_dir,
-                    )
+                    try:
+                        exits = self._find_leg_candidates(
+                            sector, entry.sim, at_checkpoint, tries=tries, seeds=seeds,
+                            again_times=again_times, shorten=shorten, sure=sure, race=race,
+                            keep_k=keep_k, next_dir=next_dir,
+                        )
+                    finally:
+                        entry.close()
                     for leg, next_game in exits:
                         next_frontier.append(_SectorCandidate(
                             legs=entry.legs + [leg],
@@ -689,13 +706,27 @@ class Solver:
         if shorten:
             keep_nodes = set(selected)
             seeker.close(keep=goal, keep_set=keep_nodes)
-            shorter = seeker.shorten(goal)
-            old_goal = goal
-            attempt.goal = goal = shorter
-            selected = [shorter if n is old_goal else n for n in selected]
-            if old_goal.sim is not None:
-                old_goal.sim.close()
-                old_goal.sim = None
+            shortened_list: list[Node] = []
+            try:
+                for node in selected:
+                    shorter = seeker.shorten(node)
+                    if shorter.state.frame < node.state.frame:
+                        if node.sim is not None:
+                            node.sim.close()
+                            node.sim = None
+                        shortened_list.append(shorter)
+                    else:
+                        if shorter is not node and shorter.sim is not None:
+                            shorter.sim.close()
+                            shorter.sim = None
+                        shortened_list.append(node)
+            except BaseException:
+                for item in (*shortened_list, *selected):
+                    if item.sim is not None:
+                        item.sim.close()
+                        item.sim = None
+                raise
+            selected = shortened_list
         else:
             seeker.close(keep=selected[0], keep_set=set(selected))
         selected.sort(key=lambda n: n.state.frame)
@@ -1203,6 +1234,8 @@ class Solver:
                 part = search.part.split(':', 1)[0]
                 limit = min(search.limit, RETRY_TRIES) if id(objective) in deferred else search.limit
                 budget = min(budget, limit)
+                goal = None
+                skipped_unreachable = 0
                 for index, action in enumerate(search.actions):
                     weighted = isinstance(action, (PressSwitch, SlidePusher)) and action.weight is not None
                     cap = min(budget, WEIGHT_TRIES) if weighted else budget
@@ -1212,6 +1245,9 @@ class Solver:
                         search.ways, action.approach, goal_ball=action.material,
                         flight_doubt=search.flight_doubt,
                     )
+                    if not isinstance(action, ReachFloor) and self._mechanism_unreachable(guide, entry.state):
+                        skipped_unreachable += 1
+                        continue
                     seeker = self._seeker(sector, there, entry, 0, guide=guide, objective=action)
                     goal = None
                     try:
@@ -1230,8 +1266,8 @@ class Solver:
                         if goal.state.checkpoints > sim.state.checkpoints or goal.state.finished:
                             seeker.objective = None
                             attempt = _Attempt(
-                                seeker, goal, approach, before, None if entry is sim else entry,
-                                spent - seeker.tries,
+                                seeker, goal, approach=approach, approach_labels=before,
+                                entry=None if entry is sim else entry, prior_tries=spent - seeker.tries,
                             )
                             entry = sim
                             seeker.close(keep=goal)
@@ -1247,6 +1283,18 @@ class Solver:
                     finally:
                         if goal is None or seeker.objective is not None:
                             seeker.close()
+                if goal is None and skipped_unreachable > 0 and skipped_unreachable == len(search.actions):
+                    self.log(f'  skip unreachable {search.kind} {part}')
+                    if (
+                        id(objective) not in deferred
+                        and any(id(other) not in deferred for other in pending)
+                    ):
+                        deferred[id(objective)] = progress
+                        pending.append(objective)
+                        continue
+                    if cleared_any:
+                        break
+                    return None
                 if unreachable_return:
                     # Keep the opened bridge and let the next guide fit its live geometry.
                     self.log(f'  continue from opened bridge {part}')
@@ -1412,6 +1460,20 @@ class Solver:
                     return True
                 seen.add(step)
                 pending.append(step)
+        return False
+
+    @staticmethod
+    def _mechanism_unreachable(guide: Guide, state: State) -> bool:
+        """Whether reaching the mechanism requires crossing an unsupported empty void."""
+        if not state.ball:
+            return False
+        guide.start_from(state.at, state.ball)
+        for prev_node, next_node, _, kind_idx in guide.steps(state.at, state.ball, math.inf):
+            if guide.ways.kinds[kind_idx] != ('unknown', ''):
+                continue
+            a, b = guide.place(prev_node), guide.place(next_node)
+            if math.dist(a, b) > 12.0 or b[1] - a[1] > 4.0:
+                return True
         return False
 
     @staticmethod
