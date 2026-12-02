@@ -14,6 +14,7 @@ FIELDS = {
     'beam_path': {'beam_path'},
     'floor_path': {'floor_path', 'elements'},
     'floor_polygon': {'floor_polygon', 'elements'},
+    'room': {'room'},
     'road': {'road', 'width', 'drop', 'railings', 'elements'},
     'area': {'area', 'exit', 'rise', 'railings', 'blocks', 'elements'},
     'turn': {'turn', 'railing', 'elements'},

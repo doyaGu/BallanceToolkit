@@ -15,6 +15,7 @@ from ..game.catalog import (
     RAILING_GROUPS,
     STONE_BLOCK_GROUPS,
     STONE_FLOOR_GROUPS,
+    STOPPER_GROUPS,
 )
 from ..game.measures import FIRST_RESET_ABOVE, RESET_ABOVE, SKY_BELOW
 from .assets import Assets
@@ -214,6 +215,17 @@ def _floors(manifest: Manifest, assets: Assets, layout: Layout) -> None:
             manifest.add(f'A{index:02d}_Floor_{chunk_num:02d}', obj_name, [0, 0, 0], STONE_FLOOR_GROUPS)
         for chunk_num, obj_name in enumerate(sector.block_files, start=1):
             manifest.add(f'A{index:02d}_Block_{chunk_num:02d}', obj_name, [0, 0, 0], STONE_BLOCK_GROUPS)
+        for chunk_num, obj_name in enumerate(sector.stopper_files, start=1):
+            sname = f'A{index:02d}_Stopper_{chunk_num:02d}'
+            layout.native_stopper_names[(index, obj_name)] = sname
+            manifest.add(
+                sname,
+                obj_name,
+                [0, 0, 0],
+                STOPPER_GROUPS,
+                visible=False,
+            )
+            manifest.materials.add('Floor_Stopper_Wood')
         rail_files = sector.rail_files or ([f'rails{index}.obj'] if sector.rails.runs else [])
         for chunk_num, obj_name in enumerate(rail_files, start=1):
             manifest.add(f'A{index:02d}_Rail_{chunk_num:02d}', obj_name, [0, 0, 0], RAIL_GROUPS)
@@ -276,8 +288,10 @@ def _elements(manifest: Manifest, assets: Assets, layout: Layout) -> None:
         groups = descriptions[kind][1]['parts'][0]['groups'] if kind in descriptions else [kind]
         if pose and pose.get('runtime_variant'):
             groups = [pose['runtime_variant'] if g == kind else g for g in groups]
+        obj_name = f'{kind}_{manifest.number(kind):02d}'
+        layout.native_element_names[id(entry)] = obj_name
         manifest.add(
-            f'{kind}_{manifest.number(kind):02d}',
+            obj_name,
             assets.mesh(kind),
             position,
             [*groups, f'Sector_{sector:02d}'],

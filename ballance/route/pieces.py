@@ -1615,13 +1615,18 @@ def _lay_piece(layout: Layout, sector: int, part: Sector, piece: dict, track: Tr
     # a crossing log's "turn" is its own option, not the turn piece
     kinds = [
         key
-        for key in (*PIECES, *freeform.KINDS)
+        for key in (*PIECES, *freeform.KINDS, 'room')
         if key in piece and not (key == 'turn' and 'log' in piece)
     ]
     if len(kinds) != 1:
         raise ValueError('each route piece needs exactly one piece kind')
     if kinds[0] in freeform.KINDS:
         freeform.lay(layout, sector, part, piece, track)
+        return
+    if kinds[0] == 'room':
+        from ..rooms.slice import lay_room
+
+        lay_room(layout, sector, part, piece, track)
         return
     if track.free_port is None and not isinstance(track.run, Beam):
         # Standard measured rail/floor joins share the same port contract.

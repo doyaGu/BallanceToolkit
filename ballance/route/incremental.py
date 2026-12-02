@@ -92,12 +92,26 @@ def write(layout, route, out, elements, previous, writer, shadow_contexts=None):
         old = cache.get(str(index), {})
         pats = {
             stem: re.compile(rf'^{stem}{index}(?:_(\d+))?\.obj$')
-            for stem in ('sector', 'blocks', 'rails', 'ribs', 'railings')
+            for stem in ('sector', 'blocks', 'stoppers', 'rails', 'ribs', 'railings')
         }
         files = old.get('files', {})
+        cached_stopper_files = sorted(
+            (n for n in files if pats['stoppers'].match(n)),
+            key=lambda n: _chunk_key('stoppers', index, n),
+        )
+        cached_stopper_owners = old.get('stopper_owners', {})
+        stopper_owners_ok = (
+            isinstance(cached_stopper_owners, dict)
+            and set(cached_stopper_owners.keys()) == set(cached_stopper_files)
+            and all(
+                isinstance(v, list) and all(isinstance(oid, str) for oid in v)
+                for v in cached_stopper_owners.values()
+            )
+        )
         intact = (
             old.get('key') == key
             and f'sector{index}.obj' in files
+            and stopper_owners_ok
             and all(any(p.match(name) for p in pats.values()) for name in files)
             and all(
                 (previous / name).is_file() and project.digest(previous / name) == digest
@@ -115,6 +129,10 @@ def write(layout, route, out, elements, previous, writer, shadow_contexts=None):
                 (n for n in files if pats['blocks'].match(n)),
                 key=lambda n: _chunk_key('blocks', index, n),
             )
+            sector.stopper_files = cached_stopper_files
+            sector.stopper_chunk_owners = {
+                k: list(v) for k, v in cached_stopper_owners.items()
+            }
             sector.rail_files = sorted(
                 (n for n in files if pats['rails'].match(n)),
                 key=lambda n: _chunk_key('rails', index, n),
@@ -134,6 +152,7 @@ def write(layout, route, out, elements, previous, writer, shadow_contexts=None):
         written = (
             list(sector.floor_files or [f'sector{index}.obj'])
             + list(sector.block_files or ([f'blocks{index}.obj'] if (out / f'blocks{index}.obj').is_file() else []))
+            + list(sector.stopper_files or ([f'stoppers{index}.obj'] if (out / f'stoppers{index}.obj').is_file() else []))
             + list(sector.rail_files or ([f'rails{index}.obj'] if (out / f'rails{index}.obj').is_file() else []))
             + list(sector.rib_files or ([f'ribs{index}.obj'] if (out / f'ribs{index}.obj').is_file() else []))
             + list(sector.railing_files or ([f'railings{index}.obj'] if (out / f'railings{index}.obj').is_file() else []))
@@ -146,6 +165,11 @@ def write(layout, route, out, elements, previous, writer, shadow_contexts=None):
                     'files': {
                         name: project.digest(out / name) for name in written if (out / name).is_file()
                     },
+                    **(
+                        {'stopper_owners': sector.stopper_chunk_owners}
+                        if sector.stopper_chunk_owners
+                        else {}
+                    ),
                 },
             )
         )
@@ -166,6 +190,7 @@ def write(layout, route, out, elements, previous, writer, shadow_contexts=None):
                 'mechanisms',
                 'death_zones',
                 'gameplay_contracts',
+                *(('gameplay_semantics',) if getattr(layout, 'rooms', None) else ()),
                 'manifest',
             ],
             'play_evidence': 'Not inherited; changed generations require a new run.',

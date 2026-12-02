@@ -30,6 +30,7 @@ SIDE_FILES = (
     'connections.json',
     'spatial_constraints.json',
     'gameplay_contracts.json',
+    'gameplay_semantics.json',
     'resources.json',
     'sector_cache.json',
     'native_dynamics.json',

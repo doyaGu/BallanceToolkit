@@ -109,6 +109,20 @@ def part_boxes(part: Part, assets: Assets) -> tuple[list[Box], list[Box]]:
         if box:
             solid.append(box)
             room.append(_room(box))
+    for function, (x, z), *rest in getattr(part, 'wall_extras', ()):
+        mesh = Mesh()
+        function(mesh, x, z, *rest)
+        box = _bounds(
+            [
+                tuple(float(v) for v in line.split()[1:4])
+                for line in mesh.lines
+                if line.startswith('v ')
+            ]
+        )
+        if box:
+            # Room masonry walls are solid obstacles (checked against other parts' headroom),
+            # not walkable floor surfaces themselves.
+            solid.append(box)
     for kind, _, position, turn in part.module_floors:
         for floor in MODULE_FLOORS[kind]:
             if floor.support:

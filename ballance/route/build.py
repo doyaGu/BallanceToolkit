@@ -758,6 +758,48 @@ def _write_chunked(
     return files
 
 
+def _write_tagged_chunked(
+    items: list[tuple[list[str], Mesh]],
+    stem: str,
+    index: int,
+    out: Path,
+    max_vertices: int | None = None,
+) -> tuple[list[str], dict[str, list[str]]]:
+    """Pack tagged sub-meshes into <= max_vertices chunks and record exact per-chunk owner IDs."""
+    limit = MAX_MESH_VERTICES if max_vertices is None else max_vertices
+    chunks: list[tuple[Mesh, set[str]]] = []
+    cur_mesh = Mesh()
+    cur_owners: set[str] = set()
+    for owner_ids, sub in items:
+        if not sub.count:
+            continue
+        if sub.count > limit:
+            if cur_mesh.count:
+                chunks.append((cur_mesh, cur_owners))
+                cur_mesh = Mesh()
+                cur_owners = set()
+            for part_mesh in sub.split(limit):
+                chunks.append((part_mesh, set(owner_ids)))
+            continue
+        if cur_mesh.count and cur_mesh.count + sub.count > limit:
+            chunks.append((cur_mesh, cur_owners))
+            cur_mesh = Mesh()
+            cur_owners = set()
+        _append_mesh_faces(cur_mesh, _extract_mesh_faces(sub))
+        cur_owners.update(owner_ids)
+    if cur_mesh.count:
+        chunks.append((cur_mesh, cur_owners))
+
+    files: list[str] = []
+    owners_map: dict[str, list[str]] = {}
+    for chunk_idx, (chunk, owners) in enumerate(chunks, start=1):
+        fname = f'{stem}{index}.obj' if chunk_idx == 1 else f'{stem}{index}_{chunk_idx:02d}.obj'
+        chunk.write(out / fname)
+        files.append(fname)
+        owners_map[fname] = sorted(owners)
+    return files, owners_map
+
+
 def write_sector(
     sector: Sector,
     index: int,
@@ -775,16 +817,31 @@ def write_sector(
         split_sector_floors(sector, external_receivers=ext), 'sector', index, out
     )
     sector.block_files = []
+    sector.stopper_files = []
+    sector.stopper_chunk_owners = {}
     sector.rail_files = []
     sector.rib_files = []
     sector.railing_files = []
-    block_extras = [e for e in sector.extras if e[0] is _block_extra]
+    block_extras = [e for e in sector.extras if e[0] is _block_extra] + list(sector.wall_extras)
     if block_extras:
         bmesh = Mesh()
         for fn, (x, z), *rest in block_extras:
             fn(bmesh, x, z, *rest)
         if bmesh.count:
             sector.block_files = _write_chunked([bmesh], 'blocks', index, out)
+    if sector.stopper_extras:
+        tagged_stoppers: list[tuple[list[str], Mesh]] = []
+        for entry in sector.stopper_extras:
+            owner_ids, extra = entry
+            fn, (x, z), *rest = extra
+            smesh = Mesh()
+            fn(smesh, x, z, *rest)
+            if smesh.count:
+                tagged_stoppers.append((list(owner_ids), smesh))
+        if tagged_stoppers:
+            sector.stopper_files, sector.stopper_chunk_owners = _write_tagged_chunked(
+                tagged_stoppers, 'stoppers', index, out
+            )
     if sector.rails.runs:
         sector.rail_files = _write_chunked([sector.rails.build_mesh()], 'rails', index, out)
     if sector.decoration.count:
@@ -984,6 +1041,13 @@ def _build(
     )
     project.write_json(out / 'connections.json', layout.connection_report())
     project.write_json(out / 'gameplay_contracts.json', gameplay)
+    if layout.rooms:
+        from ..rooms.slice import compile_gameplay_semantics
+
+        project.write_json(
+            out / 'gameplay_semantics.json',
+            compile_gameplay_semantics(layout, manifest),
+        )
     if assets.game:
         from ..view.scene import load_project
         from ..verify.scenery import check

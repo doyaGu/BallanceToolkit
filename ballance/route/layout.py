@@ -68,11 +68,15 @@ class Sector:
 
     floors: list[Floors] = field(default_factory=list)
     extras: list[tuple] = field(default_factory=list)
+    wall_extras: list[tuple] = field(default_factory=list)
+    stopper_extras: list[tuple] = field(default_factory=list)
     rails: Rails = field(default_factory=Rails)
     decoration: Mesh = field(default_factory=Mesh)
     railings: list[list[tuple[float, float, float]]] = field(default_factory=list)
     floor_files: list[str] = field(default_factory=list)
     block_files: list[str] = field(default_factory=list)
+    stopper_files: list[str] = field(default_factory=list)
+    stopper_chunk_owners: dict[str, list[str]] = field(default_factory=dict)
     rail_files: list[str] = field(default_factory=list)
     railing_files: list[str] = field(default_factory=list)
     rib_files: list[str] = field(default_factory=list)
@@ -101,6 +105,8 @@ class Part:
     joins: int | None = None  # the step of the area a branch comes back to
     floors: list[tuple[Floors, object]] = field(default_factory=list)
     extras: list[tuple] = field(default_factory=list)
+    wall_extras: list[tuple] = field(default_factory=list)
+    stopper_extras: list[tuple] = field(default_factory=list)
     module_floors: list[tuple] = field(default_factory=list)
     elements: list[tuple] = field(default_factory=list)
     modules: list[tuple] = field(default_factory=list)
@@ -150,6 +156,9 @@ class Layout:
         self.scenery_bindings = []
         self.platforms = []
         self.polygon_nodes = {}
+        self.rooms = []
+        self.native_element_names = {}
+        self.native_stopper_names = {}
         self._claimed: dict[str, int] = {}
         # named areas, for branches to come back to: grid, height, step, the
         # sides no track leaves by (each its middle and the way out), and the
@@ -269,7 +278,7 @@ class Layout:
             items = getattr(self, name)
             getattr(part, name).extend(items[seen.get(name, 0) :])
             seen[name] = len(items)
-        for name in ('extras', 'railings'):
+        for name in ('extras', 'wall_extras', 'stopper_extras', 'railings'):
             key = f'{name}{id(sector)}'
             items = getattr(sector, name)
             getattr(part, name).extend(items[seen.get(key, 0) :])
