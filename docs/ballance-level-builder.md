@@ -275,6 +275,10 @@ Reports, traces and previews carry `.evidence.json` sidecars. They bind an
 artifact to its recorded inputs, generator sources, CLI and available native
 resource dependencies. Check whether a saved result still applies:
 
+```sh
+apps/ballance/scripts/ballance_check_evidence.py <out>/validation.json
+```
+
 This command returns 0 for `current`, 1 for `stale` and 2 for `unavailable`.
 A current report can still contain failures or review findings: freshness
 and validation outcome are separate checks.
@@ -325,6 +329,10 @@ its bend). `--mute` turns the sound off.
 
 To inspect a finish approach manually, let the driver reach it and then
 release control at a known frame:
+
+```sh
+apps/ballance/scripts/ballance_play_level.py <out> --sector 3 --approach --handoff-frame 2400
+```
 
 Underneath it is `nmo behavior run --window --delta 16.667 --write <dir>
 --path <GAME_ROOT> --steer POINTS@360 --steer-object
@@ -407,13 +415,17 @@ using only those before it:
 | Layer | Contents |
 |-------|----------|
 | `core` | Frames, paths, polygon triangulation, triangle-distance and spatial queries, motion, project identity, evidence and the nmo CLI |
+| `specs` | Versioned JSON schemas (`*.json`) validating route specs, resource catalogs, motion catalogs, and reports |
 | `game` | The groups, element kinds and mechanisms, the measured dimensions (`measures.py`), the materials |
 | `kit` | Floors on the 2.5 grid, pieces off the grid, rails, railings |
+| `rooms` | Grid-room and multi-sector room-board authoring and gameplay semantics compiler |
 | `route` | Layout, ports and endpoint solvers, floor and landing reservations, native action contracts, fall zones and manifest generation |
+| `plan` | Deterministic 3D spatial route planner (`level_graph.json` -> `route.json`) |
 | `extract` | The element meshes and floors cut from the originals, the materials, the level checks |
 | `autoplay` | Paths over a level's ground, as autopilot points |
 | `verify` | Geometry, clearance and landing traces, resources, scenery, motion, gameplay contracts, replayable scenarios and full-route play |
 | `view` | Drawing levels |
+| `cli.py` | Unified data-driven package CLI (`python3 -m ballance`) |
 
 ## Not Covered Yet
 
