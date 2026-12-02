@@ -57,6 +57,7 @@ class Track:
     free_port: Port | None = None
     slope: float | None = None
     element_floors: Floors | None = None
+    deck: int | None = None
 
 
 @dataclass
@@ -118,6 +119,33 @@ class Part:
     end: tuple[Point, float, Heading] | None = None
     origin: Origin | None = None
     mechanism_entries: dict = field(default_factory=dict)
+    deck: int | None = None
+
+
+_NON_KIND_KEYS = frozenset(
+    {
+        'id',
+        'deck',
+        'name',
+        'exit',
+        'branches',
+        'elements',
+        'blocks',
+        'railings',
+        'rise',
+        'role',
+        'end_mode',
+    }
+)
+
+
+def _piece_kind(piece: dict) -> str:
+    if 'module' in piece:
+        return piece['module']
+    for key in piece:
+        if key not in _NON_KIND_KEYS:
+            return key
+    return next(key for key in piece if key != 'id')
 
 
 class Layout:
@@ -163,6 +191,11 @@ class Layout:
         self.branch_records: list[dict] = []
         self.node_sectors: dict[str, int] = {}
         self.has_phase2a_routes: bool = False
+        self.has_phase2b_vertical: bool = False
+        self.vertical_corridors: list[dict] = []
+        self.auto_passages: list[dict] = []
+        self.scoped_grid_exemptions: set[tuple[int, int]] = set()
+        self._fan_hovers: dict[int, list[float]] = {}
         self._claimed: dict[str, int] = {}
         # named areas, for branches to come back to: grid, height, step, the
         # sides no track leaves by (each its middle and the way out), and the
@@ -185,7 +218,9 @@ class Layout:
         prepare(self)
         from .passages import compile_passages
 
-        self.passages = compile_passages(route.get('passages', []), self)
+        self.passages = compile_passages(
+            list(route.get('passages', [])) + list(self.auto_passages), self
+        )
         # Module columns have their own placement, so a shaft can move
         # without moving the playable housing and its physics together.
         self.supports = [
@@ -229,9 +264,10 @@ class Layout:
                         f'sector {index}, piece {number} '
                         f'[{piece.origin.entity_id} at {piece.origin.pointer}]: {error}'
                     ) from error
-                what = piece.get('module', next(key for key in piece if key != 'id'))
+                what = _piece_kind(piece)
                 claimed = self._claim(index, what, sector, track)
                 claimed.index, claimed.origin = number, piece.origin
+                claimed.deck = track.deck
                 self.main_segments.append(
                     {
                         'sector': index,
@@ -240,6 +276,7 @@ class Layout:
                         'what': what,
                         'entity_id': piece.origin.entity_id,
                         'name': piece.get('name'),
+                        'deck': track.deck,
                         'start_pos': [start_p[0], start_h + RISE, start_p[1]],
                         'end_pos': [track.p[0], track.h + RISE, track.p[1]],
                         'start_heading': [start_d[0], start_d[1]],
@@ -518,14 +555,19 @@ class Layout:
         if (visit or take) and attachment:
             self.points.extend(attachment['approach'])
         self.floors = floors
-        t = Track(p, d, h, floor=floor, step=node)
+        t = Track(p, d, h, floor=floor, step=node, deck=branch.get('deck'))
         if attachment:
             t.free_port = attachment['port']
             t.width = t.free_port.section.width
         self.points.append(list(p))
         entry_pos_3d = [p[0], h + RISE, p[1]]
         branch_pieces: list[dict] = []
-        branch_waypoints_3d: list[list[float]] = [list(entry_pos_3d)]
+        fan_hover = self._fan_hovers.get(id(branch))
+        branch_waypoints_3d: list[list[float]] = (
+            [list(fan_hover), list(entry_pos_3d)]
+            if fan_hover is not None
+            else [list(entry_pos_3d)]
+        )
         for k, piece in enumerate(route, start=1):
             sp, sh, sd, sw = t.p, t.h, t.d, t.width
             p_ball_in = self.last_ball
@@ -535,10 +577,11 @@ class Layout:
                 raise ValueError(
                     f'{piece.origin.entity_id} at {piece.origin.pointer}: {error}'
                 ) from error
-            what = piece.get('module', next(key for key in piece if key != 'id'))
+            what = _piece_kind(piece)
             part = self._claim(sector_index, what, sector, t)
             part.index, part.branch = number, k
             part.origin = piece.origin
+            part.deck = t.deck
             ep3 = [t.p[0], t.h + RISE, t.p[1]]
             branch_pieces.append(
                 {
@@ -546,6 +589,7 @@ class Layout:
                     'step': part.step,
                     'what': what,
                     'entity_id': piece.origin.entity_id,
+                    'deck': t.deck,
                     'start_pos': [sp[0], sh + RISE, sp[1]],
                     'end_pos': ep3,
                     'start_heading': [sd[0], sd[1]],
@@ -598,6 +642,9 @@ class Layout:
                 'recovery_strategy': branch.get('recovery_strategy'),
                 'landing': branch.get('landing'),
                 'end_wall_offset': branch.get('end_wall_offset'),
+                'deck': branch.get('deck'),
+                'rise': branch.get('rise'),
+                'fan_hover_3d': fan_hover,
                 'expected_ball': branch.get('expected_ball'),
             }
         )

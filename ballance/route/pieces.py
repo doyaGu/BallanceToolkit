@@ -38,6 +38,7 @@ from ..game.measures import (
     BEAM_TURN_RUN,
     BOX_PILE,
     BRIDGES,
+    CLASH_HEADROOM,
     CLIMB_DROP,
     CLIMB_END,
     CLIMB_FANS,
@@ -789,18 +790,43 @@ def lay_area(layout: Layout, sector: int, part: Sector, piece: dict, track: Trac
     }
     if exit not in sides:
         raise ValueError(f"an area's exit is straight, left or right, not {exit}")
+    exit_rise = float(piece.get('rise', 0.0))
+    used_heights: dict[str, list[float]] = {exit: [exit_rise]}
     used = {exit}
     for branch in piece.get('branches', []):
         side = branch.get('side')
-        if side not in sides or side in used:
+        if side not in sides:
             raise ValueError(
                 f'a branch leaves a side of an area no track leaves (straight, '
                 f'left or right), not {side}'
             )
-        if piece.get('rise'):
-            raise ValueError("a branch leaves an area that doesn't rise")
-        used.add(side)
-        track.forks.append((*sides[side], h, layout.floors, branch, 'area'))
+        if exit_rise:
+            if 'rise' not in branch:
+                raise ValueError(
+                    "a branch leaving a rising area must specify an explicit 'rise' height "
+                    f'(0..{FAN_REACH:g})'
+                )
+            br_rise = float(branch['rise'])
+            if not 0.0 <= br_rise <= FAN_REACH:
+                raise ValueError(f'a branch rise ({br_rise:g}) must be within 0..{FAN_REACH:g}')
+            for prev_h in used_heights.get(side, []):
+                if abs(br_rise - prev_h) < WALL + CLASH_HEADROOM - 1e-6:
+                    raise ValueError(
+                        f'outlets on side {side!r} at rise={prev_h:g} and rise={br_rise:g} '
+                        'overlap vertically'
+                    )
+            used_heights.setdefault(side, []).append(br_rise)
+            br_grid = part.grid(sides[side][0]) if br_rise > 0.0 else layout.floors
+            track.forks.append((*sides[side], h + br_rise, br_grid, branch, 'area'))
+        else:
+            if side in used:
+                raise ValueError(
+                    f'a branch leaves a side of an area no track leaves (straight, '
+                    f'left or right), not {side}'
+                )
+            used.add(side)
+            used_heights.setdefault(side, []).append(0.0)
+            track.forks.append((*sides[side], h, layout.floors, branch, 'area'))
     if 'name' in piece:
         layout.name_node(
             piece['name'],
@@ -1610,18 +1636,42 @@ def lay_piece(layout: Layout, sector: int, part: Sector, piece: dict, track: Tra
 
 def _lay_piece(layout: Layout, sector: int, part: Sector, piece: dict, track: Track) -> None:
     """Lays one piece of sector number sector, and the elements on it."""
-    from . import freeform
+    from . import freeform, vertical
+
+    # Explicit deck change isolates same-XZ floors on a fresh Floors grid.
+    piece_deck = piece.get('deck')
+    if piece_deck is not None:
+        if type(piece_deck) is not int:
+            raise ValueError(f'piece deck must be an integer, got {piece_deck!r}')
+        if track.deck is not None and piece_deck != track.deck:
+            layout.has_phase2b_vertical = True
+            if track.run is None and track.free_port is None and track.floor in ('road', 'wide', 'area', 'turn'):
+                layout.open(layout.floors, track.p, track.d, track.width)
+                layout.floors = part.grid(track.p)
+                layout.open(layout.floors, track.p, track.d, track.width)
+        track.deck = piece_deck
 
     # a crossing log's "turn" is its own option, not the turn piece
     kinds = [
         key
-        for key in (*PIECES, *freeform.KINDS, 'room')
+        for key in (*PIECES, *freeform.KINDS, *vertical.KINDS, 'room')
         if key in piece and not (key == 'turn' and 'log' in piece)
     ]
     if len(kinds) != 1:
         raise ValueError('each route piece needs exactly one piece kind')
     if kinds[0] in freeform.KINDS:
         freeform.lay(layout, sector, part, piece, track)
+        return
+    if kinds[0] in vertical.KINDS:
+        layout.has_phase2b_vertical = True
+        if kinds[0] != 'helix':
+            freeform.prepare_grid(layout, part, track, piece)
+        start, heading = track.p, track.d
+        ramp = vertical.VERTICAL_PIECES[kinds[0]](layout, sector, part, piece, track)
+        if ramp is not None and kinds[0] != 'helix':
+            element_floors = track.element_floors or layout.floors
+            for element in piece.get('elements', []):
+                place_element(layout, sector, element_floors, piece, element, start, heading, ramp)
         return
     if kinds[0] == 'room':
         from ..rooms.slice import lay_room

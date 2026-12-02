@@ -1023,7 +1023,9 @@ def _build(
     # Touching one of these boxes is what makes the ball fall off ("Ball
     # Off"); the original fall zones are hidden.
     objects = manifest['scenes'][0]['objects']
-    for index, mesh in enumerate(write_fall_zones(objects, out, route.get('death_zones')), start=1):
+    for index, mesh in enumerate(
+        write_fall_zones(objects, out, route.get('death_zones'), layout=layout), start=1
+    ):
         objects.append(
             level_object(f'Quader{index:02d}', mesh, [0, 0, 0], ['DepthTestCubes'], visible=False)
         )

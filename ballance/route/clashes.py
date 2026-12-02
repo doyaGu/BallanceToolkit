@@ -270,11 +270,252 @@ def _neighbours(
     return False
 
 
+def _extra_box(extra: tuple) -> Box | None:
+    function, (x, z), *rest = extra
+    mesh = Mesh()
+    function(mesh, x, z, *rest)
+    return _bounds(
+        [
+            tuple(float(v) for v in line.split()[1:4])
+            for line in mesh.lines
+            if line.startswith('v ')
+        ]
+    )
+
+
+def _floor_piece_boxes(grid, piece) -> tuple[list[Box], list[Box]]:
+    solid: list[Box] = []
+    room: list[Box] = []
+    i0, j0, i1, j1 = piece.rect
+    if piece.y0 == piece.y1:
+        strips = [(i0, j0, i1, j1)]
+    elif piece.axis == 0:
+        strips = [(i, j0, i + 1, j1) for i in range(i0, i1)]
+    else:
+        strips = [(i0, j, i1, j + 1) for j in range(j0, j1)]
+    for a0, b0, a1, b1 in strips:
+        heights = [piece.height(i, j) for i in (a0, a1) for j in (b0, b1)]
+        low, high = min(heights), max(heights)
+        box = (
+            grid.ox + a0 * CELL,
+            grid.ox + a1 * CELL,
+            low - WALL,
+            high + RISE,
+            grid.oz + b0 * CELL,
+            grid.oz + b1 * CELL,
+        )
+        solid.append(box)
+        room.append(_room((box[0], box[1], low, high + RISE, box[4], box[5])))
+    return solid, room
+
+
+def _self_clashes(part: Part, scoped_grid_exemptions: set[tuple[int, int]]) -> list[str]:
+    """Detect vertical self-intersections inside a single Part:
+      1. Multi-turn swept floor paths / helices (non-adjacent sweep extras).
+      2. Multi-turn swept rail paths / rail helices (non-adjacent rail segments).
+      3. Multi-grid Parts (e.g. stacked switchback legs) outside scoped grid exemptions.
+    """
+    found: list[str] = []
+
+    # 1. Swept floor extras (floor_path / floor helix) — check only sequential sweep
+    #    slices so triangulated flat floor_polygon faces never false-positive.
+    sweep_extras = [e for e in part.extras if getattr(e[0], '__name__', '') == 'sweep']
+    if len(sweep_extras) >= 8:
+        extra_boxes: list[tuple[Box, Box, float]] = []
+        cum_dist = 0.0
+        prev_c: tuple[float, float, float] | None = None
+        for extra in sweep_extras:
+            box = _extra_box(extra)
+            if box is None:
+                continue
+            cx = (box[0] + box[1]) / 2.0
+            cy = (box[2] + box[3]) / 2.0
+            cz = (box[4] + box[5]) / 2.0
+            if prev_c is not None:
+                cum_dist += math.dist(prev_c, (cx, cy, cz))
+            prev_c = (cx, cy, cz)
+            extra_boxes.append((box, _room(box), cum_dist))
+        hit_pos: tuple[float, float] | None = None
+        for i in range(len(extra_boxes)):
+            si, ri, di = extra_boxes[i]
+            for j in range(i + 6, len(extra_boxes)):
+                sj, rj, dj = extra_boxes[j]
+                if dj - di < 12.0:
+                    continue
+                if _overlap(si, rj) > CLASH_OVERLAP or _overlap(sj, ri) > CLASH_OVERLAP:
+                    a, b = (si, rj) if _overlap(si, rj) > CLASH_OVERLAP else (sj, ri)
+                    hit_pos = (
+                        (max(a[0], b[0]) + min(a[1], b[1])) / 2.0,
+                        (max(a[4], b[4]) + min(a[5], b[5])) / 2.0,
+                    )
+                    break
+            if hit_pos is not None:
+                break
+        if hit_pos is not None:
+            found.append(
+                f"{_name(part)} self-intersects vertically along its own path, near "
+                f'({hit_pos[0]:.0f}, {hit_pos[1]:.0f})'
+            )
+
+    # 2. Swept rail segments (rail_path / rail helix) — skip flat native beam_turn hairpins
+    if part.what in ('rail_path', 'helix') and len(part.segments) >= 8:
+        seg_boxes: list[tuple[list[Box], list[Box], float]] = []
+        cum_dist = 0.0
+        for a_ring, b_ring in part.segments:
+            s_list, r_list = rail_boxes([(a_ring, b_ring)])
+            cum_dist += math.dist((a_ring.x, a_ring.y, a_ring.z), (b_ring.x, b_ring.y, b_ring.z))
+            seg_boxes.append((s_list, r_list, cum_dist))
+        hit_pos = None
+        for i in range(len(seg_boxes)):
+            si_list, ri_list, di = seg_boxes[i]
+            for j in range(i + 6, len(seg_boxes)):
+                sj_list, rj_list, dj = seg_boxes[j]
+                if dj - di < 12.0:
+                    continue
+                for sa in si_list:
+                    for rb in rj_list:
+                        if _overlap(sa, rb) > CLASH_OVERLAP:
+                            hit_pos = (
+                                (max(sa[0], rb[0]) + min(sa[1], rb[1])) / 2.0,
+                                (max(sa[4], rb[4]) + min(sa[5], rb[5])) / 2.0,
+                            )
+                            break
+                    if hit_pos is not None:
+                        break
+                if hit_pos is not None:
+                    break
+                for sb in sj_list:
+                    for ra in ri_list:
+                        if _overlap(sb, ra) > CLASH_OVERLAP:
+                            hit_pos = (
+                                (max(sb[0], ra[0]) + min(sb[1], ra[1])) / 2.0,
+                                (max(sb[4], ra[4]) + min(sb[5], ra[5])) / 2.0,
+                            )
+                            break
+                    if hit_pos is not None:
+                        break
+                if hit_pos is not None:
+                    break
+            if hit_pos is not None:
+                break
+        if hit_pos is not None:
+            found.append(
+                f"{_name(part)} self-intersects vertically along its own rail, near "
+                f'({hit_pos[0]:.0f}, {hit_pos[1]:.0f})'
+            )
+
+    # 3. Distinct Floors grids inside one Part (e.g. switchback stacked legs)
+    by_grid: dict[int, tuple[list[Box], list[Box]]] = {}
+    for grid, piece in part.floors:
+        gid = id(grid)
+        s_list, r_list = _floor_piece_boxes(grid, piece)
+        slot = by_grid.setdefault(gid, ([], []))
+        slot[0].extend(s_list)
+        slot[1].extend(r_list)
+    gids = list(by_grid)
+    if len(gids) >= 2:
+        for ia in range(len(gids)):
+            for ib in range(ia + 1, len(gids)):
+                ga, gb = gids[ia], gids[ib]
+                if (ga, gb) in scoped_grid_exemptions:
+                    continue
+                sa_list, ra_list = by_grid[ga]
+                sb_list, rb_list = by_grid[gb]
+                hit = None
+                for sa in sa_list:
+                    for rb in rb_list:
+                        if _overlap(sa, rb) > CLASH_OVERLAP:
+                            hit = (sa, rb)
+                            break
+                    if hit is not None:
+                        break
+                if hit is None:
+                    for sb in sb_list:
+                        for ra in ra_list:
+                            if _overlap(sb, ra) > CLASH_OVERLAP:
+                                hit = (sb, ra)
+                                break
+                        if hit is not None:
+                            break
+                if hit is not None:
+                    a, b = hit
+                    x = (max(a[0], b[0]) + min(a[1], b[1])) / 2.0
+                    z = (max(a[4], b[4]) + min(a[5], b[5])) / 2.0
+                    found.append(
+                        f"{_name(part)} self-intersects across stacked decks, near ({x:.0f}, {z:.0f})"
+                    )
+                    return found
+    return found
+
+
+def _drop_corridor_clashes(
+    layout: Layout,
+    part_solids: list[tuple[Part, list[Box], list[Box]]],
+) -> list[str]:
+    """Check scoped drop_shaft flight corridors against ALL solids (excluding only
+    the drop_shaft's own release lip and lower landing floor). Any roof, wall, or
+    neighboring slab intruding into the flight corridor is reported."""
+    found: list[str] = []
+    drop_corridors = [
+        c for c in getattr(layout, 'vertical_corridors', ()) if c.get('kind') == 'drop_shaft'
+    ]
+    if not drop_corridors:
+        return found
+    for corr in drop_corridors:
+        owner = corr.get('owner')
+        rel = corr['release_pos']
+        land = corr['landing_center']
+        # Tight open flight column strictly between lower landing top (+0.25) and upper release top (+headroom).
+        cx = (rel[0] + land[0]) / 2.0
+        cz = (rel[2] + land[2]) / 2.0
+        # Flight cylinder around the drop trajectory from just past release lip to landing center.
+        x0 = min(rel[0], land[0]) - BALL_RADIUS
+        x1 = max(rel[0], land[0]) + BALL_RADIUS
+        z0 = min(rel[2], land[2]) - BALL_RADIUS
+        z1 = max(rel[2], land[2]) + BALL_RADIUS
+        flight_box: Box = (
+            x0,
+            x1,
+            float(land[1]) + 0.5,
+            float(rel[1]) - 0.5,
+            z0,
+            z1,
+        )
+        if flight_box[3] <= flight_box[2]:
+            continue
+        for part, solid, _ in part_solids:
+            pid = part.origin.entity_id if part.origin else None
+            if pid == owner:
+                # Only exempt the drop_shaft's own lip and landing floors (already in scoped_grid_exemptions);
+                # still check any wall_extras/blocks added to the same part!
+                check_solids = [
+                    box
+                    for fn, (x, z), *rest in getattr(part, 'wall_extras', ())
+                    for box in [_extra_box((fn, (x, z), *rest))]
+                    if box is not None
+                ]
+            else:
+                check_solids = solid
+            for sbox in check_solids:
+                if _overlap(sbox, flight_box) > CLASH_OVERLAP:
+                    hx = (max(sbox[0], flight_box[0]) + min(sbox[1], flight_box[1])) / 2.0
+                    hz = (max(sbox[4], flight_box[4]) + min(sbox[5], flight_box[5])) / 2.0
+                    found.append(
+                        f"{_name(part)} intrudes into drop_shaft {owner!r} flight corridor, near "
+                        f'({hx:.0f}, {hz:.0f})'
+                    )
+                    break
+    return found
+
+
 def clashes(layout: Layout, assets: Assets) -> list[str]:
     """What is in the ball's way, one line for each pair of pieces."""
     boxes = [(part, *part_boxes(part, assets)) for part in layout.parts]
     before = _before_map(layout.parts)
+    scoped_exempt = getattr(layout, 'scoped_grid_exemptions', set())
     found = []
+    for part, _, _ in boxes:
+        found.extend(_self_clashes(part, scoped_exempt))
     for part, solid, _ in boxes:
         for other, _, room in boxes:
             if _neighbours(layout.parts, part, other, before):
@@ -288,4 +529,5 @@ def clashes(layout: Layout, assets: Assets) -> list[str]:
                     f"{_name(part)} is in the ball's way over {_name(other)}, near "
                     f'({x:.0f}, {z:.0f})'
                 )
+    found.extend(_drop_corridor_clashes(layout, boxes))
     return found

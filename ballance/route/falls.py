@@ -197,10 +197,97 @@ def subtract(box, keep):
     return result
 
 
-def write_fall_zones(objects: list[dict], out: Path, policy=None) -> list[str]:
-    """Default legacy zones, or surface-following zones with recovery volumes.
+def write_fall_zones(objects: list[dict], out: Path, policy=None, *, layout=None) -> list[str]:
+    """Default legacy zones, surface-following zones with recovery volumes, or
+    Phase 2B layered support + timing-budgeted inter-layer anti-skip zones.
     The audit lists exact invisible boxes in [x0,x1,y0,y1,z0,z1] order.
     """
+    use_layered = (
+        isinstance(policy, dict)
+        and (policy.get('mode') == 'layered' or bool(policy.get('layered')))
+    ) or (policy is None and bool(getattr(layout, 'has_phase2b_vertical', False)))
+
+    if use_layered:
+        from .layered_falls import extract_support_layers, plan_layered_death_zones
+
+        cfg = dict(policy or {})
+        allowed_layered = {
+            'mode',
+            'layered',
+            'tile',
+            'clearance',
+            'depth',
+            'quantum',
+            'margin',
+            'keepouts',
+            'min_layer_gap',
+            'upper_ball_clearance',
+            'lower_ball_clearance',
+            'max_horiz_speed',
+            'gravity_per_frame2',
+            'safety_frames',
+            'iterator_overhead_frames',
+            'extra_box_count',
+            'slab_order',
+            'strict_budget',
+        }
+        extra_keys = set(cfg) - allowed_layered
+        if extra_keys:
+            raise ValueError(f'unknown layered death_zones policy options: {sorted(extra_keys)}')
+
+        # Build compact under-level fall boxes from actual rollable support layers
+        # (strictly excluding Phys_FloorStopper!).
+        layers, _ = extract_support_layers(objects, out)
+        tile = number(cfg.get('tile', FALL_TILE), 'death zone tile')
+        clearance = number(cfg.get('clearance', FALL_TOP), 'death zone clearance')
+        depth = number(cfg.get('depth', FALL_BOTTOM - FALL_TOP), 'death zone depth')
+        quantum = number(cfg.get('quantum', FALL_STEP), 'death zone quantum')
+        margin = number(cfg.get('margin', FALL_MARGIN), 'death zone margin')
+        support_pts: list[Point3] = []
+        for lyr in layers:
+            for px in (lyr.x0, lyr.x1):
+                for pz in (lyr.z0, lyr.z1):
+                    support_pts.append((px, lyr.y_min, pz))
+        under_boxes = fall_boxes(
+            support_pts if support_pts else floor_points(objects, out),
+            tile,
+            clearance,
+            depth,
+            quantum,
+            margin,
+        )
+        for entry in cfg.get('keepouts', []):
+            if (
+                not isinstance(entry, dict)
+                or not entry.get('reason')
+                or set(entry) - {'box', 'reason'}
+            ):
+                raise ValueError('a death-zone keepout needs box and reason')
+            if not isinstance(entry.get('box'), list) or len(entry['box']) != 6:
+                raise ValueError('keepout box needs x0,x1,y0,y1,z0,z1')
+            keep = tuple(number(v, 'keepout') for v in entry['box'])
+            if any(keep[k] >= keep[k + 1] for k in (0, 2, 4)):
+                raise ValueError('keepout bounds must increase')
+            under_boxes = [part for box in under_boxes for part in subtract(box, keep)]
+
+        report = plan_layered_death_zones(
+            objects,
+            out,
+            layout=layout,
+            policy=cfg,
+            under_boxes=under_boxes,
+        )
+        boxes = report['boxes']
+        meshes = []
+        for index, box in enumerate(boxes, start=1):
+            meshes.append(f'depth{index}.obj')
+            write_box(out / meshes[-1], box)
+        (out / 'death_zones.json').write_text(
+            json.dumps({'policy': cfg or {'mode': 'layered'}, **report}, indent=2) + '\n',
+            encoding='utf-8',
+        )
+        return meshes
+
     if policy is None:
         cells = surface_cells(objects, out, FALL_TILE)
         boxes = fall_boxes(cells if cells else floor_points(objects, out))

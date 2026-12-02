@@ -87,6 +87,7 @@ def run_route_probe_ivp(
     data_dir: Path | None = None,
     start_frame: int = 320,
     latch_states: dict[str, str] | None = None,
+    native_waypoints: bool = False,
 ) -> RouteRunTrace:
     """Run `nmo_path` headless in libnmo + libivp along waypoints and return a SHA-256-bound trace."""
     nmo_path = Path(nmo_path).resolve()
@@ -99,14 +100,19 @@ def run_route_probe_ivp(
         work = Path(tmp)
         shutil.copyfile(nmo_path, work / 'Level_01.NMO')
         steer_csv = work / 'steer.csv'
-        # Waypoints may be 2D [x, z] or 3D [x, y, z]
-        wp_parts: list[str] = []
-        for wp in waypoints:
-            if len(wp) >= 3:
-                wp_parts.append(f'{float(wp[0]):g},{float(wp[2]):g}')
-            else:
-                wp_parts.append(f'{float(wp[0]):g},{float(wp[1]):g}')
-        steer_str = ';'.join(wp_parts)
+        if native_waypoints:
+            from .play import steer_text
+
+            steer_str = steer_text([list(wp) for wp in waypoints])
+        else:
+            # Waypoints may be 2D [x, z] or 3D [x, y, z]
+            wp_parts: list[str] = []
+            for wp in waypoints:
+                if len(wp) >= 3:
+                    wp_parts.append(f'{float(wp[0]):g},{float(wp[2]):g}')
+                else:
+                    wp_parts.append(f'{float(wp[0]):g},{float(wp[1]):g}')
+            steer_str = ';'.join(wp_parts)
         env = {**os.environ, 'NMO_DATA_DIR': str(data_dir)}
         cmd = [
             str(nmo_bin),
