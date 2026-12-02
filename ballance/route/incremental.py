@@ -191,6 +191,7 @@ def write(layout, route, out, elements, previous, writer, shadow_contexts=None):
                 'death_zones',
                 'gameplay_contracts',
                 *(('gameplay_semantics',) if getattr(layout, 'rooms', None) else ()),
+                *(('routes_witness',) if getattr(layout, 'has_phase2a_routes', False) else ()),
                 'manifest',
             ],
             'play_evidence': 'Not inherited; changed generations require a new run.',

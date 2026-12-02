@@ -31,6 +31,7 @@ SIDE_FILES = (
     'spatial_constraints.json',
     'gameplay_contracts.json',
     'gameplay_semantics.json',
+    'routes_witness.json',
     'resources.json',
     'sector_cache.json',
     'native_dynamics.json',

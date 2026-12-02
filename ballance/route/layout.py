@@ -159,6 +159,10 @@ class Layout:
         self.rooms = []
         self.native_element_names = {}
         self.native_stopper_names = {}
+        self.main_segments: list[dict] = []
+        self.branch_records: list[dict] = []
+        self.node_sectors: dict[str, int] = {}
+        self.has_phase2a_routes: bool = False
         self._claimed: dict[str, int] = {}
         # named areas, for branches to come back to: grid, height, step, the
         # sides no track leaves by (each its middle and the way out), and the
@@ -216,6 +220,8 @@ class Layout:
                     ('Floor_Start', [marker[0], self.marker_y, marker[1]], turn_of(d))
                 )
             for number, piece in enumerate(pieces, start=1):
+                start_p, start_h, start_d, start_w = track.p, track.h, track.d, track.width
+                ball_in = self.last_ball
                 try:
                     lay_piece(self, index, sector, piece, track)
                 except ValueError as error:
@@ -226,6 +232,23 @@ class Layout:
                 what = piece.get('module', next(key for key in piece if key != 'id'))
                 claimed = self._claim(index, what, sector, track)
                 claimed.index, claimed.origin = number, piece.origin
+                self.main_segments.append(
+                    {
+                        'sector': index,
+                        'index': number,
+                        'step': claimed.step,
+                        'what': what,
+                        'entity_id': piece.origin.entity_id,
+                        'name': piece.get('name'),
+                        'start_pos': [start_p[0], start_h + RISE, start_p[1]],
+                        'end_pos': [track.p[0], track.h + RISE, track.p[1]],
+                        'start_heading': [start_d[0], start_d[1]],
+                        'end_heading': [track.d[0], track.d[1]],
+                        'width': max(float(start_w), float(track.width)),
+                        'ball_in': ball_in,
+                        'ball_out': self.last_ball,
+                    }
+                )
                 self._branch(index, sector, track, number)
             if self._waiting:
                 names = ', '.join(sorted(self._waiting))
@@ -318,6 +341,7 @@ class Layout:
         an area it named."""
         for name, (floors, h, sides, first) in self._named.items():
             self.nodes[name] = (floors, h, track.step, sides, first)
+            self.node_sectors[name] = sector_index
         self._named.clear()
         forks, track.forks = track.forks, []
         waiting = []
@@ -363,11 +387,112 @@ class Layout:
         The ball takes such a branch ("take": true) instead of the track
         from the area it leaves (whose point there is leave) to that one: the
         branch's points stand for the track's, and the ball it ends as goes
-        on (the track between changes none)."""
+        on (the track between changes none).
+
+        Phase 2A first-class roles ("alt_main", "optional", "decoy_deadend",
+        "decoy_trap", "decoy_loopback", "decoy_gate") and explicit "end_mode"
+        record 3D branch geometry and route-state contracts for routes_witness.json
+        while keeping legacy branches backward compatible."""
         p, d, h, floors, branch, floor = fork[:6]
         attachment = fork[6] if len(fork) > 6 else None
         route, target, visit = branch.get('route'), branch.get('to'), branch.get('visit', False)
         take = branch.get('take', False)
+        role = branch.get('role')
+        end_mode = branch.get('end_mode')
+        branch_id = str(branch.get('id') or f's{sector_index}_p{number}_b{len(self.branch_records) + 1}')
+
+        valid_roles = (
+            'alt_main',
+            'optional',
+            'decoy_deadend',
+            'decoy_trap',
+            'decoy_loopback',
+            'decoy_gate',
+        )
+        valid_end_modes = ('rejoin', 'return', 'deadend', 'trap', 'loopback', 'gate')
+        if role is not None and role not in valid_roles:
+            raise ValueError(f'branch {branch_id!r}: unknown role {role!r}; expected one of {valid_roles}')
+        if end_mode is not None and end_mode not in valid_end_modes:
+            raise ValueError(
+                f'branch {branch_id!r}: unknown end_mode {end_mode!r}; expected one of {valid_end_modes}'
+            )
+        if role is not None or end_mode is not None:
+            self.has_phase2a_routes = True
+            if end_mode is None:
+                if role == 'alt_main':
+                    end_mode = 'rejoin'
+                elif role == 'decoy_deadend':
+                    end_mode = 'deadend'
+                elif role == 'decoy_trap':
+                    end_mode = 'trap'
+                elif role == 'decoy_loopback':
+                    end_mode = 'loopback'
+                elif role == 'decoy_gate':
+                    end_mode = 'rejoin' if target else 'gate'
+                else:
+                    end_mode = 'rejoin' if target else ('return' if visit else 'deadend')
+
+            # Phase 2A boundary: forbid cross-sector walkable loopback / rejoin.
+            if target is not None:
+                target_sector = self.node_sectors.get(target)
+                if target_sector is not None and target_sector != sector_index:
+                    raise ValueError(
+                        f'Phase 2A forbids cross-sector walkable branch {branch_id!r} ({role}): '
+                        f'sector {sector_index} -> {target!r} (sector {target_sector})'
+                    )
+            if role == 'alt_main':
+                if not target:
+                    raise ValueError(f'alt_main branch {branch_id!r} must specify intra-sector rejoin "to"')
+                if visit or take:
+                    raise ValueError(f'alt_main branch {branch_id!r} runs in parallel with main (omit visit/take)')
+            elif role == 'decoy_deadend':
+                if target:
+                    raise ValueError(f'decoy_deadend branch {branch_id!r} must not reconnect via "to"')
+                if end_mode not in ('deadend', 'return'):
+                    raise ValueError(f'decoy_deadend branch {branch_id!r} requires end_mode deadend or return')
+            elif role == 'decoy_trap':
+                if target:
+                    raise ValueError(f'decoy_trap branch {branch_id!r} must not reconnect via "to"')
+                trap_mode = branch.get('trap_mode', 'death')
+                if trap_mode not in ('death', 'stuck'):
+                    raise ValueError(f'decoy_trap branch {branch_id!r}: trap_mode must be "death" or "stuck"')
+                if trap_mode == 'stuck' and not branch.get('recovery_strategy'):
+                    raise ValueError(
+                        f'decoy_trap branch {branch_id!r} (stuck) requires explicit "recovery_strategy"'
+                    )
+            elif role == 'decoy_loopback':
+                landing = branch.get('landing')
+                if landing is not None:
+                    if not isinstance(landing, dict):
+                        raise ValueError(f'decoy_loopback branch {branch_id!r}: landing must be an object')
+                    lsec = landing.get('sector', sector_index)
+                    if int(lsec) != sector_index:
+                        raise ValueError(
+                            f'Phase 2A forbids cross-sector walkable decoy_loopback {branch_id!r}: '
+                            f'sector {sector_index} -> sector {lsec}'
+                        )
+                elif target is None:
+                    raise ValueError(
+                        f'decoy_loopback branch {branch_id!r} requires intra-sector "landing" or "to"'
+                    )
+            elif role == 'decoy_gate':
+                gate = branch.get('gate')
+                if not isinstance(gate, dict) or gate.get('kind') not in ('ball_kind', 'latch'):
+                    raise ValueError(
+                        f'decoy_gate branch {branch_id!r} requires "gate" with kind "ball_kind" or "latch"'
+                    )
+                if gate['kind'] == 'ball_kind':
+                    if not gate.get('blocked_ball') or not gate.get('allowed_ball'):
+                        raise ValueError(
+                            f'decoy_gate branch {branch_id!r}: ball_kind gate requires blocked_ball and allowed_ball'
+                        )
+                    if gate['blocked_ball'] == gate['allowed_ball']:
+                        raise ValueError(
+                            f'decoy_gate branch {branch_id!r}: blocked_ball and allowed_ball must differ'
+                        )
+                elif not gate.get('required_latch'):
+                    raise ValueError(f'decoy_gate branch {branch_id!r}: latch gate requires required_latch')
+
         if not route:
             raise ValueError('a branch has a route of pieces')
         if visit and target:
@@ -398,7 +523,12 @@ class Layout:
             t.free_port = attachment['port']
             t.width = t.free_port.section.width
         self.points.append(list(p))
+        entry_pos_3d = [p[0], h + RISE, p[1]]
+        branch_pieces: list[dict] = []
+        branch_waypoints_3d: list[list[float]] = [list(entry_pos_3d)]
         for k, piece in enumerate(route, start=1):
+            sp, sh, sd, sw = t.p, t.h, t.d, t.width
+            p_ball_in = self.last_ball
             try:
                 lay_piece(self, sector_index, sector, piece, t)
             except ValueError as error:
@@ -409,12 +539,69 @@ class Layout:
             part = self._claim(sector_index, what, sector, t)
             part.index, part.branch = number, k
             part.origin = piece.origin
+            ep3 = [t.p[0], t.h + RISE, t.p[1]]
+            branch_pieces.append(
+                {
+                    'index': k,
+                    'step': part.step,
+                    'what': what,
+                    'entity_id': piece.origin.entity_id,
+                    'start_pos': [sp[0], sh + RISE, sp[1]],
+                    'end_pos': ep3,
+                    'start_heading': [sd[0], sd[1]],
+                    'end_heading': [t.d[0], t.d[1]],
+                    'width': max(float(sw), float(t.width)),
+                    'ball_in': p_ball_in,
+                    'ball_out': self.last_ball,
+                }
+            )
+            branch_waypoints_3d.append(list(ep3))
             self._branch(sector_index, sector, t, number)
+
+        branch_exit_ball = self.last_ball
         if target:
             self._join(target, t, sector, branch.get('to_port'))
             self.parts[t.step].joins = self.nodes[target][2]
+        elif end_mode in ('trap', 'loopback'):
+            if t.run is not None:
+                sector.rails.runs.append(t.run)
+                t.run = None
+        elif end_mode in ('deadend', 'gate', 'return'):
+            if t.run is not None or t.floor not in ('road', 'wide', 'area'):
+                raise ValueError(
+                    f'branch {branch_id!r} ({end_mode}) must end on a road, wide road, or area'
+                )
         elif t.run is not None or t.floor not in ('road', 'wide', 'area'):
             raise ValueError('a branch that comes back to no area ends on a road or an area')
+
+        self.branch_records.append(
+            {
+                'branch_id': branch_id,
+                'role': role or ('legacy_visit' if visit else ('legacy_take' if take else 'legacy')),
+                'end_mode': end_mode or ('rejoin' if target else ('return' if visit else 'deadend')),
+                'sector': sector_index,
+                'from_step': node,
+                'from_piece_index': number,
+                'to_node': target,
+                'to_step': self.nodes[target][2] if target and target in self.nodes else None,
+                'to_sector': self.node_sectors.get(target) if target else None,
+                'entry_pos': entry_pos_3d,
+                'entry_heading': [d[0], d[1]],
+                'exit_pos': [t.p[0], t.h + RISE, t.p[1]],
+                'exit_heading': [t.d[0], t.d[1]],
+                'entry_ball': ball,
+                'exit_ball': branch_exit_ball,
+                'pieces': branch_pieces,
+                'waypoints_3d': branch_waypoints_3d,
+                'gate': branch.get('gate'),
+                'trap_mode': branch.get('trap_mode'),
+                'recovery_strategy': branch.get('recovery_strategy'),
+                'landing': branch.get('landing'),
+                'end_wall_offset': branch.get('end_wall_offset'),
+                'expected_ball': branch.get('expected_ball'),
+            }
+        )
+
         if visit:
             if t.floor == 'area':
                 self.points.pop()  # its far side is shut: the ball turns in its middle

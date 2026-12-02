@@ -1048,6 +1048,13 @@ def _build(
             out / 'gameplay_semantics.json',
             compile_gameplay_semantics(layout, manifest),
         )
+    if getattr(layout, 'has_phase2a_routes', False) or route.get('routes_witness'):
+        from .witness import compile_routes_witness
+
+        project.write_json(
+            out / 'routes_witness.json',
+            compile_routes_witness(route, layout, fail_on_hazard=True),
+        )
     if assets.game:
         from ..view.scene import load_project
         from ..verify.scenery import check
