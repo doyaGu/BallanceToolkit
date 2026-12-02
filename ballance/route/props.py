@@ -16,13 +16,14 @@ import re
 import shutil
 from pathlib import Path
 
-from ..core.obj import Triangle, read_obj
+from ..core.obj import MAX_MESH_VERTICES, Triangle, read_obj
 from ..core.space import Volume, bounds
+from ..game.catalog import resolve_collision_groups
 from ..kit.sculpt import build_from_spec
 from .clashes import part_boxes
 from .spaces import SCENERY_MARGIN, part_id, route_space
 
-MAX_CKMESH_VERTICES = 65535
+MAX_CKMESH_VERTICES = MAX_MESH_VERTICES
 
 COLLISION_MODES = frozenset({'none', 'floor', 'wood', 'rail', 'railing', 'stopper'})
 SOUND_MODES = frozenset({'auto', 'stone', 'wood', 'metal', 'none'})
@@ -65,52 +66,7 @@ def _sanitize_stem(name: str) -> str:
 
 
 def _resolve_groups(collision: str, sound: str, shadow: str | bool) -> list[str]:
-    if collision not in COLLISION_MODES:
-        raise ValueError(f'unknown prop collision mode: {collision!r}')
-    if sound not in SOUND_MODES:
-        raise ValueError(f'unknown prop sound mode: {sound!r}')
-    if shadow != 'auto' and not isinstance(shadow, bool):
-        raise ValueError(f'prop shadow must be "auto" or boolean, got {shadow!r}')
-
-    groups: list[str] = []
-    if collision in ('floor', 'wood'):
-        groups.append('Phys_Floors')
-    elif collision in ('rail', 'railing'):
-        groups.append('Phys_FloorRails')
-    elif collision == 'stopper':
-        groups.append('Phys_FloorStopper')
-
-    resolved_sound = sound
-    if resolved_sound == 'auto':
-        resolved_sound = {
-            'none': 'none',
-            'stopper': 'none',
-            'floor': 'stone',
-            'wood': 'wood',
-            'rail': 'metal',
-            'railing': 'metal',
-        }[collision]
-
-    if resolved_sound == 'stone':
-        if collision == 'railing':
-            groups.append('Sound_HitID_01')
-        else:
-            groups.extend(['Sound_RollID_01', 'Sound_HitID_01'])
-    elif resolved_sound == 'wood':
-        if collision == 'railing':
-            groups.append('Sound_HitID_02')
-        else:
-            groups.extend(['Sound_RollID_02', 'Sound_HitID_02'])
-    elif resolved_sound == 'metal':
-        if collision == 'railing':
-            groups.append('Sound_HitID_03')
-        else:
-            groups.extend(['Sound_RollID_03', 'Sound_HitID_03'])
-
-    want_shadow = collision in ('floor', 'wood') if shadow == 'auto' else shadow
-    if want_shadow:
-        groups.append('Shadow')
-    return groups
+    return resolve_collision_groups(collision, sound, shadow)
 
 
 def _raw_obj_vertex_count(path: Path) -> int:

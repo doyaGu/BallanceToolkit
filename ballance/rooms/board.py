@@ -24,9 +24,10 @@ from ..core.nmo import Nmo
 from ..core.obj import (
     MAX_MESH_VERTICES as DEFAULT_MAX_MESH_VERTICES,
     Mesh,
-    append_faces,
-    extract_faces,
+    pack_tagged_meshes,
 )
+from ..core.registry import Registry
+from .catalog import ROOM_CATALOG
 from ..game.catalog import (
     LEVEL_GROUPS,
     STONE_FLOOR_GROUPS,
@@ -95,6 +96,7 @@ from .primitives import (
     turn_deg,
 )
 from .semantics import (
+    build_link_adjacency,
     check_board_runways,
     derive_board_semantics,
     stopper_entity_id as _stopper_entity_id,
@@ -339,18 +341,19 @@ class RoomBoard:
         sector: int | None = None,
         note: str = '',
     ) -> LinkSpec:
+        spec = ROOM_CATALOG.require_link(kind)
         tu, tv = self.tiles[u], self.tiles[v]
         opp = OPP_DIR[direction]
-        if kind != 'paper_lift':
+        if spec.opens_u:
             tu.open_sides.add(direction)
-        if kind not in ('drop',):
+        if spec.opens_v:
             tv.open_sides.add(opp)
-        if kind == 'lintel':
+        if spec.adds_lintel:
             tu.lintel_sides.add(direction)
             tv.lintel_sides.add(opp)
-        if kind == 'paper_lift':
+        if spec.creates_fan_hole:
             tu.has_fan_hole = True
-        if kind in ('plates', 'paper_slabs', 'drawbridge', 'switch_bridge', 'box_pit'):
+        if spec.sets_can_fall:
             tu.can_fall = True
             tv.can_fall = True
         if kind == 'switch_bridge' and switch_room and switch_room in self.tiles:
@@ -378,7 +381,7 @@ class RoomBoard:
         )
         self.links.append(link)
         self._adj_dir[(u, direction)] = (v, link)
-        if kind not in ('drop', 'paper_lift'):
+        if not spec.directed:
             self._adj_dir[(v, opp)] = (u, link)
         return link
 
@@ -420,6 +423,9 @@ class RoomBoard:
         self.goal_dir = entry_dir
         self.tiles[tile_id].open_sides.add(entry_dir)
 
+    def adjacent(self, tile_id: str, direction: DirName) -> tuple[str, LinkSpec] | None:
+        return self._adj_dir.get((tile_id, direction))
+
     def check_runways(self, max_pit_runway: float = 12.6) -> list[str]:
         return check_board_runways(self, max_pit_runway=max_pit_runway)
 
@@ -429,104 +435,87 @@ def _pack_tagged_stopper_chunks(
     max_vertices: int,
 ) -> list[tuple[Mesh, list[str]]]:
     """Pack per-stopper sub-meshes into <= max_vertices chunks while preserving exact owner IDs."""
-    chunks: list[tuple[Mesh, list[str]]] = []
-    current = Mesh()
-    owners: set[str] = set()
-    for owner_id, piece in entries:
-        if piece.face_count == 0:
-            continue
-        if current.face_count > 0 and current.count + piece.count > max_vertices:
-            chunks.append((current, sorted(owners)))
-            current = Mesh()
-            owners = set()
-        if piece.count > max_vertices:
-            for sub in piece.split(max_vertices):
-                chunks.append((sub, [owner_id]))
-            continue
-        append_faces(current, extract_faces(piece))
-        owners.add(owner_id)
-    if current.face_count > 0:
-        chunks.append((current, sorted(owners)))
-    return chunks
+    return pack_tagged_meshes((([owner_id], mesh) for owner_id, mesh in entries), max_vertices)
 
 
-def compile_board(
-    board: Any,
-    out_dir: Path,
-    elements_dir: Path,
-    nmo_bin: Path,
-    *,
-    out_nmo: Path | None = None,
-    max_mesh_vertices: int | None = None,
-) -> dict[str, Any]:
-    """Compile a `RoomBoard` (or compatible board) into a verified Virtools v8 `.nmo`
-    plus `gameplay_semantics.json` bound by stable entity IDs."""
-    max_verts = DEFAULT_MAX_MESH_VERTICES if max_mesh_vertices is None else int(max_mesh_vertices)
-    out_dir = out_dir.resolve()
-    if out_dir.exists():
-        shutil.rmtree(out_dir)
-    out_dir.mkdir(parents=True)
+def _y_band(y: float) -> str:
+    return f'y{round(y * 10):+05d}'
 
-    floor_buckets: dict[tuple[int, int, str], Mesh] = {}
-    floor_solids: dict[tuple[int, int, str], list[SolidBox]] = {}
-    wall_buckets: dict[tuple[int, int], Mesh] = {}
-    tagged_stoppers: list[tuple[str, Mesh]] = []
-    solids: list[SolidBox] = []
-    ramp_counter = 0
 
-    def y_band(y: float) -> str:
-        return f'y{round(y * 10):+05d}'
+def _tile_half_extent(tile: Any, direction: DirName) -> float:
+    if tile.native_pad == 'Floor_Start':
+        return START_OPENING
+    if tile.native_pad == 'Floor_Checkpoint':
+        return CHECKPOINT_OPENING
+    return tile.size / 2.0
 
-    def get_floor_mesh(sec: int, deck: int, tag: str) -> tuple[tuple[int, int, str], Mesh]:
+
+def _tile_wall_t(tile: Any) -> float:
+    if tile.no_walls or tile.native_pad is not None:
+        return 0.0
+    return (tile.size - tile.guide_width) / 2.0 if tile.guide_width is not None else WALL_T
+
+
+@dataclass
+class _BoardBuildState:
+    board: Any
+    out_dir: Path
+    max_verts: int
+    adjacency: dict[tuple[str, DirName], tuple[str, Any]]
+    floor_buckets: dict[tuple[int, int, str], Mesh] = field(default_factory=dict)
+    floor_solids: dict[tuple[int, int, str], list[SolidBox]] = field(default_factory=dict)
+    wall_buckets: dict[tuple[int, int], Mesh] = field(default_factory=dict)
+    tagged_stoppers: list[tuple[str, Mesh]] = field(default_factory=list)
+    solids: list[SolidBox] = field(default_factory=list)
+    elements: list[tuple[str, list[float], float, int, tuple[str, Any] | None]] = field(
+        default_factory=list
+    )
+    modules: list[tuple[str, list[float], float, int, tuple[str, Any] | None]] = field(
+        default_factory=list
+    )
+    module_floors: list[tuple[str, list[float], float, int]] = field(default_factory=list)
+    fan_housings: list[tuple[list[float], int]] = field(default_factory=list)
+    trafo_kinds_used: set[str] = field(default_factory=set)
+    checkpoint_tiles: list[Any] = field(default_factory=list)
+    ramp_counter: int = 0
+
+    def get_floor_mesh(self, sec: int, deck: int, tag: str) -> tuple[tuple[int, int, str], Mesh]:
         key = (sec, deck, tag)
-        if key not in floor_buckets:
-            floor_buckets[key] = Mesh()
-            floor_solids[key] = []
-        return key, floor_buckets[key]
+        if key not in self.floor_buckets:
+            self.floor_buckets[key] = Mesh()
+            self.floor_solids[key] = []
+        return key, self.floor_buckets[key]
 
-    def get_wall_mesh(sec: int, deck: int) -> Mesh:
+    def get_wall_mesh(self, sec: int, deck: int) -> Mesh:
         key = (sec, deck)
-        if key not in wall_buckets:
-            wall_buckets[key] = Mesh()
-        return wall_buckets[key]
+        if key not in self.wall_buckets:
+            self.wall_buckets[key] = Mesh()
+        return self.wall_buckets[key]
 
-    def record_floor_solids(key: tuple[int, int, str], start_idx: int) -> None:
-        for item in solids[start_idx:]:
+    def record_floor_solids(self, key: tuple[int, int, str], start_idx: int) -> None:
+        for item in self.solids[start_idx:]:
             if not item[6].endswith((':wL', ':wR')):
-                floor_solids[key].append(item)
+                self.floor_solids[key].append(item)
 
-    elements: list[tuple[str, list[float], float, int, tuple[str, Any] | None]] = []
-    modules: list[tuple[str, list[float], float, int, tuple[str, Any] | None]] = []
-    module_floors: list[tuple[str, list[float], float, int]] = []
-    fan_housings: list[tuple[list[float], int]] = []
-    trafo_kinds_used: set[str] = set()
-    checkpoint_tiles: list[Any] = []
+    def next_ramp_tag(self) -> str:
+        self.ramp_counter += 1
+        return f'ramp_{self.ramp_counter:02d}'
 
-    def tile_half_extent(tile: Any, direction: DirName) -> float:
-        if tile.native_pad == 'Floor_Start':
-            return START_OPENING
-        if tile.native_pad == 'Floor_Checkpoint':
-            return CHECKPOINT_OPENING
-        return tile.size / 2.0
 
-    def tile_wall_t(tile: Any) -> float:
-        if tile.no_walls or tile.native_pad is not None:
-            return 0.0
-        return (tile.size - tile.guide_width) / 2.0 if tile.guide_width is not None else WALL_T
-
-    # Ensure switch_room sides are opened before wall emission.
-    for lk in board.links:
-        if lk.kind == 'switch_bridge' and lk.switch_room and lk.switch_room in board.tiles:
-            dx, dz = DIR_VEC[lk.direction]
+def _emit_board_tiles(ctx: _BoardBuildState) -> None:
+    """Emit floor tiles, Floor_Trafo_* pedestals, tagged stoppers, and disjoint walls."""
+    board = ctx.board
+    for link in board.links:
+        if link.kind == 'switch_bridge' and link.switch_room and link.switch_room in board.tiles:
+            dx, dz = DIR_VEC[link.direction]
             rx, rz = right_of(dx, dz)
-            sign = 1.0 if lk.switch_side == 'right' else -1.0
+            sign = 1.0 if link.switch_side == 'right' else -1.0
             out_dx, out_dz = sign * rx, sign * rz
-            board.tiles[lk.switch_room].open_sides.add(OPP_DIR[dir_name_of(out_dx, out_dz)])
+            board.tiles[link.switch_room].open_sides.add(OPP_DIR[dir_name_of(out_dx, out_dz)])
 
-    # --- A. Floor tiles, Floor_Trafo_* pedestals, tagged stoppers, and disjoint walls ---
     for t in board.tiles.values():
-        hx = tile_half_extent(t, '+x')
-        hz = tile_half_extent(t, '+z')
+        hx = _tile_half_extent(t, '+x')
+        hz = _tile_half_extent(t, '+z')
         sx0, sx1 = t.cx - hx, t.cx + hx
         sz0, sz1 = t.cz - hz, t.cz + hz
         y = t.cy
@@ -541,10 +530,10 @@ def compile_board(
                     add_textured_box(sm, sx0, sx1, y + 0.1, y + 4.5, sz1 - 0.3, sz1, 'Floor_Stopper_Wood', 'Floor_Stopper_Wood')
                 elif dname == '-z':
                     add_textured_box(sm, sx0, sx1, y + 0.1, y + 4.5, sz0, sz0 + 0.3, 'Floor_Stopper_Wood', 'Floor_Stopper_Wood')
-                tagged_stoppers.append((_stopper_entity_id(t.id, dname), sm))
+                ctx.tagged_stoppers.append((_stopper_entity_id(t.id, dname), sm))
 
         if t.native_pad == 'Floor_Checkpoint':
-            checkpoint_tiles.append(t)
+            ctx.checkpoint_tiles.append(t)
             continue
         if t.native_pad == 'Floor_Start':
             continue
@@ -552,30 +541,30 @@ def compile_board(
         hs = t.size / 2.0
         x0, x1 = t.cx - hs, t.cx + hs
         z0, z1 = t.cz - hs, t.cz + hs
-        fkey, floor_mesh = get_floor_mesh(t.sector, t.deck, y_band(y))
-        wall_mesh = get_wall_mesh(t.sector, t.deck)
-        s0 = len(solids)
+        fkey, floor_mesh = ctx.get_floor_mesh(t.sector, t.deck, _y_band(y))
+        wall_mesh = ctx.get_wall_mesh(t.sector, t.deck)
+        s0 = len(ctx.solids)
 
         if t.has_fan_hole or t.trafo is not None:
             hx0, hx1 = t.cx - 2.5, t.cx + 2.5
             hz0, hz1 = t.cz - 2.5, t.cz + 2.5
             if hx0 - x0 > 1e-4:
-                add_textured_box(floor_mesh, x0, hx0, y - FLOOR_D, y, z0, z1, t.top_mat, 'Floor_Side', solids=solids, label=f'floor:{t.id}:W')
+                add_textured_box(floor_mesh, x0, hx0, y - FLOOR_D, y, z0, z1, t.top_mat, 'Floor_Side', solids=ctx.solids, label=f'floor:{t.id}:W')
             if x1 - hx1 > 1e-4:
-                add_textured_box(floor_mesh, hx1, x1, y - FLOOR_D, y, z0, z1, t.top_mat, 'Floor_Side', solids=solids, label=f'floor:{t.id}:E')
+                add_textured_box(floor_mesh, hx1, x1, y - FLOOR_D, y, z0, z1, t.top_mat, 'Floor_Side', solids=ctx.solids, label=f'floor:{t.id}:E')
             if hz0 - z0 > 1e-4:
-                add_textured_box(floor_mesh, hx0, hx1, y - FLOOR_D, y, z0, hz0, t.top_mat, 'Floor_Side', solids=solids, label=f'floor:{t.id}:S')
+                add_textured_box(floor_mesh, hx0, hx1, y - FLOOR_D, y, z0, hz0, t.top_mat, 'Floor_Side', solids=ctx.solids, label=f'floor:{t.id}:S')
             if z1 - hz1 > 1e-4:
-                add_textured_box(floor_mesh, hx0, hx1, y - FLOOR_D, y, hz1, z1, t.top_mat, 'Floor_Side', solids=solids, label=f'floor:{t.id}:N')
+                add_textured_box(floor_mesh, hx0, hx1, y - FLOOR_D, y, hz1, z1, t.top_mat, 'Floor_Side', solids=ctx.solids, label=f'floor:{t.id}:N')
 
             if t.has_fan_hole:
-                record_floor_solids(fkey, s0)
-                fan_housings.append(([t.cx, y, t.cz], t.sector))
-                modules.append(('P_Modul_18', [t.cx, y - FAN_BELOW, t.cz], 0.0, t.sector, None))
-                solids.append((hx0, hx1, y - 3.07, y + 0.35, hz0, hz1, f'fan:{t.id}'))
+                ctx.record_floor_solids(fkey, s0)
+                ctx.fan_housings.append(([t.cx, y, t.cz], t.sector))
+                ctx.modules.append(('P_Modul_18', [t.cx, y - FAN_BELOW, t.cz], 0.0, t.sector, None))
+                ctx.solids.append((hx0, hx1, y - 3.07, y + 0.35, hz0, hz1, f'fan:{t.id}'))
             elif t.trafo is not None:
                 mat = f'Floor_Trafo_{t.trafo}'
-                trafo_kinds_used.add(t.trafo)
+                ctx.trafo_kinds_used.add(t.trafo)
                 add_trafo_pad(floor_mesh, t.cx, t.cz, y, mat)
                 floor_mesh.quad(
                     'Floor_Side',
@@ -585,17 +574,17 @@ def compile_board(
                     ((hx1, y - FLOOR_D, hz1), (1.0, 1.0)),
                     ((hx0, y - FLOOR_D, hz1), (0.0, 1.0)),
                 )
-                solids.append((hx0, hx1, y - FLOOR_D, y, hz0, hz1, f'trafo_pad:{t.id}'))
-                record_floor_solids(fkey, s0)
-                elements.append((f'P_Trafo_{t.trafo}', [t.cx, y + TRAFO_LIFTS[t.trafo], t.cz], 0.0, t.sector, None))
+                ctx.solids.append((hx0, hx1, y - FLOOR_D, y, hz0, hz1, f'trafo_pad:{t.id}'))
+                ctx.record_floor_solids(fkey, s0)
+                ctx.elements.append((f'P_Trafo_{t.trafo}', [t.cx, y + TRAFO_LIFTS[t.trafo], t.cz], 0.0, t.sector, None))
         else:
-            add_textured_box(floor_mesh, x0, x1, y - FLOOR_D, y, z0, z1, t.top_mat, 'Floor_Side', solids=solids, label=f'floor:{t.id}')
-            record_floor_solids(fkey, s0)
+            add_textured_box(floor_mesh, x0, x1, y - FLOOR_D, y, z0, z1, t.top_mat, 'Floor_Side', solids=ctx.solids, label=f'floor:{t.id}')
+            ctx.record_floor_solids(fkey, s0)
 
         if t.no_walls:
             continue
 
-        wt = tile_wall_t(t)
+        wt = _tile_wall_t(t)
         b_len = 2.0 if t.bevel_entrances else 0.0
         tip_t = 0.08
         has_nx = '-x' not in t.open_sides
@@ -606,507 +595,585 @@ def compile_board(
         for dname in ('+x', '-x', '+z', '-z'):
             if dname not in t.open_sides:
                 if dname in ('+x', '-x'):
-                    bev_lo = b_len if (b_len > 0 and board._adj_dir.get((t.id, '-z')) and board._adj_dir[(t.id, '-z')][1].kind == 'open') else 0.0
-                    bev_hi = b_len if (b_len > 0 and board._adj_dir.get((t.id, '+z')) and board._adj_dir[(t.id, '+z')][1].kind == 'open') else 0.0
+                    bev_lo = b_len if (b_len > 0 and ctx.adjacency.get((t.id, '-z')) and ctx.adjacency[(t.id, '-z')][1].kind == 'open') else 0.0
+                    bev_hi = b_len if (b_len > 0 and ctx.adjacency.get((t.id, '+z')) and ctx.adjacency[(t.id, '+z')][1].kind == 'open') else 0.0
                     za, zb = z0 + bev_lo, z1 - bev_hi
                     if dname == '+x':
-                        add_textured_box(wall_mesh, x1 - wt, x1, y, y + WALL_H, za, zb, 'Floor_Top_Flat', 'Floor_Side', solids=solids, label=f'wall:{t.id}:+x')
+                        add_textured_box(wall_mesh, x1 - wt, x1, y, y + WALL_H, za, zb, 'Floor_Top_Flat', 'Floor_Side', solids=ctx.solids, label=f'wall:{t.id}:+x')
                         if bev_lo > 0:
-                            add_convex_quad_prism(wall_mesh, [(x1 - tip_t, z0), (x1, z0), (x1, za), (x1 - wt, za)], y, y + WALL_H, 'Floor_Top_Flat', 'Floor_Side', solids=solids, label=f'bevel:{t.id}:+x:-z')
+                            add_convex_quad_prism(wall_mesh, [(x1 - tip_t, z0), (x1, z0), (x1, za), (x1 - wt, za)], y, y + WALL_H, 'Floor_Top_Flat', 'Floor_Side', solids=ctx.solids, label=f'bevel:{t.id}:+x:-z')
                         if bev_hi > 0:
-                            add_convex_quad_prism(wall_mesh, [(x1 - wt, zb), (x1, zb), (x1, z1), (x1 - tip_t, z1)], y, y + WALL_H, 'Floor_Top_Flat', 'Floor_Side', solids=solids, label=f'bevel:{t.id}:+x:+z')
+                            add_convex_quad_prism(wall_mesh, [(x1 - wt, zb), (x1, zb), (x1, z1), (x1 - tip_t, z1)], y, y + WALL_H, 'Floor_Top_Flat', 'Floor_Side', solids=ctx.solids, label=f'bevel:{t.id}:+x:+z')
                     else:
-                        add_textured_box(wall_mesh, x0, x0 + wt, y, y + WALL_H, za, zb, 'Floor_Top_Flat', 'Floor_Side', solids=solids, label=f'wall:{t.id}:-x')
+                        add_textured_box(wall_mesh, x0, x0 + wt, y, y + WALL_H, za, zb, 'Floor_Top_Flat', 'Floor_Side', solids=ctx.solids, label=f'wall:{t.id}:-x')
                         if bev_lo > 0:
-                            add_convex_quad_prism(wall_mesh, [(x0, z0), (x0 + tip_t, z0), (x0 + wt, za), (x0, za)], y, y + WALL_H, 'Floor_Top_Flat', 'Floor_Side', solids=solids, label=f'bevel:{t.id}:-x:-z')
+                            add_convex_quad_prism(wall_mesh, [(x0, z0), (x0 + tip_t, z0), (x0 + wt, za), (x0, za)], y, y + WALL_H, 'Floor_Top_Flat', 'Floor_Side', solids=ctx.solids, label=f'bevel:{t.id}:-x:-z')
                         if bev_hi > 0:
-                            add_convex_quad_prism(wall_mesh, [(x0, zb), (x0 + wt, zb), (x0 + tip_t, z1), (x0, z1)], y, y + WALL_H, 'Floor_Top_Flat', 'Floor_Side', solids=solids, label=f'bevel:{t.id}:-x:+z')
+                            add_convex_quad_prism(wall_mesh, [(x0, zb), (x0 + wt, zb), (x0 + tip_t, z1), (x0, z1)], y, y + WALL_H, 'Floor_Top_Flat', 'Floor_Side', solids=ctx.solids, label=f'bevel:{t.id}:-x:+z')
                 else:
-                    bev_lo = b_len if (b_len > 0 and not has_nx and board._adj_dir.get((t.id, '-x')) and board._adj_dir[(t.id, '-x')][1].kind == 'open') else 0.0
-                    bev_hi = b_len if (b_len > 0 and not has_px and board._adj_dir.get((t.id, '+x')) and board._adj_dir[(t.id, '+x')][1].kind == 'open') else 0.0
+                    bev_lo = b_len if (b_len > 0 and not has_nx and ctx.adjacency.get((t.id, '-x')) and ctx.adjacency[(t.id, '-x')][1].kind == 'open') else 0.0
+                    bev_hi = b_len if (b_len > 0 and not has_px and ctx.adjacency.get((t.id, '+x')) and ctx.adjacency[(t.id, '+x')][1].kind == 'open') else 0.0
                     xa, xb = x_in0 + bev_lo, x_in1 - bev_hi
                     if dname == '+z':
-                        add_textured_box(wall_mesh, xa, xb, y, y + WALL_H, z1 - wt, z1, 'Floor_Top_Flat', 'Floor_Side', solids=solids, label=f'wall:{t.id}:+z')
+                        add_textured_box(wall_mesh, xa, xb, y, y + WALL_H, z1 - wt, z1, 'Floor_Top_Flat', 'Floor_Side', solids=ctx.solids, label=f'wall:{t.id}:+z')
                         if bev_lo > 0:
-                            add_convex_quad_prism(wall_mesh, [(x_in0, z1 - tip_t), (xa, z1 - wt), (xa, z1), (x_in0, z1)], y, y + WALL_H, 'Floor_Top_Flat', 'Floor_Side', solids=solids, label=f'bevel:{t.id}:+z:-x')
+                            add_convex_quad_prism(wall_mesh, [(x_in0, z1 - tip_t), (xa, z1 - wt), (xa, z1), (x_in0, z1)], y, y + WALL_H, 'Floor_Top_Flat', 'Floor_Side', solids=ctx.solids, label=f'bevel:{t.id}:+z:-x')
                         if bev_hi > 0:
-                            add_convex_quad_prism(wall_mesh, [(xb, z1 - wt), (x_in1, z1 - tip_t), (x_in1, z1), (xb, z1)], y, y + WALL_H, 'Floor_Top_Flat', 'Floor_Side', solids=solids, label=f'bevel:{t.id}:+z:+x')
+                            add_convex_quad_prism(wall_mesh, [(xb, z1 - wt), (x_in1, z1 - tip_t), (x_in1, z1), (xb, z1)], y, y + WALL_H, 'Floor_Top_Flat', 'Floor_Side', solids=ctx.solids, label=f'bevel:{t.id}:+z:+x')
                     else:
-                        add_textured_box(wall_mesh, xa, xb, y, y + WALL_H, z0, z0 + wt, 'Floor_Top_Flat', 'Floor_Side', solids=solids, label=f'wall:{t.id}:-z')
+                        add_textured_box(wall_mesh, xa, xb, y, y + WALL_H, z0, z0 + wt, 'Floor_Top_Flat', 'Floor_Side', solids=ctx.solids, label=f'wall:{t.id}:-z')
                         if bev_lo > 0:
-                            add_convex_quad_prism(wall_mesh, [(x_in0, z0), (xa, z0), (xa, z0 + wt), (x_in0, z0 + tip_t)], y, y + WALL_H, 'Floor_Top_Flat', 'Floor_Side', solids=solids, label=f'bevel:{t.id}:-z:-x')
+                            add_convex_quad_prism(wall_mesh, [(x_in0, z0), (xa, z0), (xa, z0 + wt), (x_in0, z0 + tip_t)], y, y + WALL_H, 'Floor_Top_Flat', 'Floor_Side', solids=ctx.solids, label=f'bevel:{t.id}:-z:-x')
                         if bev_hi > 0:
-                            add_convex_quad_prism(wall_mesh, [(xb, z0), (x_in1, z0), (x_in1, z0 + tip_t), (xb, z0 + wt)], y, y + WALL_H, 'Floor_Top_Flat', 'Floor_Side', solids=solids, label=f'bevel:{t.id}:-z:+x')
+                            add_convex_quad_prism(wall_mesh, [(xb, z0), (x_in1, z0), (x_in1, z0 + tip_t), (xb, z0 + wt)], y, y + WALL_H, 'Floor_Top_Flat', 'Floor_Side', solids=ctx.solids, label=f'bevel:{t.id}:-z:+x')
 
-    # --- B. Connectors, lintels, pits, lifts, and stock PH modules ---
+
+@dataclass(frozen=True)
+class _LinkFrame:
+    link: Any
+    tu: Any
+    tv: Any
+    dx: int
+    dz: int
+    rx: float
+    rz: float
+    u_edge_x: float
+    u_edge_z: float
+    v_edge_x: float
+    v_edge_z: float
+    gap: float
+    y: float
+    link_wall: Mesh
+
+
+def _emit_approach_pads(
+    ctx: _BoardBuildState,
+    lf: _LinkFrame,
+    pad_each: float,
+    prefix: str,
+    width: float = 5.0,
+) -> None:
+    if pad_each <= 0.01:
+        return
+    ukey, umesh = ctx.get_floor_mesh(lf.tu.sector, lf.tu.deck, _y_band(lf.y))
+    s0 = len(ctx.solids)
+    _add_bridge_corridor(
+        umesh,
+        lf.link_wall,
+        lf.u_edge_x,
+        lf.u_edge_z,
+        lf.dx,
+        lf.dz,
+        pad_each,
+        lf.y,
+        width=width,
+        walls=False,
+        top_mat='Floor_Top_Flat',
+        solids=ctx.solids,
+        label=f'{prefix}_u:{lf.link.u}',
+    )
+    ctx.record_floor_solids(ukey, s0)
+    vkey, vmesh = ctx.get_floor_mesh(lf.tv.sector, lf.tv.deck, _y_band(lf.y))
+    s0 = len(ctx.solids)
+    _add_bridge_corridor(
+        vmesh,
+        lf.link_wall,
+        lf.v_edge_x - lf.dx * pad_each,
+        lf.v_edge_z - lf.dz * pad_each,
+        lf.dx,
+        lf.dz,
+        pad_each,
+        lf.y,
+        width=width,
+        walls=False,
+        top_mat='Floor_Top_Flat',
+        solids=ctx.solids,
+        label=f'{prefix}_v:{lf.link.v}',
+    )
+    ctx.record_floor_solids(vkey, s0)
+
+
+LINK_EMITTERS: Registry = Registry('room_link_emitter')
+
+
+@LINK_EMITTERS.decorator('open')
+def _emit_open_link(ctx: _BoardBuildState, lf: _LinkFrame) -> None:
+    if lf.gap <= 0.01:
+        return
+    tu, tv, lk = lf.tu, lf.tv, lf.link
+    is_classic_narrow = (
+        tu.native_pad is not None or tv.native_pad is not None or tu.no_walls or tv.no_walls
+    )
+    if abs(tu.cy - tv.cy) > 1e-3:
+        rkey, rmesh = ctx.get_floor_mesh(lk.sector, min(tu.deck, tv.deck), ctx.next_ramp_tag())
+        s0 = len(ctx.solids)
+        _add_sloped_corridor(
+            rmesh,
+            lf.link_wall,
+            lf.u_edge_x,
+            lf.u_edge_z,
+            lf.dx,
+            lf.dz,
+            lf.gap,
+            tu.cy,
+            tv.cy,
+            width=5.0 if is_classic_narrow else 6.5,
+            walls=not is_classic_narrow,
+            top_mat='Floor_Top_Flat' if is_classic_narrow else 'Floor_Top_Boderless',
+            solids=ctx.solids,
+            label=f'ramp:{lk.u}->{lk.v}',
+        )
+        ctx.record_floor_solids(rkey, s0)
+    else:
+        fkey, fmesh = ctx.get_floor_mesh(lk.sector, tu.deck, _y_band(lf.y))
+        s0 = len(ctx.solids)
+        _add_bridge_corridor(
+            fmesh,
+            lf.link_wall,
+            lf.u_edge_x,
+            lf.u_edge_z,
+            lf.dx,
+            lf.dz,
+            lf.gap,
+            lf.y,
+            width=5.0 if is_classic_narrow else 6.5,
+            walls=not is_classic_narrow,
+            top_mat='Floor_Top_Flat' if is_classic_narrow else 'Floor_Top_Boderless',
+            solids=ctx.solids,
+            label=f'corr:{lk.u}->{lk.v}',
+        )
+        ctx.record_floor_solids(fkey, s0)
+
+
+@LINK_EMITTERS.decorator('lintel')
+def _emit_lintel_link(ctx: _BoardBuildState, lf: _LinkFrame) -> None:
+    tv, lk = lf.tv, lf.link
+    v_wt = _tile_wall_t(tv)
+    d_left = dir_name_of(-lf.rx, -lf.rz)
+    d_right = dir_name_of(lf.rx, lf.rz)
+    c_lo = -(tv.size / 2.0 - (v_wt if d_left not in tv.open_sides else WALL_T))
+    c_hi = +(tv.size / 2.0 - (v_wt if d_right not in tv.open_sides else WALL_T))
+    _add_oriented_box(
+        ctx.get_wall_mesh(tv.sector, tv.deck),
+        lf.v_edge_x,
+        lf.v_edge_z,
+        lf.dx,
+        lf.dz,
+        0.0,
+        0.7,
+        tv.cy + LINTEL_BOTTOM,
+        tv.cy + WALL_H,
+        c_lo,
+        c_hi,
+        'Floor_Wood',
+        'Floor_Wood',
+        solids=ctx.solids,
+        label=f'lintel:{lk.u}->{lk.v}',
+    )
+    _emit_open_link(ctx, lf)
+
+
+@LINK_EMITTERS.decorator('box_pit')
+def _emit_box_pit_link(ctx: _BoardBuildState, lf: _LinkFrame) -> None:
+    lk, tu, y = lf.link, lf.tu, lf.y
+    pw = PIT_WIDTH / 2.0
+    pit_wt = max(WALL_T, (tu.size - PIT_WIDTH) / 2.0)
+    depth = lk.pit_capacity * BOX_SIZE + 0.08
+    mid_x = (lf.u_edge_x + lf.v_edge_x) / 2.0
+    mid_z = (lf.u_edge_z + lf.v_edge_z) / 2.0
+    hl = lf.gap / 2.0
+    pkey, pmesh = ctx.get_floor_mesh(lk.sector, tu.deck, f'pit_{lk.pit_id or lk.u}')
+    s0 = len(ctx.solids)
+    _add_oriented_box(
+        pmesh,
+        mid_x,
+        mid_z,
+        lf.dx,
+        lf.dz,
+        -hl,
+        hl,
+        y - depth - 2.0,
+        y - depth,
+        -pw - pit_wt,
+        pw + pit_wt,
+        'Floor_Top_Boderless',
+        'Floor_Side',
+        solids=ctx.solids,
+        label=f'pit:{lk.pit_id}:bottom',
+    )
+    ctx.record_floor_solids(pkey, s0)
+    if depth > FLOOR_D + 1e-3:
+        for a0, a1, side_lbl in ((-hl - 0.6, -hl, 'front_low'), (hl, hl + 0.6, 'back_low')):
+            _add_oriented_box(
+                lf.link_wall,
+                mid_x,
+                mid_z,
+                lf.dx,
+                lf.dz,
+                a0,
+                a1,
+                y - depth,
+                y - FLOOR_D,
+                -pw,
+                pw,
+                'Floor_Top_Flat',
+                'Floor_Side',
+                solids=ctx.solids,
+                label=f'pit:{lk.pit_id}:{side_lbl}',
+            )
+    for c0, c1, side_lbl in ((-pw - pit_wt, -pw, 'left_wall'), (pw, pw + pit_wt, 'right_wall')):
+        _add_oriented_box(
+            lf.link_wall,
+            mid_x,
+            mid_z,
+            lf.dx,
+            lf.dz,
+            -hl,
+            hl,
+            y - depth,
+            y + WALL_H,
+            c0,
+            c1,
+            'Floor_Top_Flat',
+            'Floor_Side',
+            solids=ctx.solids,
+            label=f'pit:{lk.pit_id}:{side_lbl}',
+        )
+
+
+@LINK_EMITTERS.decorator('plates')
+def _emit_plates_link(ctx: _BoardBuildState, lf: _LinkFrame) -> None:
+    lk = lf.link
+    need_gap, along, below = BRIDGES['P_Modul_29']
+    pad_each = max(0.0, (lf.gap - need_gap) / 2.0)
+    _emit_approach_pads(ctx, lf, pad_each, 'plates')
+    mx = lf.u_edge_x + lf.dx * (pad_each + along)
+    mz = lf.u_edge_z + lf.dz * (pad_each + along)
+    ctx.modules.append(('P_Modul_29', [mx, lf.y - below, mz], turn_deg(lf.dx, lf.dz), lk.sector, None))
+
+
+@LINK_EMITTERS.decorator('paper_slabs')
+def _emit_paper_slabs_link(ctx: _BoardBuildState, lf: _LinkFrame) -> None:
+    lk = lf.link
+    step = SLAB + SLAB_GAP
+    need_gap = step * lk.slab_count + SLAB_GAP
+    pad_each = max(0.0, (lf.gap - need_gap) / 2.0)
+    _emit_approach_pads(ctx, lf, pad_each, 'slabs')
+    turn = turn_deg(-lf.dx, -lf.dz)
+    for k in range(lk.slab_count):
+        along = pad_each + SLAB_GAP + SLAB / 2.0 + step * k
+        mx = lf.u_edge_x + lf.dx * along
+        mz = lf.u_edge_z + lf.dz * along
+        ctx.modules.append(('P_Modul_41', [mx, lf.y, mz], turn, lk.sector, None))
+
+
+@LINK_EMITTERS.decorator('drawbridge')
+def _emit_drawbridge_link(ctx: _BoardBuildState, lf: _LinkFrame) -> None:
+    lk, tu, tv, y = lf.link, lf.tu, lf.tv, lf.y
+    need_gap = ROOM_CATALOG.require_link('drawbridge').span or 20.0
+    pad_each = max(0.0, (lf.gap - need_gap) / 2.0)
+    _emit_approach_pads(ctx, lf, pad_each, 'db')
+    mx = lf.u_edge_x + lf.dx * (pad_each + DRAWBRIDGE_HINGE)
+    mz = lf.u_edge_z + lf.dz * (pad_each + DRAWBRIDGE_HINGE)
+    turn = turn_deg(-lf.dx, -lf.dz)
+    tag = ('latch', lk.latch_id) if lk.latch_id else None
+    ctx.modules.append(('P_Modul_25', [mx, y, mz], turn, lk.sector, tag))
+    ctx.module_floors.append(('P_Modul_25', [mx, y, mz], turn, lk.sector))
+    d_left = dir_name_of(-lf.rx, -lf.rz)
+    d_right = dir_name_of(lf.rx, lf.rz)
+    for tile_end, ex, ez, a0, a1, side_lbl in (
+        (tu, lf.u_edge_x, lf.u_edge_z, -0.5, 0.0, 'u'),
+        (tv, lf.v_edge_x, lf.v_edge_z, 0.0, 0.5, 'v'),
+    ):
+        twt = _tile_wall_t(tile_end)
+        for sign, side_d in ((-1.0, d_left), (1.0, d_right)):
+            outer = tile_end.size / 2.0 - (twt if side_d not in tile_end.open_sides else 0.0)
+            if outer > 2.5 + 1e-3:
+                c0, c1 = sorted((sign * 2.5, sign * outer))
+                _add_oriented_box(
+                    ctx.get_wall_mesh(tile_end.sector, tile_end.deck),
+                    ex,
+                    ez,
+                    lf.dx,
+                    lf.dz,
+                    a0,
+                    a1,
+                    y,
+                    y + WALL_H,
+                    c0,
+                    c1,
+                    'Floor_Top_Flat',
+                    'Floor_Side',
+                    solids=ctx.solids,
+                    label=f'db_jamb:{lk.latch_id}:{side_lbl}:{side_d}',
+                )
+
+
+@LINK_EMITTERS.decorator('switch_bridge')
+def _emit_switch_bridge_link(ctx: _BoardBuildState, lf: _LinkFrame) -> None:
+    lk, tu, y = lf.link, lf.tu, lf.y
+    need_gap = 2 * SWITCH_SPAN
+    pad_each = max(0.0, (lf.gap - need_gap) / 2.0)
+    _emit_approach_pads(ctx, lf, pad_each, 'sb')
+    sign = 1.0 if lk.switch_side == 'right' else -1.0
+    out_dx, out_dz = sign * lf.rx, sign * lf.rz
+    mid_along = pad_each + SWITCH_SPAN
+    mx = lf.u_edge_x + lf.dx * mid_along + out_dx * SWITCH_MODULE
+    mz = lf.u_edge_z + lf.dz * mid_along + out_dz * SWITCH_MODULE
+    turn = turn_deg(out_dx, out_dz)
+    tag = ('latch', lk.latch_id) if lk.latch_id else None
+    ctx.modules.append(('P_Modul_37', [mx, y, mz], turn, lk.sector, tag))
+    ctx.module_floors.append(('P_Modul_37', [mx, y, mz], turn, lk.sector))
+    ckey, cmesh = ctx.get_floor_mesh(lk.sector, tu.deck, _y_band(y))
+    s0 = len(ctx.solids)
+    _add_bridge_corridor(
+        cmesh,
+        lf.link_wall,
+        lf.u_edge_x + lf.dx * pad_each,
+        lf.u_edge_z + lf.dz * pad_each,
+        lf.dx,
+        lf.dz,
+        0.25,
+        y,
+        width=5.0,
+        walls=False,
+        top_mat='Floor_Top_Flat',
+        solids=ctx.solids,
+        label=f'sb_col_u:{lk.latch_id}',
+    )
+    _add_bridge_corridor(
+        cmesh,
+        lf.link_wall,
+        lf.v_edge_x - lf.dx * (pad_each + 0.25),
+        lf.v_edge_z - lf.dz * (pad_each + 0.25),
+        lf.dx,
+        lf.dz,
+        0.25,
+        y,
+        width=5.0,
+        walls=False,
+        top_mat='Floor_Top_Flat',
+        solids=ctx.solids,
+        label=f'sb_col_v:{lk.latch_id}',
+    )
+    ctx.record_floor_solids(ckey, s0)
+    if lk.switch_room and lk.switch_room in ctx.board.tiles:
+        sr = ctx.board.tiles[lk.switch_room]
+        pad_outer_x = mx + out_dx * 8.73
+        pad_outer_z = mz + out_dz * 8.73
+        sr_near_x = sr.cx - out_dx * (sr.size / 2.0)
+        sr_near_z = sr.cz - out_dz * (sr.size / 2.0)
+        conn_len = (sr_near_x - pad_outer_x) * out_dx + (sr_near_z - pad_outer_z) * out_dz
+        if conn_len > 0.05:
+            if sr.cy - y >= 3.5:
+                cliff_drop = 2.5
+                y_top_ramp = sr.cy - cliff_drop
+                rkey, rmesh = ctx.get_floor_mesh(lk.sector, tu.deck, ctx.next_ramp_tag())
+                s0 = len(ctx.solids)
+                _add_sloped_corridor(
+                    rmesh,
+                    lf.link_wall,
+                    pad_outer_x,
+                    pad_outer_z,
+                    out_dx,
+                    out_dz,
+                    conn_len,
+                    y,
+                    y_top_ramp,
+                    width=5.0,
+                    walls=True,
+                    wall_h=WALL_H + cliff_drop,
+                    top_mat='Floor_Top_Flat',
+                    solids=ctx.solids,
+                    label=f'sb_pad_chute:{lk.latch_id}',
+                )
+                ctx.record_floor_solids(rkey, s0)
+            elif abs(sr.cy - y) > 1e-3:
+                rkey, rmesh = ctx.get_floor_mesh(lk.sector, tu.deck, ctx.next_ramp_tag())
+                s0 = len(ctx.solids)
+                _add_sloped_corridor(
+                    rmesh,
+                    lf.link_wall,
+                    pad_outer_x,
+                    pad_outer_z,
+                    out_dx,
+                    out_dz,
+                    conn_len,
+                    y,
+                    sr.cy,
+                    width=5.0,
+                    walls=True,
+                    top_mat='Floor_Top_Flat',
+                    solids=ctx.solids,
+                    label=f'sb_pad_ramp:{lk.latch_id}',
+                )
+                ctx.record_floor_solids(rkey, s0)
+            else:
+                s0 = len(ctx.solids)
+                _add_bridge_corridor(
+                    cmesh,
+                    lf.link_wall,
+                    pad_outer_x,
+                    pad_outer_z,
+                    out_dx,
+                    out_dz,
+                    conn_len,
+                    y,
+                    width=5.0,
+                    walls=False,
+                    top_mat='Floor_Top_Flat',
+                    solids=ctx.solids,
+                    label=f'sb_pad_conn:{lk.latch_id}',
+                )
+                ctx.record_floor_solids(ckey, s0)
+        sr.open_sides.add(OPP_DIR[dir_name_of(out_dx, out_dz)])
+
+
+@LINK_EMITTERS.decorator('paper_lift')
+def _emit_paper_lift_link(ctx: _BoardBuildState, lf: _LinkFrame) -> None:
+    lk, tu, tv = lf.link, lf.tu, lf.tv
+    sh = tu.size / 2.0 - WALL_T
+    for sdir in ('+x', '-x', '+z', '-z'):
+        if sdir in tu.open_sides and sdir not in tu.lintel_sides:
+            sdx, sdz = DIR_VEC[sdir]
+            adj = ctx.adjacency.get((tu.id, sdir))
+            c_lintel = 2.5 if (adj and adj[1].kind == 'drawbridge') else sh
+            _add_oriented_box(
+                lf.link_wall,
+                tu.cx,
+                tu.cz,
+                sdx,
+                sdz,
+                sh,
+                sh + WALL_T,
+                tu.cy + 4.8,
+                tu.cy + WALL_H,
+                -c_lintel,
+                c_lintel,
+                'Floor_Top_Flat',
+                'Floor_Side',
+                solids=ctx.solids,
+                label=f'fan_lintel:{tu.id}:{sdir}',
+            )
+    for sdir in ('+x', '-x', '+z', '-z'):
+        sdx, sdz = DIR_VEC[sdir]
+        bot = tu.cy + WALL_H
+        top = tv.cy if sdir == lk.direction else tv.cy + WALL_H
+        if top > bot + 0.1:
+            c_ext = (sh + WALL_T) if sdir in ('+x', '-x') else sh
+            _add_oriented_box(
+                ctx.get_wall_mesh(tv.sector, tv.deck),
+                tu.cx,
+                tu.cz,
+                sdx,
+                sdz,
+                sh,
+                sh + WALL_T,
+                bot,
+                top,
+                -c_ext,
+                c_ext,
+                'Floor_Top_Flat',
+                'Floor_Side',
+                solids=ctx.solids,
+                label=f'fan_tower:{tu.id}:{sdir}',
+            )
+    lip_start_x = tu.cx + lf.dx * (tu.size / 2.0)
+    lip_start_z = tu.cz + lf.dz * (tu.size / 2.0)
+    lip_len = (lf.v_edge_x - lip_start_x) * lf.dx + (lf.v_edge_z - lip_start_z) * lf.dz
+    if lip_len > 0.05:
+        lkey, lmesh = ctx.get_floor_mesh(tv.sector, tv.deck, _y_band(tv.cy))
+        s0 = len(ctx.solids)
+        _add_bridge_corridor(
+            lmesh,
+            ctx.get_wall_mesh(tv.sector, tv.deck),
+            lip_start_x,
+            lip_start_z,
+            lf.dx,
+            lf.dz,
+            lip_len,
+            tv.cy,
+            width=6.5,
+            walls=True,
+            solids=ctx.solids,
+            label=f'fan_lip:{lk.u}->{lk.v}',
+        )
+        ctx.record_floor_solids(lkey, s0)
+
+
+@LINK_EMITTERS.decorator('drop')
+def _emit_drop_link(ctx: _BoardBuildState, lf: _LinkFrame) -> None:
+    lk, tu = lf.link, lf.tu
+    lip_len = max(0.0, lf.gap - 4.5)
+    if lip_len > 0.05:
+        dkey, dmesh = ctx.get_floor_mesh(tu.sector, tu.deck, _y_band(tu.cy))
+        s0 = len(ctx.solids)
+        _add_bridge_corridor(
+            dmesh,
+            lf.link_wall,
+            lf.u_edge_x,
+            lf.u_edge_z,
+            lf.dx,
+            lf.dz,
+            lip_len,
+            tu.cy,
+            width=ROOM_CATALOG.require_link('drop').corridor_width or 5.6,
+            walls=True,
+            solids=ctx.solids,
+            label=f'drop_lip:{lk.u}->{lk.v}',
+        )
+        ctx.record_floor_solids(dkey, s0)
+
+
+def _emit_board_links(ctx: _BoardBuildState) -> None:
+    """Emit connectors, lintels, pits, lifts, and stock PH mechanism modules via `LINK_EMITTERS`."""
+    board = ctx.board
     for lk in board.links:
         tu, tv = board.tiles[lk.u], board.tiles[lk.v]
         dx, dz = DIR_VEC[lk.direction]
         rx, rz = right_of(dx, dz)
-        u_ext = tile_half_extent(tu, lk.direction)
-        v_ext = tile_half_extent(tv, OPP_DIR[lk.direction])
+        u_ext = _tile_half_extent(tu, lk.direction)
+        v_ext = _tile_half_extent(tv, OPP_DIR[lk.direction])
         u_edge_x = tu.cx + dx * u_ext
         u_edge_z = tu.cz + dz * u_ext
         v_edge_x = tv.cx - dx * v_ext
         v_edge_z = tv.cz - dz * v_ext
         gap = (v_edge_x - u_edge_x) * dx + (v_edge_z - u_edge_z) * dz
-        y = tu.cy
-        link_wall = get_wall_mesh(lk.sector, tu.deck)
+        lf = _LinkFrame(
+            link=lk,
+            tu=tu,
+            tv=tv,
+            dx=dx,
+            dz=dz,
+            rx=rx,
+            rz=rz,
+            u_edge_x=u_edge_x,
+            u_edge_z=u_edge_z,
+            v_edge_x=v_edge_x,
+            v_edge_z=v_edge_z,
+            gap=gap,
+            y=tu.cy,
+            link_wall=ctx.get_wall_mesh(lk.sector, tu.deck),
+        )
+        LINK_EMITTERS.require(lk.kind, context='room link kind')(ctx, lf)
 
-        if lk.kind == 'lintel':
-            v_wt = tile_wall_t(tv)
-            d_left = dir_name_of(-rx, -rz)
-            d_right = dir_name_of(rx, rz)
-            c_lo = -(tv.size / 2.0 - (v_wt if d_left not in tv.open_sides else WALL_T))
-            c_hi = +(tv.size / 2.0 - (v_wt if d_right not in tv.open_sides else WALL_T))
-            _add_oriented_box(
-                get_wall_mesh(tv.sector, tv.deck),
-                v_edge_x,
-                v_edge_z,
-                dx,
-                dz,
-                0.0,
-                0.7,
-                tv.cy + LINTEL_BOTTOM,
-                tv.cy + WALL_H,
-                c_lo,
-                c_hi,
-                'Floor_Wood',
-                'Floor_Wood',
-                solids=solids,
-                label=f'lintel:{lk.u}->{lk.v}',
-            )
 
-        if lk.kind in ('open', 'lintel'):
-            if gap > 0.01:
-                is_classic_narrow = (
-                    tu.native_pad is not None
-                    or tv.native_pad is not None
-                    or tu.no_walls
-                    or tv.no_walls
-                )
-                if abs(tu.cy - tv.cy) > 1e-3:
-                    ramp_counter += 1
-                    rkey, rmesh = get_floor_mesh(lk.sector, min(tu.deck, tv.deck), f'ramp_{ramp_counter:02d}')
-                    s0 = len(solids)
-                    _add_sloped_corridor(
-                        rmesh,
-                        link_wall,
-                        u_edge_x,
-                        u_edge_z,
-                        dx,
-                        dz,
-                        gap,
-                        tu.cy,
-                        tv.cy,
-                        width=5.0 if is_classic_narrow else 6.5,
-                        walls=not is_classic_narrow,
-                        top_mat='Floor_Top_Flat' if is_classic_narrow else 'Floor_Top_Boderless',
-                        solids=solids,
-                        label=f'ramp:{lk.u}->{lk.v}',
-                    )
-                    record_floor_solids(rkey, s0)
-                else:
-                    fkey, fmesh = get_floor_mesh(lk.sector, tu.deck, y_band(y))
-                    s0 = len(solids)
-                    _add_bridge_corridor(
-                        fmesh,
-                        link_wall,
-                        u_edge_x,
-                        u_edge_z,
-                        dx,
-                        dz,
-                        gap,
-                        y,
-                        width=5.0 if is_classic_narrow else 6.5,
-                        walls=not is_classic_narrow,
-                        top_mat='Floor_Top_Flat' if is_classic_narrow else 'Floor_Top_Boderless',
-                        solids=solids,
-                        label=f'corr:{lk.u}->{lk.v}',
-                    )
-                    record_floor_solids(fkey, s0)
-
-        elif lk.kind == 'box_pit':
-            pw = PIT_WIDTH / 2.0
-            pit_wt = max(WALL_T, (tu.size - PIT_WIDTH) / 2.0)
-            depth = lk.pit_capacity * BOX_SIZE + 0.08
-            mid_x = (u_edge_x + v_edge_x) / 2.0
-            mid_z = (u_edge_z + v_edge_z) / 2.0
-            hl = gap / 2.0
-            pkey, pmesh = get_floor_mesh(lk.sector, tu.deck, f'pit_{lk.pit_id or lk.u}')
-            s0 = len(solids)
-            _add_oriented_box(
-                pmesh,
-                mid_x,
-                mid_z,
-                dx,
-                dz,
-                -hl,
-                hl,
-                y - depth - 2.0,
-                y - depth,
-                -pw - pit_wt,
-                pw + pit_wt,
-                'Floor_Top_Boderless',
-                'Floor_Side',
-                solids=solids,
-                label=f'pit:{lk.pit_id}:bottom',
-            )
-            record_floor_solids(pkey, s0)
-            if depth > FLOOR_D + 1e-3:
-                _add_oriented_box(
-                    link_wall,
-                    mid_x,
-                    mid_z,
-                    dx,
-                    dz,
-                    -hl - 0.6,
-                    -hl,
-                    y - depth,
-                    y - FLOOR_D,
-                    -pw,
-                    pw,
-                    'Floor_Top_Flat',
-                    'Floor_Side',
-                    solids=solids,
-                    label=f'pit:{lk.pit_id}:front_low',
-                )
-                _add_oriented_box(
-                    link_wall,
-                    mid_x,
-                    mid_z,
-                    dx,
-                    dz,
-                    hl,
-                    hl + 0.6,
-                    y - depth,
-                    y - FLOOR_D,
-                    -pw,
-                    pw,
-                    'Floor_Top_Flat',
-                    'Floor_Side',
-                    solids=solids,
-                    label=f'pit:{lk.pit_id}:back_low',
-                )
-            _add_oriented_box(
-                link_wall,
-                mid_x,
-                mid_z,
-                dx,
-                dz,
-                -hl,
-                hl,
-                y - depth,
-                y + WALL_H,
-                -pw - pit_wt,
-                -pw,
-                'Floor_Top_Flat',
-                'Floor_Side',
-                solids=solids,
-                label=f'pit:{lk.pit_id}:left_wall',
-            )
-            _add_oriented_box(
-                link_wall,
-                mid_x,
-                mid_z,
-                dx,
-                dz,
-                -hl,
-                hl,
-                y - depth,
-                y + WALL_H,
-                pw,
-                pw + pit_wt,
-                'Floor_Top_Flat',
-                'Floor_Side',
-                solids=solids,
-                label=f'pit:{lk.pit_id}:right_wall',
-            )
-
-        elif lk.kind == 'plates':
-            need_gap, along, below = BRIDGES['P_Modul_29']
-            pad_each = max(0.0, (gap - need_gap) / 2.0)
-            if pad_each > 0.01:
-                ukey, umesh = get_floor_mesh(tu.sector, tu.deck, y_band(y))
-                s0 = len(solids)
-                _add_bridge_corridor(umesh, link_wall, u_edge_x, u_edge_z, dx, dz, pad_each, y, width=5.0, walls=False, top_mat='Floor_Top_Flat', solids=solids, label=f'plates_u:{lk.u}')
-                record_floor_solids(ukey, s0)
-                vkey, vmesh = get_floor_mesh(tv.sector, tv.deck, y_band(y))
-                s0 = len(solids)
-                _add_bridge_corridor(vmesh, link_wall, v_edge_x - dx * pad_each, v_edge_z - dz * pad_each, dx, dz, pad_each, y, width=5.0, walls=False, top_mat='Floor_Top_Flat', solids=solids, label=f'plates_v:{lk.v}')
-                record_floor_solids(vkey, s0)
-            mx = u_edge_x + dx * (pad_each + along)
-            mz = u_edge_z + dz * (pad_each + along)
-            modules.append(('P_Modul_29', [mx, y - below, mz], turn_deg(dx, dz), lk.sector, None))
-
-        elif lk.kind == 'paper_slabs':
-            step = SLAB + SLAB_GAP
-            need_gap = step * lk.slab_count + SLAB_GAP
-            pad_each = max(0.0, (gap - need_gap) / 2.0)
-            if pad_each > 0.01:
-                ukey, umesh = get_floor_mesh(tu.sector, tu.deck, y_band(y))
-                s0 = len(solids)
-                _add_bridge_corridor(umesh, link_wall, u_edge_x, u_edge_z, dx, dz, pad_each, y, width=5.0, walls=False, top_mat='Floor_Top_Flat', solids=solids, label=f'slabs_u:{lk.u}')
-                record_floor_solids(ukey, s0)
-                vkey, vmesh = get_floor_mesh(tv.sector, tv.deck, y_band(y))
-                s0 = len(solids)
-                _add_bridge_corridor(vmesh, link_wall, v_edge_x - dx * pad_each, v_edge_z - dz * pad_each, dx, dz, pad_each, y, width=5.0, walls=False, top_mat='Floor_Top_Flat', solids=solids, label=f'slabs_v:{lk.v}')
-                record_floor_solids(vkey, s0)
-            turn = turn_deg(-dx, -dz)
-            for k in range(lk.slab_count):
-                along = pad_each + SLAB_GAP + SLAB / 2.0 + step * k
-                mx = u_edge_x + dx * along
-                mz = u_edge_z + dz * along
-                modules.append(('P_Modul_41', [mx, y, mz], turn, lk.sector, None))
-
-        elif lk.kind == 'drawbridge':
-            need_gap = 20.0
-            pad_each = max(0.0, (gap - need_gap) / 2.0)
-            if pad_each > 0.01:
-                ukey, umesh = get_floor_mesh(tu.sector, tu.deck, y_band(y))
-                s0 = len(solids)
-                _add_bridge_corridor(umesh, link_wall, u_edge_x, u_edge_z, dx, dz, pad_each, y, width=5.0, walls=False, top_mat='Floor_Top_Flat', solids=solids, label=f'db_u:{lk.u}')
-                record_floor_solids(ukey, s0)
-                vkey, vmesh = get_floor_mesh(tv.sector, tv.deck, y_band(y))
-                s0 = len(solids)
-                _add_bridge_corridor(vmesh, link_wall, v_edge_x - dx * pad_each, v_edge_z - dz * pad_each, dx, dz, pad_each, y, width=5.0, walls=False, top_mat='Floor_Top_Flat', solids=solids, label=f'db_v:{lk.v}')
-                record_floor_solids(vkey, s0)
-            mx = u_edge_x + dx * (pad_each + DRAWBRIDGE_HINGE)
-            mz = u_edge_z + dz * (pad_each + DRAWBRIDGE_HINGE)
-            turn = turn_deg(-dx, -dz)
-            tag = ('latch', lk.latch_id) if lk.latch_id else None
-            modules.append(('P_Modul_25', [mx, y, mz], turn, lk.sector, tag))
-            module_floors.append(('P_Modul_25', [mx, y, mz], turn, lk.sector))
-            d_left = dir_name_of(-rx, -rz)
-            d_right = dir_name_of(rx, rz)
-            for tile_end, ex, ez, a0, a1, side_lbl in (
-                (tu, u_edge_x, u_edge_z, -0.5, 0.0, 'u'),
-                (tv, v_edge_x, v_edge_z, 0.0, 0.5, 'v'),
-            ):
-                twt = tile_wall_t(tile_end)
-                for sign, side_d in ((-1.0, d_left), (1.0, d_right)):
-                    outer = tile_end.size / 2.0 - (twt if side_d not in tile_end.open_sides else 0.0)
-                    if outer > 2.5 + 1e-3:
-                        c0, c1 = sorted((sign * 2.5, sign * outer))
-                        _add_oriented_box(
-                            get_wall_mesh(tile_end.sector, tile_end.deck),
-                            ex,
-                            ez,
-                            dx,
-                            dz,
-                            a0,
-                            a1,
-                            y,
-                            y + WALL_H,
-                            c0,
-                            c1,
-                            'Floor_Top_Flat',
-                            'Floor_Side',
-                            solids=solids,
-                            label=f'db_jamb:{lk.latch_id}:{side_lbl}:{side_d}',
-                        )
-
-        elif lk.kind == 'switch_bridge':
-            need_gap = 2 * SWITCH_SPAN
-            pad_each = max(0.0, (gap - need_gap) / 2.0)
-            if pad_each > 0.01:
-                ukey, umesh = get_floor_mesh(tu.sector, tu.deck, y_band(y))
-                s0 = len(solids)
-                _add_bridge_corridor(umesh, link_wall, u_edge_x, u_edge_z, dx, dz, pad_each, y, width=5.0, walls=False, top_mat='Floor_Top_Flat', solids=solids, label=f'sb_u:{lk.u}')
-                record_floor_solids(ukey, s0)
-                vkey, vmesh = get_floor_mesh(tv.sector, tv.deck, y_band(y))
-                s0 = len(solids)
-                _add_bridge_corridor(vmesh, link_wall, v_edge_x - dx * pad_each, v_edge_z - dz * pad_each, dx, dz, pad_each, y, width=5.0, walls=False, top_mat='Floor_Top_Flat', solids=solids, label=f'sb_v:{lk.v}')
-                record_floor_solids(vkey, s0)
-            sign = 1.0 if lk.switch_side == 'right' else -1.0
-            out_dx, out_dz = sign * rx, sign * rz
-            mid_along = pad_each + SWITCH_SPAN
-            mx = u_edge_x + dx * mid_along + out_dx * SWITCH_MODULE
-            mz = u_edge_z + dz * mid_along + out_dz * SWITCH_MODULE
-            turn = turn_deg(out_dx, out_dz)
-            tag = ('latch', lk.latch_id) if lk.latch_id else None
-            modules.append(('P_Modul_37', [mx, y, mz], turn, lk.sector, tag))
-            module_floors.append(('P_Modul_37', [mx, y, mz], turn, lk.sector))
-            ckey, cmesh = get_floor_mesh(lk.sector, tu.deck, y_band(y))
-            s0 = len(solids)
-            _add_bridge_corridor(cmesh, link_wall, u_edge_x + dx * pad_each, u_edge_z + dz * pad_each, dx, dz, 0.25, y, width=5.0, walls=False, top_mat='Floor_Top_Flat', solids=solids, label=f'sb_col_u:{lk.latch_id}')
-            _add_bridge_corridor(cmesh, link_wall, v_edge_x - dx * (pad_each + 0.25), v_edge_z - dz * (pad_each + 0.25), dx, dz, 0.25, y, width=5.0, walls=False, top_mat='Floor_Top_Flat', solids=solids, label=f'sb_col_v:{lk.latch_id}')
-            record_floor_solids(ckey, s0)
-            if lk.switch_room and lk.switch_room in board.tiles:
-                sr = board.tiles[lk.switch_room]
-                pad_outer_x = mx + out_dx * 8.73
-                pad_outer_z = mz + out_dz * 8.73
-                sr_near_x = sr.cx - out_dx * (sr.size / 2.0)
-                sr_near_z = sr.cz - out_dz * (sr.size / 2.0)
-                conn_len = (sr_near_x - pad_outer_x) * out_dx + (sr_near_z - pad_outer_z) * out_dz
-                if conn_len > 0.05:
-                    if sr.cy - y >= 3.5:
-                        cliff_drop = 2.5
-                        y_top_ramp = sr.cy - cliff_drop
-                        ramp_counter += 1
-                        rkey, rmesh = get_floor_mesh(lk.sector, tu.deck, f'ramp_{ramp_counter:02d}')
-                        s0 = len(solids)
-                        _add_sloped_corridor(
-                            rmesh,
-                            link_wall,
-                            pad_outer_x,
-                            pad_outer_z,
-                            out_dx,
-                            out_dz,
-                            conn_len,
-                            y,
-                            y_top_ramp,
-                            width=5.0,
-                            walls=True,
-                            wall_h=WALL_H + cliff_drop,
-                            top_mat='Floor_Top_Flat',
-                            solids=solids,
-                            label=f'sb_pad_chute:{lk.latch_id}',
-                        )
-                        record_floor_solids(rkey, s0)
-                    elif abs(sr.cy - y) > 1e-3:
-                        ramp_counter += 1
-                        rkey, rmesh = get_floor_mesh(lk.sector, tu.deck, f'ramp_{ramp_counter:02d}')
-                        s0 = len(solids)
-                        _add_sloped_corridor(
-                            rmesh,
-                            link_wall,
-                            pad_outer_x,
-                            pad_outer_z,
-                            out_dx,
-                            out_dz,
-                            conn_len,
-                            y,
-                            sr.cy,
-                            width=5.0,
-                            walls=True,
-                            top_mat='Floor_Top_Flat',
-                            solids=solids,
-                            label=f'sb_pad_ramp:{lk.latch_id}',
-                        )
-                        record_floor_solids(rkey, s0)
-                    else:
-                        s0 = len(solids)
-                        _add_bridge_corridor(
-                            cmesh,
-                            link_wall,
-                            pad_outer_x,
-                            pad_outer_z,
-                            out_dx,
-                            out_dz,
-                            conn_len,
-                            y,
-                            width=5.0,
-                            walls=False,
-                            top_mat='Floor_Top_Flat',
-                            solids=solids,
-                            label=f'sb_pad_conn:{lk.latch_id}',
-                        )
-                        record_floor_solids(ckey, s0)
-                sr.open_sides.add(OPP_DIR[dir_name_of(out_dx, out_dz)])
-
-        elif lk.kind == 'paper_lift':
-            sh = tu.size / 2.0 - WALL_T
-            for sdir in ('+x', '-x', '+z', '-z'):
-                if sdir in tu.open_sides and sdir not in tu.lintel_sides:
-                    sdx, sdz = DIR_VEC[sdir]
-                    adj = board._adj_dir.get((tu.id, sdir))
-                    c_lintel = 2.5 if (adj and adj[1].kind == 'drawbridge') else sh
-                    _add_oriented_box(
-                        link_wall,
-                        tu.cx,
-                        tu.cz,
-                        sdx,
-                        sdz,
-                        sh,
-                        sh + WALL_T,
-                        tu.cy + 4.8,
-                        tu.cy + WALL_H,
-                        -c_lintel,
-                        c_lintel,
-                        'Floor_Top_Flat',
-                        'Floor_Side',
-                        solids=solids,
-                        label=f'fan_lintel:{tu.id}:{sdir}',
-                    )
-            for sdir in ('+x', '-x', '+z', '-z'):
-                sdx, sdz = DIR_VEC[sdir]
-                bot = tu.cy + WALL_H
-                top = tv.cy if sdir == lk.direction else tv.cy + WALL_H
-                if top > bot + 0.1:
-                    c_ext = (sh + WALL_T) if sdir in ('+x', '-x') else sh
-                    _add_oriented_box(
-                        get_wall_mesh(tv.sector, tv.deck),
-                        tu.cx,
-                        tu.cz,
-                        sdx,
-                        sdz,
-                        sh,
-                        sh + WALL_T,
-                        bot,
-                        top,
-                        -c_ext,
-                        c_ext,
-                        'Floor_Top_Flat',
-                        'Floor_Side',
-                        solids=solids,
-                        label=f'fan_tower:{tu.id}:{sdir}',
-                    )
-            lip_start_x = tu.cx + dx * (tu.size / 2.0)
-            lip_start_z = tu.cz + dz * (tu.size / 2.0)
-            lip_len = (v_edge_x - lip_start_x) * dx + (v_edge_z - lip_start_z) * dz
-            if lip_len > 0.05:
-                lkey, lmesh = get_floor_mesh(tv.sector, tv.deck, y_band(tv.cy))
-                s0 = len(solids)
-                _add_bridge_corridor(
-                    lmesh,
-                    get_wall_mesh(tv.sector, tv.deck),
-                    lip_start_x,
-                    lip_start_z,
-                    dx,
-                    dz,
-                    lip_len,
-                    tv.cy,
-                    width=6.5,
-                    walls=True,
-                    solids=solids,
-                    label=f'fan_lip:{lk.u}->{lk.v}',
-                )
-                record_floor_solids(lkey, s0)
-
-        elif lk.kind == 'drop':
-            lip_len = max(0.0, gap - 4.5)
-            if lip_len > 0.05:
-                dkey, dmesh = get_floor_mesh(tu.sector, tu.deck, y_band(tu.cy))
-                s0 = len(solids)
-                _add_bridge_corridor(
-                    dmesh,
-                    link_wall,
-                    u_edge_x,
-                    u_edge_z,
-                    dx,
-                    dz,
-                    lip_len,
-                    tu.cy,
-                    width=5.6,
-                    walls=True,
-                    solids=solids,
-                    label=f'drop_lip:{lk.u}->{lk.v}',
-                )
-                record_floor_solids(dkey, s0)
-
-    # --- C. Vertical box & free-ball drop chutes ---
+def _emit_board_chutes(ctx: _BoardBuildState) -> None:
+    """Emit vertical box and free-ball drop chutes driven by `ROOM_CATALOG`."""
+    board = ctx.board
+    solids = ctx.solids
     for ch in board.chutes:
+        ch_spec = ROOM_CATALOG.require_chute(ch.kind)
         tb = board.tiles[ch.box_tile]
         tl = board.tiles[ch.landing_tile]
         dx, dz = DIR_VEC[ch.direction]
-        chute_t = 0.45
+        chute_t = ch_spec.wall_thickness
         bot = tl.cy + WALL_H
-        top = tb.cy + 4.5
-        chute_wall = get_wall_mesh(ch.sector, tb.deck)
+        top = tb.cy + ch_spec.top_height
+        chute_wall = ctx.get_wall_mesh(ch.sector, tb.deck)
         if ch.kind == 'ball':
-            sh_along = 2.65
-            sh_cross = (tb.guide_width / 2.0) if tb.guide_width is not None else 2.65
+            sh_along = ch_spec.sh_along
+            sh_cross = (tb.guide_width / 2.0) if tb.guide_width is not None else sh_along
             for sdir in ('+x', '-x', '+z', '-z'):
                 sdx, sdz = DIR_VEC[sdir]
                 is_along = (sdx * dx + sdz * dz) != 0
@@ -1132,9 +1199,9 @@ def compile_board(
                         label=f'chute:{ch.box_tile}:{sdir}',
                     )
         else:
-            sh_far = 3.55
-            sh_near = 3.55
-            sh_cross = (tb.guide_width / 2.0) if tb.guide_width is not None else 2.80
+            sh_far = ch_spec.sh_far
+            sh_near = ch_spec.sh_far
+            sh_cross = (tb.guide_width / 2.0) if tb.guide_width is not None else ch_spec.sh_cross
             _add_oriented_box(
                 chute_wall,
                 tl.cx,
@@ -1195,8 +1262,11 @@ def compile_board(
                     label=f'chute:{ch.box_tile}:{side_tag}',
                 )
 
-    # --- C2. Automated Anti-Z-Fighting, Shadow Isolation & Checkpoint Verification ---
-    overlaps = check_mesh_overlaps(solids)
+
+def _verify_board_geometry(ctx: _BoardBuildState) -> None:
+    """Verify anti-Z-fighting overlaps, Shadow isolation, and sealed checkpoints."""
+    board = ctx.board
+    overlaps = check_mesh_overlaps(ctx.solids)
     if overlaps:
         raise RuntimeError(
             f'Detected {len(overlaps)} overlapping solid mesh region(s) (Z-fighting risk):\n  '
@@ -1204,7 +1274,7 @@ def compile_board(
         )
     chunk_bboxes: dict[tuple[int, int, str], tuple[float, float, float, float, float, float]] = {}
     shadow_issues: list[str] = []
-    for key, csolids in floor_solids.items():
+    for key, csolids in ctx.floor_solids.items():
         if not csolids:
             continue
         for i in range(len(csolids)):
@@ -1234,8 +1304,8 @@ def compile_board(
             bb = chunk_bboxes[kb]
             if min(ba[1], bb[1]) - max(ba[0], bb[0]) <= 0.1 or min(ba[5], bb[5]) - max(ba[4], bb[4]) <= 0.1:
                 continue
-            for sa in floor_solids[ka]:
-                for sb in floor_solids[kb]:
+            for sa in ctx.floor_solids[ka]:
+                for sb in ctx.floor_solids[kb]:
                     if min(sa[1], sb[1]) - max(sa[0], sb[0]) <= 0.1 or min(sa[5], sb[5]) - max(sa[4], sb[4]) <= 0.1:
                         continue
                     if sa[3] > sb[3] + 2.5 and ba[2] <= sb[3] + 4.0:
@@ -1252,40 +1322,57 @@ def compile_board(
             + '\n  '.join(shadow_issues[:20])
         )
     if board.checkpoints:
-        checkpoint_tiles = [board.tiles[tid] for tid, _, _, _ in sorted(board.checkpoints, key=lambda c: c[2])]
-    if not checkpoint_tiles:
+        ctx.checkpoint_tiles = [
+            board.tiles[tid] for tid, _, _, _ in sorted(board.checkpoints, key=lambda c: c[2])
+        ]
+    if not ctx.checkpoint_tiles:
         raise ValueError(
             'Ballance levels require at least one Floor_Checkpoint (PC_Checkpoints >= 1); '
             'otherwise Gameplay_Events stalls in "set first Checkpoint" and disables the ESC pause menu.'
         )
-    for ct in checkpoint_tiles:
+    for ct in ctx.checkpoint_tiles:
         cdir = ct.checkpoint_dir or board.goal_dir
-        in_lk = board._adj_dir.get((ct.id, OPP_DIR[cdir]))
-        out_lk = board._adj_dir.get((ct.id, cdir))
-        if not (in_lk and in_lk[1].kind == 'open' and out_lk and out_lk[1].kind == 'open'):
+        in_link = ctx.adjacency.get((ct.id, OPP_DIR[cdir]))
+        out_link = ctx.adjacency.get((ct.id, cdir))
+        if not (in_link and in_link[1].kind == 'open' and out_link and out_link[1].kind == 'open'):
             raise ValueError(
                 f'Floor_Checkpoint {ct.id!r} (dir={cdir}) must connect to solid open stone roads on BOTH ends '
-                f'(got in={in_lk[1].kind if in_lk else None}, out={out_lk[1].kind if out_lk else None}); '
+                f'(got in={in_link[1].kind if in_link else None}, out={out_link[1].kind if out_link else None}); '
                 f'otherwise its 5x5 end openings show missing faces!'
             )
 
-    # --- D. Place P_Box crates, Free Balls, and Rewards ---
+
+def _emit_board_entities(ctx: _BoardBuildState) -> None:
+    """Place P_Box crates, free balls, extra points, and extra lives."""
+    board = ctx.board
     for idx, br in enumerate(board.box_starts):
         t = board.tiles[br]
-        elements.append(('P_Box', [t.cx, t.cy + ELEMENT_LIFT['P_Box'], t.cz], 0.0, t.sector, ('box', idx)))
+        ctx.elements.append(('P_Box', [t.cx, t.cy + ELEMENT_LIFT['P_Box'], t.cz], 0.0, t.sector, ('box', idx)))
     for fb in board.free_balls:
         t = board.tiles[fb.start_room]
-        elements.append((f'P_Ball_{fb.kind}', [t.cx, t.cy + ELEMENT_LIFT[f'P_Ball_{fb.kind}'], t.cz], 0.0, t.sector, ('free_ball', fb.id)))
+        ctx.elements.append((f'P_Ball_{fb.kind}', [t.cx, t.cy + ELEMENT_LIFT[f'P_Ball_{fb.kind}'], t.cz], 0.0, t.sector, ('free_ball', fb.id)))
     for ep in board.extra_points:
         t = board.tiles[ep]
-        elements.append(('P_Extra_Point', [t.cx, t.cy + ELEMENT_LIFT['P_Extra_Point'], t.cz], 0.0, t.sector, None))
+        ctx.elements.append(('P_Extra_Point', [t.cx, t.cy + ELEMENT_LIFT['P_Extra_Point'], t.cz], 0.0, t.sector, None))
     for el in board.extra_lives:
         t = board.tiles[el]
-        elements.append(('P_Extra_Life', [t.cx, t.cy + ELEMENT_LIFT['P_Extra_Life'], t.cz], 0.0, t.sector, None))
+        ctx.elements.append(('P_Extra_Life', [t.cx, t.cy + ELEMENT_LIFT['P_Extra_Life'], t.cz], 0.0, t.sector, None))
 
-    # --- E. Assemble manifest.json using unified ballance.route.manifest.Manifest ---
-    used_kinds = sorted({k for k, _, _, _, _ in elements + modules})
-    used_mod_kinds = sorted({k for k, _, _, _ in module_floors})
+
+def _assemble_and_pack_board(
+    ctx: _BoardBuildState,
+    elements_dir: Path,
+    nmo_bin: Path,
+    out_nmo: Path | None,
+) -> dict[str, Any]:
+    """Assemble manifest.json, bind native semantics, and pack/verify the release .nmo."""
+    board = ctx.board
+    out_dir = ctx.out_dir
+    max_verts = ctx.max_verts
+    checkpoint_tiles = ctx.checkpoint_tiles
+
+    used_kinds = sorted({k for k, _, _, _, _ in ctx.elements + ctx.modules})
+    used_mod_kinds = sorted({k for k, _, _, _ in ctx.module_floors})
     assets = Assets(out_dir, used_kinds, used_mod_kinds, elements_dir)
 
     manifest = Manifest()
@@ -1345,7 +1432,7 @@ def compile_board(
         manifest.materials.add('Floor_Top_Checkpoint')
         native_bindings['checkpoints'][ct.id] = [pc_name, pr_name, cname]
 
-    g_ext = tile_half_extent(gt, board.goal_dir)
+    g_ext = _tile_half_extent(gt, board.goal_dir)
     g_edge_x = gt.cx + gdx * g_ext
     g_edge_z = gt.cz + gdz * g_ext
     balloon_res = resource('Balloon')
@@ -1365,8 +1452,8 @@ def compile_board(
         used_floor_nums[1] = 1
     for idx in range(1, len(checkpoint_tiles) + 1):
         used_floor_nums[idx + 1] = 1
-    for sec, deck, tag in sorted(floor_buckets):
-        fmesh = floor_buckets[(sec, deck, tag)]
+    for sec, deck, tag in sorted(ctx.floor_buckets):
+        fmesh = ctx.floor_buckets[(sec, deck, tag)]
         if fmesh.face_count == 0:
             continue
         for chunk in fmesh.split(max_verts):
@@ -1377,8 +1464,8 @@ def compile_board(
             manifest.add(f'A{sec:02d}_Floor_{fnum:02d}', obj_name, [0.0, 0.0, 0.0], STONE_FLOOR_GROUPS)
 
     used_wall_nums: dict[int, int] = {}
-    for sec, deck in sorted(wall_buckets):
-        wmesh = wall_buckets[(sec, deck)]
+    for sec, deck in sorted(ctx.wall_buckets):
+        wmesh = ctx.wall_buckets[(sec, deck)]
         if wmesh.face_count == 0:
             continue
         for chunk in wmesh.split(max_verts):
@@ -1389,7 +1476,7 @@ def compile_board(
             manifest.add(f'A{sec:02d}_Wall_{wnum:02d}', obj_name, [0.0, 0.0, 0.0], WALL_GROUPS)
 
     for sidx, (chunk, owner_ids) in enumerate(
-        _pack_tagged_stopper_chunks(tagged_stoppers, max_verts), start=1
+        _pack_tagged_stopper_chunks(ctx.tagged_stoppers, max_verts), start=1
     ):
         obj_name = 'puzzle_stoppers.obj' if sidx == 1 else f'puzzle_stoppers_{sidx:02d}.obj'
         chunk.write(out_dir / obj_name)
@@ -1398,12 +1485,12 @@ def compile_board(
         for oid in owner_ids:
             native_bindings['stoppers'].setdefault(oid, []).append(sname)
 
-    for idx, (pos, sec) in enumerate(fan_housings, 1):
+    for idx, (pos, sec) in enumerate(ctx.fan_housings, 1):
         manifest.add(f'A{sec:02d}_Floor_Modul_18_{idx:02d}', assets.mesh('Floor_Modul_18'), pos, STONE_FLOOR_GROUPS)
-    if fan_housings:
+    if ctx.fan_housings:
         manifest.materials.update(('Modul18_Top', 'Modul18_Gitter'))
 
-    for kind, pos, turn, sec in module_floors:
+    for kind, pos, turn, sec in ctx.module_floors:
         for mf in MODULE_FLOORS.get(kind, []):
             n = manifest.number(mf.name)
             mname = f'A{sec:02d}_{mf.name}_{n:02d}'
@@ -1412,7 +1499,7 @@ def compile_board(
             if mf.visible and 'Phys_Floors' in mf.groups:
                 add_underside(manifest, assets, mname, mf.name, pos, turn)
 
-    for kind, pos, turn, sec, btag in elements + modules:
+    for kind, pos, turn, sec, btag in ctx.elements + ctx.modules:
         n = manifest.number(kind)
         ename = f'{kind}_{n:02d}'
         manifest.add(ename, assets.mesh(kind), pos, [kind, f'Sector_{sec:02d}'], turn=turn)
@@ -1426,7 +1513,7 @@ def compile_board(
                 native_bindings['latches'].setdefault(bkey, []).append(ename)
 
     manifest.materials.update(FLOOR_MATERIALS | {'Floor_Wood', 'Floor_Stopper_Wood'})
-    manifest.materials.update(f'Floor_Trafo_{k}' for k in trafo_kinds_used)
+    manifest.materials.update(f'Floor_Trafo_{k}' for k in ctx.trafo_kinds_used)
 
     fall_meshes = write_fall_zones(manifest.objects, out_dir)
     for idx, mesh_name in enumerate(fall_meshes, start=1):
@@ -1434,7 +1521,7 @@ def compile_board(
 
     xs = [t.cx for t in board.tiles.values()] + [bx]
     zs = [t.cz for t in board.tiles.values()] + [bz]
-    ys = [t.cy for t in board.tiles.values()] + [s[2] for s in solids]
+    ys = [t.cy for t in board.tiles.values()] + [s[2] for s in ctx.solids]
     min_y = min(ys)
     if assets.has('SkyLayer'):
         manifest.add(
@@ -1508,10 +1595,37 @@ def compile_board(
         'tiles': {tid: (t.cx, t.cy, t.cz) for tid, t in board.tiles.items()},
         'balloon': (bx, gt.cy, bz),
         'size_bytes': final_nmo.stat().st_size,
-        'solids_checked': len(solids),
+        'solids_checked': len(ctx.solids),
         'checkpoints': len(checkpoint_tiles),
         'sectors': len(checkpoint_tiles) + 1,
     }
+
+
+def compile_board(
+    board: Any,
+    out_dir: Path,
+    elements_dir: Path,
+    nmo_bin: Path,
+    *,
+    out_nmo: Path | None = None,
+    max_mesh_vertices: int | None = None,
+) -> dict[str, Any]:
+    """Compile a `RoomBoard` (or compatible board) into a verified Virtools v8 `.nmo`
+    plus `gameplay_semantics.json` bound by stable entity IDs."""
+    max_verts = DEFAULT_MAX_MESH_VERTICES if max_mesh_vertices is None else int(max_mesh_vertices)
+    out_dir = out_dir.resolve()
+    if out_dir.exists():
+        shutil.rmtree(out_dir)
+    out_dir.mkdir(parents=True)
+
+    _, adjacency, _ = build_link_adjacency(board.links)
+    ctx = _BoardBuildState(board=board, out_dir=out_dir, max_verts=max_verts, adjacency=adjacency)
+    _emit_board_tiles(ctx)
+    _emit_board_links(ctx)
+    _emit_board_chutes(ctx)
+    _verify_board_geometry(ctx)
+    _emit_board_entities(ctx)
+    return _assemble_and_pack_board(ctx, elements_dir, nmo_bin, out_nmo)
 
 
 __all__ = [

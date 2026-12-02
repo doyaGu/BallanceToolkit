@@ -19,11 +19,12 @@ from typing import Any
 
 from ..core.geometry import at, back_of
 from ..core.obj import Mesh
+from ..core.types import DIR_VEC, OPP_DIR, VEC_DIR
 from ..game.measures import ELEMENT_LIFT, FUNNEL
 from ..kit.floors import NARROW, REPEAT, RISE, WALL
 from ..kit.pieces import funnel
-from . import ports
-from .ports import Port, Section, cardinal
+from .ir import ports
+from .ir.ports import Port, Section, cardinal
 
 DEFAULT_TILE_SIZE = 7.5
 WALL_THICKNESS = 0.65
@@ -32,15 +33,6 @@ STOPPER_THICKNESS = 0.3
 STOPPER_Y_BOTTOM = 0.1
 STOPPER_Y_TOP = 4.5
 FLOOR_DEPTH = WALL
-
-DIR_VEC: dict[str, tuple[int, int]] = {
-    '+x': (1, 0),
-    '-x': (-1, 0),
-    '+z': (0, 1),
-    '-z': (0, -1),
-}
-OPP_DIR: dict[str, str] = {'+x': '-x', '-x': '+x', '+z': '-z', '-z': '+z'}
-VEC_DIR: dict[tuple[int, int], str] = {v: k for k, v in DIR_VEC.items()}
 
 _ID_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9_.-]*$')
 

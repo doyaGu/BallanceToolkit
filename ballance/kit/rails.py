@@ -233,3 +233,14 @@ def bend(
             Ring(px, y - drop * k / steps, pz, d[0] * c + side[0] * s, d[1] * c + side[1] * s)
         )
     return rings
+
+
+def height_back(run: list[Ring], back: float) -> float:
+    """Height of a rail/beam run's centerline `back` units back from its end."""
+    left = back
+    for b, a in zip(run[::-1], run[-2::-1]):
+        step = math.hypot(b.x - a.x, b.z - a.z)
+        if step >= left:
+            return b.y + (a.y - b.y) * (left / step if step else 0.0)
+        left -= step
+    return run[0].y

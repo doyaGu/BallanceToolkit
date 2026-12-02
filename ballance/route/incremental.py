@@ -29,10 +29,27 @@ def _with_origins(node):
         if origin is not None:
             data['__origin__'] = {
                 'entity_id': origin.entity_id,
-                'source': getattr(origin, 'source', None),
+                'pointer': origin.pointer,
+                'override_pointer': origin.override_pointer,
             }
         return data
     return node
+
+
+_NON_MESH_ROUTE_KEYS = frozenset(
+    {
+        'sectors',
+        'definitions',
+        'overrides',
+        'scenery',
+        'mechanisms',
+        'death_zones',
+        'props',
+        'prop_defs',
+        'gameplay',
+        'routes_witness',
+    }
+)
 
 
 def keys(
@@ -47,21 +64,7 @@ def keys(
     from .templates import expand
 
     expanded = _with_origins(expand(route))
-    common = {
-        k: v
-        for k, v in route.items()
-        if k
-        not in (
-            'sectors',
-            'definitions',
-            'overrides',
-            'scenery',
-            'mechanisms',
-            'death_zones',
-            'props',
-            'prop_defs',
-        )
-    }
+    common = {k: v for k, v in route.items() if k not in _NON_MESH_ROUTE_KEYS}
     common.update(tools=project.tools_identity(), assets=assets, sector_count=len(route['sectors']))
     out_keys: list[str] = []
     for i in range(1, len(route['sectors']) + 1):
@@ -70,7 +73,7 @@ def keys(
             ctx = shadow_contexts[i - 1]
             if ctx:
                 payload['external_shadow_receivers'] = ctx
-        out_keys.append(project._identity(payload))
+        out_keys.append(project.content_identity(payload))
     return out_keys
 
 

@@ -24,11 +24,15 @@ from ..game.measures import (
 )
 from ..kit.floors import CELL, NARROW, RISE, WALL
 from ..kit.rails import GAUGE, TUBE
+from .adapters.primitives import WIDTHS, lay_area, lay_corner_railing, lay_road, lay_turn
+from .freeform import lay_path
+from .ir.model import Sector, Track
+from .ir.specs import PIECE_CATALOG
 
 if TYPE_CHECKING:
-    from .layout import Layout, Sector, Track
+    from typing import Any as Layout
 
-KINDS = ('fan_shaft', 'helix', 'switchback', 'drop_shaft')
+KINDS = PIECE_CATALOG.kinds_in_category('vertical')
 
 MIN_OUTLET_SEPARATION = WALL + CLASH_HEADROOM  # 9.5u vertical doorway clearance on same side
 
@@ -58,8 +62,6 @@ def lay_fan_shaft(
       - Outlets on the same side must separate vertically by >= WALL + CLASH_HEADROOM.
       - Registers an ascending wind-column corridor in `layout.vertical_corridors`.
     """
-    from .pieces import lay_corner_railing
-
     raw_spec = piece['fan_shaft']
     if isinstance(raw_spec, (int, float)) and not isinstance(raw_spec, bool):
         spec: dict[str, Any] = {'rise': float(raw_spec)}
@@ -247,8 +249,6 @@ def lay_helix(
     arcs. Validates per-turn pitch (NOT total dy!) against slab depth +
     ball headroom, and records swept vertical corridor segments.
     """
-    from . import freeform
-
     spec = piece['helix']
     if not isinstance(spec, dict):
         raise ValueError('helix must be an object')
@@ -349,7 +349,7 @@ def lay_helix(
         synth_piece = OriginPiece(synth_piece, piece.origin)
 
     start_p, start_h, start_d = track.p, track.h, track.d
-    freeform.lay_path(layout, sector, part, synth_piece, track)
+    lay_path(layout, sector, part, synth_piece, track)
 
     # Register conservative swept bounding box of the helix as a continuous legal corridor.
     sign = 1.0 if direction == 'right' else -1.0
@@ -393,8 +393,6 @@ def lay_switchback(
       - Validates per-pair vertical clearance `2 * abs(leg_rise) >= WALL + RISE + CLASH_HEADROOM`
         when legs stack vertically (legs >= 3).
     """
-    from .pieces import WIDTHS, lay_road, lay_turn
-
     spec = piece['switchback']
     if not isinstance(spec, dict):
         raise ValueError('switchback must be an object')
@@ -530,8 +528,6 @@ def lay_drop_shaft(
       - Records ONLY the exact `(release_grid, landing_grid)` pair as exempt from
         inter-grid lip/landing overlap — never exempting shaft roofs, walls, or bypasses!
     """
-    from .pieces import lay_area, lay_road
-
     spec = piece['drop_shaft']
     if not isinstance(spec, dict):
         raise ValueError('drop_shaft must be an object')

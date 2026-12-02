@@ -14,7 +14,7 @@ from ..core.geometry import at
 from ..core.path import sample_path, stations, interpolate, number, include_stations
 from ..game.measures import ELEMENT_LIFT, BOX_PILE, BEAM_BELOW, BEAM_JOIN
 from ..kit.floors import NARROW, RISE, WALL
-from ..kit.rails import Ring, Beam, ABOVE_V, GAUGE, TUBE
+from ..kit.rails import Ring, Beam, ABOVE_V, GAUGE, TUBE, height_back
 from ..kit.shapes import (
     section,
     section_points,
@@ -29,52 +29,12 @@ from ..kit.shapes import (
 )
 from ..kit.polygons import domain, contains, hole_borders, tessellate, edges
 from ..kit.shapes import intersects
-from . import ports, connectors
-from .ports import Section, cardinal
+from . import connectors
+from .ir import ports
+from .ir.ports import Section, cardinal, prepare_grid
+from .ir.specs import PIECE_CATALOG
 
-KINDS = ('rail_path', 'beam_path', 'floor_path', 'floor_polygon', 'connector')
-
-
-def prepare_grid(layout, part, track, piece=None):
-    """Validate a free port before allowing a grid-based piece to consume it."""
-    if track.free_port is None:
-        return
-    before = track.free_port
-    d = cardinal(track.d)
-    # Native modules keep their measured internal adapters. Their incoming
-    # interface consumes a standard section at the route datum.
-    rail_entry = piece is not None and any(
-        key in piece
-        for key in (
-            'rail',
-            'rail_turn',
-            'beam',
-            'beam_turn',
-            'beam_path',
-            'fan',
-            'tower',
-            'cradle',
-            'fall',
-        )
-    )
-    after = ports.entry(
-        piece,
-        track,
-        Section('rail' if rail_entry else 'floor'),
-        owner=None if piece is not None else f'sector/{len(layout.sectors)}/end',
-        slope=ports.grid_slope(piece),
-    )
-    connection = ports.connect(before, after, grid=True)
-    if piece and 'area' in piece and before.section.kind == 'floor':
-        raise ValueError('connect a free floor to an area through a narrow road')
-    layout.connections.append(connection)
-    track.d = d
-    # A helix can return to the same XZ position on a different level.
-    # A legacy grid cannot store both heights at the same vertices.
-    layout.floors = part.grid(track.p)
-    if before.section.kind == 'floor':
-        layout.open(layout.floors, track.p, track.d)
-    track.free_port = None
+KINDS = PIECE_CATALOG.kinds_in_category('freeform')
 
 
 def _open_entry(layout, part, track, kind, section, piece, slope=0):
@@ -183,8 +143,6 @@ def lay_path(layout, index, part, piece, track):
     if beam:
         # Use the same overlapped height transition as the original single
         # beams. Cardinal end ports keep beam_turn and rail exits unambiguous.
-        from .pieces import height_back
-
         prepare_grid(layout, part, track, piece)
         if track.run is None or track.railed:
             raise ValueError('beam_path starts from an unguarded rail or beam')

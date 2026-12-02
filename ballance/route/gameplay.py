@@ -3,10 +3,12 @@
 import math
 import re
 
+from ..core.types import BALL_KINDS
+from ..game.catalog import GAMEPLAY_MESSAGES
 from ..game.measures import BALL_RADIUS
 from .spaces import part_id
 
-MESSAGES = {'Checkpoint reached', 'Level_Finish', 'Ball Off', 'Life_Up', 'Extrapoint'}
+MESSAGES = set(GAMEPLAY_MESSAGES)
 
 
 def compile_contracts(route, layout):
@@ -62,7 +64,7 @@ def compile_contracts(route, layout):
             ball = item.get('ball')
             radius = item.get('radius', 4)
             if (
-                ball not in ('Wood', 'Stone', 'Paper')
+                ball not in BALL_KINDS
                 or isinstance(radius, bool)
                 or not isinstance(radius, (int, float))
                 or not math.isfinite(radius)

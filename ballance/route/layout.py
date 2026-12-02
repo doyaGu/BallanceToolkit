@@ -9,10 +9,7 @@ checkpoints and the balloon, and the points along the middle of the track.
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
-
 from ..core.geometry import HEADINGS, Heading, Point, across, at, back_of, turn_of
-from ..core.obj import Mesh
 from ..game.measures import (
     BALLOON_BELOW_ROAD,
     BALLOON_REACH,
@@ -26,101 +23,12 @@ from ..game.measures import (
 )
 from ..kit.floors import NARROW, RISE, Floors
 from ..kit.pieces import funnel
-from ..kit.rails import Rails, Ring
+from .adapters.dispatch import lay_piece
 from .editing import piece_kind as _authoritative_piece_kind
-from .pieces import lay_piece
-from .templates import expand
-from .identity import Origin
-from .ports import Port
+from .ir.model import Part, Sector, Track
+from .ir.ports import prepare_grid
 from .modules import MODULE_FLOORS
-
-
-@dataclass
-class Track:
-    """Where the track is: its point and heading, the height of the floor's
-    inside there (a narrow road's V bottom), the width of the road, what the
-    last piece left the track on (road, wide, area, turn, trafo, rail,
-    module), and the rail being laid."""
-
-    p: Point
-    d: Heading
-    h: float
-    width: float = NARROW
-    floor: str = 'road'
-    run: list[Ring] | None = None
-    trough: float = 0.0  # the length of the trough it is in
-    railed: float = 0.0  # how long a road the railings of the rail it is on reach onto
-    off_floor: bool = False  # the fall it is in is off a log's or a trough's end
-    # branches to lay from the last piece: point, heading, height, grid,
-    # branch, and what the branch starts from ("area" or "node")
-    forks: list[tuple] = field(default_factory=list)
-    step: int | None = None  # the last Part laid on it
-    free_port: Port | None = None
-    slope: float | None = None
-    element_floors: Floors | None = None
-    deck: int | None = None
-
-
-@dataclass
-class Sector:
-    """What one sector builds: its floors, one grid each; the pieces off the
-    grid, as (function, (x, z), arguments...) for ballance.kit.pieces; its
-    rails; and its railings, each the points (x, rim, z) its top runs over
-    (ballance.kit.railings)."""
-
-    floors: list[Floors] = field(default_factory=list)
-    extras: list[tuple] = field(default_factory=list)
-    wall_extras: list[tuple] = field(default_factory=list)
-    stopper_extras: list[tuple] = field(default_factory=list)
-    rails: Rails = field(default_factory=Rails)
-    decoration: Mesh = field(default_factory=Mesh)
-    railings: list[list[tuple[float, float, float]]] = field(default_factory=list)
-    floor_files: list[str] = field(default_factory=list)
-    block_files: list[str] = field(default_factory=list)
-    stopper_files: list[str] = field(default_factory=list)
-    stopper_chunk_owners: dict[str, list[str]] = field(default_factory=dict)
-    rail_files: list[str] = field(default_factory=list)
-    railing_files: list[str] = field(default_factory=list)
-    rib_files: list[str] = field(default_factory=list)
-
-    def grid(self, origin: Point) -> Floors:
-        """A new grid of floors, corner at origin."""
-        floors = Floors(origin=origin)
-        self.floors.append(floors)
-        return floors
-
-
-@dataclass
-class Part:
-    """What one piece of the route laid, or a sector's start or end: its
-    step along the route, its sector, what it is, and the floors (each a
-    grid's piece), pieces off the grid, cut floors, elements, modules, rail
-    segments and railings it made, and the pads and balloon (kind, place,
-    turn)."""
-
-    step: int
-    sector: int
-    what: str  # the piece's kind ("road", "rail"...), or "start" or "end"
-    index: int = 0  # the piece's number in its sector, from 1
-    branch: int = 0  # in a branch off piece index, its number there, from 1
-    after: int | None = None  # the step of the part it goes on from
-    joins: int | None = None  # the step of the area a branch comes back to
-    floors: list[tuple[Floors, object]] = field(default_factory=list)
-    extras: list[tuple] = field(default_factory=list)
-    wall_extras: list[tuple] = field(default_factory=list)
-    stopper_extras: list[tuple] = field(default_factory=list)
-    module_floors: list[tuple] = field(default_factory=list)
-    elements: list[tuple] = field(default_factory=list)
-    modules: list[tuple] = field(default_factory=list)
-    pillars: list[list[float]] = field(default_factory=list)
-    segments: list[tuple[Ring, Ring]] = field(default_factory=list)
-    railings: list[list[tuple[float, float, float]]] = field(default_factory=list)
-    marks: list[tuple[str, list[float], float]] = field(default_factory=list)
-    # where it left the track: point, height of the floor's inside, heading
-    end: tuple[Point, float, Heading] | None = None
-    origin: Origin | None = None
-    mechanism_entries: dict = field(default_factory=dict)
-    deck: int | None = None
+from .templates import expand
 
 
 def _piece_kind(piece: dict) -> str:
@@ -287,8 +195,6 @@ class Layout:
                     raise ValueError(f'no branch brings a stone ball to the switch {name}')
             if track.width != NARROW or track.run is not None:
                 raise ValueError(f'sector {index} must end on a narrow road')
-            from .freeform import prepare_grid
-
             prepare_grid(self, sector, track)
             p, d = track.p, track.d
             edge = track.h + RISE
@@ -677,8 +583,6 @@ class Layout:
             return
         if port_name is not None:
             raise ValueError('to_port is only valid for a named polygon platform')
-        from .freeform import prepare_grid
-
         prepare_grid(self, sector, t)
         floors, h, _, sides, _ = self.nodes[name]
         for side in sides:

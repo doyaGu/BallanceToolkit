@@ -7,24 +7,27 @@ from typing import Literal
 
 from ..core.geometry import right_of as _right_of_heading, turn_of as _turn_of_heading
 from ..core.obj import Mesh
+from ..core.types import BallKind, DIR_VEC, DirName, OPP_DIR, dir_name_of
+from ..game.catalog import STONE_BLOCK_GROUPS
+from .catalog import ROOM_CATALOG
 
-# --- Calibrated Physical Constants (verified against Ballance / IVP) --------
-TILE = 7.5
-WALL_T = 0.5
-WALL_H = 6.0
-FLOOR_D = 5.0
-LINTEL_BOTTOM = 4.45
-LINTEL_TOP = 6.5
+_G = ROOM_CATALOG.geometry
 
-BOX_SIZE = 5.0
-PIT_WIDTH = 6.2
-PIT_DEPTH = 5.08
-PIT_WELL_LEN = 6.8
-PIT_SLOT_LEN = 6.8
-DECK_H = 12.0
+# --- Calibrated Physical Constants (loaded from `ballance/specs/room_catalog.json`) ---
+TILE = _G.tile
+WALL_T = _G.wall_thickness
+WALL_H = _G.wall_height
+FLOOR_D = _G.floor_depth
+LINTEL_BOTTOM = _G.lintel_bottom
+LINTEL_TOP = _G.lintel_top
 
-BallKind = Literal['Wood', 'Stone', 'Paper']
-DirName = Literal['+x', '-x', '+z', '-z']
+BOX_SIZE = _G.box_size
+PIT_WIDTH = _G.pit_width
+PIT_DEPTH = _G.pit_depth
+PIT_WELL_LEN = _G.pit_well_len
+PIT_SLOT_LEN = _G.pit_slot_len
+DECK_H = _G.deck_height
+
 LinkKind = Literal[
     'open',
     'lintel',
@@ -37,16 +40,40 @@ LinkKind = Literal[
     'drop',
 ]
 
-DIR_VEC: dict[DirName, tuple[int, int]] = {
-    '+x': (1, 0),
-    '-x': (-1, 0),
-    '+z': (0, 1),
-    '-z': (0, -1),
-}
-OPP_DIR: dict[DirName, DirName] = {'+x': '-x', '-x': '+x', '+z': '-z', '-z': '+z'}
-
-WALL_GROUPS = ['Phys_Floors', 'Sound_RollID_01', 'Sound_HitID_01']
+WALL_GROUPS = list(STONE_BLOCK_GROUPS)
 SolidBox = tuple[float, float, float, float, float, float, str]
+
+__all__ = [
+    'BOX_SIZE',
+    'BallKind',
+    'DECK_H',
+    'DIR_VEC',
+    'DirName',
+    'FLOOR_D',
+    'LINTEL_BOTTOM',
+    'LINTEL_TOP',
+    'LinkKind',
+    'OPP_DIR',
+    'PIT_DEPTH',
+    'PIT_SLOT_LEN',
+    'PIT_WELL_LEN',
+    'PIT_WIDTH',
+    'SolidBox',
+    'TILE',
+    'WALL_GROUPS',
+    'WALL_H',
+    'WALL_T',
+    'add_bridge_corridor',
+    'add_convex_quad_prism',
+    'add_oriented_box',
+    'add_sloped_box',
+    'add_sloped_corridor',
+    'add_textured_box',
+    'check_mesh_overlaps',
+    'dir_name_of',
+    'right_of',
+    'turn_deg',
+]
 
 
 def turn_deg(dx: float, dz: float) -> float:
@@ -57,16 +84,6 @@ def turn_deg(dx: float, dz: float) -> float:
 def right_of(dx: float, dz: float) -> tuple[float, float]:
     """Right-hand perpendicular vector in Ballance's left-handed Y-up world."""
     return _right_of_heading((dx, dz))
-
-
-def dir_name_of(dx: float, dz: float) -> DirName:
-    if dx > 0.5:
-        return '+x'
-    if dx < -0.5:
-        return '-x'
-    if dz > 0.5:
-        return '+z'
-    return '-z'
 
 
 def add_textured_box(

@@ -3,6 +3,7 @@
 Every numeric bound is labeled as an empirically measured stable traversal
 interval under stated entry speed, ball kind, surface, control policy, and
 frame duration — never overstated as a theoretical zero-failure maximum.
+Canonical calibration data lives in `ballance/specs/physics_calibration.json`.
 """
 
 from __future__ import annotations
@@ -13,12 +14,15 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
+from ..core.registry import spec_path
+from ..core.types import BALL_KINDS
+
 PLANNER_VERSION = '2c.1'
-CALIBRATION_PATH = Path(__file__).resolve().parent / 'physics_calibration.json'
-VALID_BALLS = ('Wood', 'Stone', 'Paper')
+CALIBRATION_PATH = spec_path('physics_calibration.json')
+VALID_BALLS = BALL_KINDS
 
 
-@lru_cache(maxsize=1)
+@lru_cache(maxsize=4)
 def load_calibration(path: Path | None = None) -> dict[str, Any]:
     target = CALIBRATION_PATH if path is None else Path(path)
     data = json.loads(target.read_text(encoding='utf-8'))
@@ -93,6 +97,8 @@ def validate_vertical_primitive(
     drop: float = 0.0,
     radius: float = 0.0,
     pitch: float = 0.0,
+    pair_clearance: float | None = None,
+    leg_rise: float | None = None,
     path: Path | None = None,
 ) -> str | None:
     vlim = vertical_limits(ball_kind, path)
@@ -120,5 +126,17 @@ def validate_vertical_primitive(
             return (
                 f'{ball_kind} on helix: |pitch| {abs(pitch):g}u below required clearance '
                 f'{vlim["helix_min_pitch_floor"]:g}u'
+            )
+    elif kind == 'switchback':
+        clearance = (
+            abs(float(pair_clearance))
+            if pair_clearance is not None
+            else (2.0 * abs(float(leg_rise)) if leg_rise is not None else 0.0)
+        )
+        min_pair = float(vlim['switchback_min_pair_clearance'])
+        if clearance < min_pair - 1e-9:
+            return (
+                f'{ball_kind} on switchback: stacked pair clearance {clearance:g}u below '
+                f'required minimum {min_pair:g}u'
             )
     return None

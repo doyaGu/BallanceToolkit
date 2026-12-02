@@ -8,42 +8,11 @@ from copy import deepcopy
 from dataclasses import replace
 
 from ..game.resources import catalog
-from .identity import pointer
+from .ir.identity import pointer
+from .ir.specs import PIECE_CATALOG
 
-FIELDS = {
-    'connector': {'connector'},
-    'rail_path': {'rail_path'},
-    'beam_path': {'beam_path'},
-    'floor_path': {'floor_path', 'elements'},
-    'floor_polygon': {'floor_polygon', 'elements'},
-    'room': {'room'},
-    'fan_shaft': {'fan_shaft', 'exit', 'elements'},
-    'helix': {'helix', 'elements'},
-    'switchback': {'switchback', 'elements'},
-    'drop_shaft': {'drop_shaft', 'exit', 'elements'},
-    'road': {'road', 'width', 'drop', 'railings', 'elements'},
-    'area': {'area', 'exit', 'rise', 'railings', 'blocks', 'elements'},
-    'turn': {'turn', 'railing', 'elements'},
-    'rail': {'rail', 'drop', 'hump', 'railings'},
-    'rail_turn': {'rail_turn', 'hairpin', 'drop'},
-    'beam': {'beam', 'drop', 'hump', 'sack', 'point'},
-    'beam_turn': {'beam_turn', 'gap'},
-}
-
-
-EDIT_FIELDS = FIELDS | {
-    'module': {'module', 'count', 'side', 'maze', 'elements'},
-    'fan': {'fan', 'elements'},
-    'tower': {'tower', 'elements'},
-    'cradle': {'cradle', 'elements'},
-    'trafo': {'trafo', 'elements'},
-    'node': {'node', 'exit', 'elements'},
-    'fall': {'fall', 'split', 'elements'},
-    'log': {'log', 'climb', 'turn', 'drop', 'hop', 'elements'},
-    'trough': {'trough', 'holes', 'climb', 'turn', 'drop', 'hop', 'elements'},
-    'walkway': {'walkway', 'long', 'elements'},
-    **{key: {key, 'elements'} for key in ('plank', 'twist', 'jump', 'spiral')},
-}
+FIELDS = PIECE_CATALOG.geometry_fields
+EDIT_FIELDS = PIECE_CATALOG.edit_fields
 
 
 def resource_piece(item):
@@ -93,15 +62,13 @@ def fields_for(piece):
     return EDIT_FIELDS[kind(piece)]
 
 
+def piece_kinds(piece: dict) -> list[str]:
+    """Return all declared geometry/module/room piece kinds present in `piece`."""
+    return PIECE_CATALOG.piece_kinds(piece)
+
+
 def kind(piece):
-    if 'resource' in piece:
-        return 'resource'
-    found = [
-        key
-        for key in EDIT_FIELDS
-        if key in piece and not (key == 'turn' and ('log' in piece or 'trough' in piece))
-    ]
-    return found[0] if len(found) == 1 else None
+    return PIECE_CATALOG.piece_kind(piece)
 
 
 # Explicit public alias used across route/layout and route/pieces.

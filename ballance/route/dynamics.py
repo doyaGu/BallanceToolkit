@@ -1,54 +1,36 @@
-"""Per-instance native PH variants. No changes to the installed game's files."""
+"""Per-instance native PH variants. No changes to the installed game's files.
 
-from functools import lru_cache
-import json
+Pure parameter validation and joint-angle policies live in
+`ballance.route.mechanisms.params` (re-exported here); this module owns only
+the downstream build-time PH template patching and loader registration.
+"""
+
+from __future__ import annotations
+
 from pathlib import Path
 import shutil
 import tempfile
-from ..core.path import number
-from ..core import project
 
-CATALOG = Path(__file__).resolve().parents[2] / 'data/mechanism_parameters.json'
+from ..core import project
+from . import motions
+from .mechanisms.params import CATALOG, joint_angles, parameters, profiles, variant
+
 LOADER = '3D Entities/Levelinit.nmo'
 
-
-@lru_cache(maxsize=1)
-def profiles():
-    return json.loads(CATALOG.read_text())['profiles']
-
-
-def parameters(kind, value):
-    profile = profiles().get(kind, {})
-    if not isinstance(value, dict) or set(value) - profile.keys():
-        raise ValueError(f'{kind}: unsupported dynamics parameters')
-    result = {key: parameter['default'] for key, parameter in profile.items()}
-    for key, parameter_value in value.items():
-        parameter = profile[key]
-        if type(parameter['default']) is bool:
-            if type(parameter_value) is not bool:
-                raise ValueError(f'{kind}.{key} must be boolean')
-        else:
-            parameter_value = number(parameter_value, key)
-            if not parameter['min'] <= parameter_value <= parameter['max']:
-                raise ValueError(
-                    f'{kind}.{key} must be in [{parameter["min"]}, {parameter["max"]}]'
-                )
-        result[key] = parameter_value
-    if result.get('limits_enabled') and result['lower_angle'] >= result['upper_angle']:
-        raise ValueError('A joint needs a nonzero angular range containing its initial pose')
-    return result
-
-
-def variant(identifier, kind, values):
-    defaults = parameters(kind, {})
-    if values == defaults:
-        return None
-    return kind + '_Edit_' + project._identity({'id': identifier, 'values': values})[:16]
+__all__ = [
+    'CATALOG',
+    'LOADER',
+    'copy_runtime',
+    'dependencies',
+    'generate',
+    'joint_angles',
+    'parameters',
+    'profiles',
+    'variant',
+]
 
 
 def generate(layout, out, game, nmo):
-    from . import motions
-
     items = [i for i in motions.instances(layout) if i.get('runtime_variant')]
     if not items:
         return
@@ -102,8 +84,6 @@ def generate(layout, out, game, nmo):
 def _write_variant(item, source, destination, nmo):
     """Patch one PH template and preserve its native loader entry points."""
     destination.parent.mkdir(parents=True, exist_ok=True)
-    # Parameter IDs are pinned by the source hash. Retain the original
-    # graph, body names and IDs; rename only native loader entry points.
     operations = [
         {
             'op': 'set_parameter_value',
@@ -188,16 +168,3 @@ def copy_runtime(folder, destination):
         target = Path(destination) / name
         target.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(Path(folder) / name, target)
-
-
-def joint_angles(instance, recipe):
-    angles = list(recipe.get('angles', [-180, 180]))
-    settings = instance.get('settings', {}).get('physics', {})
-    if settings.get('limits_enabled'):
-        angles = [max(angles[0], settings['lower_angle']), min(angles[1], settings['upper_angle'])]
-    if instance.get('stops'):
-        angles = [
-            max(angles[0], instance['stops']['angles'][0]),
-            min(angles[1], instance['stops']['angles'][1]),
-        ]
-    return angles

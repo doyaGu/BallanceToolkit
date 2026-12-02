@@ -6,8 +6,10 @@ from pathlib import Path
 
 from ..core.motion import place, rotation_boxes
 from ..core.space import Volume, bounds, inflate
-from .spaces import part_id
 from ..game.resources import mechanisms
+from .ir.identity import part_id
+from .mechanism_placement import prepare as _prepare_mechanisms
+from .mechanisms.params import joint_angles
 
 CATALOG = Path(__file__).resolve().parents[2] / 'data/motion_catalog.json'
 SCOPE = (
@@ -26,9 +28,7 @@ def catalog():
 
 def instances(layout):
     if not hasattr(layout, 'mechanism_instances'):
-        from .mechanism_placement import prepare
-
-        prepare(layout)
+        _prepare_mechanisms(layout)
     recipes = catalog()
     descriptions = mechanisms()
     result = []
@@ -159,8 +159,6 @@ def _volumes(kind, position, yaw, recipe_text):
 def volumes(instance, recipe):
     if recipe is None:
         return []
-    from .dynamics import joint_angles
-
     if recipe['type'] == 'hinge':
         recipe = recipe | {'angles': joint_angles(instance, recipe)}
     source = {

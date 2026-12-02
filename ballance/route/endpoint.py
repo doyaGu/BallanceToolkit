@@ -88,7 +88,8 @@ def _cross(a, b):
     return a[0] * b[1] - a[1] * b[0]
 
 
-def _certify(points, radius, grade, depth=0):
+def certify(points, radius, grade, depth=0):
+    """Conservatively certify a cubic Bezier segment against minimum turn radius and max grade."""
     velocity, acceleration = _derivatives(points)
     middle = tuple((velocity[0][k] + 2 * velocity[1][k] + velocity[2][k]) / 4 for k in range(3))
     speed = math.hypot(*middle[:2])
@@ -112,7 +113,10 @@ def _certify(points, radius, grade, depth=0):
         return True
     if depth >= 14:
         return False
-    return all(_certify(part, radius, grade, depth + 1) for part in _split(points))
+    return all(certify(part, radius, grade, depth + 1) for part in _split(points))
+
+
+_certify = certify
 
 
 def solve(spec, before, layout):

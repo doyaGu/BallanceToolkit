@@ -34,19 +34,20 @@ from ..core.project import mesh_owners, object_mesh
 from ..game.death_zone_timing import (
     DEFAULT_GRAVITY_PER_FRAME2,
     DEFAULT_ITERATOR_OVERHEAD_FRAMES,
+    DEFAULT_LAYER_MERGE_BAND,
+    DEFAULT_LOWER_BALL_CLEARANCE,
     DEFAULT_MAX_HORIZ_SPEED_PER_FRAME,
+    DEFAULT_MIN_LAYER_GAP,
     DEFAULT_SAFETY_FRAMES,
+    DEFAULT_UPPER_BALL_CLEARANCE,
     evaluate_death_slab_timing,
 )
 from ..game.measures import BALL_RADIUS
+from .ir.specs import PIECE_CATALOG
 
 # Worst-case rotated radius-2 ball half-AABB: 2 * sqrt(3) = 3.464u -> 4.0u conservative pad.
 BALL_ROTATED_HALF = BALL_RADIUS * math.sqrt(3.0)
 BALL_ROTATED_PAD = 4.0
-DEFAULT_MIN_LAYER_GAP = 6.0
-DEFAULT_UPPER_BALL_CLEARANCE = 2.5
-DEFAULT_LOWER_BALL_CLEARANCE = 6.5
-DEFAULT_LAYER_MERGE_BAND = 2.5
 
 _DECORATIVE_RE = re.compile(r'(?:^|_)(?:Tower|Floor_Columns_Top)(?:_?\d+)?$')
 _SECTOR_GROUP_RE = re.compile(r'^Sector_(\d+)$')
@@ -279,20 +280,12 @@ def collect_legal_corridors(
                 }
             )
         # 3. Continuous sloped/vertical pieces along main & branches not already in vertical_corridors
+        drop_corridor_whats = PIECE_CATALOG.legal_drop_corridor_whats
         for seg in getattr(layout, 'main_segments', ()):
             if seg['entity_id'] in vc_owners:
                 continue
             sp, ep = seg['start_pos'], seg['end_pos']
-            if abs(float(sp[1]) - float(ep[1])) > 0.5 or seg['what'] in (
-                'fall',
-                'jump',
-                'spiral',
-                'P_Modul_03',
-                'fan',
-                'tower',
-                'log',
-                'trough',
-            ):
+            if abs(float(sp[1]) - float(ep[1])) > 0.5 or seg['what'] in drop_corridor_whats:
                 pad = max(float(seg.get('width', 5.0)) / 2.0, BALL_RADIUS) + BALL_ROTATED_PAD
                 corridors.append(
                     {
@@ -314,14 +307,7 @@ def collect_legal_corridors(
                 if seg['entity_id'] in vc_owners:
                     continue
                 sp, ep = seg['start_pos'], seg['end_pos']
-                if abs(float(sp[1]) - float(ep[1])) > 0.5 or seg['what'] in (
-                    'fall',
-                    'jump',
-                    'spiral',
-                    'P_Modul_03',
-                    'fan',
-                    'tower',
-                ):
+                if abs(float(sp[1]) - float(ep[1])) > 0.5 or seg['what'] in drop_corridor_whats:
                     pad = max(float(seg.get('width', 5.0)) / 2.0, BALL_RADIUS) + BALL_ROTATED_PAD
                     corridors.append(
                         {

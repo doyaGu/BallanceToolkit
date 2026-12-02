@@ -1,6 +1,7 @@
 """Grid-room & multi-sector room-board authoring and gameplay semantics compiler."""
 
 from .board import (
+    LINK_EMITTERS,
     ChuteSpec,
     FreeBallSpec,
     LinkSpec,
@@ -10,6 +11,7 @@ from .board import (
     TileNode,
     compile_board,
 )
+from .catalog import ROOM_CATALOG, ChuteTypeSpec, LinkTypeSpec, RoomCatalog, RoomGeometrySpec
 from .primitives import (
     BOX_SIZE,
     DECK_H,
@@ -54,21 +56,27 @@ from .slice import (
 __all__ = [
     'BOX_SIZE',
     'ChuteSpec',
+    'ChuteTypeSpec',
     'DECK_H',
     'DEFAULT_TILE_SIZE',
     'DIR_VEC',
     'FLOOR_D',
     'FreeBallSpec',
+    'LINK_EMITTERS',
     'LINTEL_BOTTOM',
     'LINTEL_TOP',
     'LinkSpec',
+    'LinkTypeSpec',
     'OPP_DIR',
     'PIT_DEPTH',
     'PIT_SLOT_LEN',
     'PIT_WELL_LEN',
     'PIT_WIDTH',
     'PushRule',
+    'ROOM_CATALOG',
     'RoomBoard',
+    'RoomCatalog',
+    'RoomGeometrySpec',
     'SolidBox',
     'SwitchSpec',
     'TILE',

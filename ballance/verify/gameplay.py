@@ -2,12 +2,12 @@
 
 import csv
 import math
-import re
 from pathlib import Path
 
+from .ivp import GAMEPLAY_FULL_EVENT_RE
 from .play import steer_from
 
-SENT = re.compile(r'^\[(\d+)\]\s+.+?#(\d+) sends "([^"]+)" to All_Gameplay#(\d+)\s*$')
+SENT = GAMEPLAY_FULL_EVENT_RE
 
 
 def inspect(folder: Path, specification: dict, sector=1, finish=None):

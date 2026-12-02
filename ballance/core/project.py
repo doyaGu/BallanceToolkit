@@ -38,10 +38,14 @@ SIDE_FILES = (
 )
 
 
-def _identity(value: dict) -> str:
+def content_identity(value: dict) -> str:
+    """Deterministic SHA-256 digest of a canonical JSON object."""
     return hashlib.sha256(
         json.dumps(value, sort_keys=True, separators=(',', ':'), allow_nan=False).encode('utf-8')
     ).hexdigest()
+
+
+_identity = content_identity
 
 
 def tools_identity() -> dict:
@@ -293,7 +297,6 @@ def pack_release(
     check: bool = True,
     strict: bool = False,
     block_codes: tuple[str, ...] | set[str] | list[str] = (),
-    checker=None,
 ) -> dict:
     """Pack a built level folder into a validated, optionally compressed .nmo.
 
@@ -335,9 +338,7 @@ def pack_release(
         notes = 0
         findings: list[dict] = []
         if check:
-            check_level = checker
-            if check_level is None:
-                from ..extract.check import check as check_level
+            from ..extract.check import check as check_level
 
             report = check_level(staged, nmo)
             errors = report.count('error')

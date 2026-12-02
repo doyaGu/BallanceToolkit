@@ -17,33 +17,15 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from ..core.diagnostics import Diagnostic
 from ..core.geometry import HEADINGS
 from ..core.path import number
+from .archetypes import PLAN_CATALOG
 from .calibration import VALID_BALLS, validate_grade, validate_vertical_primitive
 
-VALID_NODE_KINDS = ('start', 'hub', 'checkpoint', 'goal', 'trafo', 'chamber')
-VALID_EDGE_ROLES = (
-    'main',
-    'alt_main',
-    'optional',
-    'decoy_deadend',
-    'decoy_trap',
-    'decoy_loopback',
-    'decoy_gate',
-)
-VALID_EDGE_KINDS = (
-    'road',
-    'routed_3d',
-    'drop_shaft',
-    'fan_shaft',
-    'helix',
-    'switchback',
-    'deadend',
-    'trap_rail',
-    'loopback_drop',
-    'gate_plates',
-    'trafo_alcove',
-)
+VALID_NODE_KINDS = PLAN_CATALOG.node_kinds
+VALID_EDGE_ROLES = PLAN_CATALOG.edge_roles
+VALID_EDGE_KINDS = PLAN_CATALOG.edge_kinds
 
 
 class PlanFailure(ValueError):
@@ -67,6 +49,15 @@ class PlanFailure(ValueError):
 
     def to_dict(self) -> dict[str, Any]:
         return {'kind': self.kind, 'message': self.message, 'details': self.details}
+
+    def to_diagnostic(self) -> Diagnostic:
+        return Diagnostic(
+            severity='error',
+            code=self.kind,
+            category='plan',
+            message=self.message,
+            details=self.details,
+        )
 
 
 @dataclass(frozen=True)
@@ -354,6 +345,13 @@ def load_level_graph(source: dict[str, Any] | Path) -> CanonicalGraph:
         kind = str(item.get('kind', 'road'))
         if kind not in VALID_EDGE_KINDS:
             raise PlanFailure('invalid_constraint', f'edge {eid!r}: unknown kind {kind!r}')
+        edge_spec = PLAN_CATALOG.require_edge_kind(kind)
+        if role not in edge_spec.allowed_roles:
+            raise PlanFailure(
+                'invalid_constraint',
+                f'edge {eid!r}: kind {kind!r} does not support role {role!r} '
+                f'(allowed: {sorted(edge_spec.allowed_roles)})',
+            )
         priority = item.get('priority', 1 if role == 'main' else 2)
         if type(priority) is not int:
             raise PlanFailure('invalid_constraint', f'edge {eid!r}: priority must be int')
@@ -410,6 +408,17 @@ def load_level_graph(source: dict[str, Any] | Path) -> CanonicalGraph:
             verr = validate_vertical_primitive(ball, 'helix', radius=rad_val, pitch=pitch_val)
             if verr:
                 raise PlanFailure('invalid_constraint', f'edge {eid!r}: {verr}')
+        elif kind == 'switchback':
+            leg_rise = number(params.get('leg_rise', 7.0), f'edge[{eid}].leg_rise')
+            leg_len = number(params.get('leg_length', 25.0), f'edge[{eid}].leg_length')
+            if leg_len <= 0:
+                raise PlanFailure('invalid_constraint', f'edge {eid!r}: switchback leg_length must be positive')
+            verr = validate_vertical_primitive(ball, 'switchback', leg_rise=leg_rise)
+            if verr:
+                raise PlanFailure('invalid_constraint', f'edge {eid!r}: {verr}')
+            grade_err = validate_grade(ball, surface, leg_rise / leg_len)
+            if grade_err:
+                raise PlanFailure('invalid_constraint', f'edge {eid!r}: {grade_err}')
 
         edges_by_id[eid] = EdgeSpec(
             edge_id=eid,

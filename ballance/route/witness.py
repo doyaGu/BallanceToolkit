@@ -23,6 +23,7 @@ from ..game.measures import (
     RESET_ABOVE,
     ROAD_ABOVE_MARKER,
 )
+from .ir.specs import PIECE_CATALOG
 
 PROXIMITY_SAFETY_MARGIN = 0.5
 
@@ -357,7 +358,7 @@ def _pick_gate_piece_index(pieces: list[dict[str, Any]], gate_cfg: dict[str, Any
             if p['entity_id'] == target_id or p['entity_id'].endswith(f'/id/{target_id}'):
                 return i
     for i, p in enumerate(pieces):
-        if str(p['what']).startswith('P_Modul_') or p['what'] in ('plank', 'fall', 'rail'):
+        if PIECE_CATALOG.is_witness_gate(str(p['what'])):
             return i
     return len(pieces) // 2
 
@@ -504,7 +505,7 @@ def compile_routes_witness(
             ret_sec = _segment_section(
                 f'sec:{bid}:return', first_p, frac=0.35, reverse=True, expected_ball=br['exit_ball']
             )
-            term_frac = 0.5 if last_p['what'] == 'area' else 0.75
+            term_frac = PIECE_CATALOG.witness_terminal_fraction(str(last_p['what']))
             term_center = _lerp3(last_p['start_pos'], last_p['end_pos'], term_frac)
             # Verify terminal region is strictly disjoint from entry hub
             if math.dist(term_center, br['entry_pos']) < 4.5:

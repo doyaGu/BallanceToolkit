@@ -1,8 +1,9 @@
 """Authored native-instance frames, separate from their supporting route geometry."""
 
 from ..core.motion import place
-from ..core.path import vector, number
-from .spaces import part_id
+from ..core.path import number, vector
+from .ir.identity import part_id
+from .mechanisms.params import parameters, profiles, variant
 
 
 def prepare(layout):
@@ -31,8 +32,6 @@ def prepare(layout):
             active = value.get('sector', sector)
             if type(active) is not int or not 1 <= active <= len(layout.sectors):
                 raise ValueError(f'{identifier}: activation sector must be a valid integer sector')
-            from .dynamics import parameters, variant, profiles
-
             physics = parameters(kind, value.get('physics', {}))
             base_yaw = rotation[0] if rotation else 0
             pose = {

@@ -17,10 +17,14 @@ from __future__ import annotations
 import math
 import re
 from collections import defaultdict
+from dataclasses import dataclass
 from pathlib import Path
+from typing import Callable
 
+from ..core.diagnostics import Diagnostic
 from ..core.nmo import Nmo, matrix_of, parse_vec3 as _parse_vec3, place
 from ..core.obj import MAX_MESH_VERTICES
+from ..core.registry import Registry
 from ..core.shadow import (
     DEFAULT_CELL_SIZE,
     TriEntry,
@@ -30,12 +34,23 @@ from ..core.shadow import (
     tris_bleed_upward,
     xz_tri_intersection as _xz_tri_intersection,
 )
-from ..game.catalog import ELEMENT_KINDS, LEVEL_CLASSES, NAMED_GROUPS, SOUND_GROUPS, element_kind
+from ..game.catalog import (
+    CHECK_RULES,
+    ELEMENT_KINDS,
+    LEVEL_CLASSES,
+    NAMED_GROUPS,
+    SOUND_GROUPS,
+    element_kind,
+)
 
 # A box: the 8 corners, or 24 vertices with a normal per face.
-PLACEHOLDER_VERTICES = 24
+PLACEHOLDER_VERTICES = int(CHECK_RULES['placeholder_vertices'])
 # PR_Resetpoint_{N+1} stands where PC_TwoFlames_N does.
-CHECKPOINT_TOLERANCE = 1.0
+CHECKPOINT_TOLERANCE = float(CHECK_RULES['checkpoint_tolerance'])
+_FILE_VERSION_MIN, _FILE_VERSION_MAX = (
+    int(CHECK_RULES['file_version_range'][0]),
+    int(CHECK_RULES['file_version_range'][1]),
+)
 _IDENTITY_MATRIX = (
     1.0, 0.0, 0.0, 0.0,
     0.0, 1.0, 0.0, 0.0,
@@ -55,6 +70,18 @@ class Report:
 
     def count(self, severity: str) -> int:
         return sum(1 for item in self.items if item['severity'] == severity)
+
+    def diagnostics(self) -> list[Diagnostic]:
+        return [
+            Diagnostic(
+                severity=item['severity'],
+                code=item['code'],
+                category='level_check',
+                message=item['message'],
+                details={k: v for k, v in item.items() if k not in ('severity', 'code', 'message')},
+            )
+            for item in self.items
+        ]
 
 
 def numbered(names: list[str], prefix: str) -> list[int] | None:
@@ -385,112 +412,119 @@ def _check_shadow_geometry(
         )
 
 
-def check(level: Path, nmo: Nmo) -> Report:
-    report = Report()
-    version_info = nmo.data('convert', 'version', str(level))
-    file_version = version_info.get('file_version', 0)
-    if file_version < 2 or file_version > 8:
-        report.add(
+@dataclass
+class LevelCheckContext:
+    """Shared parsed snapshot of an `.nmo` file consumed by registered `LEVEL_CHECK_RULES`."""
+
+    level: Path
+    nmo: Nmo
+    report: Report
+    file_version: int
+    names_by_class: dict[str, list[str]]
+    groups: dict[str, list[dict]]
+    entities_by_id: dict[int, tuple[str, dict]]
+    name_to_ids: dict[str, list[int]]
+    mesh_list: list[dict]
+    mesh_vertices: dict[int, int]
+    sectors: int = 0
+    shadow_ids: set[int] = None  # type: ignore[assignment]
+
+    def members(self, name: str) -> list[str]:
+        return [m['name'] for m in self.groups.get(name, [])]
+
+    def resolve_member(self, member: dict) -> tuple[int, str, dict] | None:
+        mid = member.get('id')
+        if mid is not None:
+            rec = self.entities_by_id.get(mid)
+            return (mid, rec[0], rec[1]) if rec is not None else None
+        ids = self.name_to_ids.get(member.get('name') or '', ())
+        if len(ids) == 1:
+            rec = self.entities_by_id[ids[0]]
+            return (ids[0], rec[0], rec[1])
+        return None
+
+    def member_ids(self, group_name: str) -> set[int]:
+        ids: set[int] = set()
+        for member in self.groups.get(group_name, []):
+            resolved = self.resolve_member(member)
+            if resolved is not None:
+                ids.add(resolved[0])
+        return ids
+
+    @staticmethod
+    def fields_visible(fields: dict) -> bool:
+        return 'CK_OBJECT_INTERFACEOBJ' in str(fields.get('visibility_flags', ''))
+
+    def group_member_fields(self, group_name: str, target_name: str) -> dict | None:
+        for member in self.groups.get(group_name, []):
+            if member.get('name') == target_name:
+                res = self.resolve_member(member)
+                if res is not None:
+                    return res[2]
+        return None
+
+
+LevelCheckRule = Callable[[LevelCheckContext], None]
+LEVEL_CHECK_RULES: Registry[LevelCheckRule] = Registry('level_check_rule')
+
+
+@LEVEL_CHECK_RULES.decorator('file_version')
+def _rule_file_version(ctx: LevelCheckContext) -> None:
+    if ctx.file_version < _FILE_VERSION_MIN or ctx.file_version > _FILE_VERSION_MAX:
+        ctx.report.add(
             'error',
             'unsupported_file_version',
-            f'file version is {file_version}, outside Virtools 2.1 range (2..8); '
-            'original Ballance refuses to load it',
+            f'file version is {ctx.file_version}, outside Virtools 2.1 range '
+            f'({_FILE_VERSION_MIN}..{_FILE_VERSION_MAX}); original Ballance refuses to load it',
         )
 
-    objects = nmo.data('object', 'list', str(level))['objects']
-    names_by_class = defaultdict(list)
-    for obj in objects:
-        names_by_class[obj['class_name']].append(obj.get('name') or '')
 
-    groups: dict[str, list[dict]] = {}
-    for group in nmo.data('group', 'list', str(level))['groups']:
-        if group['name'] in groups:
-            report.add('error', 'duplicate_group', f'two groups are named {group["name"]}')
-        groups[group['name']] = nmo.data('group', 'show', '--id', str(group['id']), str(level))[
-            'members'
-        ]
-
-    # Key every exported CK3dObject by ID (or a synthetic negative key for ID-less
-    # mocks) so duplicate object names never collide or get overwritten and no
-    # entity-level check is ever skipped when IDs are omitted in tests.
-    entities_by_id: dict[int, tuple[str, dict]] = {}
-    name_to_ids: dict[str, list[int]] = defaultdict(list)
-    for idx, obj in enumerate(nmo.data('object', 'export', '--class', 'CK3dObject', str(level))['objects']):
-        fields = {f['name']: f.get('value') for f in obj['fields']}
-        raw_id = obj.get('id')
-        key = raw_id if raw_id is not None else -(idx + 1)
-        ename = obj.get('name') or ''
-        entities_by_id[key] = (ename, fields)
-        name_to_ids[ename].append(key)
-    mesh_list = nmo.data('mesh', 'list', str(level))['meshes']
-    mesh_vertices = {m['id']: m['vertices'] for m in mesh_list}
-    for m in mesh_list:
+@LEVEL_CHECK_RULES.decorator('mesh_vertex_limit')
+def _rule_mesh_vertex_limit(ctx: LevelCheckContext) -> None:
+    for m in ctx.mesh_list:
         if m['vertices'] > MAX_MESH_VERTICES:
-            report.add(
+            ctx.report.add(
                 'error',
                 'mesh_vertex_limit',
                 f'mesh {m["name"]} has {m["vertices"]} vertices (CKMesh 16-bit limit is '
                 f'{MAX_MESH_VERTICES})',
             )
 
-    def members(name: str) -> list[str]:
-        return [m['name'] for m in groups.get(name, [])]
 
-    def resolve_member(m: dict) -> tuple[int, str, dict] | None:
-        mid = m.get('id')
-        if mid is not None:
-            rec = entities_by_id.get(mid)
-            return (mid, rec[0], rec[1]) if rec is not None else None
-        ids = name_to_ids.get(m.get('name') or '', ())
-        if len(ids) == 1:
-            rec = entities_by_id[ids[0]]
-            return (ids[0], rec[0], rec[1])
-        return None
-
-    def member_ids(group_name: str) -> set[int]:
-        ids: set[int] = set()
-        for m in groups.get(group_name, []):
-            resolved = resolve_member(m)
-            if resolved is not None:
-                ids.add(resolved[0])
-        return ids
-
-    def fields_visible(fields: dict) -> bool:
-        # The CKObject flag decides (CKObject::IsVisible; libnmo shows its bit
-        # as CK_OBJECT_INTERFACEOBJ), whatever the moveable flag says.
-        return 'CK_OBJECT_INTERFACEOBJ' in str(fields.get('visibility_flags', ''))
-
-    # What the file holds
-    wrapper_classes = sorted(c for c in names_by_class if c in ('CKLevel', 'CKScene'))
+@LEVEL_CHECK_RULES.decorator('object_classes')
+def _rule_object_classes(ctx: LevelCheckContext) -> None:
+    wrapper_classes = sorted(c for c in ctx.names_by_class if c in ('CKLevel', 'CKScene'))
     if wrapper_classes:
-        report.add(
+        ctx.report.add(
             'warning',
             'level_wrapper_classes',
             f'level file contains {", ".join(wrapper_classes)}; Virtools 2.1 Object Load '
             'merges levels instead of loading plain level objects',
         )
     others = sorted(
-        {c for c in names_by_class if c not in LEVEL_CLASSES and c not in ('CKLevel', 'CKScene')}
+        {c for c in ctx.names_by_class if c not in LEVEL_CLASSES and c not in ('CKLevel', 'CKScene')}
     )
     if others:
-        report.add(
+        ctx.report.add(
             'info',
             'extra_classes',
             'the original levels hold only 3D objects, meshes, materials, textures '
             f'and groups; this one also has {", ".join(others)}',
         )
 
-    # Virtools 2.1 entity transform flag hygiene
+
+@LEVEL_CHECK_RULES.decorator('worldaligned_flags')
+def _rule_worldaligned_flags(ctx: LevelCheckContext) -> None:
     worldaligned_moved = []
     worldaligned_identity = []
-    for _oid, (name, fields) in entities_by_id.items():
+    for _oid, (name, fields) in ctx.entities_by_id.items():
         if 'VX_MOVEABLE_WORLDALIGNED' in str(fields.get('moveable_flags', '')):
             if _is_identity_matrix(str(fields.get('world_matrix', ''))):
                 worldaligned_identity.append(name)
             else:
                 worldaligned_moved.append(name)
     if worldaligned_moved:
-        report.add(
+        ctx.report.add(
             'error',
             'worldaligned_transformed',
             f'{len(worldaligned_moved)} transformed 3D object(s) keep VX_MOVEABLE_WORLDALIGNED, '
@@ -498,7 +532,7 @@ def check(level: Path, nmo: Nmo) -> Report:
             f'{", ".join(sorted(worldaligned_moved)[:10])}',
         )
     if worldaligned_identity:
-        report.add(
+        ctx.report.add(
             'warning',
             'worldaligned_entity',
             f'{len(worldaligned_identity)} 3D object(s) keep VX_MOVEABLE_WORLDALIGNED '
@@ -506,65 +540,71 @@ def check(level: Path, nmo: Nmo) -> Report:
             f'{", ".join(sorted(worldaligned_identity)[:10])}',
         )
 
-    # Virtools 2.1 CKTexture OLDTEXONLY layout hygiene
-    if names_by_class.get('CKTexture'):
-        bad_textures = []
-        texonly_textures = []
-        missing_ext_filename = []
-        for tex in nmo.data('object', 'export', '--class', 'CKTexture', str(level))['objects']:
-            tfields = {f['name']: f.get('value') for f in tex['fields']}
-            if tfields.get('has_desired_video_format') and not tfields.get('has_transparent_color'):
-                bad_textures.append(tex['name'])
-            if tfields.get('uses_texonly_identifier'):
-                texonly_textures.append(tex['name'])
-            if 'EXTERNAL' in str(tfields.get('save_options', '')).upper():
-                slots = next(
-                    (f.get('items') for f in tex['fields'] if f['name'] == 'slot_filenames'),
-                    None,
-                )
-                if slots is not None and not any(slots):
-                    missing_ext_filename.append(tex['name'])
-        if bad_textures:
-            report.add(
-                'error',
-                'texture_missing_transparent_color',
-                f'{len(bad_textures)} texture(s) omit transparent_color before '
-                'desired_video_format in OLDTEXONLY, which Virtools 2.1 misreads: '
-                f'{", ".join(sorted(bad_textures)[:10])}',
-            )
-        if texonly_textures:
-            report.add(
-                'error',
-                'texture_uses_texonly',
-                f'{len(texonly_textures)} texture(s) use CK_STATESAVE_TEXONLY instead of '
-                f'OLDTEXONLY, which Virtools 2.1 ignores: {", ".join(sorted(texonly_textures)[:10])}',
-            )
-        if missing_ext_filename:
-            report.add(
-                'warning',
-                'texture_missing_filename',
-                f'{len(missing_ext_filename)} external texture(s) have empty slot_filenames: '
-                f'{", ".join(sorted(missing_ext_filename)[:10])}',
-            )
 
-    # Start, end
+@LEVEL_CHECK_RULES.decorator('texture_layout')
+def _rule_texture_layout(ctx: LevelCheckContext) -> None:
+    if not ctx.names_by_class.get('CKTexture'):
+        return
+    bad_textures = []
+    texonly_textures = []
+    missing_ext_filename = []
+    for tex in ctx.nmo.data('object', 'export', '--class', 'CKTexture', str(ctx.level))['objects']:
+        tfields = {f['name']: f.get('value') for f in tex['fields']}
+        if tfields.get('has_desired_video_format') and not tfields.get('has_transparent_color'):
+            bad_textures.append(tex['name'])
+        if tfields.get('uses_texonly_identifier'):
+            texonly_textures.append(tex['name'])
+        if 'EXTERNAL' in str(tfields.get('save_options', '')).upper():
+            slots = next(
+                (f.get('items') for f in tex['fields'] if f['name'] == 'slot_filenames'),
+                None,
+            )
+            if slots is not None and not any(slots):
+                missing_ext_filename.append(tex['name'])
+    if bad_textures:
+        ctx.report.add(
+            'error',
+            'texture_missing_transparent_color',
+            f'{len(bad_textures)} texture(s) omit transparent_color before '
+            'desired_video_format in OLDTEXONLY, which Virtools 2.1 misreads: '
+            f'{", ".join(sorted(bad_textures)[:10])}',
+        )
+    if texonly_textures:
+        ctx.report.add(
+            'error',
+            'texture_uses_texonly',
+            f'{len(texonly_textures)} texture(s) use CK_STATESAVE_TEXONLY instead of '
+            f'OLDTEXONLY, which Virtools 2.1 ignores: {", ".join(sorted(texonly_textures)[:10])}',
+        )
+    if missing_ext_filename:
+        ctx.report.add(
+            'warning',
+            'texture_missing_filename',
+            f'{len(missing_ext_filename)} external texture(s) have empty slot_filenames: '
+            f'{", ".join(sorted(missing_ext_filename)[:10])}',
+        )
+
+
+@LEVEL_CHECK_RULES.decorator('markers_and_checkpoints')
+def _rule_markers_and_checkpoints(ctx: LevelCheckContext) -> None:
+    report = ctx.report
     for group, prefix in (('PS_Levelstart', 'PS_FourFlames'), ('PE_Levelende', 'PE_Balloon')):
-        held = members(group)
-        if group not in groups:
+        held = ctx.members(group)
+        if group not in ctx.groups:
             report.add('error', 'missing_marker_group', f'no {group} group')
         elif len(held) != 1:
             report.add('error', 'marker_count', f'{group} must hold one object, holds {len(held)}')
         elif not held[0].startswith(prefix + '_'):
             report.add('warning', 'marker_name', f'{group} holds {held[0]}, expected {prefix}_01')
 
-    # Sectors: reset points, checkpoints
-    resets = members('PR_Resetpoints')
-    checkpoints = members('PC_Checkpoints')
+    resets = ctx.members('PR_Resetpoints')
+    checkpoints = ctx.members('PC_Checkpoints')
     if not resets:
         report.add('error', 'no_resetpoints', 'PR_Resetpoints is missing or empty: no ball spawns')
     reset_numbers = numbered(resets, 'PR_Resetpoint')
     checkpoint_numbers = numbered(checkpoints, 'PC_TwoFlames')
     sectors = len(resets)
+    ctx.sectors = sectors
     if resets and reset_numbers != list(range(1, sectors + 1)):
         report.add(
             'error',
@@ -591,19 +631,12 @@ def check(level: Path, nmo: Nmo) -> Report:
             'PC_Checkpoints is empty or missing; original Ballance requires at least '
             'one checkpoint for the ESC pause menu to work',
         )
-    def _group_member_fields(group_name: str, target_name: str) -> dict | None:
-        for m in groups.get(group_name, []):
-            if m.get('name') == target_name:
-                res = resolve_member(m)
-                if res is not None:
-                    return res[2]
-        return None
 
-    ps_members = groups.get('PS_Levelstart', [])
-    ps_entry = resolve_member(ps_members[0]) if len(ps_members) == 1 else None
+    ps_members = ctx.groups.get('PS_Levelstart', [])
+    ps_entry = ctx.resolve_member(ps_members[0]) if len(ps_members) == 1 else None
     ps_name = ps_entry[1] if ps_entry is not None else 'PS_FourFlames_01'
-    ps_fields = ps_entry[2] if ps_entry is not None else _group_member_fields('PS_Levelstart', ps_name)
-    pr1_fields = _group_member_fields('PR_Resetpoints', 'PR_Resetpoint_01')
+    ps_fields = ps_entry[2] if ps_entry is not None else ctx.group_member_fields('PS_Levelstart', ps_name)
+    pr1_fields = ctx.group_member_fields('PR_Resetpoints', 'PR_Resetpoint_01')
     if ps_fields is not None and pr1_fields is not None:
         p_ps = position(str(ps_fields.get('world_matrix', '')))
         p_pr1 = position(str(pr1_fields.get('world_matrix', '')))
@@ -622,8 +655,8 @@ def check(level: Path, nmo: Nmo) -> Report:
                 )
     for n in range(1, len(checkpoints) + 1):
         pc, pr = f'PC_TwoFlames_{n:02d}', f'PR_Resetpoint_{n + 1:02d}'
-        pc_fields = _group_member_fields('PC_Checkpoints', pc)
-        pr_fields = _group_member_fields('PR_Resetpoints', pr)
+        pc_fields = ctx.group_member_fields('PC_Checkpoints', pc)
+        pr_fields = ctx.group_member_fields('PR_Resetpoints', pr)
         if pc_fields is not None and pr_fields is not None:
             p_pc = position(str(pc_fields.get('world_matrix', '')))
             p_pr = position(str(pr_fields.get('world_matrix', '')))
@@ -643,29 +676,32 @@ def check(level: Path, nmo: Nmo) -> Report:
                     f'{pr} is not above {pc} (originals: 3.33 higher)',
                 )
 
-    # The start and the checkpoints are drawn with the level's own meshes.
-    for m in groups.get('PS_Levelstart', []) + groups.get('PC_Checkpoints', []):
-        res = resolve_member(m)
+    for m in ctx.groups.get('PS_Levelstart', []) + ctx.groups.get('PC_Checkpoints', []):
+        res = ctx.resolve_member(m)
         name = m['name']
         mesh = res[2].get('current_mesh') if res is not None else None
-        if mesh_vertices.get(mesh, 0) <= PLACEHOLDER_VERTICES:
+        if ctx.mesh_vertices.get(mesh, 0) <= PLACEHOLDER_VERTICES:
             report.add(
                 'warning',
                 'marker_without_geometry',
-                f'{name} has a {mesh_vertices.get(mesh, 0)}-vertex mesh; the game draws '
+                f'{name} has a {ctx.mesh_vertices.get(mesh, 0)}-vertex mesh; the game draws '
                 "the start platform and the checkpoints with the level's mesh, so it "
                 'shows as that',
             )
 
-    # Sector and element groups
-    if sectors >= 1 and 'Sector_01' not in groups:
+
+@LEVEL_CHECK_RULES.decorator('sectors_and_elements')
+def _rule_sectors_and_elements(ctx: LevelCheckContext) -> None:
+    report = ctx.report
+    sectors = ctx.sectors
+    if sectors >= 1 and 'Sector_01' not in ctx.groups:
         report.add(
             'error',
             'missing_sector_01',
             'Sector_01 group is missing; without it Ballance never initializes the finish balloon',
         )
     sector_of = defaultdict(list)
-    for group, held in groups.items():
+    for group, held in ctx.groups.items():
         match = re.fullmatch(r'Sector_(\d+)', group)
         if match is None:
             continue
@@ -686,9 +722,9 @@ def check(level: Path, nmo: Nmo) -> Report:
                 )
             sector_of[member['name']].append(group)
 
-    elements = [n for n in names_by_class['CK3dObject'] if n.startswith('P_')]
+    elements = [n for n in ctx.names_by_class['CK3dObject'] if n.startswith('P_')]
     variant_groups_by_kind: dict[str, list[str]] = defaultdict(list)
-    for group in groups:
+    for group in ctx.groups:
         for kind in ELEMENT_KINDS:
             if re.fullmatch(re.escape(kind) + r'_Edit_[0-9a-f]+', group):
                 variant_groups_by_kind[kind].append(group)
@@ -698,8 +734,8 @@ def check(level: Path, nmo: Nmo) -> Report:
         if kind is None:
             report.add('warning', 'unknown_element', f'{name} is no element kind the game knows')
             continue
-        if name not in members(kind):
-            variants = [g for g in variant_groups_by_kind.get(kind, []) if name in members(g)]
+        if name not in ctx.members(kind):
+            variants = [g for g in variant_groups_by_kind.get(kind, []) if name in ctx.members(g)]
             if variants:
                 report.add(
                     'info',
@@ -722,10 +758,10 @@ def check(level: Path, nmo: Nmo) -> Report:
             )
     for kind in sorted(ELEMENT_KINDS):
         for group in (kind, *sorted(variant_groups_by_kind.get(kind, []))):
-            for member in members(group):
+            for member in ctx.members(group):
                 if element_kind(member) != kind:
                     report.add('warning', 'element_group_member', f'{group} holds {member}')
-    missing_kinds = sorted(set(ELEMENT_KINDS) - groups.keys())
+    missing_kinds = sorted(set(ELEMENT_KINDS) - ctx.groups.keys())
     if missing_kinds:
         report.add(
             'info',
@@ -734,18 +770,20 @@ def check(level: Path, nmo: Nmo) -> Report:
             f'as in the original levels): {", ".join(missing_kinds)}',
         )
 
-    # Floors, sounds, shadow
-    if not members('Phys_Floors'):
+
+@LEVEL_CHECK_RULES.decorator('floors_sounds_and_shadow')
+def _rule_floors_sounds_and_shadow(ctx: LevelCheckContext) -> None:
+    report = ctx.report
+    if not ctx.members('Phys_Floors'):
         report.add('error', 'no_floors', 'Phys_Floors is missing or empty: the ball falls through')
     sounding_ids: set[int] = set()
     for group in SOUND_GROUPS:
-        sounding_ids.update(member_ids(group))
-    # The originals leave stoppers and hidden colliders silent on purpose.
+        sounding_ids.update(ctx.member_ids(group))
     silent = []
     for group in ('Phys_Floors', 'Phys_FloorRails'):
-        for m in groups.get(group, []):
-            res = resolve_member(m)
-            if res is not None and res[0] not in sounding_ids and fields_visible(res[2]):
+        for m in ctx.groups.get(group, []):
+            res = ctx.resolve_member(m)
+            if res is not None and res[0] not in sounding_ids and ctx.fields_visible(res[2]):
                 silent.append(res[1])
     if silent:
         report.add(
@@ -754,20 +792,17 @@ def check(level: Path, nmo: Nmo) -> Report:
             f'{len(silent)} visible floors or rails are in no Sound_*ID group, so the '
             f'ball makes no sound on them: {", ".join(silent)}',
         )
-    missing_named = [g for g in NAMED_GROUPS if g not in groups]
+    missing_named = [g for g in NAMED_GROUPS if g not in ctx.groups]
     if missing_named:
         report.add(
             'info', 'missing_groups', f'no {", ".join(missing_named)} (one load-time error each)'
         )
 
-    # Shadow-group objects must own their CKMesh exclusively: TT Simple Shadow
-    # and TT RealShadowMapping mutate the CKMesh directly (adding the shadow
-    # channel and rewriting planar XZ UVs on every vertex), so any other entity
-    # sharing that mesh (even if initially hidden) risks ghost ball shadows.
-    shadow_ids = member_ids('Shadow')
+    shadow_ids = ctx.member_ids('Shadow')
+    ctx.shadow_ids = shadow_ids
     if shadow_ids:
         entities_by_mesh: dict[int, list[tuple[int, str]]] = defaultdict(list)
-        for oid, (name, fields) in entities_by_id.items():
+        for oid, (name, fields) in ctx.entities_by_id.items():
             mesh_id = fields.get('current_mesh')
             if mesh_id:
                 entities_by_mesh[mesh_id].append((oid, name))
@@ -785,71 +820,127 @@ def check(level: Path, nmo: Nmo) -> Report:
                 f'causing the ball shadow to bleed onto every instance: {summary}',
             )
 
-    # The fall zone
-    if 'DepthTestCubes' not in groups:
+
+@LEVEL_CHECK_RULES.decorator('depth_test_cubes')
+def _rule_depth_test_cubes(ctx: LevelCheckContext) -> None:
+    report = ctx.report
+    if 'DepthTestCubes' not in ctx.groups:
         report.add(
             'error',
             'no_depth_test_cubes',
             'no DepthTestCubes group: the depth test reports an error every frame',
         )
-    elif not members('DepthTestCubes'):
+    elif not ctx.members('DepthTestCubes'):
         report.add(
             'warning',
             'empty_depth_test_cubes',
             'DepthTestCubes is empty: a ball off the track falls forever',
         )
-    for m in groups.get('DepthTestCubes', []):
+    for m in ctx.groups.get('DepthTestCubes', []):
         name = m['name']
-        res = resolve_member(m)
+        res = ctx.resolve_member(m)
         if res is None:
             continue
         _, _, df = res
-        if fields_visible(df):
+        if ctx.fields_visible(df):
             report.add(
                 'warning',
                 'visible_depth_test_cube',
                 f'{name} is visible; the original fall zones are hidden',
             )
         mesh_id = df.get('current_mesh')
-        if not mesh_id or mesh_vertices.get(mesh_id, 0) < 3:
+        if not mesh_id or ctx.mesh_vertices.get(mesh_id, 0) < 3:
             report.add(
                 'warning',
                 'empty_depth_test_cube_mesh',
                 f'{name} has no valid geometry; the fall zone will not catch the ball',
             )
 
-    # Visible mesh normal quality + Shadow vertical overlap / AABB bleed checks
-    if names_by_class.get('CKMesh'):
-        phys_floor_ids = member_ids('Phys_Floors')
-        visible_meshes = {
-            fields['current_mesh']
-            for _oid, (_name, fields) in entities_by_id.items()
-            if fields_visible(fields) and fields.get('current_mesh')
-        }
-        floor_meshes = {
-            fields['current_mesh']
-            for oid, (_name, fields) in entities_by_id.items()
-            if oid in phys_floor_ids and fields_visible(fields) and fields.get('current_mesh')
-        }
-        exported_meshes = nmo.data('object', 'export', '--class', 'CKMesh', str(level))['objects']
-        _check_meshes(exported_meshes, visible_meshes, floor_meshes, report)
-        if shadow_ids:
-            meshes_by_id = {m['id']: m for m in exported_meshes}
-            shadow_entities = [
-                (name, fields)
-                for oid, (name, fields) in entities_by_id.items()
-                if oid in shadow_ids and fields_visible(fields)
-            ]
-            _check_shadow_geometry(shadow_entities, meshes_by_id, report)
 
-    # The sky
-    sky_entities = [fields for _oid, (n, fields) in entities_by_id.items() if n == 'SkyLayer']
-    if 'SkyLayer' not in names_by_class['CK3dObject']:
-        report.add('warning', 'no_sky_layer', 'no SkyLayer object; every original level has one')
-    elif any(fields_visible(f) for f in sky_entities):
-        report.add(
+@LEVEL_CHECK_RULES.decorator('meshes_and_shadow_geometry')
+def _rule_meshes_and_shadow_geometry(ctx: LevelCheckContext) -> None:
+    if not ctx.names_by_class.get('CKMesh'):
+        return
+    phys_floor_ids = ctx.member_ids('Phys_Floors')
+    visible_meshes = {
+        fields['current_mesh']
+        for _oid, (_name, fields) in ctx.entities_by_id.items()
+        if ctx.fields_visible(fields) and fields.get('current_mesh')
+    }
+    floor_meshes = {
+        fields['current_mesh']
+        for oid, (_name, fields) in ctx.entities_by_id.items()
+        if oid in phys_floor_ids and ctx.fields_visible(fields) and fields.get('current_mesh')
+    }
+    exported_meshes = ctx.nmo.data('object', 'export', '--class', 'CKMesh', str(ctx.level))['objects']
+    _check_meshes(exported_meshes, visible_meshes, floor_meshes, ctx.report)
+    if ctx.shadow_ids:
+        meshes_by_id = {m['id']: m for m in exported_meshes}
+        shadow_entities = [
+            (name, fields)
+            for oid, (name, fields) in ctx.entities_by_id.items()
+            if oid in ctx.shadow_ids and ctx.fields_visible(fields)
+        ]
+        _check_shadow_geometry(shadow_entities, meshes_by_id, ctx.report)
+
+
+@LEVEL_CHECK_RULES.decorator('sky_layer')
+def _rule_sky_layer(ctx: LevelCheckContext) -> None:
+    sky_entities = [fields for _oid, (n, fields) in ctx.entities_by_id.items() if n == 'SkyLayer']
+    if 'SkyLayer' not in ctx.names_by_class['CK3dObject']:
+        ctx.report.add('warning', 'no_sky_layer', 'no SkyLayer object; every original level has one')
+    elif any(ctx.fields_visible(f) for f in sky_entities):
+        ctx.report.add(
             'warning',
             'visible_sky_layer',
             'SkyLayer is visible; original levels save it hidden so the Clouds option controls it',
         )
+
+
+def check(level: Path, nmo: Nmo) -> Report:
+    report = Report()
+    version_info = nmo.data('convert', 'version', str(level))
+    file_version = version_info.get('file_version', 0)
+
+    objects = nmo.data('object', 'list', str(level))['objects']
+    names_by_class: dict[str, list[str]] = defaultdict(list)
+    for obj in objects:
+        names_by_class[obj['class_name']].append(obj.get('name') or '')
+
+    groups: dict[str, list[dict]] = {}
+    for group in nmo.data('group', 'list', str(level))['groups']:
+        if group['name'] in groups:
+            report.add('error', 'duplicate_group', f'two groups are named {group["name"]}')
+        groups[group['name']] = nmo.data('group', 'show', '--id', str(group['id']), str(level))[
+            'members'
+        ]
+
+    entities_by_id: dict[int, tuple[str, dict]] = {}
+    name_to_ids: dict[str, list[int]] = defaultdict(list)
+    for idx, obj in enumerate(nmo.data('object', 'export', '--class', 'CK3dObject', str(level))['objects']):
+        fields = {f['name']: f.get('value') for f in obj['fields']}
+        raw_id = obj.get('id')
+        key = raw_id if raw_id is not None else -(idx + 1)
+        ename = obj.get('name') or ''
+        entities_by_id[key] = (ename, fields)
+        name_to_ids[ename].append(key)
+
+    mesh_list = nmo.data('mesh', 'list', str(level))['meshes']
+    mesh_vertices = {m['id']: m['vertices'] for m in mesh_list}
+
+    ctx = LevelCheckContext(
+        level=level,
+        nmo=nmo,
+        report=report,
+        file_version=file_version,
+        names_by_class=names_by_class,
+        groups=groups,
+        entities_by_id=entities_by_id,
+        name_to_ids=name_to_ids,
+        mesh_list=mesh_list,
+        mesh_vertices=mesh_vertices,
+        shadow_ids=set(),
+    )
+    for _rule_name, rule_fn in LEVEL_CHECK_RULES.items():
+        rule_fn(ctx)
     return report

@@ -6,9 +6,99 @@ import copy
 import re
 
 from .editing import apply_overrides, resource_piece
-from .identity import Origin, Piece, identify, pointer
+from .ir.identity import Origin, Piece, identify, pointer
+from .ir.specs import PIECE_CATALOG
 
 PARAMETER = re.compile(r'\$\{([A-Za-z_][A-Za-z_0-9]*)\}\Z')
+_OPPOSITE_SIDE = {'left': 'right', 'right': 'left'}
+_MIRROR_Z_DIR = {'+z': '-z', '-z': '+z', '+x': '+x', '-x': '-x'}
+
+
+def _mirror_path_spec(spec: dict, *, is_connector: bool = False) -> None:
+    for segment in spec.get('segments', []):
+        if 'line' in segment:
+            segment['line'][1] *= -1
+        elif 'bezier' in segment:
+            for p in segment['bezier']:
+                p[1] *= -1
+        elif 'arc' in segment:
+            segment['arc']['angle'] *= -1
+        elif 'wave' in segment:
+            segment['wave']['amplitude'] = -segment['wave'].get('amplitude', 12)
+        elif 'weave' in segment:
+            segment['weave']['hand'] = -segment['weave'].get('hand', 1)
+        elif 'eased_turn' in segment:
+            segment['eased_turn']['angle'] = -segment['eased_turn'].get('angle', 90)
+    if 'bank' in spec:
+        if isinstance(spec['bank'], list):
+            for p in spec['bank']:
+                p[1] *= -1
+        else:
+            spec['bank'] *= -1
+    for section in ('section', 'end_section'):
+        if isinstance(spec.get(section), list):
+            spec[section] = [[-u, y] for u, y in reversed(spec[section])]
+    if is_connector:
+        endpoint = spec.get('endpoint', {})
+        if 'offset' in endpoint:
+            endpoint['offset'][1] *= -1
+            if 'heading' in endpoint:
+                endpoint['heading'][1] *= -1
+        target = spec.get('to', {})
+        if 'bank' in target:
+            target['bank'] *= -1
+        if isinstance(target.get('section'), list):
+            target['section'] = [[-u, y] for u, y in reversed(target['section'])]
+
+
+def _mirror_polygon_spec(spec: dict) -> None:
+    if isinstance(spec.get('slope'), list):
+        spec['slope'][1] *= -1
+    extra = [p for hole in spec.get('holes', []) for p in hole]
+    extra += [p for port in spec.get('ports', {}).values() for p in port.get('path', [])]
+    for p in spec['outline'] + spec.get('path', []) + spec.get('supports', []) + extra:
+        p[1] *= -1
+
+
+def _mirror_room_spec(spec: dict) -> None:
+    """Reflect a local-frame `room` slice across its right/lateral axis (`gz` / `±z`)."""
+    if isinstance(spec.get('exit_dir'), str):
+        spec['exit_dir'] = _MIRROR_Z_DIR.get(spec['exit_dir'], spec['exit_dir'])
+    for tile in spec.get('tiles', []):
+        if isinstance(tile, dict) and 'gz' in tile:
+            tile['gz'] = -tile['gz']
+        if isinstance(tile, dict) and isinstance(tile.get('open_sides'), list):
+            tile['open_sides'] = [_MIRROR_Z_DIR.get(d, d) for d in tile['open_sides']]
+    for link in spec.get('links', []):
+        if isinstance(link, dict) and isinstance(link.get('dir'), str):
+            link['dir'] = _MIRROR_Z_DIR.get(link['dir'], link['dir'])
+    for stopper in spec.get('stoppers', []):
+        if isinstance(stopper, dict) and isinstance(stopper.get('side'), str):
+            stopper['side'] = _MIRROR_Z_DIR.get(stopper['side'], stopper['side'])
+
+
+def _mirror_piece_payload(kind: str, result: dict) -> None:
+    spec = PIECE_CATALOG.get(kind)
+    policy = spec.mirror if spec is not None else 'standard'
+    payload = result.get(kind)
+    if policy == 'path' and isinstance(payload, dict):
+        _mirror_path_spec(payload, is_connector=False)
+    elif policy == 'path_connector' and isinstance(payload, dict):
+        _mirror_path_spec(payload, is_connector=True)
+    elif policy == 'polygon' and isinstance(payload, dict):
+        _mirror_polygon_spec(payload)
+    elif policy == 'helix' and isinstance(payload, dict):
+        if isinstance(payload.get('direction'), str):
+            payload['direction'] = _OPPOSITE_SIDE.get(payload['direction'], payload['direction'])
+    elif policy == 'switchback' and isinstance(payload, dict):
+        if isinstance(payload.get('turn'), str):
+            payload['turn'] = _OPPOSITE_SIDE.get(payload['turn'], payload['turn'])
+    elif policy == 'fan_shaft' and isinstance(payload, dict):
+        fan_at = payload.get('fan_at')
+        if isinstance(fan_at, list) and len(fan_at) >= 2:
+            fan_at[1] *= -1
+    elif policy == 'room' and isinstance(payload, dict):
+        _mirror_room_spec(payload)
 
 
 def substitute(value, parameters):
@@ -27,64 +117,19 @@ def substitute(value, parameters):
 def mirror(piece):
     """Reflect about the incoming heading, retaining local edge numbering."""
     result = copy.deepcopy(piece)
-    opposite = {'left': 'right', 'right': 'left'}
-    for key in ('turn', 'rail_turn', 'beam_turn', 'exit', 'side', 'hop', 'railings'):
+    for key in PIECE_CATALOG.standard_mirror_side_fields:
         if isinstance(result.get(key), str):
-            result[key] = opposite.get(result[key], result[key])
+            result[key] = _OPPOSITE_SIDE.get(result[key], result[key])
     for element in result.get('elements', []):
         element['at'][1] *= -1
     for block in result.get('blocks', []):
         block[1] *= -1
     for branch in result.get('branches', []):
         if 'side' in branch:
-            branch['side'] = opposite.get(branch['side'], branch['side'])
+            branch['side'] = _OPPOSITE_SIDE.get(branch['side'], branch['side'])
         branch['route'] = [mirror(p) for p in branch['route']]
-    for key in ('rail_path', 'beam_path', 'floor_path', 'connector'):
-        if key not in result:
-            continue
-        spec = result[key]
-        for segment in spec.get('segments', []):
-            if 'line' in segment:
-                segment['line'][1] *= -1
-            elif 'bezier' in segment:
-                for p in segment['bezier']:
-                    p[1] *= -1
-            elif 'arc' in segment:
-                segment['arc']['angle'] *= -1
-            elif 'wave' in segment:
-                segment['wave']['amplitude'] = -segment['wave'].get('amplitude', 12)
-            elif 'weave' in segment:
-                segment['weave']['hand'] = -segment['weave'].get('hand', 1)
-            elif 'eased_turn' in segment:
-                segment['eased_turn']['angle'] = -segment['eased_turn'].get('angle', 90)
-        if 'bank' in spec:
-            if isinstance(spec['bank'], list):
-                for p in spec['bank']:
-                    p[1] *= -1
-            else:
-                spec['bank'] *= -1
-        for section in ('section', 'end_section'):
-            if isinstance(spec.get(section), list):
-                spec[section] = [[-u, y] for u, y in reversed(spec[section])]
-        if key == 'connector':
-            endpoint = spec.get('endpoint', {})
-            if 'offset' in endpoint:
-                endpoint['offset'][1] *= -1
-                if 'heading' in endpoint:
-                    endpoint['heading'][1] *= -1
-            target = spec.get('to', {})
-            if 'bank' in target:
-                target['bank'] *= -1
-            if isinstance(target.get('section'), list):
-                target['section'] = [[-u, y] for u, y in reversed(target['section'])]
-    if 'floor_polygon' in result:
-        spec = result['floor_polygon']
-        if isinstance(spec.get('slope'), list):
-            spec['slope'][1] *= -1
-        extra = [p for hole in spec.get('holes', []) for p in hole]
-        extra += [p for port in spec.get('ports', {}).values() for p in port.get('path', [])]
-        for p in spec['outline'] + spec.get('path', []) + spec.get('supports', []) + extra:
-            p[1] *= -1
+    for kind in PIECE_CATALOG.piece_kinds(result):
+        _mirror_piece_payload(kind, result)
     return result
 
 

@@ -5,12 +5,11 @@ import math
 from ..core.space import Space, Volume, bounds, inflate
 from ..game.measures import BALL_RADIUS
 from .departure import boxes as departure_boxes
+from .ir.identity import part_id
+from .motions import add_to as _add_motions
+from .passages import volumes as _passage_volumes
 
 SCENERY_MARGIN = 0.5
-
-
-def part_id(part):
-    return part.origin.entity_id if part.origin else f'sector/{part.sector}/{part.what}/{part.step}'
 
 
 def route_space(layout, mechanisms=True):
@@ -71,12 +70,8 @@ def route_space(layout, mechanisms=True):
                     source=source,
                 )
             )
-    from .passages import volumes
-
-    for volume in volumes(getattr(layout, 'passages', [])):
+    for volume in _passage_volumes(getattr(layout, 'passages', [])):
         space.add(volume)
     if mechanisms:
-        from .motions import add_to
-
-        add_to(space, layout)
+        _add_motions(space, layout)
     return space

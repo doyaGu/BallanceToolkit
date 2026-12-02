@@ -27,11 +27,12 @@ from ..game.measures import (
 from ..kit.floors import CELL, RISE, WALL
 from ..kit.railings import RADIUS, centre_line
 from .assets import Assets
+from .ir.specs import PIECE_CATALOG
 from .layout import Layout, Part
 from .modules import MODULE_FLOORS
 
 # Pieces the ball flies along, not rolling on a floor.
-FLOWN = ('rail', 'rail_turn', 'rail_path', 'fall')
+FLOWN = PIECE_CATALOG.flown_kinds
 # Elements the ball passes through or that are not in its way, and the
 # sacks, which swing into it on purpose (over a road, or under a beam's crest
 # into the beam crossing below).
@@ -362,7 +363,7 @@ def _self_clashes(part: Part, scoped_grid_exemptions: set[tuple[int, int]]) -> l
             )
 
     # 2. Swept rail segments (rail_path / rail helix) — skip flat native beam_turn hairpins
-    if part.what in ('rail_path', 'helix') and len(part.segments) >= 8:
+    if part.what in PIECE_CATALOG.self_clash_curve_kinds and len(part.segments) >= 8:
         seg_boxes: list[tuple[list[Box], list[Box], float]] = []
         cum_dist = 0.0
         for a_ring, b_ring in part.segments:

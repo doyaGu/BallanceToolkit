@@ -10,9 +10,12 @@ from pathlib import Path
 from ..core.geometry import turn_of
 from ..core.obj import Mesh
 from ..game.catalog import (
+    FLAMES_TEXTURE,
+    FLOOR_MATERIALS,
     LEVEL_GROUPS,
     RAIL_GROUPS,
     RAILING_GROUPS,
+    SCENERY_MATERIALS,
     STONE_BLOCK_GROUPS,
     STONE_FLOOR_GROUPS,
     STOPPER_GROUPS,
@@ -21,45 +24,6 @@ from ..game.measures import FIRST_RESET_ABOVE, RESET_ABOVE, SKY_BELOW
 from .assets import Assets
 from .layout import Layout
 from .modules import MODULE_FLOORS
-
-# The materials every level's floors use.
-FLOOR_MATERIALS = {
-    'Floor_Top_Profile',
-    'Floor_Top_ProfileFlat',
-    'Floor_Top_Flat',
-    'Floor_Top_Boderless',
-    'Floor_Top_Border',
-    'Floor_Side',
-}
-# The materials of the scenery.
-SCENERY_MATERIALS = [
-    'Colums_blue',
-    'Colums_beige',
-    'Columns_beige_fade',
-    'Tower_Floor_Side',
-    'Tower_Floor_Top_Flat_illu',
-    'TowerRail',
-    'TowerRoof',
-    'TowerRoof_Brim',
-    'Laterne_Glas',
-    'Laterne_Metal',
-    'Laterne_Schatten',
-    'Laterne_Verlauf',
-    'Stick_Bottom',
-    'Stick_Green',
-    'Stick_Rail',
-    'Stick_Red',
-    'Stick_Stripes',
-]
-# The start's flames take their texture by name from the checkpoints' file
-# (PH/PC_TwoFlames.nmo), which the game loads only for a level with a
-# checkpoint; a level without one carries it, or its flames are white.
-FLAMES_TEXTURE = {
-    'name': 'Particle_Flames',
-    'texture': 'Particle_Flames.bmp',
-    'texture_format': 'rgb565',
-    'texture_save': 'external',
-}
 
 
 def level_object(

@@ -16,7 +16,6 @@ from __future__ import annotations
 import csv
 import json
 import math
-import re
 import shutil
 import subprocess
 import tempfile
@@ -28,17 +27,18 @@ from ..core.project import pack
 from ..core import evidence
 from ..route.motions import template_paths
 from . import harness
+from .ivp import ALL_BALL_ENTITIES, FRAME_MS_STR, GAMEPLAY_EVENT_RE
 from .resources import dependency_paths, check as resource_check
 
 STEER_FROM = 360  # past the camera's flight in (the ball takes no keys before about 280)
-FRAME_MS = '16.667'  # the time a frame steps, as headless runs step it
-BALLS = 'Ball_Wood,Ball_Stone,Ball_Paper'
+FRAME_MS = FRAME_MS_STR  # the time a frame steps, as headless runs step it
+BALLS = ALL_BALL_ENTITIES
 STILL = 0.02  # the ball moves less than this in a frame: it stands still
 STALL = 60  # frames standing still worth telling of
 REACH = 4.0  # the ball takes a reward its middle comes this near
 REWARDS = ('P_Extra_Point', 'P_Extra_Life')
 EVENTS = ('Checkpoint reached', 'Level_Finish', 'Ball Off')
-SENT = re.compile(r'^\[(\d+)\]\s+.+?#\d+ sends "([^"]+)" to All_Gameplay')
+SENT = GAMEPLAY_EVENT_RE
 
 
 @dataclass

@@ -76,7 +76,6 @@ def field_values(obj: dict) -> dict:
 
 
 TOKEN_RE = re.compile(r'[^\s()\[\],;]+')
-_MATRIX_TOKEN_RE = TOKEN_RE
 
 
 def parse_floats(text: str, count: int) -> tuple[float, ...] | None:

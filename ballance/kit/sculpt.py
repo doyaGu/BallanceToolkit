@@ -12,36 +12,18 @@ from pathlib import Path
 from typing import Callable
 
 from ..core.obj import Box, Mesh, UV, Vec3
+from ..core.registry import Registry
+from ..core.types import (
+    v_add as _add,
+    v_cross as _cross,
+    v_dot as _dot,
+    v_len as _length,
+    v_scale as _scale,
+    v_sub as _sub,
+    v_turn_y,
+)
 
 Profile = list[tuple[float, float]]
-
-
-def _sub(a: Vec3, b: Vec3) -> Vec3:
-    return (a[0] - b[0], a[1] - b[1], a[2] - b[2])
-
-
-def _add(a: Vec3, b: Vec3) -> Vec3:
-    return (a[0] + b[0], a[1] + b[1], a[2] + b[2])
-
-
-def _scale(a: Vec3, s: float) -> Vec3:
-    return (a[0] * s, a[1] * s, a[2] * s)
-
-
-def _cross(a: Vec3, b: Vec3) -> Vec3:
-    return (
-        a[1] * b[2] - a[2] * b[1],
-        a[2] * b[0] - a[0] * b[2],
-        a[0] * b[1] - a[1] * b[0],
-    )
-
-
-def _dot(a: Vec3, b: Vec3) -> float:
-    return a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
-
-
-def _length(a: Vec3) -> float:
-    return math.sqrt(_dot(a, a))
 
 
 def _norm(a: Vec3, fallback: Vec3 = (0.0, 1.0, 0.0)) -> Vec3:
@@ -55,9 +37,7 @@ def _turn_y(point: Vec3, yaw_deg: float) -> Vec3:
     """Rotates point about Y matching Virtools left-handed turn (90 deg: +X -> -Z)."""
     if not (yaw_deg % 360):
         return point
-    rad = math.radians(yaw_deg)
-    c, s = math.cos(rad), math.sin(rad)
-    return (point[0] * c + point[2] * s, point[1], -point[0] * s + point[2] * c)
+    return v_turn_y(point, yaw_deg)
 
 
 def beveled_rect(rx: float, ry: float, chamfer: float = 0.35) -> Profile:
@@ -497,6 +477,115 @@ def _vec3(value, label: str) -> Vec3:
     return (float(value[0]), float(value[1]), float(value[2]))
 
 
+PRIMITIVES: Registry = Registry('sculpt_primitive')
+
+
+@PRIMITIVES.decorator('box')
+def _build_box(mesh: SculptMesh, mat: str, cfg: dict) -> None:
+    mesh.box(
+        mat,
+        _vec3(cfg['center'], 'box.center'),
+        _vec3(cfg['half'], 'box.half'),
+        yaw_deg=float(cfg.get('yaw', 0.0)),
+    )
+
+
+@PRIMITIVES.decorator('cylinder')
+def _build_cylinder(mesh: SculptMesh, mat: str, cfg: dict) -> None:
+    r = cfg['radius']
+    if isinstance(r, (list, tuple)):
+        r0, r1 = float(r[0]), float(r[1])
+    else:
+        r0, r1 = float(r), None
+    mesh.cylinder(
+        mat,
+        _vec3(cfg['from'], 'cylinder.from'),
+        _vec3(cfg['to'], 'cylinder.to'),
+        r0,
+        r1,
+        sides=int(cfg.get('sides', 8)),
+        cap=bool(cfg.get('cap', True)),
+    )
+
+
+@PRIMITIVES.decorator('ring')
+def _build_ring(mesh: SculptMesh, mat: str, cfg: dict) -> None:
+    center = cfg.get('center', [0.0, 0.0])
+    if not isinstance(center, (list, tuple)) or len(center) != 2:
+        raise ValueError('ring.center must be [x, z]')
+    mesh.ring_prism(
+        mat,
+        float(cfg['y_bottom']),
+        float(cfg['y_top']),
+        float(cfg['r_in']),
+        float(cfg['r_out']),
+        segments=int(cfg.get('segments', 24)),
+        phase_deg=float(cfg.get('phase', 0.0)),
+        center=(float(center[0]), float(center[1])),
+    )
+
+
+@PRIMITIVES.decorator('bipyramid')
+def _build_bipyramid(mesh: SculptMesh, mat: str, cfg: dict) -> None:
+    mesh.bipyramid(
+        mat,
+        _vec3(cfg['center'], 'bipyramid.center'),
+        float(cfg['radius']),
+        float(cfg['half_height']),
+        sides=int(cfg.get('sides', 8)),
+    )
+
+
+@PRIMITIVES.decorator('arch')
+def _build_arch(mesh: SculptMesh, mat: str, cfg: dict) -> None:
+    prof = cfg.get('profile', [1.0, 1.0])
+    if not isinstance(prof, (list, tuple)) or len(prof) != 2:
+        raise ValueError('arch.profile must be [rx, ry]')
+    mesh.arch(
+        mat,
+        _vec3(cfg['center'], 'arch.center'),
+        float(cfg['span_radius']),
+        float(cfg['height']),
+        profile=(float(prof[0]), float(prof[1])),
+        segments=int(cfg.get('segments', 18)),
+        yaw_deg=float(cfg.get('yaw', 0.0)),
+        chamfer=float(cfg.get('chamfer', 0.35)),
+        cap=bool(cfg.get('cap', True)),
+    )
+
+
+@PRIMITIVES.decorator('sweep')
+def _build_sweep(mesh: SculptMesh, mat: str, cfg: dict) -> None:
+    spine = [_vec3(p, 'sweep.spine[]') for p in cfg['spine']]
+    prof = cfg['profile']
+    if (
+        isinstance(prof, (list, tuple))
+        and len(prof) == 2
+        and all(isinstance(v, (int, float)) for v in prof)
+    ):
+        profile_pts = beveled_rect(
+            float(prof[0]), float(prof[1]), chamfer=float(cfg.get('chamfer', 0.35))
+        )
+    else:
+        profile_pts = [(float(p[0]), float(p[1])) for p in prof]
+    ref = _vec3(cfg['reference'], 'sweep.reference') if 'reference' in cfg else None
+    mesh.sweep(mat, spine, profile_pts, cap=bool(cfg.get('cap', True)), reference=ref)
+
+
+@PRIMITIVES.decorator('tunnel')
+def _build_tunnel(mesh: SculptMesh, mat: str, cfg: dict) -> None:
+    mesh.tunnel_shell(
+        mat,
+        _vec3(cfg['from'], 'tunnel.from'),
+        _vec3(cfg['to'], 'tunnel.to'),
+        float(cfg['half_width']),
+        float(cfg.get('wall_height', 4.0)),
+        float(cfg.get('arch_height', 6.0)),
+        thickness=float(cfg.get('thickness', 1.0)),
+        segments=int(cfg.get('segments', 12)),
+    )
+
+
 def build_from_spec(parts: list[dict], uv_scale: float = 0.2) -> SculptMesh:
     """Builds a SculptMesh from declarative route.json prop part specs."""
     if not isinstance(parts, list) or not parts:
@@ -508,92 +597,8 @@ def build_from_spec(parts: list[dict], uv_scale: float = 0.2) -> SculptMesh:
         kind, cfg = next(iter(raw.items()))
         if not isinstance(cfg, dict) or not isinstance(cfg.get('material'), str):
             raise ValueError(f'prop part #{index} ({kind}) requires a string material')
-        mat = cfg['material']
-        if kind == 'box':
-            mesh.box(
-                mat,
-                _vec3(cfg['center'], 'box.center'),
-                _vec3(cfg['half'], 'box.half'),
-                yaw_deg=float(cfg.get('yaw', 0.0)),
-            )
-        elif kind == 'cylinder':
-            r = cfg['radius']
-            if isinstance(r, (list, tuple)):
-                r0, r1 = float(r[0]), float(r[1])
-            else:
-                r0, r1 = float(r), None
-            mesh.cylinder(
-                mat,
-                _vec3(cfg['from'], 'cylinder.from'),
-                _vec3(cfg['to'], 'cylinder.to'),
-                r0,
-                r1,
-                sides=int(cfg.get('sides', 8)),
-                cap=bool(cfg.get('cap', True)),
-            )
-        elif kind == 'ring':
-            center = cfg.get('center', [0.0, 0.0])
-            if not isinstance(center, (list, tuple)) or len(center) != 2:
-                raise ValueError('ring.center must be [x, z]')
-            mesh.ring_prism(
-                mat,
-                float(cfg['y_bottom']),
-                float(cfg['y_top']),
-                float(cfg['r_in']),
-                float(cfg['r_out']),
-                segments=int(cfg.get('segments', 24)),
-                phase_deg=float(cfg.get('phase', 0.0)),
-                center=(float(center[0]), float(center[1])),
-            )
-        elif kind == 'bipyramid':
-            mesh.bipyramid(
-                mat,
-                _vec3(cfg['center'], 'bipyramid.center'),
-                float(cfg['radius']),
-                float(cfg['half_height']),
-                sides=int(cfg.get('sides', 8)),
-            )
-        elif kind == 'arch':
-            prof = cfg.get('profile', [1.0, 1.0])
-            if not isinstance(prof, (list, tuple)) or len(prof) != 2:
-                raise ValueError('arch.profile must be [rx, ry]')
-            mesh.arch(
-                mat,
-                _vec3(cfg['center'], 'arch.center'),
-                float(cfg['span_radius']),
-                float(cfg['height']),
-                profile=(float(prof[0]), float(prof[1])),
-                segments=int(cfg.get('segments', 18)),
-                yaw_deg=float(cfg.get('yaw', 0.0)),
-                chamfer=float(cfg.get('chamfer', 0.35)),
-                cap=bool(cfg.get('cap', True)),
-            )
-        elif kind == 'sweep':
-            spine = [_vec3(p, 'sweep.spine[]') for p in cfg['spine']]
-            prof = cfg['profile']
-            if (
-                isinstance(prof, (list, tuple))
-                and len(prof) == 2
-                and all(isinstance(v, (int, float)) for v in prof)
-            ):
-                profile_pts = beveled_rect(
-                    float(prof[0]), float(prof[1]), chamfer=float(cfg.get('chamfer', 0.35))
-                )
-            else:
-                profile_pts = [(float(p[0]), float(p[1])) for p in prof]
-            ref = _vec3(cfg['reference'], 'sweep.reference') if 'reference' in cfg else None
-            mesh.sweep(mat, spine, profile_pts, cap=bool(cfg.get('cap', True)), reference=ref)
-        elif kind == 'tunnel':
-            mesh.tunnel_shell(
-                mat,
-                _vec3(cfg['from'], 'tunnel.from'),
-                _vec3(cfg['to'], 'tunnel.to'),
-                float(cfg['half_width']),
-                float(cfg.get('wall_height', 4.0)),
-                float(cfg.get('arch_height', 6.0)),
-                thickness=float(cfg.get('thickness', 1.0)),
-                segments=int(cfg.get('segments', 12)),
-            )
-        else:
+        builder = PRIMITIVES.get(kind)
+        if builder is None:
             raise ValueError(f'unknown prop part kind: {kind}')
+        builder(mesh, cfg['material'], cfg)
     return mesh

@@ -12,6 +12,7 @@ the 65,535-vertex 16-bit CKMesh limit.
 from __future__ import annotations
 
 import math
+from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -25,8 +26,10 @@ from ..core.obj import (
     decimal,
     extract_faces,
     mesh_bbox,
+    pack_tagged_meshes,
     unit,
 )
+from ..game.catalog import SHADOW_RULES
 from ..kit.pieces import block as _block_extra
 from .assets import Assets
 from .clashes import placed_box
@@ -35,10 +38,10 @@ from .modules import MODULE_FLOORS
 if TYPE_CHECKING:
     from .layout import Layout, Sector
 
-SHADOW_PAD = 2.5
-SHADOW_VERTICAL_GAP = 2.5
-SHADOW_HEIGHT_BAND = 8.0
-SHADOW_BALL_HEIGHT = 4.0  # Ball diameter (wmax.y - y_surface in TT Simple Shadow)
+SHADOW_PAD = SHADOW_RULES['pad']
+SHADOW_VERTICAL_GAP = SHADOW_RULES['vertical_gap']
+SHADOW_HEIGHT_BAND = SHADOW_RULES['height_band']
+SHADOW_BALL_HEIGHT = SHADOW_RULES['ball_height']
 
 
 def _xz_overlap(a: Box, b: Box, pad: float = SHADOW_PAD) -> bool:
@@ -435,6 +438,177 @@ def level_shadow_receivers(
     return external_per_sector, contexts
 
 
+@dataclass
+class _FloorChunk:
+    indices: list[int]
+    box: Box
+    top_lo: float
+    top_hi: float
+    bot_lo: float
+    bot_hi: float
+    vertex_count: int
+
+
+def _grid_cells(box: Box, cell_size: float) -> list[tuple[int, int]]:
+    ix0 = int((box[0] - SHADOW_PAD) // cell_size)
+    ix1 = int((box[1] + SHADOW_PAD) // cell_size)
+    iz0 = int((box[4] - SHADOW_PAD) // cell_size)
+    iz1 = int((box[5] + SHADOW_PAD) // cell_size)
+    return [(ix, iz) for ix in range(ix0, ix1 + 1) for iz in range(iz0, iz1 + 1)]
+
+
+def _index_boxes(boxes: list[Box], cell_size: float) -> dict[tuple[int, int], list[int]]:
+    grid: dict[tuple[int, int], list[int]] = {}
+    for index, box in enumerate(boxes):
+        for cell in _grid_cells(box, cell_size):
+            grid.setdefault(cell, []).append(index)
+    return grid
+
+
+def _query_grid(grid: dict[tuple[int, int], list[int]], box: Box, cell_size: float) -> set[int]:
+    if not grid:
+        return set()
+    nearby: set[int] = set()
+    for cell in _grid_cells(box, cell_size):
+        nearby.update(grid.get(cell, ()))
+    return nearby
+
+
+def _introduces_hazard(cand_box: Box, chunk_box: Box, frag_box: Box, other_box: Box) -> bool:
+    return aabb_shadow_hazard(cand_box, other_box) and not (
+        aabb_shadow_hazard(chunk_box, other_box) and aabb_shadow_hazard(frag_box, other_box)
+    )
+
+
+def _subdivide_hazardous_fragments(
+    raw_fragments: list[tuple[tuple, Mesh, Box, int]],
+    external_boxes: list[Box],
+) -> list[tuple[tuple, Box, int]]:
+    raw_boxes = [box for _, _, box, _ in raw_fragments]
+    fragments: list[tuple[tuple, Box, int]] = []
+    for frag_idx, (spec, probe, frag_box, frag_verts) in enumerate(raw_fragments):
+        needs_subdivide = (
+            mesh_has_vertical_overlap(probe)
+            or any(
+                other_idx != frag_idx and aabb_shadow_hazard(frag_box, other_box)
+                for other_idx, other_box in enumerate(raw_boxes)
+            )
+            or any(aabb_shadow_hazard(frag_box, ext_box) for ext_box in external_boxes)
+        )
+        if not needs_subdivide:
+            fragments.append((spec, frag_box, frag_verts))
+            continue
+
+        sub_meshes = subdivide_fragment_mesh(probe, xz_cell=5.0)
+        opposing = [box for idx, box in enumerate(raw_boxes) if idx != frag_idx] + external_boxes
+        refined: list[Mesh] = []
+        for sub_mesh in sub_meshes:
+            sub_box = mesh_bbox(sub_mesh)
+            if sub_box is None:
+                continue
+            if (sub_box[3] - sub_box[2] > 6.5) and any(
+                aabb_shadow_hazard(sub_box, opp_box) for opp_box in opposing
+            ):
+                refined.extend(subdivide_fragment_mesh(sub_mesh, xz_cell=2.5))
+            else:
+                refined.append(sub_mesh)
+        for sub_mesh in _clip_sloped_hazards(refined, opposing):
+            sub_box = mesh_bbox(sub_mesh)
+            if sub_box is not None:
+                fragments.append((('mesh', sub_mesh), sub_box, sub_mesh.count))
+    return fragments
+
+
+def _emit_fragment_items(items: list[tuple]) -> Mesh:
+    mesh = Mesh()
+    for kind, item in items:
+        if kind == 'floors':
+            item.build(mesh)
+        elif kind == 'floor_piece':
+            floors_obj, piece_obj = item
+            floors_obj.build(mesh, pieces=[piece_obj])
+        elif kind == 'mesh':
+            append_faces(mesh, extract_faces(item))
+        else:
+            fn, (x, z), *rest = item
+            fn(mesh, x, z, *rest)
+    return mesh
+
+
+def _pack_shadow_chunks(
+    fragments: list[tuple[tuple, Box, int]],
+    frag_grid: dict[tuple[int, int], list[int]],
+    ext_boxes: list[Box],
+    ext_grid: dict[tuple[int, int], list[int]],
+    cell_size: float,
+    max_vertices: int,
+) -> list[_FloorChunk]:
+    chunks: list[_FloorChunk] = []
+    chunk_of: dict[int, int] = {}
+    for frag_idx, (_spec, frag_box, frag_verts) in enumerate(fragments):
+        placed = False
+        for chunk_idx, chunk in enumerate(chunks):
+            if chunk.vertex_count + frag_verts > max_vertices:
+                continue
+            next_top_lo = min(chunk.top_lo, frag_box[3])
+            next_top_hi = max(chunk.top_hi, frag_box[3])
+            next_bot_lo = min(chunk.bot_lo, frag_box[2])
+            next_bot_hi = max(chunk.bot_hi, frag_box[2])
+            if (
+                (next_top_hi - next_top_lo) > SHADOW_HEIGHT_BAND
+                or (next_bot_hi - next_bot_lo) > SHADOW_HEIGHT_BAND
+            ):
+                continue
+            if any(_vertical_overlap(frag_box, fragments[idx][1]) for idx in chunk.indices):
+                continue
+            cand_box = _union_bbox(chunk.box, frag_box)
+            checked_chunks = {chunk_idx}
+            hazard = False
+            for other_idx, other_chunk in enumerate(chunks):
+                if other_idx == chunk_idx:
+                    continue
+                if _introduces_hazard(cand_box, chunk.box, frag_box, other_chunk.box):
+                    hazard = True
+                    break
+                checked_chunks.add(other_idx)
+            if not hazard:
+                for other_frag in _query_grid(frag_grid, cand_box, cell_size):
+                    if other_frag == frag_idx or chunk_of.get(other_frag) in checked_chunks:
+                        continue
+                    if _introduces_hazard(cand_box, chunk.box, frag_box, fragments[other_frag][1]):
+                        hazard = True
+                        break
+            if not hazard:
+                for ext_idx in _query_grid(ext_grid, cand_box, cell_size):
+                    if _introduces_hazard(cand_box, chunk.box, frag_box, ext_boxes[ext_idx]):
+                        hazard = True
+                        break
+            if hazard:
+                continue
+            chunk.indices.append(frag_idx)
+            chunk.box = cand_box
+            chunk.top_lo, chunk.top_hi = next_top_lo, next_top_hi
+            chunk.bot_lo, chunk.bot_hi = next_bot_lo, next_bot_hi
+            chunk.vertex_count += frag_verts
+            chunk_of[frag_idx] = chunk_idx
+            placed = True
+            break
+        if not placed:
+            chunk_of[frag_idx] = len(chunks)
+            chunks.append(
+                _FloorChunk(
+                    indices=[frag_idx],
+                    box=frag_box,
+                    top_lo=frag_box[3],
+                    top_hi=frag_box[3],
+                    bot_lo=frag_box[2],
+                    bot_hi=frag_box[2],
+                    vertex_count=frag_verts,
+                )
+            )
+    return chunks
+
+
 def split_sector_floors(
     sector: Sector,
     external_receivers: list[Box] | None = None,
@@ -442,194 +616,51 @@ def split_sector_floors(
     max_vertices: int = MAX_MESH_VERTICES,
 ) -> list[Mesh]:
     """Partition a sector's floors into shadow-safe, vertex-bounded chunks."""
-    ext = list(external_receivers) if external_receivers else []
+    ext_boxes = list(external_receivers) if external_receivers else []
     raw_fragments = _sector_raw_fragments(sector)
     if not raw_fragments:
         return [Mesh()]
 
-    raw_bbs = [bb for _, _, bb, _ in raw_fragments]
-    fragments: list[tuple[tuple, Box, int]] = []
-    for fi, (spec, probe, fbb, fverts) in enumerate(raw_fragments):
-        needs_subdivide = mesh_has_vertical_overlap(probe)
-        if not needs_subdivide:
-            for oj, obb in enumerate(raw_bbs):
-                if oj != fi and aabb_shadow_hazard(fbb, obb):
-                    needs_subdivide = True
-                    break
-        if not needs_subdivide:
-            for obb in ext:
-                if aabb_shadow_hazard(fbb, obb):
-                    needs_subdivide = True
-                    break
-        if needs_subdivide:
-            sub_meshes = subdivide_fragment_mesh(probe, xz_cell=5.0)
-            opposing = [obb for oj, obb in enumerate(raw_bbs) if oj != fi] + ext
-            refined: list[Mesh] = []
-            for sm in sub_meshes:
-                sbb = mesh_bbox(sm)
-                if sbb is None:
-                    continue
-                if (sbb[3] - sbb[2] > 6.5) and any(aabb_shadow_hazard(sbb, obb) for obb in opposing):
-                    refined.extend(subdivide_fragment_mesh(sm, xz_cell=2.5))
-                else:
-                    refined.append(sm)
-            refined = _clip_sloped_hazards(refined, opposing)
-            for sm in refined:
-                sbb = mesh_bbox(sm)
-                if sbb is not None:
-                    fragments.append((('mesh', sm), sbb, sm.count))
-        else:
-            fragments.append((spec, fbb, fverts))
-
+    fragments = _subdivide_hazardous_fragments(raw_fragments, ext_boxes)
     if not fragments:
         return [Mesh()]
 
     cell_size = 20.0
-    grid: dict[tuple[int, int], list[int]] = {}
-    for fi, (_, bb, _) in enumerate(fragments):
-        ix0 = int((bb[0] - SHADOW_PAD) // cell_size)
-        ix1 = int((bb[1] + SHADOW_PAD) // cell_size)
-        iz0 = int((bb[4] - SHADOW_PAD) // cell_size)
-        iz1 = int((bb[5] + SHADOW_PAD) // cell_size)
-        for ix in range(ix0, ix1 + 1):
-            for iz in range(iz0, iz1 + 1):
-                grid.setdefault((ix, iz), []).append(fi)
+    frag_grid = _index_boxes([box for _, box, _ in fragments], cell_size)
+    ext_grid = _index_boxes(ext_boxes, cell_size)
 
-    ext_grid: dict[tuple[int, int], list[int]] = {}
-    for ei, bb in enumerate(ext):
-        ix0 = int((bb[0] - SHADOW_PAD) // cell_size)
-        ix1 = int((bb[1] + SHADOW_PAD) // cell_size)
-        iz0 = int((bb[4] - SHADOW_PAD) // cell_size)
-        iz1 = int((bb[5] + SHADOW_PAD) // cell_size)
-        for ix in range(ix0, ix1 + 1):
-            for iz in range(iz0, iz1 + 1):
-                ext_grid.setdefault((ix, iz), []).append(ei)
-
-    def _near_indices(bb: Box) -> set[int]:
-        ix0 = int((bb[0] - SHADOW_PAD) // cell_size)
-        ix1 = int((bb[1] + SHADOW_PAD) // cell_size)
-        iz0 = int((bb[4] - SHADOW_PAD) // cell_size)
-        iz1 = int((bb[5] + SHADOW_PAD) // cell_size)
-        out_set: set[int] = set()
-        for ix in range(ix0, ix1 + 1):
-            for iz in range(iz0, iz1 + 1):
-                out_set.update(grid.get((ix, iz), ()))
-        return out_set
-
-    def _near_ext(bb: Box) -> set[int]:
-        if not ext:
-            return set()
-        ix0 = int((bb[0] - SHADOW_PAD) // cell_size)
-        ix1 = int((bb[1] + SHADOW_PAD) // cell_size)
-        iz0 = int((bb[4] - SHADOW_PAD) // cell_size)
-        iz1 = int((bb[5] + SHADOW_PAD) // cell_size)
-        out_set: set[int] = set()
-        for ix in range(ix0, ix1 + 1):
-            for iz in range(iz0, iz1 + 1):
-                out_set.update(ext_grid.get((ix, iz), ()))
-        return out_set
-
-    def _emit_items(items: list[tuple]) -> Mesh:
-        mesh = Mesh()
-        for kind, item in items:
-            if kind == 'floors':
-                item.build(mesh)
-            elif kind == 'floor_piece':
-                floors_obj, piece_obj = item
-                floors_obj.build(mesh, pieces=[piece_obj])
-            elif kind == 'mesh':
-                append_faces(mesh, extract_faces(item))
-            else:
-                fn, (x, z), *rest = item
-                fn(mesh, x, z, *rest)
-        return mesh
-
-    all_y_top = [bb[3] for _, bb, _ in fragments]
-    all_y_bot = [bb[2] for _, bb, _ in fragments]
-    total_verts = sum(vc for _, _, vc in fragments)
+    all_y_top = [box[3] for _, box, _ in fragments]
+    all_y_bot = [box[2] for _, box, _ in fragments]
+    total_verts = sum(verts for _, _, verts in fragments)
     if (
         total_verts <= max_vertices
         and (max(all_y_top) - min(all_y_top)) <= SHADOW_HEIGHT_BAND
         and (max(all_y_bot) - min(all_y_bot)) <= SHADOW_HEIGHT_BAND
     ):
-        whole_bb = fragments[0][1]
-        for _, fbb, _ in fragments[1:]:
-            whole_bb = _union_bbox(whole_bb, fbb)
-        any_hazard = any(aabb_shadow_hazard(whole_bb, ext[ei]) for ei in _near_ext(whole_bb))
+        whole_box = fragments[0][1]
+        for _, frag_box, _ in fragments[1:]:
+            whole_box = _union_bbox(whole_box, frag_box)
+        any_hazard = any(
+            aabb_shadow_hazard(whole_box, ext_boxes[ext_idx])
+            for ext_idx in _query_grid(ext_grid, whole_box, cell_size)
+        )
         if not any_hazard:
-            for i, (_, bi, _) in enumerate(fragments):
-                for j in _near_indices(bi):
-                    if j > i and _vertical_overlap(bi, fragments[j][1]):
-                        any_hazard = True
-                        break
-                if any_hazard:
+            for i, (_, box_i, _) in enumerate(fragments):
+                if any(
+                    j > i and _vertical_overlap(box_i, fragments[j][1])
+                    for j in _query_grid(frag_grid, box_i, cell_size)
+                ):
+                    any_hazard = True
                     break
         if not any_hazard:
-            whole = _emit_items([spec for spec, _, _ in fragments])
+            whole = _emit_fragment_items([spec for spec, _, _ in fragments])
             if not mesh_has_vertical_overlap(whole):
                 return [whole]
 
-    chunks: list[list] = []
-    chunk_of: dict[int, int] = {}
-    for fi, (_spec, fbb, fverts) in enumerate(fragments):
-        placed = False
-        for idx, ch in enumerate(chunks):
-            c_indices, cbb, top_lo, top_hi, bot_lo, bot_hi, cverts = ch
-            if cverts + fverts > max_vertices:
-                continue
-            ntop_lo, ntop_hi = min(top_lo, fbb[3]), max(top_hi, fbb[3])
-            nbot_lo, nbot_hi = min(bot_lo, fbb[2]), max(bot_hi, fbb[2])
-            if (ntop_hi - ntop_lo) > SHADOW_HEIGHT_BAND or (nbot_hi - nbot_lo) > SHADOW_HEIGHT_BAND:
-                continue
-            if any(_vertical_overlap(fbb, fragments[mi][1]) for mi in c_indices):
-                continue
-            cand_bb = _union_bbox(cbb, fbb)
-            hazard = False
-            checked_chunks: set[int] = {idx}
-            for oidx, och in enumerate(chunks):
-                if oidx == idx:
-                    continue
-                obb = och[1]
-                if aabb_shadow_hazard(cand_bb, obb) and not (
-                    aabb_shadow_hazard(cbb, obb) and aabb_shadow_hazard(fbb, obb)
-                ):
-                    hazard = True
-                    break
-                checked_chunks.add(oidx)
-            if not hazard:
-                for ofi in _near_indices(cand_bb):
-                    if ofi == fi or chunk_of.get(ofi) in checked_chunks:
-                        continue
-                    obb = fragments[ofi][1]
-                    if aabb_shadow_hazard(cand_bb, obb) and not (
-                        aabb_shadow_hazard(cbb, obb) and aabb_shadow_hazard(fbb, obb)
-                    ):
-                        hazard = True
-                        break
-            if not hazard:
-                for ei in _near_ext(cand_bb):
-                    obb = ext[ei]
-                    if aabb_shadow_hazard(cand_bb, obb) and not (
-                        aabb_shadow_hazard(cbb, obb) and aabb_shadow_hazard(fbb, obb)
-                    ):
-                        hazard = True
-                        break
-            if hazard:
-                continue
-            c_indices.append(fi)
-            ch[1] = cand_bb
-            ch[2], ch[3], ch[4], ch[5] = ntop_lo, ntop_hi, nbot_lo, nbot_hi
-            ch[6] = cverts + fverts
-            chunk_of[fi] = idx
-            placed = True
-            break
-        if not placed:
-            chunk_of[fi] = len(chunks)
-            chunks.append([[fi], fbb, fbb[3], fbb[3], fbb[2], fbb[2], fverts])
-
+    chunks = _pack_shadow_chunks(fragments, frag_grid, ext_boxes, ext_grid, cell_size, max_vertices)
     emitted: list[Mesh] = []
-    for ch in chunks:
-        mesh = _emit_items([fragments[i][0] for i in ch[0]])
+    for chunk in chunks:
+        mesh = _emit_fragment_items([fragments[i][0] for i in chunk.indices])
         if mesh_has_vertical_overlap(mesh):
             emitted.extend(split_overlapping_faces(extract_faces(mesh)))
         else:
@@ -660,34 +691,11 @@ def write_tagged_chunked(
     max_vertices: int = MAX_MESH_VERTICES,
 ) -> tuple[list[str], dict[str, list[str]]]:
     """Pack tagged sub-meshes into <= max_vertices chunks and record exact per-chunk owner IDs."""
-    chunks: list[tuple[Mesh, set[str]]] = []
-    cur_mesh = Mesh()
-    cur_owners: set[str] = set()
-    for owner_ids, sub in items:
-        if not sub.count:
-            continue
-        if sub.count > max_vertices:
-            if cur_mesh.count:
-                chunks.append((cur_mesh, cur_owners))
-                cur_mesh = Mesh()
-                cur_owners = set()
-            for part_mesh in sub.split(max_vertices):
-                chunks.append((part_mesh, set(owner_ids)))
-            continue
-        if cur_mesh.count and cur_mesh.count + sub.count > max_vertices:
-            chunks.append((cur_mesh, cur_owners))
-            cur_mesh = Mesh()
-            cur_owners = set()
-        append_faces(cur_mesh, extract_faces(sub))
-        cur_owners.update(owner_ids)
-    if cur_mesh.count:
-        chunks.append((cur_mesh, cur_owners))
-
     files: list[str] = []
     owners_map: dict[str, list[str]] = {}
-    for chunk_idx, (chunk, owners) in enumerate(chunks, start=1):
+    for chunk_idx, (chunk, owners) in enumerate(pack_tagged_meshes(items, max_vertices), start=1):
         fname = f'{stem}{index}.obj' if chunk_idx == 1 else f'{stem}{index}_{chunk_idx:02d}.obj'
         chunk.write(out / fname)
         files.append(fname)
-        owners_map[fname] = sorted(owners)
+        owners_map[fname] = owners
     return files, owners_map

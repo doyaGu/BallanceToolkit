@@ -15,7 +15,6 @@ from __future__ import annotations
 import csv
 import math
 import os
-import re
 import shutil
 import subprocess
 import tempfile
@@ -25,23 +24,17 @@ from typing import Any
 
 from ..core.nmo import Nmo
 from ..core.project import digest as _sha256_file
+from ..core.types import normalize_ball_kind
 from ..game.measures import BALL_RADIUS
 from . import harness
+from .ivp import GAMEPLAY_OR_SOUND_EVENT_RE
 
 VERDICT_PASS = 'PASS'
 VERDICT_FAIL = 'FAIL'
 VERDICT_BREACHED = 'BREACHED'
 VERDICT_INCONCLUSIVE = 'INCONCLUSIVE'
 
-_BALL_NORMALIZE = {
-    'Ball_Wood': 'Wood',
-    'Wood': 'Wood',
-    'Ball_Stone': 'Stone',
-    'Stone': 'Stone',
-    'Ball_Paper': 'Paper',
-    'Paper': 'Paper',
-}
-_EVENTS_RE = re.compile(r'^\[(\d+)\]\s+Send Message#\d+ sends "([^"]+)" to (All_Gameplay|All_Sound)')
+_EVENTS_RE = GAMEPLAY_OR_SOUND_EVENT_RE
 
 
 def sha256_file(path: Path) -> str:
@@ -51,7 +44,8 @@ def sha256_file(path: Path) -> str:
 def normalize_ball(name: str | None) -> str:
     if not name:
         return ''
-    return _BALL_NORMALIZE.get(name, name)
+    normalized = normalize_ball_kind(name, allow_none=True)
+    return normalized if normalized is not None else name
 
 
 @dataclass

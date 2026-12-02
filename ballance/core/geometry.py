@@ -10,11 +10,13 @@ from __future__ import annotations
 
 import math
 
+from .types import DIR_VEC
+
 Heading = tuple[float, float]
 Point = tuple[float, float]
 Vec3 = tuple[float, float, float]
 
-HEADINGS: dict[str, Heading] = {'+x': (1, 0), '-x': (-1, 0), '+z': (0, 1), '-z': (0, -1)}
+HEADINGS: dict[str, Heading] = dict(DIR_VEC)
 
 
 def number(value, name: str) -> float:

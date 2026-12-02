@@ -6,46 +6,24 @@ from __future__ import annotations
 import re
 from typing import NamedTuple
 
+from ..core.registry import load_spec
+
+_RULES = load_spec('game_rules')
+
 # The classes the original level files hold.
-LEVEL_CLASSES = {'CK3dObject', 'CKMesh', 'CKMaterial', 'CKTexture', 'CKGroup'}
+LEVEL_CLASSES: set[str] = set(_RULES['level_classes'])
 
 # The markers: start, checkpoints, reset points, balloon.
-MARKERS = ['PS_FourFlames', 'PC_TwoFlames', 'PR_Resetpoint', 'PE_Balloon']
+MARKERS: list[str] = list(_RULES['markers'])
 
 # Levelinit's PH_Groups: the element kinds, each a template in 3D Entities/PH.
-ELEMENT_KINDS = [
-    'P_Extra_Life',
-    'P_Extra_Point',
-    'P_Trafo_Paper',
-    'P_Trafo_Stone',
-    'P_Trafo_Wood',
-    'P_Ball_Paper',
-    'P_Ball_Stone',
-    'P_Ball_Wood',
-    'P_Box',
-    'P_Dome',
-    'P_Modul_01',
-    'P_Modul_03',
-    'P_Modul_08',
-    'P_Modul_17',
-    'P_Modul_18',
-    'P_Modul_19',
-    'P_Modul_25',
-    'P_Modul_26',
-    'P_Modul_29',
-    'P_Modul_30',
-    'P_Modul_34',
-    'P_Modul_37',
-    'P_Modul_41',
-]
+ELEMENT_KINDS: list[str] = list(_RULES['element_kinds'])
 
 SOUND_GROUPS = [f'Sound_{kind}ID_0{i}' for i in (1, 2, 3) for kind in ('Roll', 'Hit')]
 # Groups the game looks up by name; without one it logs a single error.
 NAMED_GROUPS = ['Phys_FloorRails', 'Phys_FloorStopper', 'Shadow'] + SOUND_GROUPS
 
-# The groups a generated level makes.  Levelinit iterates the element groups
-# (P_*) and the depth test groups by name too; a missing one costs a single
-# load-time error, as in the original levels, so only the used ones are made.
+# The groups a generated level makes.
 LEVEL_GROUPS = [
     'PS_Levelstart',
     'PE_Levelende',
@@ -64,20 +42,68 @@ LEVEL_GROUPS = [
     'Sound_HitID_03',
 ]
 
-# A stone floor: physics, stone rolling and hit sounds, the ball's shadow.
-STONE_FLOOR_GROUPS = ['Phys_Floors', 'Sound_RollID_01', 'Sound_HitID_01', 'Shadow']
-# Solid stone obstacle blocks standing on a floor: physics + stone sounds, no shadow
-# (avoids projecting phantom ball shadows onto tall block tops when rolling past).
-STONE_BLOCK_GROUPS = ['Phys_Floors', 'Sound_RollID_01', 'Sound_HitID_01']
-# A wood floor: physics, wood rolling and hit sounds, the ball's shadow.
-WOOD_FLOOR_GROUPS = ['Phys_Floors', 'Sound_RollID_02', 'Sound_HitID_02', 'Shadow']
-# Rails: physics and the metal sounds, no shadow, as the originals' have.
-RAIL_GROUPS = ['Phys_FloorRails', 'Sound_RollID_03', 'Sound_HitID_03']
-# Railings ring as the ball hits them but make no rolling sound, as Level_01's
-# A01_Rail_04 has it.
-RAILING_GROUPS = ['Phys_FloorRails', 'Sound_HitID_03']
-# Stoppers stop mechanisms, but exclude the ball via its no-collision group.
-STOPPER_GROUPS = ['Phys_FloorStopper']
+GROUP_PRESETS: dict[str, list[str]] = {
+    key: list(groups) for key, groups in _RULES['group_presets'].items()
+}
+STONE_FLOOR_GROUPS: list[str] = list(GROUP_PRESETS['stone_floor'])
+STONE_BLOCK_GROUPS: list[str] = list(GROUP_PRESETS['stone_block'])
+WOOD_FLOOR_GROUPS: list[str] = list(GROUP_PRESETS['wood_floor'])
+RAIL_GROUPS: list[str] = list(GROUP_PRESETS['rail'])
+RAILING_GROUPS: list[str] = list(GROUP_PRESETS['railing'])
+STOPPER_GROUPS: list[str] = list(GROUP_PRESETS['stopper'])
+
+FLOOR_MATERIALS: set[str] = set(_RULES['material_roles']['floor_materials'])
+SCENERY_MATERIALS: list[str] = list(_RULES['material_roles']['scenery_materials'])
+FLAMES_TEXTURE: dict[str, str] = dict(_RULES['material_roles']['flames_texture'])
+GAMEPLAY_MESSAGES: frozenset[str] = frozenset(_RULES['gameplay_messages'])
+SHADOW_RULES: dict[str, float] = {k: float(v) for k, v in _RULES['shadow'].items()}
+CHECK_RULES: dict[str, object] = dict(_RULES['check_rules'])
+
+_COLLISION_PHYS_GROUP: dict[str, str | None] = {
+    'none': None,
+    'floor': 'Phys_Floors',
+    'wood': 'Phys_Floors',
+    'rail': 'Phys_FloorRails',
+    'railing': 'Phys_FloorRails',
+    'stopper': 'Phys_FloorStopper',
+}
+_COLLISION_AUTO_SOUND: dict[str, str] = {
+    'none': 'none',
+    'stopper': 'none',
+    'floor': 'stone',
+    'wood': 'wood',
+    'rail': 'metal',
+    'railing': 'metal',
+}
+_SOUND_ID: dict[str, str] = {'stone': '01', 'wood': '02', 'metal': '03'}
+
+
+def resolve_collision_groups(collision: str, sound: str, shadow: str | bool) -> list[str]:
+    """Resolve Virtools physics/sound/shadow group memberships from declarative role tokens."""
+    if collision not in _COLLISION_PHYS_GROUP:
+        raise ValueError(f'unknown prop collision mode: {collision!r}')
+    if sound not in ('auto', 'stone', 'wood', 'metal', 'none'):
+        raise ValueError(f'unknown prop sound mode: {sound!r}')
+    if shadow != 'auto' and not isinstance(shadow, bool):
+        raise ValueError(f'prop shadow must be "auto" or boolean, got {shadow!r}')
+
+    groups: list[str] = []
+    phys = _COLLISION_PHYS_GROUP[collision]
+    if phys is not None:
+        groups.append(phys)
+
+    resolved_sound = _COLLISION_AUTO_SOUND[collision] if sound == 'auto' else sound
+    sound_id = _SOUND_ID.get(resolved_sound)
+    if sound_id is not None:
+        if collision == 'railing':
+            groups.append(f'Sound_HitID_{sound_id}')
+        else:
+            groups.extend([f'Sound_RollID_{sound_id}', f'Sound_HitID_{sound_id}'])
+
+    want_shadow = collision in ('floor', 'wood') if shadow == 'auto' else shadow
+    if want_shadow:
+        groups.append('Shadow')
+    return groups
 
 
 def element_kind(name: str) -> str | None:

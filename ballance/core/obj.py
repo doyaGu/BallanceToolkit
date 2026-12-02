@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import math
 from pathlib import Path
-from typing import NamedTuple
+from typing import Iterable, NamedTuple
 
 Vec3 = tuple[float, float, float]
 UV = tuple[float, float]
@@ -255,6 +255,37 @@ def append_faces(dst: Mesh, faces: list[FaceRecord]) -> None:
             out_refs.append(dst.corners[key])
         dst.lines.append('f ' + ' '.join(f'{r}/{r}/{r}' for r in out_refs))
         dst.face_count += 1
+
+
+def pack_tagged_meshes(
+    items: Iterable[tuple[Iterable[str], Mesh]],
+    max_vertices: int = MAX_MESH_VERTICES,
+) -> list[tuple[Mesh, list[str]]]:
+    """Pack tagged sub-meshes into <= max_vertices chunks, preserving exact sorted owner IDs."""
+    chunks: list[tuple[Mesh, list[str]]] = []
+    cur_mesh = Mesh()
+    cur_owners: set[str] = set()
+    for owner_ids, sub in items:
+        if sub.face_count == 0 or sub.count == 0:
+            continue
+        if sub.count > max_vertices:
+            if cur_mesh.face_count > 0:
+                chunks.append((cur_mesh, sorted(cur_owners)))
+                cur_mesh = Mesh()
+                cur_owners = set()
+            sorted_ids = sorted(set(owner_ids))
+            for part_mesh in sub.split(max_vertices):
+                chunks.append((part_mesh, list(sorted_ids)))
+            continue
+        if cur_mesh.face_count > 0 and cur_mesh.count + sub.count > max_vertices:
+            chunks.append((cur_mesh, sorted(cur_owners)))
+            cur_mesh = Mesh()
+            cur_owners = set()
+        append_faces(cur_mesh, extract_faces(sub))
+        cur_owners.update(owner_ids)
+    if cur_mesh.face_count > 0:
+        chunks.append((cur_mesh, sorted(cur_owners)))
+    return chunks
 
 
 def box_intersects(a: Box, b: Box, eps: float = 0.0) -> bool:

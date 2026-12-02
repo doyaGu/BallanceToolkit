@@ -5,8 +5,11 @@ from __future__ import annotations
 import ast
 import collections
 import math
+import sys
 import unittest
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from ballance.core import project
 from ballance.game import death_zone_timing as game_timing
@@ -17,11 +20,75 @@ from ballance.verify import death_zone_timing as verify_timing
 PKG_ROOT = Path(__file__).resolve().parents[1] / 'ballance'
 
 
+def _discover_modules() -> dict[str, Path]:
+    modules: dict[str, Path] = {}
+    for path in sorted(PKG_ROOT.rglob('*.py')):
+        rel = path.relative_to(PKG_ROOT)
+        mod = '.'.join(rel.with_suffix('').parts)
+        if mod.endswith('.__init__'):
+            mod = mod[:-9] or '__root__'
+        modules[mod] = path
+    return modules
+
+
+def _resolve_target(
+    rel: Path,
+    level: int,
+    mod: str,
+    name: str | None,
+    all_mods: dict[str, Path],
+) -> tuple[str | None, str | None]:
+    """Return (dst_pkg, dst_mod) resolving relative imports and submodule/subpackage names."""
+    if level > 0:
+        base_parts = list(rel.parts[:-1])
+        up = level - 1
+        if up > len(base_parts):
+            return None, None
+        target_parts = base_parts[: len(base_parts) - up] + (
+            [part for part in mod.split('.') if part] if mod else []
+        )
+    elif mod.startswith('ballance'):
+        rest = mod[len('ballance') :].lstrip('.')
+        target_parts = rest.split('.') if rest else []
+    else:
+        return None, None
+
+    if name and name != '*':
+        candidate_parts = [*target_parts, name]
+        candidate_mod = '.'.join(candidate_parts)
+        if candidate_mod in all_mods:
+            return candidate_parts[0], candidate_mod
+    if not target_parts:
+        return None, None
+    return target_parts[0], '.'.join(target_parts)
+
+
+def _collect_annotation_names(ann: ast.AST | None, used_names: set[str]) -> None:
+    if ann is None:
+        return
+    for node in ast.walk(ann):
+        if isinstance(node, ast.Name):
+            used_names.add(node.id)
+        elif isinstance(node, ast.Constant) and isinstance(node.value, str):
+            cleaned = (
+                node.value.replace('|', ' ')
+                .replace('[', ' ')
+                .replace(']', ' ')
+                .replace(',', ' ')
+                .replace('(', ' ')
+                .replace(')', ' ')
+            )
+            for tok in cleaned.split():
+                used_names.add(tok.split('.')[0])
+
+
 def _scan_package_imports():
-    """Return (pkg_edges, mod_edges, private_imports, unused_imports)."""
+    """Return (pkg_edges, mod_edges, private_imports, private_attrs, unused_imports)."""
+    all_mods = _discover_modules()
     pkg_edges: dict[str, set[tuple[str, str, str]]] = collections.defaultdict(set)
     mod_edges: dict[str, set[str]] = collections.defaultdict(set)
     private_imports: list[tuple[str, int, str, str]] = []
+    private_attrs: list[tuple[str, int, str, str]] = []
     unused_imports: list[tuple[str, int, str]] = []
 
     for path in sorted(PKG_ROOT.rglob('*.py')):
@@ -44,22 +111,27 @@ def _scan_package_imports():
                             if isinstance(elt, ast.Constant) and isinstance(elt.value, str):
                                 exported_all.add(elt.value)
 
-        class _Collector(ast.NodeVisitor):
+        class _StrictUsageCollector(ast.NodeVisitor):
             def visit_Name(self, node: ast.Name) -> None:
                 used_names.add(node.id)
 
-            def visit_Constant(self, node: ast.Constant) -> None:
-                if isinstance(node.value, str):
-                    for tok in (
-                        node.value.replace('|', ' ')
-                        .replace('[', ' ')
-                        .replace(']', ' ')
-                        .replace(',', ' ')
-                        .split()
-                    ):
-                        used_names.add(tok)
+            def visit_arg(self, node: ast.arg) -> None:
+                _collect_annotation_names(node.annotation, used_names)
+                self.generic_visit(node)
 
-        _Collector().visit(tree)
+            def visit_FunctionDef(self, node: ast.FunctionDef) -> None:
+                _collect_annotation_names(node.returns, used_names)
+                self.generic_visit(node)
+
+            def visit_AsyncFunctionDef(self, node: ast.AsyncFunctionDef) -> None:
+                _collect_annotation_names(node.returns, used_names)
+                self.generic_visit(node)
+
+            def visit_AnnAssign(self, node: ast.AnnAssign) -> None:
+                _collect_annotation_names(node.annotation, used_names)
+                self.generic_visit(node)
+
+        _StrictUsageCollector().visit(tree)
 
         if path.name != '__init__.py':
             for node in tree.body:
@@ -76,40 +148,46 @@ def _scan_package_imports():
                         if bound not in used_names and bound not in exported_all:
                             unused_imports.append((str(rel), node.lineno, bound))
 
+        mod_aliases: dict[str, str] = {}
         for node in ast.walk(tree):
-            if isinstance(node, ast.ImportFrom):
-                mod = node.module or ''
-                level = node.level
-                if level > 0:
-                    base_parts = list(rel.parts[:-1])
-                    up = level - 1
-                    if up > len(base_parts):
-                        continue
-                    target_parts = base_parts[: len(base_parts) - up] + (
-                        [p for p in mod.split('.') if p] if mod else []
-                    )
-                    if not target_parts:
-                        continue
-                    dst_pkg = target_parts[0]
-                    dst_mod = '.'.join(target_parts)
-                elif mod.startswith('ballance.'):
-                    target_parts = mod.split('.')[1:]
-                    dst_pkg = target_parts[0]
-                    dst_mod = '.'.join(target_parts)
-                else:
-                    continue
-
-                if dst_pkg != src_pkg:
-                    pkg_edges[src_pkg].add((src_mod, dst_pkg, dst_mod))
-                if dst_mod != src_mod:
-                    mod_edges[src_mod].add(dst_mod)
+            if isinstance(node, ast.Import):
                 for alias in node.names:
+                    if alias.name.startswith('ballance.'):
+                        dst_mod = alias.name[len('ballance.') :]
+                        dst_pkg = dst_mod.split('.')[0]
+                        if dst_pkg != src_pkg:
+                            pkg_edges[src_pkg].add((src_mod, dst_pkg, dst_mod))
+                        if dst_mod != src_mod:
+                            mod_edges[src_mod].add(dst_mod)
+                        mod_aliases[alias.asname or alias.name] = dst_mod
+            elif isinstance(node, ast.ImportFrom):
+                mod = node.module or ''
+                for alias in node.names:
+                    dst_pkg, dst_mod = _resolve_target(rel, node.level, mod, alias.name, all_mods)
+                    if dst_pkg is None or dst_mod is None:
+                        continue
+                    if dst_pkg != src_pkg:
+                        pkg_edges[src_pkg].add((src_mod, dst_pkg, dst_mod))
+                    if dst_mod != src_mod:
+                        mod_edges[src_mod].add(dst_mod)
+                    if dst_mod in all_mods and dst_mod != src_mod:
+                        mod_aliases[alias.asname or alias.name] = dst_mod
                     if alias.name.startswith('_') and not (
                         alias.name.startswith('__') and alias.name.endswith('__')
                     ):
                         private_imports.append((src_mod, node.lineno, dst_mod, alias.name))
 
-    return pkg_edges, mod_edges, private_imports, unused_imports
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name):
+                target_mod = mod_aliases.get(node.value.id)
+                if (
+                    target_mod is not None
+                    and node.attr.startswith('_')
+                    and not (node.attr.startswith('__') and node.attr.endswith('__'))
+                ):
+                    private_attrs.append((src_mod, node.lineno, target_mod, node.attr))
+
+    return pkg_edges, mod_edges, private_imports, private_attrs, unused_imports
 
 
 def _find_sccs(edges: dict[str, set[str]]) -> list[list[str]]:
@@ -151,16 +229,21 @@ def _find_sccs(edges: dict[str, set[str]]) -> list[list[str]]:
 
 
 class ArchitectureBoundaryTests(unittest.TestCase):
-    def test_zero_cross_module_private_imports(self) -> None:
-        _, _, private_imports, _ = _scan_package_imports()
+    def test_zero_cross_module_private_imports_and_attr_accesses(self) -> None:
+        _, _, private_imports, private_attrs, _ = _scan_package_imports()
         self.assertEqual(
             private_imports,
             [],
             f'Cross-module private imports must be promoted to public APIs: {private_imports}',
         )
+        self.assertEqual(
+            private_attrs,
+            [],
+            f'Cross-module private attribute calls must be promoted to public APIs: {private_attrs}',
+        )
 
     def test_zero_unused_top_level_imports(self) -> None:
-        _, _, _, unused_imports = _scan_package_imports()
+        _, _, _, _, unused_imports = _scan_package_imports()
         self.assertEqual(
             unused_imports,
             [],
@@ -168,25 +251,25 @@ class ArchitectureBoundaryTests(unittest.TestCase):
         )
 
     def test_strict_layer_dependencies(self) -> None:
-        pkg_edges, _, _, _ = _scan_package_imports()
+        pkg_edges, _, _, _, _ = _scan_package_imports()
 
-        # Allowed package-level dependencies (downward only).
+        # Allowed package-level dependencies matching ballance/__init__.py:
+        # core < game < kit < (extract, view) < route < (rooms, plan) < (verify, autoplay co-top).
         allowed_pkg_deps = {
             'core': set(),
             'game': {'core'},
             'kit': {'core'},
             'extract': {'core', 'game'},
             'view': {'core', 'game'},
-            'route': {'core', 'game', 'kit'},
+            'route': {'core', 'game', 'kit', 'view'},
             'rooms': {'core', 'game', 'kit', 'route'},
             'plan': {'core', 'game', 'kit', 'route'},
             'verify': {'core', 'game', 'kit', 'extract', 'view', 'route', 'rooms', 'plan', 'autoplay'},
             'autoplay': {'core', 'game', 'kit', 'extract', 'view', 'route', 'verify'},
         }
-        # Only two intentional post-build validation hooks are exempted.
+        # Exactly two intentional post-build validation hooks (documented in ballance/__init__.py).
         exempt_edges = {
             ('core.project', 'extract', 'extract.check'),
-            ('route.build', 'view', 'view.scene'),
             ('route.build', 'verify', 'verify.scenery'),
         }
 
@@ -208,23 +291,18 @@ class ArchitectureBoundaryTests(unittest.TestCase):
             f'Upward or forbidden cross-package imports detected: {violations}',
         )
 
-    def test_acyclic_core_game_kit_plan_rooms_and_cleaned_route_modules(self) -> None:
-        _, mod_edges, _, _ = _scan_package_imports()
+    def test_acyclic_core_game_kit_view_route_rooms_plan_and_verify(self) -> None:
+        _, mod_edges, _, _, _ = _scan_package_imports()
         sccs = _find_sccs(mod_edges)
         forbidden_in_cycles = {
             'core.',
             'game.',
             'kit.',
+            'view.',
+            'route.',
             'rooms.',
             'plan.',
-            'route.falls',
-            'route.layered_falls',
-            'route.editing',
-            'route.templates',
-            'route.shadow_split',
-            'route.room_slice',
-            'route.witness',
-            'route.vertical',
+            'verify.',
         }
         bad_sccs = [
             scc
@@ -244,12 +322,22 @@ class ArchitectureBoundaryTests(unittest.TestCase):
 
 class BoundaryFixRegressionTests(unittest.TestCase):
     def test_piece_kind_tables_are_in_sync_across_compiler(self) -> None:
+        from ballance.plan import BRANCH_EMITTERS, NODE_EMITTERS, PLAN_CATALOG
+        from ballance.rooms import LINK_EMITTERS, ROOM_CATALOG
+        from ballance.route.adapters.dispatch import PIECE_REGISTRY
+        from ballance.route.ir.specs import PIECE_CATALOG
+
         all_piece_keys = set(pieces.PIECES) | set(freeform.KINDS) | set(vertical.KINDS) | {'room'}
+        self.assertEqual(set(PIECE_CATALOG.all_kinds()), all_piece_keys)
+        self.assertEqual(set(PIECE_REGISTRY.names()), all_piece_keys)
         self.assertEqual(set(editing.EDIT_FIELDS), all_piece_keys)
         self.assertEqual(
             set(placement.ARBITRARY_HEADING_KINDS),
             set(freeform.KINDS) - {'beam_path'},
         )
+        self.assertEqual(set(ROOM_CATALOG.link_kinds()), set(LINK_EMITTERS.names()))
+        self.assertEqual(set(PLAN_CATALOG.node_kinds), set(NODE_EMITTERS.names()))
+        self.assertEqual(set(PLAN_CATALOG.branch_archetype_names), set(BRANCH_EMITTERS.names()))
 
     def test_piece_kind_is_independent_of_dict_key_order(self) -> None:
         self.assertEqual(layout._piece_kind({'width': 'wide', 'road': 20}), 'road')
@@ -326,8 +414,19 @@ class BoundaryFixRegressionTests(unittest.TestCase):
 
     def test_tools_identity_covers_calibration_and_bb_manifest(self) -> None:
         ident = project.tools_identity()
-        self.assertIn('ballance/plan/physics_calibration.json', ident)
-        self.assertIn('data/base_ballance_bb_manifest.json', ident)
+        for spec_name in (
+            'ballance/specs/game_rules.json',
+            'ballance/specs/physics_calibration.json',
+            'ballance/specs/piece_catalog.json',
+            'ballance/specs/plan_archetypes.json',
+            'ballance/specs/room_catalog.json',
+            'data/base_ballance_bb_manifest.json',
+        ):
+            self.assertIn(spec_name, ident)
+
+    def test_rooms_semantics_avoids_private_board_adj_dir(self) -> None:
+        semantics_src = (PKG_ROOT / 'rooms' / 'semantics.py').read_text(encoding='utf-8')
+        self.assertNotIn('_adj_dir', semantics_src)
 
     def test_compatibility_reexports_match_canonical_homes(self) -> None:
         self.assertIs(verify_timing.evaluate_death_slab_timing, game_timing.evaluate_death_slab_timing)

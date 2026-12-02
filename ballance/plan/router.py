@@ -1,20 +1,18 @@
-"""Deterministic 3D obstacle-avoiding state-lattice A* router and
-`level_graph.json` -> standard `route.json` single-compiler front-end.
+"""Deterministic 3D obstacle-avoiding state-lattice A* corridor router.
+
+For whole-graph `level_graph.json` -> `route.json` compilation (`plan_level_graph`,
+`PlanResult`), import from `ballance.plan` or `ballance.plan.compiler`.
 
 Key guarantees:
-  1. Single compiler architecture: emits standard `schema_version: 1` `route.json`
-     consumed directly by `ballance.route.build`, `Layout`, `clashes`,
-     `layered_falls`, `routes_witness`, and `pack_release`.
-  2. Exact local-origin & port-pose preservation: 2.5u/5.0u lattices are used
+  1. Exact local-origin & port-pose preservation: 2.5u/5.0u lattices are used
      strictly as coarse search indices; start/goal poses keep exact floating-point
      positions (e.g. non-2.5u start exit X=12.39), headings, slopes, and sections
      verified via `ports.connect()` with zero cracks.
-  3. Two-tier referee: `core.space.Space` conservative screening during A* search,
-     followed by exact post-emission `Layout` + `clashes` + CP-sweep verification.
-  4. Bounded budget + 1-step deterministic local undo/re-route for bottlenecks +
+  2. Conservative `core.space.Space` screening during A* search with cubic Hermite
+     radius/grade certification via `ballance.route.endpoint.certify`.
+  3. Bounded budget + 1-step deterministic local undo/re-route for bottlenecks +
      explicit 3-class failure diagnostics (`invalid_constraint`,
      `priority_conflict`, `budget_exhausted`).
-  5. Input-order permutation invariance & strict override conflict detection.
 """
 
 from __future__ import annotations
@@ -26,10 +24,12 @@ from typing import Any
 
 from ..core.geometry import at, right_of
 from ..core.path import sample_path
-from ..core.space import Space, Volume, bounds
+from ..core.space import Space, Volume
+from ..core.types import Pose3D
 from ..game.measures import CLASH_HEADROOM
 from ..kit.floors import NARROW, RISE, WALL
 from ..route import endpoint
+from .archetypes import PLAN_CATALOG, RouterProfile
 from .calibration import surface_limits, validate_grade
 from .graph import PlanFailure
 
@@ -46,6 +46,9 @@ class PortPose:
 
     def pos3(self) -> tuple[float, float, float]:
         return (self.x, self.y, self.z)
+
+    def to_pose3d(self) -> Pose3D:
+        return Pose3D(position=(self.x, self.y, self.z), heading=self.heading, grade=self.slope)
 
 
 @dataclass(frozen=True)
@@ -179,7 +182,7 @@ def _certify_cubic_segment(
             (rel_end[0] - last * eh_f, rel_end[1] - last * eh_r, rel_end[2] - last * end_slope),
             rel_end,
         )
-        if endpoint._certify(controls, min_radius, max_grade):
+        if endpoint.certify(controls, min_radius, max_grade):
             # Transform control points 1, 2, 3 back to global-local `(forward, right, up)`.
             out: list[list[float]] = []
             for p in controls[1:]:
@@ -286,6 +289,7 @@ def route_free_segment(
     *,
     max_expansions: int = 2500,
     blocking_counts_out: dict[str, int] | None = None,
+    profile: RouterProfile | None = None,
 ) -> RoutedCorridor:
     """Deterministic 3D obstacle-avoiding State-Lattice A* router from exact
     `request.start` to exact `request.goal`.
@@ -429,8 +433,9 @@ def route_free_segment(
     else:
         init_entries.append(((0.0, 0.0, 0.0), 0, 0.0, [], 0.0))
 
-    # Search bounds (conservative bounding box around start & goal + generous detour pad)
-    detour_pad = max(60.0, 4.0 * R)
+    # Search bounds (conservative bounding box around start & goal + profile detour pad)
+    active_profile = PLAN_CATALOG.router_profile if profile is None else profile
+    detour_pad = max(active_profile.detour_window, 4.0 * R)
     f_lo = min(0.0, goal_local[0]) - detour_pad
     f_hi = max(0.0, goal_local[0]) + detour_pad
     r_lo = min(0.0, goal_local[1]) - detour_pad
@@ -451,7 +456,9 @@ def route_free_segment(
         )
 
     def _heuristic(pt: tuple[float, float, float]) -> float:
-        return math.hypot(goal_local[0] - pt[0], goal_local[1] - pt[1]) + 2.0 * abs(goal_local[2] - pt[2])
+        return math.hypot(goal_local[0] - pt[0], goal_local[1] - pt[1]) + (
+            active_profile.vertical_heuristic_weight * abs(goal_local[2] - pt[2])
+        )
 
     # Allowed vertical step per straight move `S` (respecting calibrated grade!)
     # and per 90-degree arc length `pi/2 * R`.
@@ -482,7 +489,7 @@ def route_free_segment(
         seq += 1
 
     expansions = 0
-    close_window = max(35.0, 3.0 * R)
+    close_window = max(active_profile.close_window, 3.0 * R)
 
     while heap:
         if expansions >= max_expansions:

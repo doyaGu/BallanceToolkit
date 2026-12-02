@@ -8,7 +8,7 @@ import sys
 from pathlib import Path
 
 from ..core import project
-from ..core.obj import MAX_MESH_VERTICES, Box, Mesh, append_faces, extract_faces, mesh_bbox
+from ..core.obj import MAX_MESH_VERTICES, Box, Mesh, extract_faces, mesh_bbox
 from ..game.materials import load_presets
 from ..game.resources import resource
 from ..kit.pieces import block as _block_extra
@@ -45,7 +45,6 @@ from .witness import compile_routes_witness
 
 # Compatibility aliases preserved for existing callers and tests.
 _aabb_shadow_hazard = aabb_shadow_hazard
-_append_mesh_faces = append_faces
 _extract_mesh_faces = extract_faces
 _face_upward_tris = face_upward_tris
 _level_shadow_receivers = level_shadow_receivers

@@ -1,0 +1,102 @@
+{
+  "schema_version": 1,
+  "level_classes": ["CK3dObject", "CKMesh", "CKMaterial", "CKTexture", "CKGroup"],
+  "markers": ["PS_FourFlames", "PC_TwoFlames", "PR_Resetpoint", "PE_Balloon"],
+  "element_kinds": [
+    "P_Extra_Life",
+    "P_Extra_Point",
+    "P_Trafo_Paper",
+    "P_Trafo_Stone",
+    "P_Trafo_Wood",
+    "P_Ball_Paper",
+    "P_Ball_Stone",
+    "P_Ball_Wood",
+    "P_Box",
+    "P_Dome",
+    "P_Modul_01",
+    "P_Modul_03",
+    "P_Modul_08",
+    "P_Modul_17",
+    "P_Modul_18",
+    "P_Modul_19",
+    "P_Modul_25",
+    "P_Modul_26",
+    "P_Modul_29",
+    "P_Modul_30",
+    "P_Modul_34",
+    "P_Modul_37",
+    "P_Modul_41"
+  ],
+  "group_presets": {
+    "stone_floor": ["Phys_Floors", "Sound_RollID_01", "Sound_HitID_01", "Shadow"],
+    "stone_block": ["Phys_Floors", "Sound_RollID_01", "Sound_HitID_01"],
+    "wood_floor": ["Phys_Floors", "Sound_RollID_02", "Sound_HitID_02", "Shadow"],
+    "rail": ["Phys_FloorRails", "Sound_RollID_03", "Sound_HitID_03"],
+    "railing": ["Phys_FloorRails", "Sound_HitID_03"],
+    "stopper": ["Phys_FloorStopper"]
+  },
+  "material_roles": {
+    "floor_materials": [
+      "Floor_Top_Profile",
+      "Floor_Top_ProfileFlat",
+      "Floor_Top_Flat",
+      "Floor_Top_Boderless",
+      "Floor_Top_Border",
+      "Floor_Side"
+    ],
+    "scenery_materials": [
+      "Colums_blue",
+      "Colums_beige",
+      "Columns_beige_fade",
+      "Tower_Floor_Side",
+      "Tower_Floor_Top_Flat_illu",
+      "TowerRail",
+      "TowerRoof",
+      "TowerRoof_Brim",
+      "Laterne_Glas",
+      "Laterne_Metal",
+      "Laterne_Schatten",
+      "Laterne_Verlauf",
+      "Stick_Bottom",
+      "Stick_Green",
+      "Stick_Rail",
+      "Stick_Red",
+      "Stick_Stripes"
+    ],
+    "flames_texture": {
+      "name": "Particle_Flames",
+      "texture": "Particle_Flames.bmp",
+      "texture_format": "rgb565",
+      "texture_save": "external"
+    }
+  },
+  "gameplay_messages": [
+    "Checkpoint reached",
+    "Level_Finish",
+    "Ball Off",
+    "Life_Up",
+    "Extrapoint"
+  ],
+  "shadow": {
+    "pad": 2.5,
+    "vertical_gap": 2.5,
+    "height_band": 8.0,
+    "ball_height": 4.0,
+    "tall_slab_height": 6.5,
+    "clip_eps": 0.05
+  },
+  "death_zone_timing": {
+    "iterator_overhead_frames": 1,
+    "safety_frames": 2,
+    "min_layer_gap": 6.0,
+    "upper_ball_clearance": 2.5,
+    "lower_ball_clearance": 6.5,
+    "layer_merge_band": 2.5
+  },
+  "check_rules": {
+    "file_version_range": [2, 8],
+    "placeholder_vertices": 24,
+    "checkpoint_tolerance": 1.0,
+    "upward_normal_threshold": 0.5
+  }
+}

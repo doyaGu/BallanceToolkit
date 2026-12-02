@@ -17,13 +17,22 @@ import math
 from dataclasses import dataclass
 from typing import Any
 
+from ..core.registry import load_spec
 from .measures import BALL_RADIUS
 
-# Measured directly in Ballance IVP (matching ballance.autoplay.guide).
-DEFAULT_GRAVITY_PER_FRAME2 = 0.018
-DEFAULT_MAX_HORIZ_SPEED_PER_FRAME = 0.75
-DEFAULT_ITERATOR_OVERHEAD_FRAMES = 1
-DEFAULT_SAFETY_FRAMES = 2
+_CALIBRATION_ENV = load_spec('physics_calibration')['measurement_environment']
+_DZ_RULES = load_spec('game_rules')['death_zone_timing']
+
+# Canonical IVP physics parameters loaded from `ballance/specs/physics_calibration.json`.
+DEFAULT_FRAME_MS = float(_CALIBRATION_ENV['frame_ms'])
+DEFAULT_GRAVITY_PER_FRAME2 = float(_CALIBRATION_ENV['gravity_per_frame2'])
+DEFAULT_MAX_HORIZ_SPEED_PER_FRAME = float(_CALIBRATION_ENV['max_horiz_speed_per_frame'])
+DEFAULT_ITERATOR_OVERHEAD_FRAMES = int(_DZ_RULES['iterator_overhead_frames'])
+DEFAULT_SAFETY_FRAMES = int(_DZ_RULES['safety_frames'])
+DEFAULT_MIN_LAYER_GAP = float(_DZ_RULES['min_layer_gap'])
+DEFAULT_UPPER_BALL_CLEARANCE = float(_DZ_RULES['upper_ball_clearance'])
+DEFAULT_LOWER_BALL_CLEARANCE = float(_DZ_RULES['lower_ball_clearance'])
+DEFAULT_LAYER_MERGE_BAND = float(_DZ_RULES['layer_merge_band'])
 
 
 @dataclass(frozen=True)
