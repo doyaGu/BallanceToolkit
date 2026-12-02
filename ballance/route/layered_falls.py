@@ -28,17 +28,17 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from ..core.nmo import compose_matrix, place
-from ..core.obj import Box, read_obj
+from ..core.nmo import object_matrix as _object_matrix, place
+from ..core.obj import Box, box_intersects, read_obj, subtract_box as subtract
 from ..core.project import mesh_owners, object_mesh
-from ..game.measures import BALL_RADIUS
-from ..verify.death_zone_timing import (
+from ..game.death_zone_timing import (
     DEFAULT_GRAVITY_PER_FRAME2,
     DEFAULT_ITERATOR_OVERHEAD_FRAMES,
     DEFAULT_MAX_HORIZ_SPEED_PER_FRAME,
     DEFAULT_SAFETY_FRAMES,
     evaluate_death_slab_timing,
 )
+from ..game.measures import BALL_RADIUS
 
 # Worst-case rotated radius-2 ball half-AABB: 2 * sqrt(3) = 3.464u -> 4.0u conservative pad.
 BALL_ROTATED_HALF = BALL_RADIUS * math.sqrt(3.0)
@@ -80,15 +80,6 @@ class SupportLayer:
             'is_rail': self.is_rail,
             'triangle_count': self.triangle_count,
         }
-
-
-def _object_matrix(obj: dict) -> list[float]:
-    transform = obj.get('transform', {})
-    return compose_matrix(
-        transform.get('position', [0.0, 0.0, 0.0]),
-        transform.get('rotation_euler_deg', [0.0, 0.0, 0.0]),
-        transform.get('scale', [1.0, 1.0, 1.0]),
-    )
 
 
 def _object_sector(obj: dict) -> int | None:
@@ -367,11 +358,7 @@ def _xz_overlap_box(a: tuple[float, float, float, float], b: tuple[float, float,
 
 
 def _box_intersects(a: Box, b: Box) -> bool:
-    return (
-        min(a[1], b[1]) > max(a[0], b[0]) + 1e-4
-        and min(a[3], b[3]) > max(a[2], b[2]) + 1e-4
-        and min(a[5], b[5]) > max(a[4], b[4]) + 1e-4
-    )
+    return box_intersects(a, b, eps=1e-4)
 
 
 def _point_blocked_by_barrier(
@@ -520,8 +507,6 @@ def plan_layered_death_zones(
     decisions, ballistic horizontal reach pads, legal corridor subtractions,
     and retail `Group Iterator` (`delay: 1`) timing-budget verification against
     the FINAL packed `DepthTestCubes` count `M`."""
-    from .falls import subtract
-
     cfg = dict(policy or {})
     min_layer_gap = float(cfg.get('min_layer_gap', DEFAULT_MIN_LAYER_GAP))
     upper_clearance = float(cfg.get('upper_ball_clearance', DEFAULT_UPPER_BALL_CLEARANCE))

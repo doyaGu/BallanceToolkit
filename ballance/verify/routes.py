@@ -13,7 +13,6 @@ Verifies planned probes from `routes_witness.json` against live IVP traces
 from __future__ import annotations
 
 import csv
-import hashlib
 import math
 import os
 import re
@@ -25,6 +24,7 @@ from pathlib import Path
 from typing import Any
 
 from ..core.nmo import Nmo
+from ..core.project import digest as _sha256_file
 from ..game.measures import BALL_RADIUS
 from . import harness
 
@@ -45,11 +45,7 @@ _EVENTS_RE = re.compile(r'^\[(\d+)\]\s+Send Message#\d+ sends "([^"]+)" to (All_
 
 
 def sha256_file(path: Path) -> str:
-    h = hashlib.sha256()
-    with Path(path).open('rb') as fh:
-        for chunk in iter(lambda: fh.read(65536), b''):
-            h.update(chunk)
-    return h.hexdigest()
+    return _sha256_file(Path(path))
 
 
 def normalize_ball(name: str | None) -> str:

@@ -2,7 +2,7 @@
 
 import math
 
-from .path import number
+from .geometry import number
 
 
 def curve(kind, spec):

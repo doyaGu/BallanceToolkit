@@ -12,8 +12,29 @@ import math
 
 Heading = tuple[float, float]
 Point = tuple[float, float]
+Vec3 = tuple[float, float, float]
 
 HEADINGS: dict[str, Heading] = {'+x': (1, 0), '-x': (-1, 0), '+z': (0, 1), '-z': (0, -1)}
+
+
+def number(value, name: str) -> float:
+    """Validate and coerce a finite scalar number (rejecting booleans and NaN/Inf)."""
+    if isinstance(value, bool):
+        raise ValueError(f'{name} must be a finite number')
+    try:
+        result = float(value)
+    except (ValueError, TypeError) as error:
+        raise ValueError(f'{name} must be a finite number') from error
+    if not math.isfinite(result):
+        raise ValueError(f'{name} must be a finite number')
+    return result
+
+
+def vector(value, name: str = 'path point') -> Vec3:
+    """Validate a 3-element finite numeric vector [forward, right, up]."""
+    if not isinstance(value, (list, tuple)) or len(value) != 3:
+        raise ValueError(f'{name} needs [forward, right, up]')
+    return (number(value[0], name), number(value[1], name), number(value[2], name))
 
 
 def right_of(d: Heading) -> Heading:

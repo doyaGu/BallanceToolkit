@@ -75,24 +75,47 @@ def field_values(obj: dict) -> dict:
     return {f['name']: f.get('value') for f in obj['fields']}
 
 
-_MATRIX_TOKEN_RE = re.compile(r'[^\s()\[\],;]+')
+TOKEN_RE = re.compile(r'[^\s()\[\],;]+')
+_MATRIX_TOKEN_RE = TOKEN_RE
 
 
-def matrix_of(text: str) -> Matrix:
-    """The 16 finite floats of an exported 4x4 matrix, or [] if malformed."""
-    tokens = _MATRIX_TOKEN_RE.findall(text or '')
-    if len(tokens) != 16:
-        return []
+def parse_floats(text: str, count: int) -> tuple[float, ...] | None:
+    """Parse exactly `count` finite floats from a Virtools CLI text field, or None."""
+    tokens = TOKEN_RE.findall(text or '')
+    if len(tokens) != count:
+        return None
     out: list[float] = []
     for tok in tokens:
         try:
             v = float(tok)
         except ValueError:
-            return []
+            return None
         if not math.isfinite(v):
-            return []
+            return None
         out.append(v)
-    return out
+    return tuple(out)
+
+
+def parse_vec3(text: str) -> tuple[float, float, float] | None:
+    """Parse a 3-element finite vector from a Virtools CLI text field, or None."""
+    vals = parse_floats(text, 3)
+    return (vals[0], vals[1], vals[2]) if vals is not None else None
+
+
+def matrix_of(text: str) -> Matrix:
+    """The 16 finite floats of an exported 4x4 matrix, or [] if malformed."""
+    vals = parse_floats(text, 16)
+    return list(vals) if vals is not None else []
+
+
+def object_matrix(obj: dict) -> Matrix:
+    """Compose the 4x4 world matrix for a manifest object dictionary."""
+    transform = obj.get('transform', {})
+    return compose_matrix(
+        transform.get('position', [0.0, 0.0, 0.0]),
+        transform.get('rotation_euler_deg', [0.0, 0.0, 0.0]),
+        transform.get('scale', [1.0, 1.0, 1.0]),
+    )
 
 
 def compose_matrix(

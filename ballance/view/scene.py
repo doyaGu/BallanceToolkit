@@ -6,7 +6,6 @@ from __future__ import annotations
 
 import hashlib
 import json
-import math
 import os
 import re
 import shutil
@@ -45,7 +44,7 @@ def level_objects(path: Path, nmo: Nmo) -> list[dict]:
     return json.loads((_cached(path, nmo) / 'objects.json').read_text(encoding='utf-8'))
 
 
-def _cached(path: Path, nmo: Nmo) -> Path:
+def cached_level(path: Path, nmo: Nmo) -> Path:
     digest = hashlib.sha256(path.read_bytes()).hexdigest()[:16]
     root = Path(tempfile.gettempdir()) / 'ballance_map_view'
     cache = root / f'{path.stem}-{digest}'
@@ -99,6 +98,9 @@ def _cached(path: Path, nmo: Nmo) -> Path:
             shutil.rmtree(stage, ignore_errors=True)
             raise
     return cache
+
+
+_cached = cached_level
 
 
 def load_level(path: Path, nmo: Nmo, hidden: bool = False) -> list[SceneObject]:

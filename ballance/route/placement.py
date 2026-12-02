@@ -8,8 +8,12 @@ Native grid pieces keep their cardinal orientation requirement.
 from dataclasses import replace
 import math
 from . import ports
-from ..core.path import vector
+from ..core.geometry import vector
 from ..kit.rails import Ring, Beam, ABOVE_V
+
+# Freeform pieces that allow arbitrary non-cardinal entry headings.
+# `beam_path` intentionally requires cardinal entry/exit headings (see route/freeform.py).
+ARBITRARY_HEADING_KINDS = ('rail_path', 'floor_path', 'floor_polygon', 'connector')
 
 
 def validate(values):
@@ -45,7 +49,7 @@ def begin(layout, sector, piece, track):
         or math.dist(original.heading, value['heading']) > 1e-6
     )
     if changed:
-        free = any(k in piece for k in ('rail_path', 'floor_path', 'floor_polygon', 'connector'))
+        free = any(k in piece for k in ARBITRARY_HEADING_KINDS)
         if not free and ports.cardinal(value['heading']) is None:
             raise ValueError(
                 'native grid pieces rotate in 90 degree steps; use a free path '

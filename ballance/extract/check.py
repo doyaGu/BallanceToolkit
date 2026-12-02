@@ -19,14 +19,14 @@ import re
 from collections import defaultdict
 from pathlib import Path
 
-from ..core.nmo import Nmo, matrix_of, place
+from ..core.nmo import Nmo, matrix_of, parse_vec3 as _parse_vec3, place
+from ..core.obj import MAX_MESH_VERTICES
 from ..core.shadow import (
     DEFAULT_CELL_SIZE,
     TriEntry,
     geometry_digest,
     has_intra_vertical_overlap,
     index_upward_triangles,
-    tri_y_at as _tri_y_at,
     tris_bleed_upward,
     xz_tri_intersection as _xz_tri_intersection,
 )
@@ -36,14 +36,12 @@ from ..game.catalog import ELEMENT_KINDS, LEVEL_CLASSES, NAMED_GROUPS, SOUND_GRO
 PLACEHOLDER_VERTICES = 24
 # PR_Resetpoint_{N+1} stands where PC_TwoFlames_N does.
 CHECKPOINT_TOLERANCE = 1.0
-MAX_MESH_VERTICES = 65535
 _IDENTITY_MATRIX = (
     1.0, 0.0, 0.0, 0.0,
     0.0, 1.0, 0.0, 0.0,
     0.0, 0.0, 1.0, 0.0,
     0.0, 0.0, 0.0, 1.0,
 )
-_TOKEN_RE = re.compile(r'[^\s()\[\],;]+')
 
 
 class Report:
@@ -82,22 +80,6 @@ def _is_identity_matrix(matrix_text: str) -> bool:
     return len(values) == 16 and all(
         abs(a - b) <= 1e-5 for a, b in zip(values, _IDENTITY_MATRIX)
     )
-
-
-def _parse_vec3(text: str) -> tuple[float, float, float] | None:
-    tokens = _TOKEN_RE.findall(text or '')
-    if len(tokens) != 3:
-        return None
-    out: list[float] = []
-    for tok in tokens:
-        try:
-            v = float(tok)
-        except ValueError:
-            return None
-        if not math.isfinite(v):
-            return None
-        out.append(v)
-    return (out[0], out[1], out[2])
 
 
 def _check_meshes(

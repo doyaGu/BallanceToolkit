@@ -17,7 +17,7 @@ def decimal(value: float) -> str:
     return '0' if abs(value) < 1e-12 else f'{value:.9g}'
 
 
-def _unit(vector: Vec3, fallback: Vec3 = (0.0, 1.0, 0.0)) -> Vec3:
+def unit(vector: Vec3, fallback: Vec3 = (0.0, 1.0, 0.0)) -> Vec3:
     length = math.sqrt(vector[0] * vector[0] + vector[1] * vector[1] + vector[2] * vector[2])
     if length > 1e-12:
         return (vector[0] / length, vector[1] / length, vector[2] / length)
@@ -31,6 +31,10 @@ def _unit(vector: Vec3, fallback: Vec3 = (0.0, 1.0, 0.0)) -> Vec3:
             fallback[2] / fallback_length,
         )
     return (0.0, 1.0, 0.0)
+
+
+# Compatibility alias for callers using the legacy private name.
+_unit = unit
 
 
 class Triangle(NamedTuple):
@@ -195,6 +199,105 @@ class Mesh:
 
 
 Box = tuple[float, float, float, float, float, float]  # x0, x1, y0, y1, z0, z1
+CornerKey = tuple[str, str, str]
+FaceRecord = tuple[str | None, list[CornerKey], list[Vec3]]
+
+
+def mesh_bbox(mesh: Mesh) -> Box | None:
+    """Return axis-aligned bounds (x0, x1, y0, y1, z0, z1) of all vertices in mesh."""
+    if not mesh.corners:
+        return None
+    xs: list[float] = []
+    ys: list[float] = []
+    zs: list[float] = []
+    for point_line, _, _ in mesh.corners:
+        _, x, y, z = point_line.split()
+        xs.append(float(x))
+        ys.append(float(y))
+        zs.append(float(z))
+    return (min(xs), max(xs), min(ys), max(ys), min(zs), max(zs))
+
+
+def extract_faces(mesh: Mesh) -> list[FaceRecord]:
+    """Return [(material, corner_keys, xyz_points)] for every face in a Mesh."""
+    by_idx: list[CornerKey | None] = [None] * (mesh.count + 1)
+    for key, idx in mesh.corners.items():
+        by_idx[idx] = key
+    faces: list[FaceRecord] = []
+    cur_mat: str | None = None
+    for line in mesh.lines:
+        if line.startswith('usemtl '):
+            cur_mat = line[7:]
+        elif line.startswith('f '):
+            refs = [int(tok.split('/')[0]) for tok in line[2:].split()]
+            keys = [by_idx[r] for r in refs if by_idx[r] is not None]
+            if len(keys) < 3:
+                continue
+            pts = [tuple(float(v) for v in k[0].split()[1:4]) for k in keys]
+            faces.append((cur_mat, keys, pts))
+    return faces
+
+
+def append_faces(dst: Mesh, faces: list[FaceRecord]) -> None:
+    """Append extracted FaceRecords into dst, preserving materials and deduplicating corners."""
+    for mat, keys, _pts in faces:
+        if mat is not None and mat != dst.material:
+            dst.lines.append(f'usemtl {mat}')
+            dst.material = mat
+        out_refs: list[int] = []
+        for key in keys:
+            if key not in dst.corners:
+                dst.lines.append(key[0])
+                dst.lines.append(key[1])
+                dst.lines.append(key[2])
+                dst.count += 1
+                dst.corners[key] = dst.count
+            out_refs.append(dst.corners[key])
+        dst.lines.append('f ' + ' '.join(f'{r}/{r}/{r}' for r in out_refs))
+        dst.face_count += 1
+
+
+def box_intersects(a: Box, b: Box, eps: float = 0.0) -> bool:
+    """True if two 3D AABBs strictly intersect (shrunk by eps along each axis)."""
+    return (
+        min(a[1], b[1]) - max(a[0], b[0]) > eps
+        and min(a[3], b[3]) - max(a[2], b[2]) > eps
+        and min(a[5], b[5]) - max(a[4], b[4]) > eps
+    )
+
+
+def inset_box(box: Box, eps: float = 1e-3) -> Box:
+    """Shrink each axis of box by eps when its span exceeds 2 * eps."""
+    out: list[float] = []
+    for k in (0, 2, 4):
+        lo, hi = box[k], box[k + 1]
+        if hi - lo > 2 * eps:
+            out.extend((lo + eps, hi - eps))
+        else:
+            out.extend((lo, hi))
+    return (out[0], out[1], out[2], out[3], out[4], out[5])
+
+
+def subtract_box(box: Box, keep: Box) -> list[Box]:
+    """Subtract an axis-aligned volume `keep` from `box`, yielding up to 6 disjoint boxes."""
+    overlap = tuple(
+        v for k in range(0, 6, 2) for v in (max(box[k], keep[k]), min(box[k + 1], keep[k + 1]))
+    )
+    if any(overlap[k] >= overlap[k + 1] for k in (0, 2, 4)):
+        return [box]
+    result: list[Box] = []
+    core = list(box)
+    for k in (0, 2, 4):
+        if core[k] < overlap[k]:
+            slab = core.copy()
+            slab[k + 1] = overlap[k]
+            result.append(tuple(slab))
+        if overlap[k + 1] < core[k + 1]:
+            slab = core.copy()
+            slab[k] = overlap[k + 1]
+            result.append(tuple(slab))
+        core[k : k + 2] = overlap[k : k + 2]
+    return result
 
 
 def write_boxes(path: Path, boxes: list[Box]) -> None:

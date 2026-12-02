@@ -180,10 +180,7 @@ def _register_variants(items, source, dest, nmo):
 
 
 def dependencies(folder):
-    path = Path(folder) / 'native_dynamics.json'
-    if not path.is_file():
-        return []
-    return list(json.loads(path.read_text())['files'])
+    return project.native_dynamics_dependencies(folder)
 
 
 def copy_runtime(folder, destination):

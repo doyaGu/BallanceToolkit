@@ -12,14 +12,18 @@ Strictly separates:
 from __future__ import annotations
 
 import math
-from dataclasses import asdict, dataclass
+from dataclasses import dataclass
 from typing import Any
 
-from ..game.measures import BALL_RADIUS, FIRST_RESET_ABOVE, RESET_ABOVE, ROAD_ABOVE_MARKER
+from ..game.measures import (
+    BALL_RADIUS,
+    CP_TRIGGER_RADIUS,
+    FINISH_TRIGGER_RADIUS,
+    FIRST_RESET_ABOVE,
+    RESET_ABOVE,
+    ROAD_ABOVE_MARKER,
+)
 
-# Grounded in retail PH/PC_TwoFlames.nmo (TT Scaleable Proximity#277 = 6.5u).
-CP_TRIGGER_RADIUS = 6.5
-FINISH_TRIGGER_RADIUS = 5.0
 PROXIMITY_SAFETY_MARGIN = 0.5
 
 

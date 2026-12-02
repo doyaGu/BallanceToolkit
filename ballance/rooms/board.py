@@ -14,7 +14,6 @@ and stoppers) compiles from ONE input into:
 from __future__ import annotations
 
 import json
-import math
 import shutil
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -22,7 +21,12 @@ from typing import Any, Literal
 
 from ..core import project as ballance_project
 from ..core.nmo import Nmo
-from ..core.obj import MAX_MESH_VERTICES as DEFAULT_MAX_MESH_VERTICES, Mesh
+from ..core.obj import (
+    MAX_MESH_VERTICES as DEFAULT_MAX_MESH_VERTICES,
+    Mesh,
+    append_faces,
+    extract_faces,
+)
 from ..game.catalog import (
     LEVEL_GROUPS,
     STONE_FLOOR_GROUPS,
@@ -51,538 +55,50 @@ from ..game.measures import (
 from ..game.resources import resource
 from ..kit.pieces import pad as add_trafo_pad
 from ..route.assets import Assets
-from ..route.build import _append_mesh_faces, _extract_mesh_faces
 from ..route.falls import write_fall_zones
 from ..route.manifest import (
     FLAMES_TEXTURE,
     FLOOR_MATERIALS,
     Manifest,
-    _add_underside,
-    _mesh_materials,
+    add_underside,
+    mesh_materials,
 )
 from ..route.modules import MODULE_FLOORS
-
-# --- Calibrated Physical Constants (verified against Ballance / IVP) --------
-TILE = 7.5
-WALL_T = 0.5
-WALL_H = 6.0
-FLOOR_D = 5.0
-LINTEL_BOTTOM = 4.45
-LINTEL_TOP = 6.5
-
-BOX_SIZE = 5.0
-PIT_WIDTH = 6.2
-PIT_DEPTH = 5.08
-PIT_WELL_LEN = 6.8
-PIT_SLOT_LEN = 6.8
-DECK_H = 12.0
-
-BallKind = Literal['Wood', 'Stone', 'Paper']
-DirName = Literal['+x', '-x', '+z', '-z']
-LinkKind = Literal[
-    'open',
-    'lintel',
-    'plates',
-    'paper_slabs',
-    'paper_lift',
-    'drawbridge',
-    'switch_bridge',
-    'box_pit',
-    'drop',
-]
-
-DIR_VEC: dict[DirName, tuple[int, int]] = {
-    '+x': (1, 0),
-    '-x': (-1, 0),
-    '+z': (0, 1),
-    '-z': (0, -1),
-}
-OPP_DIR: dict[DirName, DirName] = {'+x': '-x', '-x': '+x', '+z': '-z', '-z': '+z'}
-
-WALL_GROUPS = ['Phys_Floors', 'Sound_RollID_01', 'Sound_HitID_01']
-SolidBox = tuple[float, float, float, float, float, float, str]
-
-
-def turn_deg(dx: float, dz: float) -> float:
-    """Virtools Y-rotation degrees where local +X aligns with (dx, dz)."""
-    return (-math.degrees(math.atan2(dz, dx))) % 360.0
-
-
-def right_of(dx: float, dz: float) -> tuple[float, float]:
-    """Right-hand perpendicular vector in Ballance's left-handed Y-up world."""
-    return (dz, -dx)
-
-
-def dir_name_of(dx: float, dz: float) -> DirName:
-    if dx > 0.5:
-        return '+x'
-    if dx < -0.5:
-        return '-x'
-    if dz > 0.5:
-        return '+z'
-    return '-z'
-
-
-def add_textured_box(
-    mesh: Mesh,
-    x0: float,
-    x1: float,
-    y0: float,
-    y1: float,
-    z0: float,
-    z1: float,
-    top_mat: str = 'Floor_Top_Boderless',
-    side_mat: str = 'Floor_Side',
-    bottom_mat: str | None = None,
-    uv_scale: float = 0.2,
-    solids: list[SolidBox] | None = None,
-    label: str = '',
-) -> None:
-    """Append an axis-aligned box with outward normals and native Ballance UVs."""
-    if x1 - x0 <= 1e-6 or y1 - y0 <= 1e-6 or z1 - z0 <= 1e-6:
-        return
-    if solids is not None:
-        solids.append((x0, x1, y0, y1, z0, z1, label))
-    bmat = bottom_mat or side_mat
-    mesh.quad(
-        top_mat,
-        (0.0, 1.0, 0.0),
-        ((x0, y1, z0), (x0 * uv_scale, z0 * uv_scale)),
-        ((x0, y1, z1), (x0 * uv_scale, z1 * uv_scale)),
-        ((x1, y1, z1), (x1 * uv_scale, z1 * uv_scale)),
-        ((x1, y1, z0), (x1 * uv_scale, z0 * uv_scale)),
-    )
-    mesh.quad(
-        bmat,
-        (0.0, -1.0, 0.0),
-        ((x0, y0, z0), (x0 * uv_scale, z0 * uv_scale)),
-        ((x1, y0, z0), (x1 * uv_scale, z0 * uv_scale)),
-        ((x1, y0, z1), (x1 * uv_scale, z1 * uv_scale)),
-        ((x0, y0, z1), (x0 * uv_scale, z1 * uv_scale)),
-    )
-
-    def side_uv(along: float, yy: float) -> tuple[float, float]:
-        if side_mat == 'Floor_Side':
-            return ((y1 - yy) * uv_scale, along * uv_scale)
-        return (along * uv_scale, yy * uv_scale)
-
-    mesh.quad(
-        side_mat,
-        (0.0, 0.0, -1.0),
-        ((x0, y0, z0), side_uv(x0, y0)),
-        ((x0, y1, z0), side_uv(x0, y1)),
-        ((x1, y1, z0), side_uv(x1, y1)),
-        ((x1, y0, z0), side_uv(x1, y0)),
-    )
-    mesh.quad(
-        side_mat,
-        (0.0, 0.0, 1.0),
-        ((x1, y0, z1), side_uv(x1, y0)),
-        ((x1, y1, z1), side_uv(x1, y1)),
-        ((x0, y1, z1), side_uv(x0, y1)),
-        ((x0, y0, z1), side_uv(x0, y0)),
-    )
-    mesh.quad(
-        side_mat,
-        (-1.0, 0.0, 0.0),
-        ((x0, y0, z1), side_uv(z1, y0)),
-        ((x0, y1, z1), side_uv(z1, y1)),
-        ((x0, y1, z0), side_uv(z0, y1)),
-        ((x0, y0, z0), side_uv(z0, y0)),
-    )
-    mesh.quad(
-        side_mat,
-        (1.0, 0.0, 0.0),
-        ((x1, y0, z0), side_uv(z0, y0)),
-        ((x1, y1, z0), side_uv(z0, y1)),
-        ((x1, y1, z1), side_uv(z1, y1)),
-        ((x1, y0, z1), side_uv(z1, y0)),
-    )
-
-
-def add_convex_quad_prism(
-    mesh: Mesh,
-    pts_xz: list[tuple[float, float]],
-    y0: float,
-    y1: float,
-    top_mat: str = 'Floor_Top_Flat',
-    side_mat: str = 'Floor_Side',
-    uv_scale: float = 0.2,
-    solids: list[SolidBox] | None = None,
-    label: str = '',
-) -> None:
-    """Append a vertical convex 4-gon prism in XZ with outward normals."""
-    assert len(pts_xz) == 4
-    if solids is not None:
-        xs = [p[0] for p in pts_xz]
-        zs = [p[1] for p in pts_xz]
-        solids.append((min(xs), max(xs), y0, y1, min(zs), max(zs), label))
-    area2 = sum(
-        pts_xz[i][0] * pts_xz[(i + 1) % 4][1] - pts_xz[(i + 1) % 4][0] * pts_xz[i][1]
-        for i in range(4)
-    )
-    pts = list(pts_xz) if area2 > 0 else list(reversed(pts_xz))
-    mesh.quad(
-        top_mat,
-        (0.0, 1.0, 0.0),
-        *(((x, y1, z), (x * uv_scale, z * uv_scale)) for x, z in pts),
-    )
-    mesh.quad(
-        side_mat,
-        (0.0, -1.0, 0.0),
-        *(((x, y0, z), (x * uv_scale, z * uv_scale)) for x, z in reversed(pts)),
-    )
-
-    def side_uv(along: float, yy: float) -> tuple[float, float]:
-        if side_mat == 'Floor_Side':
-            return ((y1 - yy) * uv_scale, along * uv_scale)
-        return (along * uv_scale, yy * uv_scale)
-
-    for i in range(4):
-        ax, az = pts[i]
-        bx, bz = pts[(i + 1) % 4]
-        ex, ez = bx - ax, bz - az
-        elen = math.hypot(ex, ez)
-        if elen < 1e-6:
-            continue
-        nx, nz = ez / elen, -ex / elen
-        mesh.quad(
-            side_mat,
-            (nx, 0.0, nz),
-            ((ax, y0, az), side_uv(0.0, y0)),
-            ((ax, y1, az), side_uv(0.0, y1)),
-            ((bx, y1, bz), side_uv(elen, y1)),
-            ((bx, y0, bz), side_uv(elen, y0)),
-        )
-
-
-def check_mesh_overlaps(solids: list[SolidBox], eps: float = 1e-3) -> list[str]:
-    """Detect any 3D interior AABB overlaps (cause of coplanar Z-fighting flicker)."""
-    issues: list[str] = []
-    n = len(solids)
-    for i in range(n):
-        ax0, ax1, ay0, ay1, az0, az1, al = solids[i]
-        for j in range(i + 1, n):
-            bx0, bx1, by0, by1, bz0, bz1, bl = solids[j]
-            ox = min(ax1, bx1) - max(ax0, bx0)
-            if ox <= eps:
-                continue
-            oy = min(ay1, by1) - max(ay0, by0)
-            if oy <= eps:
-                continue
-            oz = min(az1, bz1) - max(az0, bz0)
-            if oz <= eps:
-                continue
-            issues.append(f'OVERLAP ({ox:.3f}x{oy:.3f}x{oz:.3f}): {al} <-> {bl}')
-    return issues
-
-
-def _add_oriented_box(
-    mesh: Mesh,
-    ox: float,
-    oz: float,
-    dx: float,
-    dz: float,
-    a0: float,
-    a1: float,
-    y0: float,
-    y1: float,
-    c0: float,
-    c1: float,
-    top_mat: str,
-    side_mat: str,
-    *,
-    solids: list[SolidBox] | None = None,
-    label: str = '',
-) -> None:
-    rx, rz = right_of(dx, dz)
-    corners_x = [ox + dx * a + rx * c for a in (a0, a1) for c in (c0, c1)]
-    corners_z = [oz + dz * a + rz * c for a in (a0, a1) for c in (c0, c1)]
-    add_textured_box(
-        mesh,
-        min(corners_x),
-        max(corners_x),
-        y0,
-        y1,
-        min(corners_z),
-        max(corners_z),
-        top_mat,
-        side_mat,
-        solids=solids,
-        label=label,
-    )
-
-
-def _add_bridge_corridor(
-    floor_mesh: Mesh,
-    wall_mesh: Mesh,
-    sx: float,
-    sz: float,
-    dx: float,
-    dz: float,
-    length: float,
-    y: float,
-    *,
-    width: float = 5.6,
-    walls: bool = True,
-    top_mat: str = 'Floor_Top_Boderless',
-    solids: list[SolidBox] | None = None,
-    label: str = '',
-) -> None:
-    hw = width / 2.0
-    _add_oriented_box(
-        floor_mesh,
-        sx,
-        sz,
-        dx,
-        dz,
-        0.0,
-        length,
-        y - FLOOR_D,
-        y,
-        -hw,
-        hw,
-        top_mat,
-        'Floor_Side',
-        solids=solids,
-        label=f'{label}:floor',
-    )
-    if walls:
-        _add_oriented_box(
-            wall_mesh,
-            sx,
-            sz,
-            dx,
-            dz,
-            0.0,
-            length,
-            y,
-            y + WALL_H,
-            -hw - WALL_T,
-            -hw,
-            'Floor_Top_Flat',
-            'Floor_Side',
-            solids=solids,
-            label=f'{label}:wL',
-        )
-        _add_oriented_box(
-            wall_mesh,
-            sx,
-            sz,
-            dx,
-            dz,
-            0.0,
-            length,
-            y,
-            y + WALL_H,
-            hw,
-            hw + WALL_T,
-            'Floor_Top_Flat',
-            'Floor_Side',
-            solids=solids,
-            label=f'{label}:wR',
-        )
-
-
-def _add_sloped_box(
-    mesh: Mesh,
-    ox: float,
-    oz: float,
-    dx: float,
-    dz: float,
-    a0: float,
-    a1: float,
-    y_bot0: float,
-    y_top0: float,
-    y_bot1: float,
-    y_top1: float,
-    c0: float,
-    c1: float,
-    top_mat: str,
-    side_mat: str,
-    *,
-    uv_scale: float = 0.2,
-    solids: list[SolidBox] | None = None,
-    label: str = '',
-) -> None:
-    length = a1 - a0
-    if length <= 1e-6 or c1 - c0 <= 1e-6:
-        return
-    rx, rz = right_of(dx, dz)
-
-    def pt(a: float, yy: float, c: float) -> tuple[float, float, float]:
-        return (ox + dx * a + rx * c, yy, oz + dz * a + rz * c)
-
-    b00, b10, b11, b01 = (
-        pt(a0, y_bot0, c0),
-        pt(a1, y_bot1, c0),
-        pt(a1, y_bot1, c1),
-        pt(a0, y_bot0, c1),
-    )
-    t00, t10, t11, t01 = (
-        pt(a0, y_top0, c0),
-        pt(a1, y_top1, c0),
-        pt(a1, y_top1, c1),
-        pt(a0, y_top0, c1),
-    )
-
-    if solids is not None:
-        pts = (b00, b10, b11, b01, t00, t10, t11, t01)
-        solids.append(
-            (
-                min(p[0] for p in pts),
-                max(p[0] for p in pts),
-                min(p[1] for p in pts),
-                max(p[1] for p in pts),
-                min(p[2] for p in pts),
-                max(p[2] for p in pts),
-                label,
-            )
-        )
-
-    dy_t = y_top1 - y_top0
-    st = math.hypot(length, dy_t)
-    nt = (-dy_t * dx / st, length / st, -dy_t * dz / st)
-    dy_b = y_bot1 - y_bot0
-    sb = math.hypot(length, dy_b)
-    nb = (dy_b * dx / sb, -length / sb, dy_b * dz / sb)
-
-    def top_uv(p: tuple[float, float, float]) -> tuple[float, float]:
-        return (p[0] * uv_scale, p[2] * uv_scale)
-
-    def side_uv(along: float, yy: float, y_ref: float) -> tuple[float, float]:
-        if side_mat == 'Floor_Side':
-            return ((y_ref - yy) * uv_scale, along * uv_scale)
-        return (along * uv_scale, yy * uv_scale)
-
-    y_ref = max(y_top0, y_top1)
-    mesh.quad(
-        top_mat,
-        nt,
-        (t00, top_uv(t00)),
-        (t10, top_uv(t10)),
-        (t11, top_uv(t11)),
-        (t01, top_uv(t01)),
-    )
-    mesh.quad(
-        side_mat,
-        nb,
-        (b00, top_uv(b00)),
-        (b01, top_uv(b01)),
-        (b11, top_uv(b11)),
-        (b10, top_uv(b10)),
-    )
-    mesh.quad(
-        side_mat,
-        (-dx, 0.0, -dz),
-        (b00, side_uv(c0, y_bot0, y_ref)),
-        (t00, side_uv(c0, y_top0, y_ref)),
-        (t01, side_uv(c1, y_top0, y_ref)),
-        (b01, side_uv(c1, y_bot0, y_ref)),
-    )
-    mesh.quad(
-        side_mat,
-        (dx, 0.0, dz),
-        (b11, side_uv(c1, y_bot1, y_ref)),
-        (t11, side_uv(c1, y_top1, y_ref)),
-        (t10, side_uv(c0, y_top1, y_ref)),
-        (b10, side_uv(c0, y_bot1, y_ref)),
-    )
-    mesh.quad(
-        side_mat,
-        (-rx, 0.0, -rz),
-        (b10, side_uv(a1, y_bot1, y_ref)),
-        (t10, side_uv(a1, y_top1, y_ref)),
-        (t00, side_uv(a0, y_top0, y_ref)),
-        (b00, side_uv(a0, y_bot0, y_ref)),
-    )
-    mesh.quad(
-        side_mat,
-        (rx, 0.0, rz),
-        (b01, side_uv(a0, y_bot0, y_ref)),
-        (t01, side_uv(a0, y_top0, y_ref)),
-        (t11, side_uv(a1, y_top1, y_ref)),
-        (b11, side_uv(a1, y_bot1, y_ref)),
-    )
-
-
-def _add_sloped_corridor(
-    floor_mesh: Mesh,
-    wall_mesh: Mesh,
-    sx: float,
-    sz: float,
-    dx: float,
-    dz: float,
-    length: float,
-    y0: float,
-    y1: float,
-    *,
-    width: float = 5.0,
-    walls: bool = True,
-    wall_h: float = WALL_H,
-    top_mat: str = 'Floor_Top_Flat',
-    solids: list[SolidBox] | None = None,
-    label: str = '',
-) -> None:
-    hw = width / 2.0
-    _add_sloped_box(
-        floor_mesh,
-        sx,
-        sz,
-        dx,
-        dz,
-        0.0,
-        length,
-        y0 - FLOOR_D,
-        y0,
-        y1 - FLOOR_D,
-        y1,
-        -hw,
-        hw,
-        top_mat,
-        'Floor_Side',
-        solids=solids,
-        label=f'{label}:floor',
-    )
-    if walls:
-        _add_sloped_box(
-            wall_mesh,
-            sx,
-            sz,
-            dx,
-            dz,
-            0.0,
-            length,
-            y0,
-            y0 + wall_h,
-            y1,
-            y1 + wall_h,
-            -hw - WALL_T,
-            -hw,
-            'Floor_Top_Flat',
-            'Floor_Side',
-            solids=solids,
-            label=f'{label}:wL',
-        )
-        _add_sloped_box(
-            wall_mesh,
-            sx,
-            sz,
-            dx,
-            dz,
-            0.0,
-            length,
-            y0,
-            y0 + wall_h,
-            y1,
-            y1 + wall_h,
-            hw,
-            hw + WALL_T,
-            'Floor_Top_Flat',
-            'Floor_Side',
-            solids=solids,
-            label=f'{label}:wR',
-        )
+from .primitives import (
+    BOX_SIZE,
+    DECK_H,
+    DIR_VEC,
+    FLOOR_D,
+    LINTEL_BOTTOM,
+    LINTEL_TOP,
+    OPP_DIR,
+    PIT_DEPTH,
+    PIT_SLOT_LEN,
+    PIT_WELL_LEN,
+    PIT_WIDTH,
+    TILE,
+    WALL_GROUPS,
+    WALL_H,
+    WALL_T,
+    BallKind,
+    DirName,
+    LinkKind,
+    SolidBox,
+    add_bridge_corridor as _add_bridge_corridor,
+    add_convex_quad_prism,
+    add_oriented_box as _add_oriented_box,
+    add_sloped_corridor as _add_sloped_corridor,
+    add_textured_box,
+    check_mesh_overlaps,
+    dir_name_of,
+    right_of,
+    turn_deg,
+)
+from .semantics import (
+    check_board_runways,
+    derive_board_semantics,
+    stopper_entity_id as _stopper_entity_id,
+)
 
 
 @dataclass
@@ -908,390 +424,6 @@ class RoomBoard:
         return check_board_runways(self, max_pit_runway=max_pit_runway)
 
 
-def check_board_runways(board: Any, max_pit_runway: float = 12.6) -> list[str]:
-    """Static anti-jump physics lint: verify no collinear runway > max_pit_runway feeds a box_pit."""
-    warnings: list[str] = []
-    for lk in board.links:
-        if lk.kind != 'box_pit':
-            continue
-        dx, dz = DIR_VEC[lk.direction]
-        opp = OPP_DIR[lk.direction]
-        for side_tile, back_dir in ((lk.u, opp), (lk.v, lk.direction)):
-            cur = side_tile
-            t_start = board.tiles[cur]
-            lip_x = t_start.cx + (dx if side_tile == lk.u else -dx) * (t_start.size / 2.0)
-            lip_z = t_start.cz + (dz if side_tile == lk.u else -dz) * (t_start.size / 2.0)
-            visited = {cur}
-            while True:
-                nxt_info = board._adj_dir.get((cur, back_dir))
-                if not nxt_info or nxt_info[1].kind not in ('open', 'lintel'):
-                    break
-                nxt_id = nxt_info[0]
-                if nxt_id in visited:
-                    break
-                visited.add(nxt_id)
-                cur = nxt_id
-            t_back = board.tiles[cur]
-            bdx, bdz = DIR_VEC[back_dir]
-            back_wt = (
-                (t_back.size - t_back.guide_width) / 2.0
-                if t_back.guide_width is not None
-                else WALL_T
-            )
-            wall_inset = back_wt if back_dir not in t_back.open_sides else 0.0
-            ball_back_x = t_back.cx + bdx * (t_back.size / 2.0 - wall_inset - 2.0)
-            ball_back_z = t_back.cz + bdz * (t_back.size / 2.0 - wall_inset - 2.0)
-            runway = abs((lip_x - ball_back_x) * bdx + (lip_z - ball_back_z) * bdz)
-            if runway > max_pit_runway:
-                warnings.append(
-                    f'JUMP-CHEESE RISK: box_pit {lk.pit_id} side {side_tile} has straight '
-                    f'runway={runway:.2f} > {max_pit_runway:.2f} (back tile={cur}); '
-                    f'add a 90-degree turn or wall!'
-                )
-    return warnings
-
-
-def _stopper_entity_id(tile_id: str, side: str) -> str:
-    return f'board/stopper/{tile_id}/{side}'
-
-
-def derive_board_semantics(
-    board: Any,
-    *,
-    room_ids: set[str] | None = None,
-    sector_filter: int | None = None,
-    native_bindings: dict[str, Any] | None = None,
-) -> dict[str, Any]:
-    """Derive canonical gameplay semantics (stable entity IDs, legal/blocked pushes,
-    pit entries, switches, latches, and native object bindings) directly from `board`."""
-    active_ids = set(board.tiles.keys()) if room_ids is None else set(room_ids)
-    bindings = native_bindings or {}
-    stopper_obj_map: dict[str, list[str]] = bindings.get('stoppers', {})
-    box_obj_map: dict[int, str] = bindings.get('boxes', {})
-    fb_obj_map: dict[str, str] = bindings.get('free_balls', {})
-    cp_obj_map: dict[str, list[str]] = bindings.get('checkpoints', {})
-    latch_obj_map: dict[str, list[str]] = bindings.get('latches', {})
-
-    active_links = []
-    adj_local: dict[tuple[str, DirName], tuple[str, Any]] = {}
-    pair_dir: dict[tuple[str, str], DirName] = {}
-    for lk in board.links:
-        if lk.u not in active_ids or lk.v not in active_ids:
-            continue
-        if sector_filter is not None and lk.sector != sector_filter:
-            continue
-        active_links.append(lk)
-        adj_local[(lk.u, lk.direction)] = (lk.v, lk)
-        pair_dir[(lk.u, lk.v)] = lk.direction
-        if lk.kind not in ('drop', 'paper_lift'):
-            opp_d = OPP_DIR[lk.direction]
-            adj_local[(lk.v, opp_d)] = (lk.u, lk)
-            pair_dir[(lk.v, lk.u)] = opp_d
-
-    def _blocking_stoppers(mid_id: str, target_id: str, dname: DirName | None = None) -> list[str]:
-        direction = dname if dname is not None else pair_dir.get((mid_id, target_id))
-        if direction is None:
-            return []
-        blockers: list[str] = []
-        if direction in board.tiles[mid_id].stopper_sides:
-            blockers.append(_stopper_entity_id(mid_id, direction))
-        if OPP_DIR[direction] in board.tiles[target_id].stopper_sides:
-            blockers.append(_stopper_entity_id(target_id, OPP_DIR[direction]))
-        return sorted(set(blockers))
-
-    stoppers: list[dict[str, Any]] = []
-    for tid in sorted(active_ids):
-        t = board.tiles[tid]
-        for side in sorted(t.stopper_sides):
-            eid = _stopper_entity_id(tid, side)
-            stoppers.append(
-                {
-                    'entity_id': eid,
-                    'tile': tid,
-                    'side': side,
-                    'sector': t.sector,
-                    'native_objects': sorted(stopper_obj_map.get(eid, ())),
-                }
-            )
-
-    edges: list[dict[str, Any]] = []
-    pits: dict[str, dict[str, Any]] = {}
-    for lk in active_links:
-        ekind = 'open' if lk.kind == 'lintel' else lk.kind
-        edges.append(
-            {
-                'entity_id': f'board/link/{lk.u}/{lk.direction}/{lk.v}',
-                'u': lk.u,
-                'v': lk.v,
-                'direction': lk.direction,
-                'raw_kind': lk.kind,
-                'kind': ekind,
-                'directed': lk.kind in ('drop', 'paper_lift'),
-                'latch_id': lk.latch_id,
-                'pit_id': lk.pit_id,
-                'blocked_by_box_at': lk.blocked_by_box_at,
-                'box_passable': lk.kind == 'open',
-                'free_ball_passable': lk.kind
-                in ('open', 'lintel', 'box_pit', 'drawbridge', 'switch_bridge'),
-                'sector': lk.sector,
-                'native_objects': sorted(latch_obj_map.get(lk.latch_id, ())) if lk.latch_id else [],
-                'note': lk.note,
-            }
-        )
-        if lk.kind == 'box_pit':
-            assert lk.pit_id
-            entries: list[list[str]] = []
-            behind_u = adj_local.get((lk.u, OPP_DIR[lk.direction]))
-            if (
-                behind_u
-                and behind_u[1].kind in ('open', 'lintel')
-                and lk.direction not in board.tiles[lk.u].stopper_sides
-            ):
-                entries.append([behind_u[0], lk.u])
-            behind_v = adj_local.get((lk.v, lk.direction))
-            if (
-                behind_v
-                and behind_v[1].kind in ('open', 'lintel')
-                and OPP_DIR[lk.direction] not in board.tiles[lk.v].stopper_sides
-            ):
-                entries.append([behind_v[0], lk.v])
-            pits[lk.pit_id] = {
-                'entity_id': f'board/pit/{lk.pit_id}',
-                'id': lk.pit_id,
-                'capacity': lk.pit_capacity,
-                'entries': entries,
-                'push_balls': ['Wood', 'Stone'],
-            }
-
-    box_pushes: list[dict[str, Any]] = []
-    blocked_box_pushes: list[dict[str, Any]] = []
-    fb_pushes: list[dict[str, Any]] = []
-    blocked_fb_pushes: list[dict[str, Any]] = []
-
-    for r in getattr(board, 'manual_box_pushes', ()):
-        if r.pusher_room in active_ids and r.from_room in active_ids and r.to_room in active_ids:
-            blockers = _blocking_stoppers(r.from_room, r.to_room)
-            rec = {
-                'pusher_room': r.pusher_room,
-                'from_room': r.from_room,
-                'to_room': r.to_room,
-                'push_balls': list(r.push_balls),
-                'requires_latch': r.requires_latch,
-                'requires_pit': r.requires_pit,
-                'player_follows': r.player_follows,
-            }
-            if blockers:
-                blocked_box_pushes.append({**rec, 'blocked_by': blockers})
-            else:
-                box_pushes.append(rec)
-
-    for r in getattr(board, 'free_ball_pushes', ()):
-        if r.pusher_room in active_ids and r.from_room in active_ids and r.to_room in active_ids:
-            blockers = _blocking_stoppers(r.from_room, r.to_room)
-            rec = {
-                'pusher_room': r.pusher_room,
-                'from_room': r.from_room,
-                'to_room': r.to_room,
-                'push_balls': list(r.push_balls),
-                'requires_latch': r.requires_latch,
-                'requires_pit': r.requires_pit,
-                'player_follows': r.player_follows,
-            }
-            if blockers:
-                blocked_fb_pushes.append({**rec, 'blocked_by': blockers})
-            else:
-                fb_pushes.append(rec)
-
-    seen_box: set[tuple[str, str, str]] = {
-        (r['pusher_room'], r['from_room'], r['to_room']) for r in box_pushes
-    }
-    seen_fb: set[tuple[str, str, str, str | None, str | None]] = {
-        (r['pusher_room'], r['from_room'], r['to_room'], r['requires_latch'], r['requires_pit'])
-        for r in fb_pushes
-    }
-    for mid in sorted(active_ids):
-        for dname in ('+x', '-x', '+z', '-z'):
-            opp = OPP_DIR[dname]
-            prev_info = adj_local.get((mid, opp))
-            next_info = adj_local.get((mid, dname))
-            if not prev_info or not next_info:
-                continue
-            p_tile, p_lk = prev_info
-            t_tile, t_lk = next_info
-            blockers = _blocking_stoppers(mid, t_tile, dname)
-            if p_lk.kind in ('open', 'lintel') and t_lk.kind == 'open':
-                key = (p_tile, mid, t_tile)
-                rec = {
-                    'pusher_room': p_tile,
-                    'from_room': mid,
-                    'to_room': t_tile,
-                    'push_balls': ['Wood', 'Stone'],
-                    'requires_latch': None,
-                    'requires_pit': None,
-                    'player_follows': True,
-                }
-                if blockers:
-                    blocked_box_pushes.append({**rec, 'blocked_by': blockers})
-                elif key not in seen_box:
-                    seen_box.add(key)
-                    box_pushes.append(rec)
-            if p_lk.kind in ('open', 'lintel', 'box_pit', 'drawbridge', 'switch_bridge') and t_lk.kind in (
-                'open',
-                'lintel',
-                'box_pit',
-                'drawbridge',
-                'switch_bridge',
-            ):
-                if p_lk.kind == 'box_pit' and t_lk.kind == 'box_pit' and p_lk.pit_id != t_lk.pit_id:
-                    continue
-                if (
-                    p_lk.kind in ('drawbridge', 'switch_bridge')
-                    and t_lk.kind in ('drawbridge', 'switch_bridge')
-                    and p_lk.latch_id != t_lk.latch_id
-                ):
-                    continue
-                req_pit = (
-                    t_lk.pit_id
-                    if t_lk.kind == 'box_pit'
-                    else (p_lk.pit_id if p_lk.kind == 'box_pit' else None)
-                )
-                req_latch = (
-                    t_lk.latch_id
-                    if t_lk.kind in ('drawbridge', 'switch_bridge')
-                    else (p_lk.latch_id if p_lk.kind in ('drawbridge', 'switch_bridge') else None)
-                )
-                fb_key = (p_tile, mid, t_tile, req_latch, req_pit)
-                rec = {
-                    'pusher_room': p_tile,
-                    'from_room': mid,
-                    'to_room': t_tile,
-                    'push_balls': ['Wood', 'Stone'],
-                    'requires_latch': req_latch,
-                    'requires_pit': req_pit,
-                    'player_follows': True,
-                }
-                if blockers:
-                    blocked_fb_pushes.append({**rec, 'blocked_by': blockers})
-                elif fb_key not in seen_fb:
-                    seen_fb.add(fb_key)
-                    fb_pushes.append(rec)
-
-    for ch in board.chutes:
-        if (
-            ch.pusher_tile not in active_ids
-            or ch.box_tile not in active_ids
-            or ch.landing_tile not in active_ids
-        ):
-            continue
-        if sector_filter is not None and ch.sector != sector_filter:
-            continue
-        rec = {
-            'pusher_room': ch.pusher_tile,
-            'from_room': ch.box_tile,
-            'to_room': ch.landing_tile,
-            'push_balls': ['Wood', 'Stone'],
-            'requires_latch': None,
-            'requires_pit': None,
-            'player_follows': False,
-        }
-        if ch.kind == 'ball':
-            fb_pushes.append(rec)
-        else:
-            box_pushes.append(rec)
-
-    boxes = [
-        {
-            'entity_id': f'board/box/{idx + 1:02d}',
-            'start_tile': br,
-            'sector': board.tiles[br].sector,
-            'native_object': box_obj_map.get(idx),
-        }
-        for idx, br in enumerate(board.box_starts)
-        if br in active_ids and (sector_filter is None or board.tiles[br].sector == sector_filter)
-    ]
-    free_balls = [
-        {
-            'entity_id': f'board/free_ball/{fb.id}',
-            'id': fb.id,
-            'kind': fb.kind,
-            'start_room': fb.start_room,
-            'sector': board.tiles[fb.start_room].sector,
-            'native_object': fb_obj_map.get(fb.id),
-        }
-        for fb in board.free_balls
-        if fb.start_room in active_ids
-        and (sector_filter is None or board.tiles[fb.start_room].sector == sector_filter)
-    ]
-    switches = [
-        {
-            'entity_id': f'board/switch/{sw.id}',
-            'id': sw.id,
-            'latch_id': sw.latch_id,
-            'room': sw.room,
-            'player_balls': list(sw.player_balls),
-            'needs_free_ball_kind': sw.needs_free_ball_kind,
-            'free_ball_room': sw.free_ball_room,
-            'sector': board.tiles[sw.room].sector,
-        }
-        for sw in board.switches
-        if sw.room in active_ids
-        and (sw.free_ball_room is None or sw.free_ball_room in active_ids)
-        and (sector_filter is None or board.tiles[sw.room].sector == sector_filter)
-    ]
-    checkpoints = [
-        {
-            'entity_id': f'board/checkpoint/{idx}',
-            'tile': tid,
-            'direction': cdir,
-            'sector_before': s_before,
-            'sector_after': s_after,
-            'native_objects': sorted(cp_obj_map.get(tid, ())),
-        }
-        for idx, (tid, cdir, s_before, s_after) in enumerate(
-            sorted(board.checkpoints, key=lambda c: c[2]), start=1
-        )
-        if tid in active_ids
-    ]
-
-    return {
-        'schema_version': 1,
-        'kind': 'room_board',
-        'name': board.name,
-        'start_tile': board.start_tile,
-        'goal_tile': board.goal_tile,
-        'start_ball': board.start_ball,
-        'tiles': [
-            {
-                'entity_id': f'board/tile/{t.id}',
-                'id': t.id,
-                'center': [t.cx, t.cy, t.cz],
-                'size': t.size,
-                'deck': t.deck,
-                'sector': t.sector,
-                'trafo': t.trafo,
-                'can_fall': t.can_fall,
-                'open_sides': sorted(t.open_sides),
-                'lintel_sides': sorted(t.lintel_sides),
-                'stopper_sides': sorted(t.stopper_sides),
-                'note': t.note,
-            }
-            for t in board.tiles.values()
-            if t.id in active_ids
-        ],
-        'edges': edges,
-        'stoppers': stoppers,
-        'boxes': boxes,
-        'free_balls': free_balls,
-        'pits': list(pits.values()),
-        'switches': switches,
-        'checkpoints': checkpoints,
-        'box_pushes': box_pushes,
-        'blocked_box_pushes': blocked_box_pushes,
-        'free_ball_pushes': fb_pushes,
-        'blocked_free_ball_pushes': blocked_fb_pushes,
-    }
-
-
 def _pack_tagged_stopper_chunks(
     entries: list[tuple[str, Mesh]],
     max_vertices: int,
@@ -1311,7 +443,7 @@ def _pack_tagged_stopper_chunks(
             for sub in piece.split(max_vertices):
                 chunks.append((sub, [owner_id]))
             continue
-        _append_mesh_faces(current, _extract_mesh_faces(piece))
+        append_faces(current, extract_faces(piece))
         owners.add(owner_id)
     if current.face_count > 0:
         chunks.append((current, sorted(owners)))
@@ -2178,7 +1310,7 @@ def compile_board(
     if st.native_pad == 'Floor_Start':
         s_pos = [st.cx, st.cy - ROAD_ABOVE_MARKER, st.cz]
         manifest.add('A01_Floor_01', assets.mesh('Floor_Start'), s_pos, STONE_FLOOR_GROUPS, turn=s_heading)
-        manifest.materials.update(_mesh_materials(assets.out / assets.mesh('Floor_Start')))
+        manifest.materials.update(mesh_materials(assets.out / assets.mesh('Floor_Start')))
         manifest.materials.add('Floor_Top_Checkpoint')
 
     native_bindings: dict[str, Any] = {
@@ -2209,7 +1341,7 @@ def compile_board(
             turn=c_turn + 180.0,
         )
         manifest.add(cname, assets.mesh('Floor_Checkpoint'), c_pos, STONE_FLOOR_GROUPS, turn=c_turn)
-        manifest.materials.update(_mesh_materials(assets.out / assets.mesh('Floor_Checkpoint')))
+        manifest.materials.update(mesh_materials(assets.out / assets.mesh('Floor_Checkpoint')))
         manifest.materials.add('Floor_Top_Checkpoint')
         native_bindings['checkpoints'][ct.id] = [pc_name, pr_name, cname]
 
@@ -2276,9 +1408,9 @@ def compile_board(
             n = manifest.number(mf.name)
             mname = f'A{sec:02d}_{mf.name}_{n:02d}'
             manifest.add(mname, assets.mesh(mf.name), pos, mf.groups, visible=mf.visible, turn=turn)
-            manifest.materials.update(_mesh_materials(assets.out / assets.mesh(mf.name)))
+            manifest.materials.update(mesh_materials(assets.out / assets.mesh(mf.name)))
             if mf.visible and 'Phys_Floors' in mf.groups:
-                _add_underside(manifest, assets, mname, mf.name, pos, turn)
+                add_underside(manifest, assets, mname, mf.name, pos, turn)
 
     for kind, pos, turn, sec, btag in elements + modules:
         n = manifest.number(kind)
@@ -2380,3 +1512,42 @@ def compile_board(
         'checkpoints': len(checkpoint_tiles),
         'sectors': len(checkpoint_tiles) + 1,
     }
+
+
+__all__ = [
+    'BOX_SIZE',
+    'BallKind',
+    'ChuteSpec',
+    'DECK_H',
+    'DIR_VEC',
+    'DirName',
+    'FLOOR_D',
+    'FreeBallSpec',
+    'LINTEL_BOTTOM',
+    'LINTEL_TOP',
+    'LinkKind',
+    'LinkSpec',
+    'OPP_DIR',
+    'PIT_DEPTH',
+    'PIT_SLOT_LEN',
+    'PIT_WELL_LEN',
+    'PIT_WIDTH',
+    'PushRule',
+    'RoomBoard',
+    'SolidBox',
+    'SwitchSpec',
+    'TILE',
+    'TileNode',
+    'WALL_GROUPS',
+    'WALL_H',
+    'WALL_T',
+    'add_convex_quad_prism',
+    'add_textured_box',
+    'check_board_runways',
+    'check_mesh_overlaps',
+    'compile_board',
+    'derive_board_semantics',
+    'dir_name_of',
+    'right_of',
+    'turn_deg',
+]

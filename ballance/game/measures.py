@@ -555,4 +555,8 @@ CLASH_HEADROOM, CLASH_OVERLAP, CLASH_RAIL_STEP = 4.5, 0.25, 5.0
 # On a rail the ball's top is 3.4 above the tubes' middles; Level_05's
 # A01_Rail_01 runs a rail under another's tubes 4.0 above its own.
 CLASH_RAIL_ROOM = 3.6
+# Grounded in retail PH/PC_TwoFlames.nmo (TT Scaleable Proximity#277 = 6.5u)
+# and PH/PE_Balloon.nmo finish trigger domain.
+CP_TRIGGER_RADIUS = 6.5
+FINISH_TRIGGER_RADIUS = 5.0
 SKY_BELOW = 180.0

@@ -73,7 +73,7 @@ class Probe:
         )
 
 
-def _state(line: str | dict) -> State:
+def read_state(line: str | dict) -> State:
     doc = json.loads(line) if isinstance(line, str) else line
     play, ball = doc['gameplay'], doc.get('ball')
     bodies = doc.get('bodies')
@@ -94,6 +94,9 @@ def _state(line: str | dict) -> State:
         camera=tuple(camera) if camera is not None and len(camera) == 4 else None,
         keys=int(doc.get('keys', 0)),
     )
+
+
+_state = read_state
 
 
 def launch_control(

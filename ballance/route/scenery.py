@@ -8,7 +8,7 @@ from __future__ import annotations
 import math
 
 from ..core.geometry import at
-from ..core.obj import Mesh
+from ..core.obj import Mesh, inset_box as _inset
 from ..game.measures import (
     BALLOON_STICKS,
     BALLOON_TOWERS,
@@ -22,7 +22,7 @@ from ..game.measures import (
 from ..kit.floors import CELL, WALL
 from ..kit.architecture import bar
 from .layout import Layout
-from .clashes import part_boxes, _placed
+from .clashes import part_boxes, placed_box as _placed
 from ..core.space import Space, Volume, bounds, inflate
 from .spaces import route_space, part_id, SCENERY_MARGIN
 from . import attachments
@@ -122,17 +122,6 @@ def sticks(layout: Layout, offsets: list[list[float]] | None = None) -> list[lis
         if offsets is not None or not on_floor(layout, x, z, STICK_HALF, where[1] + up):
             out.append([x, where[1] + up, z])
     return out
-
-
-def _inset(box, eps=1e-3):
-    out = []
-    for k in (0, 2, 4):
-        lo, hi = box[k], box[k + 1]
-        if hi - lo > 2 * eps:
-            out.extend((lo + eps, hi - eps))
-        else:
-            out.extend((lo, hi))
-    return tuple(out)
 
 
 class _Clearance:

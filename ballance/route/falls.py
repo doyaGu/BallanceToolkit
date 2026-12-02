@@ -9,22 +9,13 @@ import json
 import re
 from pathlib import Path
 
-from ..core.nmo import compose_matrix, place
-from ..core.obj import Box, write_box, read_obj
-from ..core.path import number
+from ..core.nmo import object_matrix as _object_matrix, place
+from ..core.obj import Box, read_obj, subtract_box as subtract, write_box
+from ..core.geometry import number
 from ..core.project import mesh_owners, object_mesh
 from ..game.measures import FALL_BOTTOM, FALL_MARGIN, FALL_STEP, FALL_TILE, FALL_TOP
 
 Point3 = tuple[float, float, float]
-
-
-def _object_matrix(obj: dict) -> list[float]:
-    transform = obj.get('transform', {})
-    return compose_matrix(
-        transform.get('position', [0.0, 0.0, 0.0]),
-        transform.get('rotation_euler_deg', [0.0, 0.0, 0.0]),
-        transform.get('scale', [1.0, 1.0, 1.0]),
-    )
 
 
 def floor_points(objects: list[dict], out: Path) -> list[Point3]:
@@ -175,26 +166,23 @@ def surface_cells(objects, out, tile):
     return [((i + 0.5) * tile, y, (j + 0.5) * tile) for (i, j), y in lows.items()]
 
 
-def subtract(box, keep):
-    """Subtract an authored recoverable volume from a death box."""
-    overlap = tuple(
-        v for k in range(0, 6, 2) for v in (max(box[k], keep[k]), min(box[k + 1], keep[k + 1]))
-    )
-    if any(overlap[k] >= overlap[k + 1] for k in (0, 2, 4)):
-        return [box]
-    result = []
-    core = list(box)
-    for k in (0, 2, 4):
-        if core[k] < overlap[k]:
-            slab = core.copy()
-            slab[k + 1] = overlap[k]
-            result.append(tuple(slab))
-        if overlap[k + 1] < core[k + 1]:
-            slab = core.copy()
-            slab[k] = overlap[k + 1]
-            result.append(tuple(slab))
-        core[k : k + 2] = overlap[k : k + 2]
-    return result
+def _apply_keepouts(boxes: list[Box], keepouts: list[dict]) -> list[Box]:
+    """Validate authored recovery keepout volumes and subtract them from fall boxes."""
+    out = list(boxes)
+    for entry in keepouts:
+        if (
+            not isinstance(entry, dict)
+            or not entry.get('reason')
+            or set(entry) - {'box', 'reason'}
+        ):
+            raise ValueError('a death-zone keepout needs box and reason')
+        if not isinstance(entry.get('box'), list) or len(entry['box']) != 6:
+            raise ValueError('keepout box needs x0,x1,y0,y1,z0,z1')
+        keep = tuple(number(v, 'keepout') for v in entry['box'])
+        if any(keep[k] >= keep[k + 1] for k in (0, 2, 4)):
+            raise ValueError('keepout bounds must increase')
+        out = [part for box in out for part in subtract(box, keep)]
+    return out
 
 
 def write_fall_zones(objects: list[dict], out: Path, policy=None, *, layout=None) -> list[str]:
@@ -256,19 +244,7 @@ def write_fall_zones(objects: list[dict], out: Path, policy=None, *, layout=None
             quantum,
             margin,
         )
-        for entry in cfg.get('keepouts', []):
-            if (
-                not isinstance(entry, dict)
-                or not entry.get('reason')
-                or set(entry) - {'box', 'reason'}
-            ):
-                raise ValueError('a death-zone keepout needs box and reason')
-            if not isinstance(entry.get('box'), list) or len(entry['box']) != 6:
-                raise ValueError('keepout box needs x0,x1,y0,y1,z0,z1')
-            keep = tuple(number(v, 'keepout') for v in entry['box'])
-            if any(keep[k] >= keep[k + 1] for k in (0, 2, 4)):
-                raise ValueError('keepout bounds must increase')
-            under_boxes = [part for box in under_boxes for part in subtract(box, keep)]
+        under_boxes = _apply_keepouts(under_boxes, cfg.get('keepouts', []))
 
         report = plan_layered_death_zones(
             objects,
@@ -319,19 +295,7 @@ def write_fall_zones(objects: list[dict], out: Path, policy=None, *, layout=None
             opts['quantum'],
             opts['margin'],
         )
-        for entry in policy.get('keepouts', []):
-            if (
-                not isinstance(entry, dict)
-                or not entry.get('reason')
-                or set(entry) - {'box', 'reason'}
-            ):
-                raise ValueError('a death-zone keepout needs box and reason')
-            if not isinstance(entry.get('box'), list) or len(entry['box']) != 6:
-                raise ValueError('keepout box needs x0,x1,y0,y1,z0,z1')
-            keep = tuple(number(v, 'keepout') for v in entry['box'])
-            if any(keep[k] >= keep[k + 1] for k in (0, 2, 4)):
-                raise ValueError('keepout bounds must increase')
-            boxes = [part for box in boxes for part in subtract(box, keep)]
+        boxes = _apply_keepouts(boxes, policy.get('keepouts', []))
     meshes = []
     for index, box in enumerate(boxes, start=1):
         meshes.append(f'depth{index}.obj')

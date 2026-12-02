@@ -9,11 +9,9 @@ both clashes.py and the timing-budgeted layered death-zone engine.
 
 from __future__ import annotations
 
-import math
 from typing import TYPE_CHECKING, Any
 
-from ..core.geometry import at, back_of, left_of, rect, right_of, side_of
-from ..core.path import number
+from ..core.geometry import at, back_of, left_of, number, rect, right_of
 from ..game.measures import (
     BALL_RADIUS,
     CLASH_HEADROOM,

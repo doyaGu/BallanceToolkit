@@ -5,7 +5,7 @@ from __future__ import annotations
 from contextlib import closing
 import time
 
-from ballance.autoplay.sim import MOST, Sim, _state
+from ballance.autoplay.sim import MOST, Sim, read_state as _state
 from ballance.verify.checkpoint import observation_digest
 from ballance.verify.checkpoint_pool import sector_worker
 

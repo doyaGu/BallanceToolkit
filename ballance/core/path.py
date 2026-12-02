@@ -10,25 +10,9 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass
 
+from .geometry import number, vector
+
 Vec = tuple[float, float, float]
-
-
-def number(value, name: str) -> float:
-    if isinstance(value, bool):
-        raise ValueError(f'{name} must be a finite number')
-    try:
-        result = float(value)
-    except (ValueError, TypeError) as error:
-        raise ValueError(f'{name} must be a finite number') from error
-    if not math.isfinite(result):
-        raise ValueError(f'{name} must be a finite number')
-    return result
-
-
-def vector(value, name: str = 'path point') -> Vec:
-    if not isinstance(value, (list, tuple)) or len(value) != 3:
-        raise ValueError(f'{name} needs [forward, right, up]')
-    return tuple(number(v, name) for v in value)
 
 
 def mix(a: Vec, b: Vec, t: float) -> Vec:

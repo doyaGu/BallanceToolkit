@@ -1,24 +1,37 @@
 """Tools for Ballance levels on top of libnmo's nmo CLI.
 
-The package is layered; each layer uses only those above it in this list:
+The package is strictly layered; lower layers never depend on higher ones
+(except two explicit post-build release/scenery validation hooks):
 
-- core: what has nothing to do with Ballance -- headings and points on the
-  XZ plane (geometry), OBJ meshes (obj), and the nmo CLI (nmo);
-- game: what the original game holds -- its groups, element kinds and
-  mechanisms (catalog), the dimensions measured on its levels (measures), its
-  materials (materials);
-- kit: the geometry the original levels are built from -- floors on their
-  grid (floors), the pieces off it (pieces), rails (rails);
-- route: a route laid out as a level -- the track and its pieces (layout,
-  pieces), the modules (modules), the scenery (scenery), the meshes they use
-  (assets), the manifest (manifest), and writing it all (build);
-- extract: what is read out of the game -- element meshes (elements), the
-  materials (materials), and checks of a level file (check);
-- view: drawing a level -- its objects (scene), the rasteriser (render),
-  routes and ball paths over it (overlays), the image (sheet);
-- autoplay: playing a level by itself -- its ground on a grid (terrain), a
-  path for the ball over it (search), a plan of legs (plan), the points for
-  the autopilot (steer).
+- core: Ballance-agnostic foundations -- XZ/3D geometry and scalar validation
+  (geometry), analytic curves and paths (formula, path), spatial indexing
+  (space, surface), OBJ/AABB mesh primitives (obj), shadow triangle math
+  (shadow), nmo CLI wrapper (nmo), and project manifests/atomic packing
+  (project, evidence);
+- game: facts measured from retail Ballance -- groups and element catalog
+  (catalog), dimensions and trigger radii (measures), materials (materials),
+  native resource specs (resources), and DepthTestCubes polling timing budget
+  (death_zone_timing);
+- kit: procedural original-style geometry -- grid floors (floors), off-grid
+  pieces (pieces), rails (rails), railings (railings), polygons/shapes/sculpt
+  (polygons, shapes, architecture, sculpt);
+- extract: reading and checking retail/built `.nmo` files -- element/material/
+  motion/resource extraction and static level release checks (check);
+- view: drawing a level from any side with route/trace overlays (scene,
+  render, overlays, sheet);
+- route: the single canonical `route.json` compiler -- topology/layout
+  (layout, pieces, freeform, vertical, room_slice, ports, editing, templates),
+  clearance/layered death zones (spaces, clashes, passages, falls,
+  layered_falls), witness/gameplay contracts (witness, gameplay), shadow-safe
+  65k mesh partitioning (shadow_split), manifest and incremental builds
+  (manifest, build, incremental);
+- rooms: high-level multi-sector 3D room-board authoring & compiler built on
+  top of route (primitives, semantics, board, plus slice compatibility);
+- plan: deterministic 3D obstacle-avoiding router and `level_graph.json` ->
+  `route.json` front-end (calibration, graph, router, compiler);
+- verify & autoplay: live IVP verification gates (routes, compare, checkpoint,
+  clearance, gameplay, play, scenarios, shortcuts, tolerance) and headless
+  autonomous solving/search (sim, pool, terrain, search, guide, seek, solve).
 
 The command line tools in apps/ballance/scripts are thin: they parse their
 arguments and call into here.

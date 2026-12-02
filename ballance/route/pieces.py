@@ -1651,11 +1651,11 @@ def _lay_piece(layout: Layout, sector: int, part: Sector, piece: dict, track: Tr
                 layout.open(layout.floors, track.p, track.d, track.width)
         track.deck = piece_deck
 
-    # a crossing log's "turn" is its own option, not the turn piece
+    # a crossing log's or trough's "turn" is its own option, not the turn piece
     kinds = [
         key
         for key in (*PIECES, *freeform.KINDS, *vertical.KINDS, 'room')
-        if key in piece and not (key == 'turn' and 'log' in piece)
+        if key in piece and not (key == 'turn' and ('log' in piece or 'trough' in piece))
     ]
     if len(kinds) != 1:
         raise ValueError('each route piece needs exactly one piece kind')
@@ -1674,7 +1674,7 @@ def _lay_piece(layout: Layout, sector: int, part: Sector, piece: dict, track: Tr
                 place_element(layout, sector, element_floors, piece, element, start, heading, ramp)
         return
     if kinds[0] == 'room':
-        from ..rooms.slice import lay_room
+        from .room_slice import lay_room
 
         lay_room(layout, sector, part, piece, track)
         return
@@ -1769,14 +1769,6 @@ def _lay_piece(layout: Layout, sector: int, part: Sector, piece: dict, track: Tr
     element_floors = track.element_floors or layout.floors
     for element in piece.get('elements', []):
         place_element(layout, sector, element_floors, piece, element, start, heading, ramp)
-
-
-def on_grid(floors, p: Point) -> bool:
-    """Whether p lies on the floors' grid."""
-    return all(
-        abs((v - o) / CELL - round((v - o) / CELL)) < 1e-6
-        for v, o in ((p[0], floors.ox), (p[1], floors.oz))
-    )
 
 
 def dock_wide(layout: Layout, sector: int, part: Sector, track: Track) -> None:

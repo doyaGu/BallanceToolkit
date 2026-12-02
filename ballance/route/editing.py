@@ -6,6 +6,8 @@ incoming local frame. IDs, branch topology and template definitions stay intact.
 
 from copy import deepcopy
 from dataclasses import replace
+
+from ..game.resources import catalog
 from .identity import pointer
 
 FIELDS = {
@@ -44,10 +46,44 @@ EDIT_FIELDS = FIELDS | {
 }
 
 
+def resource_piece(item):
+    """Resolve named resources before route adapters run, retaining author IDs."""
+    item = deepcopy(item)
+    descriptions = catalog()
+    if 'resource' in item:
+        name = item.pop('resource')
+        spec = descriptions.get(name) if isinstance(name, str) else None
+        placement = spec.get('placement', {}) if spec else {}
+        if 'module' not in placement and 'route' not in placement:
+            raise ValueError(
+                f'{name}: not a route resource; use its element or generated placement entry'
+            )
+        if set(item) - {'id', *placement['parameters']}:
+            raise ValueError(f'{name}: accepts id and {placement["parameters"]}')
+        if 'count' in item and 'count_range' in placement:
+            count = item['count']
+            low, high = placement['count_range']
+            if type(count) is not int or not low <= count <= high:
+                raise ValueError(f'{name}: count must be an integer within {low}..{high}')
+        defaults = placement.get('route', {'module': placement.get('module')})
+        for source, target in placement.get('argument', {}).items():
+            if source in item:
+                item[target] = item.pop(source)
+        item = {**defaults, **item}
+    for element in item.get('elements', []):
+        if 'resource' not in element:
+            continue
+        name = element.pop('resource')
+        spec = descriptions.get(name) if isinstance(name, str) else None
+        elem_kind = spec.get('placement', {}).get('element') if spec else None
+        if not elem_kind or 'kind' in element:
+            raise ValueError(f'{name}: not an element resource or conflicts with kind')
+        element['kind'] = elem_kind
+    return item
+
+
 def fields_for(piece):
     if 'resource' in piece:
-        from ..game.resources import catalog
-
         name = piece['resource']
         placement = catalog().get(name, {}).get('placement', {}) if isinstance(name, str) else {}
         if 'route' not in placement and 'module' not in placement:
@@ -66,6 +102,10 @@ def kind(piece):
         if key in piece and not (key == 'turn' and ('log' in piece or 'trough' in piece))
     ]
     return found[0] if len(found) == 1 else None
+
+
+# Explicit public alias used across route/layout and route/pieces.
+piece_kind = kind
 
 
 def validate_edit(original, edited):
@@ -129,8 +169,6 @@ def apply_overrides(sectors, overrides):
         edited.update(deepcopy(assigned))
         validate_edit(item, edited)
         if 'elements' in assigned:
-            from .templates import resource_piece
-
             edited['elements'] = resource_piece({'elements': edited['elements']})['elements']
         item.clear()
         item.update(edited)

@@ -23,9 +23,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from ..core.nmo import Nmo, field_values, matrix_of, place
+from ..core.nmo import Nmo, field_values, matrix_of, parse_floats as _parse_floats, place
 
-_TOKEN_RE = re.compile(r'[^\s()\[\],;]+')
 _DUMP_HEADER_ID_RE = re.compile(r'\[#\d+\]')
 _DUMP_NAMED_REF_RE = re.compile(r'#\d+(\s*\([^)]+\))')
 _DUMP_NODE_PIN_RE = re.compile(r'#\d+\.')
@@ -119,22 +118,6 @@ def read_nmo_header(path: Path) -> dict[str, Any]:
         'data_pack_size': data_pack,
         'data_unpack_size': data_unpack,
     }
-
-
-def _parse_floats(text: str, count: int) -> tuple[float, ...] | None:
-    tokens = _TOKEN_RE.findall(text or '')
-    if len(tokens) != count:
-        return None
-    out: list[float] = []
-    for tok in tokens:
-        try:
-            v = float(tok)
-        except ValueError:
-            return None
-        if not math.isfinite(v):
-            return None
-        out.append(v)
-    return tuple(out)
 
 
 def _q(val: float, digits: int) -> float:

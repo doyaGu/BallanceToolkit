@@ -27,6 +27,7 @@ from ..game.measures import (
 from ..kit.floors import NARROW, RISE, Floors
 from ..kit.pieces import funnel
 from ..kit.rails import Rails, Ring
+from .editing import piece_kind as _authoritative_piece_kind
 from .pieces import lay_piece
 from .templates import expand
 from .identity import Origin
@@ -122,30 +123,13 @@ class Part:
     deck: int | None = None
 
 
-_NON_KIND_KEYS = frozenset(
-    {
-        'id',
-        'deck',
-        'name',
-        'exit',
-        'branches',
-        'elements',
-        'blocks',
-        'railings',
-        'rise',
-        'role',
-        'end_mode',
-    }
-)
-
-
 def _piece_kind(piece: dict) -> str:
     if 'module' in piece:
         return piece['module']
-    for key in piece:
-        if key not in _NON_KIND_KEYS:
-            return key
-    return next(key for key in piece if key != 'id')
+    detected = _authoritative_piece_kind(piece)
+    if detected is not None:
+        return detected
+    return next((key for key in piece if key != 'id'), 'unknown')
 
 
 class Layout:

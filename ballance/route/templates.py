@@ -5,46 +5,10 @@ from __future__ import annotations
 import copy
 import re
 
+from .editing import apply_overrides, resource_piece
 from .identity import Origin, Piece, identify, pointer
-from ..game.resources import catalog
 
 PARAMETER = re.compile(r'\$\{([A-Za-z_][A-Za-z_0-9]*)\}\Z')
-
-
-def resource_piece(item):
-    """Resolve named resources before route adapters run, retaining author IDs."""
-    item = copy.deepcopy(item)
-    descriptions = catalog()
-    if 'resource' in item:
-        name = item.pop('resource')
-        spec = descriptions.get(name) if isinstance(name, str) else None
-        placement = spec.get('placement', {}) if spec else {}
-        if 'module' not in placement and 'route' not in placement:
-            raise ValueError(
-                f'{name}: not a route resource; use its element or generated placement entry'
-            )
-        if set(item) - {'id', *placement['parameters']}:
-            raise ValueError(f'{name}: accepts id and {placement["parameters"]}')
-        if 'count' in item and 'count_range' in placement:
-            count = item['count']
-            low, high = placement['count_range']
-            if type(count) is not int or not low <= count <= high:
-                raise ValueError(f'{name}: count must be an integer within {low}..{high}')
-        defaults = placement.get('route', {'module': placement.get('module')})
-        for source, target in placement.get('argument', {}).items():
-            if source in item:
-                item[target] = item.pop(source)
-        item = {**defaults, **item}
-    for element in item.get('elements', []):
-        if 'resource' not in element:
-            continue
-        name = element.pop('resource')
-        spec = descriptions.get(name) if isinstance(name, str) else None
-        kind = spec.get('placement', {}).get('element') if spec else None
-        if not kind or 'kind' in element:
-            raise ValueError(f'{name}: not an element resource or conflicts with kind')
-        element['kind'] = kind
-    return item
 
 
 def substitute(value, parameters):
@@ -229,8 +193,6 @@ def expand(route):
                     )
                 result.append(Piece(item, Origin(entity_id, source, instances, stable)))
         return result
-
-    from .editing import apply_overrides
 
     expanded = [
         pieces(sector, path=f'/sectors/{index}', fallback=f'sector/{index}/')

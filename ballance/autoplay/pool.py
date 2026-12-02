@@ -6,7 +6,7 @@ from collections import deque
 from dataclasses import dataclass
 import json
 
-from .sim import Probe, Sim, _state
+from .sim import Probe, Sim, read_state as _state
 
 
 class PoolConnection:

@@ -49,13 +49,15 @@ def tools_identity() -> dict:
     root = Path(__file__).resolve().parents[2]
     files = [
         *root.joinpath('ballance').rglob('*.py'),
+        *root.joinpath('ballance').rglob('*.json'),
         *root.joinpath('scripts').glob('*.py'),
+        root / 'data/base_ballance_bb_manifest.json',
         root / 'data/level_materials.json',
         root / 'data/motion_catalog.json',
         root / 'data/resource_catalog.json',
         root / 'data/mechanism_parameters.json',
     ]
-    return {str(path.relative_to(root)): digest(path) for path in sorted(files)}
+    return {str(path.relative_to(root)): digest(path) for path in sorted(set(files)) if path.is_file()}
 
 
 def write_json(path: Path, value: dict) -> None:
@@ -181,6 +183,14 @@ def object_mesh(obj: dict, owners: dict[str, str]) -> str | None:
     return mesh.get('obj') or owners.get(mesh.get('of', ''))
 
 
+def native_dynamics_dependencies(folder: Path) -> list[str]:
+    """List generated native PH variant runtime files declared in native_dynamics.json."""
+    path = Path(folder) / 'native_dynamics.json'
+    if not path.is_file():
+        return []
+    return list(json.loads(path.read_text(encoding='utf-8'))['files'])
+
+
 def inputs(folder: Path) -> list[str]:
     manifest = json.loads((folder / 'manifest.json').read_text(encoding='utf-8'))
     files = {'manifest.json'}
@@ -190,9 +200,7 @@ def inputs(folder: Path) -> list[str]:
             if mesh:
                 files.add(mesh)
     files.update(name for name in SIDE_FILES if (folder / name).is_file())
-    from ..route.dynamics import dependencies
-
-    files.update(dependencies(folder))
+    files.update(native_dynamics_dependencies(folder))
     return sorted(files)
 
 
@@ -285,6 +293,7 @@ def pack_release(
     check: bool = True,
     strict: bool = False,
     block_codes: tuple[str, ...] | set[str] | list[str] = (),
+    checker=None,
 ) -> dict:
     """Pack a built level folder into a validated, optionally compressed .nmo.
 
@@ -326,7 +335,9 @@ def pack_release(
         notes = 0
         findings: list[dict] = []
         if check:
-            from ..extract.check import check as check_level
+            check_level = checker
+            if check_level is None:
+                from ..extract.check import check as check_level
 
             report = check_level(staged, nmo)
             errors = report.count('error')

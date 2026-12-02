@@ -45,7 +45,7 @@ from .book import Book
 from .modules import SWITCH_BRIDGE, FanField
 from .search import CLIMB, Node, nearest, neighbours
 from .space import SAME, room, tops
-from .terrain import CELL, MERGE, SEAM, Terrain, _bridge_seams, centre
+from .terrain import CELL, MERGE, SEAM, Terrain, bridge_seams as _bridge_seams, centre
 
 Point3 = tuple[float, float, float]
 BALLS = ('Wood', 'Stone', 'Paper')

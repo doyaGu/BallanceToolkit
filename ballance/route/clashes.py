@@ -51,7 +51,7 @@ def _bounds(points: list[tuple[float, float, float]]) -> Box | None:
     )
 
 
-def _placed(path: Path, position: list[float], turn: float) -> Box | None:
+def placed_box(path: Path, position: list[float], turn: float) -> Box | None:
     """The bounds of an OBJ placed and turned as the manifest places it."""
     px, py, pz = position
     t = math.radians(turn)
@@ -62,6 +62,10 @@ def _placed(path: Path, position: list[float], turn: float) -> Box | None:
             x, y, z = (float(v) for v in line.split()[1:4])
             points.append((px + x * c + z * s, py + y, pz - x * s + z * c))
     return _bounds(points)
+
+
+# Compatibility alias for callers using the legacy private name.
+_placed = placed_box
 
 
 def _room(box: Box, top: float | None = None) -> Box:

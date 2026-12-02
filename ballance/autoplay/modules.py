@@ -20,7 +20,7 @@ from pathlib import Path
 
 from ..core.nmo import Nmo, place, turn
 from ..core.obj import Triangle, read_obj
-from ..view.scene import SceneObject, _cached, level_objects, load_level
+from ..view.scene import SceneObject, cached_level as _cached, level_objects, load_level
 from .terrain import Point3
 
 PLACEHOLDER = re.compile(r'^(P_Modul_\d+|P_Box|P_Ball_(?:Paper|Wood|Stone))_\d+$')

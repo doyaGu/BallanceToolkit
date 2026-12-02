@@ -332,7 +332,7 @@ STONE_TOPS = ('Floor_Top', 'Floor_Trafo', 'Modul01_Floor')
 NO_UNDERSIDE = {'Floor_Modul_18'}
 
 
-def _add_underside(
+def add_underside(
     manifest: Manifest, assets: Assets, name: str, kind: str, position, turn: float
 ) -> None:
     """The underside of a floor cut from a level, as an object of its own
@@ -348,6 +348,9 @@ def _add_underside(
             return
     manifest.add(f'{name}_Under', under, position, [], turn=turn)
     manifest.materials.add('Floor_Side')
+
+
+_add_underside = add_underside
 
 
 def underside_mesh(source: Path, out: Path, below: float = UNDERSIDE_BELOW) -> bool:
@@ -407,13 +410,16 @@ def underside_mesh(source: Path, out: Path, below: float = UNDERSIDE_BELOW) -> b
     return True
 
 
-def _mesh_materials(path: Path) -> set[str]:
+def mesh_materials(path: Path) -> set[str]:
     """The materials an OBJ mesh uses."""
     return {
         line.split()[1]
         for line in path.read_text(encoding='utf-8').splitlines()
         if line.startswith('usemtl ')
     }
+
+
+_mesh_materials = mesh_materials
 
 
 def _pads(manifest: Manifest, assets: Assets, layout: Layout) -> None:

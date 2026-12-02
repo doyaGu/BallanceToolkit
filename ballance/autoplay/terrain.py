@@ -205,7 +205,7 @@ def _solid_spans(
     return spans
 
 
-def _bridge_seams(
+def bridge_seams(
     cells: dict[Cell, list[float]], starts: list[tuple[Cell, float]] | None = None,
 ) -> dict[Cell, list[float]]:
     """Fills the narrow seams between floors (a groove where two pieces meet,
@@ -240,6 +240,9 @@ def _bridge_seams(
     for cell, hs in added.items():
         cells[cell] = cells.get(cell, []) + hs
     return added
+
+
+_bridge_seams = bridge_seams
 
 
 def _flat(p: list[Point3]) -> bool:
