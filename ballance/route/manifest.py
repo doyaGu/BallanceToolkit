@@ -51,6 +51,49 @@ def level_object(
     return obj
 
 
+def _append_object_with_sharing(
+    objects: list[dict],
+    mesh_owners: dict[str, str],
+    name: str,
+    mesh: str,
+    position,
+    groups,
+    *,
+    visible: bool = True,
+    turn: float = 0.0,
+) -> None:
+    """Append an object, sharing its CKMesh unless it belongs to the Shadow group.
+
+    Virtools TT Simple Shadow / TT RealShadowMapping mutate the receiver's
+    CKMesh directly (adding the shadow channel & rewriting vertex UVs), so
+    Shadow-group objects must never share a CKMesh via mesh.of.
+    """
+    if 'Shadow' in groups:
+        objects.append(level_object(name, mesh, position, groups, visible=visible, turn=turn))
+        return
+    owner = mesh_owners.get(mesh)
+    if owner is None:
+        mesh_owners[mesh] = name
+        objects.append(level_object(name, mesh, position, groups, visible=visible, turn=turn))
+    else:
+        objects.append(
+            level_object(name, mesh, position, groups, visible=visible, turn=turn, mesh_of=owner)
+        )
+
+
+def _material_catalog(
+    presets: list[dict], custom_materials: list[dict] | None = None
+) -> tuple[dict[str, dict], list[str]]:
+    by_name = {m['name']: m for m in presets}
+    ordered = [m['name'] for m in presets]
+    for custom in custom_materials or ():
+        cname = custom['name']
+        by_name[cname] = custom
+        if cname not in ordered:
+            ordered.append(cname)
+    return by_name, ordered
+
+
 class Manifest:
     """The objects and materials, gathered as the level's parts are added."""
 
@@ -61,24 +104,69 @@ class Manifest:
         self.mesh_owners: dict[str, str] = {}
 
     def add(self, name: str, mesh: str, *args, **kwargs) -> None:
-        # Virtools TT Simple Shadow / TT RealShadowMapping mutate the receiver's
-        # CKMesh directly (adding the shadow channel & rewriting vertex UVs), so
-        # Shadow-group objects must never share a CKMesh via mesh.of.
+        position = args[0] if len(args) >= 1 else kwargs['position']
         groups = args[1] if len(args) >= 2 else kwargs.get('groups', ())
-        if 'Shadow' in groups:
-            self.objects.append(level_object(name, mesh, *args, **kwargs))
-            return
-        owner = self.mesh_owners.get(mesh)
-        if owner is None:
-            self.mesh_owners[mesh] = name
-            self.objects.append(level_object(name, mesh, *args, **kwargs))
-        else:
-            self.objects.append(level_object(name, mesh, *args, mesh_of=owner, **kwargs))
+        visible = kwargs.get('visible', True)
+        turn = kwargs.get('turn', 0.0)
+        _append_object_with_sharing(
+            self.objects,
+            self.mesh_owners,
+            name,
+            mesh,
+            position,
+            groups,
+            visible=visible,
+            turn=turn,
+        )
 
     def number(self, kind: str) -> int:
         """The next number for an object of kind: 1, 2, ..."""
         self.counts[kind] = self.counts.get(kind, 0) + 1
         return self.counts[kind]
+
+
+def append_objects_to_manifest(
+    manifest: dict,
+    presets: list[dict],
+    extra_objects: list[dict],
+    custom_materials: list[dict] | None = None,
+) -> None:
+    """Append generated prop/script objects and any required materials to an existing manifest."""
+    if not extra_objects:
+        return
+    scene_objects = manifest['scenes'][0]['objects']
+    existing = {obj['name'] for obj in scene_objects}
+    mesh_owners: dict[str, str] = {}
+    for obj in scene_objects:
+        mesh = obj.get('mesh')
+        if isinstance(mesh, dict) and mesh.get('obj') and 'Shadow' not in (obj.get('groups') or ()):
+            mesh_owners.setdefault(mesh['obj'], obj['name'])
+
+    needed_materials: set[str] = set()
+    for item in extra_objects:
+        name = item['name']
+        if name in existing:
+            raise ValueError(
+                f'generated object name {name!r} collides with an existing level object'
+            )
+        existing.add(name)
+        _append_object_with_sharing(
+            scene_objects,
+            mesh_owners,
+            name,
+            item['obj'],
+            list(item['position']),
+            list(item.get('groups') or ()),
+            visible=bool(item.get('visible', True)),
+            turn=float(item.get('turn', 0.0)),
+        )
+        needed_materials.update(item.get('materials') or ())
+
+    present_materials = {m['name'] for m in manifest.get('materials', [])}
+    catalog_by_name, _ = _material_catalog(presets, custom_materials)
+    for mat_name in sorted(needed_materials - present_materials):
+        if mat_name in catalog_by_name:
+            manifest['materials'].append(catalog_by_name[mat_name])
 
 
 def build_manifest(
@@ -128,13 +216,7 @@ def build_manifest(
             visible=False,
         )
         manifest.materials.add('SkyLayer')
-    material_by_name = {m['name']: m for m in presets}
-    ordered_material_names = [m['name'] for m in presets]
-    for custom in custom_materials or ():
-        cname = custom['name']
-        material_by_name[cname] = custom
-        if cname not in ordered_material_names:
-            ordered_material_names.append(cname)
+    material_by_name, ordered_material_names = _material_catalog(presets, custom_materials)
     selected_materials = [
         material_by_name[mname] for mname in ordered_material_names if mname in manifest.materials
     ]

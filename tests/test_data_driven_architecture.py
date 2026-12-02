@@ -17,6 +17,7 @@ from ballance.core.diagnostics import Diagnostic, GateResult, overall_gate_statu
 from ballance.core.formula import FORMULAS
 from ballance.core.path import SEGMENTS
 from ballance.core.registry import list_spec_files, load_spec
+from ballance.core.scripts import SCRIPT_EMITTERS, SCRIPT_SCHEDULERS, VISUAL_SCRIPT_KINDS
 from ballance.core.types import BALL_KINDS, normalize_ball_kind
 from ballance.extract.check import LEVEL_CHECK_RULES, Report
 from ballance.game import death_zone_timing
@@ -36,8 +37,10 @@ from ballance.rooms import LINK_EMITTERS, ROOM_CATALOG
 from ballance.route import layered_falls, templates
 from ballance.route.adapters.dispatch import PIECE_REGISTRY
 from ballance.route.ir.specs import PIECE_CATALOG
+from ballance.route.scripts import ROUTE_SCRIPT_COMPILERS
 from ballance.verify.gates import VERIFICATION_GATES, to_gate_results
 from ballance.verify.report import summary as verify_summary
+from ballance.verify.scripts import VISUAL_SAMPLE_VERIFIERS
 from ballance.view.diagnostic_export import ALL_DIAGNOSTIC_LAYERS, DIAGNOSTIC_LAYER_BUILDERS
 
 
@@ -53,6 +56,7 @@ class DataDrivenArchitectureTests(unittest.TestCase):
                 'piece_catalog',
                 'plan_archetypes',
                 'room_catalog',
+                'script_rules',
             ],
         )
         for name in spec_names:
@@ -85,9 +89,16 @@ class DataDrivenArchitectureTests(unittest.TestCase):
         self.assertEqual(set(PLAN_CATALOG.node_kinds), set(NODE_EMITTERS.names()))
         self.assertEqual(set(PLAN_CATALOG.branch_archetype_names), set(BRANCH_EMITTERS.names()))
         self.assertGreaterEqual(len(MAIN_EDGE_EMITTERS), 7)
-        self.assertGreaterEqual(len(LEVEL_CHECK_RULES), 11)
+        self.assertGreaterEqual(len(LEVEL_CHECK_RULES), 12)
         self.assertGreaterEqual(len(VERIFICATION_GATES), 12)
         self.assertEqual(set(DIAGNOSTIC_LAYER_BUILDERS.names()), set(ALL_DIAGNOSTIC_LAYERS))
+        self.assertEqual(
+            set(SCRIPT_EMITTERS.names()),
+            {'shuttle', 'waypoints', 'bob', 'rotate', 'physics_elevator'},
+        )
+        self.assertEqual(set(SCRIPT_SCHEDULERS.names()), set(SCRIPT_EMITTERS.names()))
+        self.assertEqual(set(ROUTE_SCRIPT_COMPILERS.names()), set(SCRIPT_EMITTERS.names()))
+        self.assertEqual(set(VISUAL_SAMPLE_VERIFIERS.names()), set(VISUAL_SCRIPT_KINDS))
 
     def test_mirror_covers_helix_switchback_fan_shaft_and_room(self) -> None:
         mirrored_helix = templates.mirror(

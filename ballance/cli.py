@@ -21,6 +21,7 @@ from .core import project
 from .core.nmo import Nmo
 from .core.registry import Registry
 from .extract.check import LEVEL_CHECK_RULES, check as level_check
+from .game.scripts import script_catalog
 from .plan import (
     BRANCH_EMITTERS,
     MAIN_EDGE_EMITTERS,
@@ -83,7 +84,7 @@ def _configure_catalog(parser: argparse.ArgumentParser) -> None:
         'section',
         nargs='?',
         default='all',
-        choices=('all', 'pieces', 'rooms', 'plan', 'calibration', 'gltf', 'checks', 'gates'),
+        choices=('all', 'pieces', 'rooms', 'plan', 'calibration', 'gltf', 'scripts', 'checks', 'gates'),
         help='Declarative catalog section to inspect',
     )
     parser.add_argument('--json', action='store_true', help='Emit machine-readable JSON')
@@ -120,6 +121,7 @@ def _run_catalog(args: argparse.Namespace) -> int:
             'all_diagnostic_layers': list(ALL_DIAGNOSTIC_LAYERS),
             'registered_layer_builders': list(DIAGNOSTIC_LAYER_BUILDERS.names()),
         },
+        'scripts': script_catalog(),
         'checks': {'rules': list(LEVEL_CHECK_RULES.names())},
         'gates': {'gates': list(VERIFICATION_GATES.names())},
     }

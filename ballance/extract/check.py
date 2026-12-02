@@ -43,6 +43,7 @@ from ..game.catalog import (
     SOUND_GROUPS,
     element_kind,
 )
+from ..game.scripts import validate_behavior_guids, validate_operation_guids
 
 # A box: the 8 corners, or 24 vertices with a normal per face.
 PLACEHOLDER_VERTICES = int(CHECK_RULES['placeholder_vertices'])
@@ -970,6 +971,36 @@ def _rule_sky_layer(ctx: LevelCheckContext) -> None:
             'visible_sky_layer',
             'SkyLayer is visible; original levels save it hidden so the Clouds option controls it',
         )
+
+
+@LEVEL_CHECK_RULES.decorator('script_behaviors')
+def _rule_script_behaviors(ctx: LevelCheckContext) -> None:
+    if ctx.names_by_class.get('CKBehavior'):
+        behaviors = ctx.nmo.data('object', 'export', '--class', 'CKBehavior', str(ctx.level))[
+            'objects'
+        ]
+        for violation in validate_behavior_guids(behaviors):
+            ctx.report.add(
+                'error',
+                'disallowed_behavior_bb',
+                f'behavior {violation["name"]} uses non-stock building block GUID '
+                f'{violation["guid"]}; single-file release allows stock Virtools 2.1 BBs only',
+                behavior=violation['name'],
+                guid=violation['guid'],
+            )
+    if ctx.names_by_class.get('CKParameterOperation'):
+        operations = ctx.nmo.data(
+            'object', 'export', '--class', 'CKParameterOperation', str(ctx.level)
+        )['objects']
+        for violation in validate_operation_guids(operations):
+            ctx.report.add(
+                'error',
+                'disallowed_parameter_operation',
+                f'parameter operation {violation["name"]} uses non-stock operation GUID '
+                f'{violation["guid"]}; single-file release allows stock Virtools 2.1 ops only',
+                operation=violation['name'],
+                guid=violation['guid'],
+            )
 
 
 def check(level: Path, nmo: Nmo) -> Report:

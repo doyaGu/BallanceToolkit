@@ -8,7 +8,7 @@ from ..core.motion import place, rotation_boxes
 from ..core.space import Volume, bounds, inflate
 from ..game.resources import mechanisms
 from .ir.identity import part_id
-from .mechanism_placement import prepare as _prepare_mechanisms
+from .mechanism_placement import MECHANISM_KEYS, prepare as _prepare_mechanisms
 from .mechanisms.params import joint_angles
 
 CATALOG = Path(__file__).resolve().parents[2] / 'data/motion_catalog.json'
@@ -229,8 +229,8 @@ def describe(layout):
 
 def interactions(layout, items=None):
     settings = getattr(layout, 'mechanism_settings', {})
-    if not isinstance(settings, dict) or set(settings) - {'interactions', 'instances'}:
-        raise ValueError('mechanisms accepts interactions and instances only')
+    if not isinstance(settings, dict) or set(settings) - MECHANISM_KEYS:
+        raise ValueError('mechanisms accepts interactions, instances and detached only')
     values = settings.get('interactions', [])
     if not isinstance(values, list):
         raise ValueError('mechanism interactions must be a list')

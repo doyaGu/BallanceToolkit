@@ -1,0 +1,207 @@
+{
+  "schema_version": 1,
+  "retail_stock_dlls": [
+    "3DTransfo.dll",
+    "BuildingBlocksAddons1.dll",
+    "Cameras.dll",
+    "Characters.dll",
+    "Collisions.dll",
+    "Controllers.dll",
+    "Grids.dll",
+    "Interface.dll",
+    "Lights.dll",
+    "Logics.dll",
+    "MP3Reader.dll",
+    "Materials.dll",
+    "Narratives.dll",
+    "Sounds.dll",
+    "TT_DatabaseManager_RT.dll",
+    "TT_Gravity_RT.dll",
+    "TT_InterfaceManager_RT.dll",
+    "TT_ParticleSystems_RT.dll",
+    "TT_Toolbox_RT.dll",
+    "Visuals.dll",
+    "WorldEnvironments.dll",
+    "physics_RT.dll"
+  ],
+  "building_blocks": {
+    "Linear Progression": {
+      "guid": "FFF45680-AA512A39",
+      "dll": "Logics.dll",
+      "category": "visual"
+    },
+    "Interpolator Vector": {
+      "guid": "17171702-17171702",
+      "dll": "Logics.dll",
+      "category": "visual"
+    },
+    "Set Position": {
+      "guid": "E456E78A-456789AA",
+      "dll": "3DTransfo.dll",
+      "category": "visual"
+    },
+    "Set Orientation": {
+      "guid": "625874AA-AA694132",
+      "dll": "3DTransfo.dll",
+      "category": "visual"
+    },
+    "Rotate": {
+      "guid": "FFFFFFEE-EEFFFFFF",
+      "dll": "3DTransfo.dll",
+      "category": "visual"
+    },
+    "Delayer": {
+      "guid": "15D472A5-3BEA409F",
+      "dll": "Logics.dll",
+      "category": "timing"
+    },
+    "Wait Message": {
+      "guid": "4587FFEE-4587FFDD",
+      "dll": "Logics.dll",
+      "category": "messaging"
+    },
+    "Send Message": {
+      "guid": "A20E8D5B-DF002150",
+      "dll": "Logics.dll",
+      "category": "messaging"
+    },
+    "Activate Script": {
+      "guid": "4C7E7BC3-0B693155",
+      "dll": "Narratives.dll",
+      "category": "lifecycle"
+    },
+    "Deactivate Script": {
+      "guid": "14367C05-635B24F9",
+      "dll": "Narratives.dll",
+      "category": "lifecycle"
+    },
+    "Get Cell": {
+      "guid": "33B99F51-07D95C45",
+      "dll": "Logics.dll",
+      "category": "data"
+    },
+    "Binary Switch": {
+      "guid": "EB506901-984AFCCC",
+      "dll": "Logics.dll",
+      "category": "logic"
+    },
+    "Switch On Parameter": {
+      "guid": "4C42AACE-1DA45635",
+      "dll": "Logics.dll",
+      "category": "logic"
+    },
+    "Identity": {
+      "guid": "15151652-AEEFFFD5",
+      "dll": "Logics.dll",
+      "category": "logic"
+    },
+    "Physicalize": {
+      "guid": "7522370E-37EC15EC",
+      "dll": "physics_RT.dll",
+      "category": "physics"
+    },
+    "Set Physics Slider": {
+      "guid": "2973360E-23D31AA7",
+      "dll": "physics_RT.dll",
+      "category": "physics"
+    },
+    "SetPhysicsForce": {
+      "guid": "56E20C57-0B926068",
+      "dll": "physics_RT.dll",
+      "category": "physics"
+    },
+    "Physics WakeUp": {
+      "guid": "38B851B5-72CA74AC",
+      "dll": "physics_RT.dll",
+      "category": "physics"
+    }
+  },
+  "parameter_operations": {
+    "Get Object By Name": "599203F6-23B06096",
+    "Equal": "6C62476B-7A922973"
+  },
+  "parameter_types": {
+    "String": "6BD010E2-115617EA",
+    "Integer": "5A5716FD-44E276D7",
+    "Float": "47884C3F-432C2C20",
+    "Boolean": "1AD52A8E-5E741920",
+    "Script": "7EA4176D-1B405D30",
+    "BeObject": "71D80779-402F42F3",
+    "Array": "024D52F1-678223B2"
+  },
+  "visual_archetypes": {
+    "shuttle": {
+      "description": "Piecewise-linear accel/cruise/brake shuttle along start -> station -> end -> station -> start with station/end dwells.",
+      "defaults": {
+        "cruise_speed": 28.0,
+        "accel_dist": 18.0,
+        "station_dwell_ms": 3200.0,
+        "end_dwell_ms": 1600.0,
+        "initial_delay_ms": 0.0,
+        "loop": true
+      }
+    },
+    "waypoints": {
+      "description": "Ordered 3D waypoint path with per-leg duration or speed, optional dwell, loop or one-shot.",
+      "defaults": {
+        "speed": 15.0,
+        "dwell_ms": 0.0,
+        "initial_delay_ms": 0.0,
+        "loop": true,
+        "closed": true,
+        "ping_pong": false
+      }
+    },
+    "bob": {
+      "description": "Smooth piecewise-cosine oscillation along an axis with optional peak dwells.",
+      "defaults": {
+        "axis": [0.0, 1.0, 0.0],
+        "amplitude": 1.5,
+        "period_ms": 4000.0,
+        "segments": 8,
+        "dwell_ms": 0.0,
+        "initial_delay_ms": 0.0,
+        "loop": true
+      }
+    },
+    "rotate": {
+      "description": "Time-based continuous or finite rotation about an axis using Linear Progression Delta + Rotate.",
+      "defaults": {
+        "axis": [0.0, 1.0, 0.0],
+        "angle_deg": 360.0,
+        "period_ms": 6000.0,
+        "initial_delay_ms": 0.0,
+        "loop": true
+      }
+    }
+  },
+  "physics_elevator_defaults": {
+    "platform_size": [5.0, 1.0, 5.0],
+    "platform_mass": 100.0,
+    "platform_friction": 0.8,
+    "platform_elasticity": 0.0,
+    "linear_damping": 8.0,
+    "rot_damping": 8.0,
+    "up_force": 60.0,
+    "nominal_ascent_speed": 4.4,
+    "nominal_descent_speed": 4.8,
+    "bottom_dwell_ms": 2000.0,
+    "top_dwell_ms": 2500.0,
+    "initial_delay_ms": 0.0,
+    "platform_material": "Floor_Top_Flat",
+    "platform_side_material": "Floor_Side",
+    "guide_wall_material": "Rail",
+    "guide_wall_thickness": 0.4,
+    "guide_wall_clearance": 0.15,
+    "lifecycle": {
+      "gameplay_group": "All_Gameplay",
+      "sector_array": "IngameParameter",
+      "sector_row": 0,
+      "sector_column": 1,
+      "boot_message": "Counter active",
+      "death_message": "Ball Off",
+      "sector_change_message": "Checkpoint reached",
+      "stop_messages": ["End Level", "Game Over", "Level_Finish"]
+    }
+  }
+}

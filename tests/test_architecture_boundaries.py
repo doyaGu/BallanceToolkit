@@ -421,6 +421,7 @@ class BoundaryFixRegressionTests(unittest.TestCase):
             'ballance/specs/piece_catalog.json',
             'ballance/specs/plan_archetypes.json',
             'ballance/specs/room_catalog.json',
+            'ballance/specs/script_rules.json',
             'data/base_ballance_bb_manifest.json',
         ):
             self.assertIn(spec_name, ident)

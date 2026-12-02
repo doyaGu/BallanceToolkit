@@ -21,11 +21,12 @@ from .falls import write_fall_zones
 from .gameplay import compile_contracts
 from .incremental import write as write_sectors
 from .layout import Layout, Sector
-from .manifest import build_manifest, level_object
+from .manifest import append_objects_to_manifest, build_manifest, level_object
 from .motion_stops import prepare as prepare_motion_stops
 from .props import prepare_assets as prepare_props_assets
 from .resources import describe as describe_resources
 from .room_slice import compile_gameplay_semantics
+from .scripts import prepare_scripts
 from .shadow_split import (
     SHADOW_BALL_HEIGHT,
     SHADOW_HEIGHT_BAND,
@@ -302,6 +303,25 @@ def _build(
         props=built_props,
         custom_materials=prepared_assets.custom_materials,
     )
+    prepared_scripts = prepare_scripts(
+        route,
+        layout,
+        out,
+        manifest_objects=manifest['scenes'][0]['objects'],
+    )
+    if prepared_scripts.objects:
+        append_objects_to_manifest(
+            manifest,
+            presets,
+            prepared_scripts.objects,
+            custom_materials=prepared_assets.custom_materials,
+        )
+    if prepared_scripts.vertical_corridors:
+        layout.vertical_corridors.extend(prepared_scripts.vertical_corridors)
+    if prepared_scripts.scripts_doc is not None:
+        project.write_json(out / 'scripts.json', prepared_scripts.scripts_doc)
+    if prepared_scripts.keyframes_doc is not None:
+        project.write_json(out / 'script_keyframes.json', prepared_scripts.keyframes_doc)
     attachments.bind_objects(layout, manifest)
     project.write_json(out / 'resources.json', describe_resources(layout, assets, manifest))
     project.write_json(

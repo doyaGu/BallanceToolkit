@@ -16,6 +16,7 @@ import tempfile
 import uuid
 
 from .nmo import Nmo
+from .scripts import attach_scripts
 
 BUILD_RECORD = 'build_info.json'
 ROUTE_SNAPSHOT = 'route.json'
@@ -36,6 +37,8 @@ SIDE_FILES = (
     'resources.json',
     'sector_cache.json',
     'native_dynamics.json',
+    'scripts.json',
+    'script_keyframes.json',
 )
 
 
@@ -289,6 +292,17 @@ def inspect(folder: Path) -> dict:
     }
 
 
+def _apply_project_scripts(folder: Path, raw: Path, out: Path, nmo: Nmo) -> Path:
+    scripts_path = folder / 'scripts.json'
+    if not scripts_path.is_file():
+        return raw
+    scripts_doc = json.loads(scripts_path.read_text(encoding='utf-8'))
+    if not scripts_doc.get('scripts'):
+        return raw
+    attach_scripts(raw, out, scripts_doc, nmo)
+    return out
+
+
 def pack(folder: Path, nmo: Nmo) -> Path:
     """Patch from current inputs, including meshes edited after the manifest."""
     folder = folder.resolve()
@@ -296,7 +310,15 @@ def pack(folder: Path, nmo: Nmo) -> Path:
         if not (folder / name).is_file():
             raise ValueError(f'missing project input: {folder / name}')
     level = folder / 'Level_01.NMO'
-    nmo.run('patch', 'apply', '--project', str(folder / 'manifest.json'), '-o', str(level))
+    scripts_path = folder / 'scripts.json'
+    if scripts_path.is_file():
+        with tempfile.TemporaryDirectory(prefix='.nmo-pack-', dir=folder) as tmp:
+            raw = Path(tmp) / 'raw.nmo'
+            nmo.run('patch', 'apply', '--project', str(folder / 'manifest.json'), '-o', str(raw))
+            built = _apply_project_scripts(folder, raw, Path(tmp) / 'scripted.nmo', nmo)
+            shutil.copyfile(built, level)
+    else:
+        nmo.run('patch', 'apply', '--project', str(folder / 'manifest.json'), '-o', str(level))
     return level
 
 
@@ -328,6 +350,7 @@ def pack_release(
         stage_dir = Path(tmp)
         raw = stage_dir / 'raw.nmo'
         nmo.run('patch', 'apply', '--project', str(folder / 'manifest.json'), '-o', str(raw))
+        built = _apply_project_scripts(folder, raw, stage_dir / 'scripted.nmo', nmo)
         if compress > 0:
             staged = stage_dir / 'packed.nmo'
             nmo.run(
@@ -338,12 +361,12 @@ def pack_release(
                 '--validate',
                 '-o',
                 str(staged),
-                str(raw),
+                str(built),
             )
             nmo.run('validate', 'all', str(staged))
         else:
-            nmo.run('validate', 'all', str(raw))
-            staged = raw
+            nmo.run('validate', 'all', str(built))
+            staged = built
 
         errors = 0
         warnings = 0

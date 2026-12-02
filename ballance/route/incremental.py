@@ -49,6 +49,9 @@ _NON_MESH_ROUTE_KEYS = frozenset(
         'prop_defs',
         'gameplay',
         'routes_witness',
+        'scripts',
+        'elevators',
+        'script_dispatcher',
     }
 )
 
@@ -196,6 +199,7 @@ def write(layout, route, out, elements, previous, writer, shadow_contexts=None):
                 'gameplay_contracts',
                 *(('gameplay_semantics',) if getattr(layout, 'rooms', None) else ()),
                 *(('routes_witness',) if getattr(layout, 'has_phase2a_routes', False) else ()),
+                *(('scripts',) if (route.get('scripts') or route.get('elevators')) else ()),
                 'manifest',
             ],
             'play_evidence': 'Not inherited; changed generations require a new run.',
