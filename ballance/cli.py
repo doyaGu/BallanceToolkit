@@ -33,10 +33,17 @@ from .plan import (
 from .rooms import LINK_EMITTERS, ROOM_CATALOG
 from .route.adapters.dispatch import PIECE_REGISTRY
 from .route.build import build as build_route
+from .route.gltf_import import ANCHOR_PREFIXES, GLTF_RULES, ROLE_PREFIXES
 from .route.ir.specs import PIECE_CATALOG
 from .verify.compare import compare_nmo
 from .verify.gates import VERIFICATION_GATES
 from .verify.report import summary as verify_summary, verify as verify_level, write as write_report
+from .view.diagnostic_export import (
+    ALL_DIAGNOSTIC_LAYERS,
+    DEFAULT_DIAGNOSTIC_LAYERS,
+    DIAGNOSTIC_LAYER_BUILDERS,
+    export_diagnostic_glb,
+)
 
 
 @dataclass(frozen=True)
@@ -76,7 +83,7 @@ def _configure_catalog(parser: argparse.ArgumentParser) -> None:
         'section',
         nargs='?',
         default='all',
-        choices=('all', 'pieces', 'rooms', 'plan', 'calibration', 'checks', 'gates'),
+        choices=('all', 'pieces', 'rooms', 'plan', 'calibration', 'gltf', 'checks', 'gates'),
         help='Declarative catalog section to inspect',
     )
     parser.add_argument('--json', action='store_true', help='Emit machine-readable JSON')
@@ -105,6 +112,14 @@ def _run_catalog(args: argparse.Namespace) -> int:
             'identity': planner_identity(),
         },
         'calibration': load_calibration(),
+        'gltf': {
+            'anchor_prefixes': [prefix for prefix, _ in ANCHOR_PREFIXES],
+            'role_prefixes': [item['prefix'] for item in ROLE_PREFIXES],
+            'texture_policy': dict(GLTF_RULES['texture_policy']),
+            'default_diagnostic_layers': list(DEFAULT_DIAGNOSTIC_LAYERS),
+            'all_diagnostic_layers': list(ALL_DIAGNOSTIC_LAYERS),
+            'registered_layer_builders': list(DIAGNOSTIC_LAYER_BUILDERS.names()),
+        },
         'checks': {'rules': list(LEVEL_CHECK_RULES.names())},
         'gates': {'gates': list(VERIFICATION_GATES.names())},
     }
@@ -304,6 +319,56 @@ def _run_compare(args: argparse.Namespace) -> int:
     return 0 if report.match else 1
 
 
+def _configure_export_scene(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument('source', type=Path, help='Built level project directory or .nmo file')
+    parser.add_argument('-o', '--out', type=Path, required=True, help='Output .glb path')
+    parser.add_argument(
+        '--layers',
+        help=(
+            'Comma-separated diagnostic layers to emit '
+            f'(default: {",".join(DEFAULT_DIAGNOSTIC_LAYERS)}; valid: {",".join(ALL_DIAGNOSTIC_LAYERS)})'
+        ),
+    )
+    parser.add_argument(
+        '--no-layers',
+        action='store_true',
+        help='Emit only base level geometry from nmo scene export (no diagnostic overlays)',
+    )
+    parser.add_argument(
+        '--trace',
+        type=Path,
+        default=None,
+        help='Optional ball trajectory CSV; DIAG_Trace is ONLY emitted when --trace is supplied',
+    )
+    parser.add_argument('--nmo', help='Path to nmo CLI (default: $NMO)')
+    parser.add_argument('--json', action='store_true')
+
+
+def _run_export_scene(args: argparse.Namespace) -> int:
+    if args.no_layers:
+        selected_layers: list[str] | None = []
+    elif args.layers is not None:
+        selected_layers = [tok.strip() for tok in args.layers.split(',') if tok.strip()]
+    else:
+        selected_layers = None
+    result = export_diagnostic_glb(
+        args.source,
+        args.out,
+        _resolve_nmo(args.nmo),
+        layers=selected_layers,
+        trace=args.trace,
+    )
+    _emit(
+        result,
+        as_json=args.json,
+        text_lines=[
+            f'exported {result["output"]} ({result["size_bytes"]} B, '
+            f'layers={result["layers_emitted"]}, trace={result["trace_included"]})'
+        ],
+    )
+    return 0
+
+
 def _configure_pipeline(parser: argparse.ArgumentParser) -> None:
     parser.add_argument('manifest', type=Path, help='Declarative level pipeline JSON file')
     parser.add_argument('--nmo', help='Override nmo CLI path')
@@ -388,6 +453,12 @@ for _cmd in (
     CliCommand('check', 'Run static Virtools/Ballance checks on an .nmo file', _configure_check, _run_check),
     CliCommand('verify', 'Run declarative verification gates on a level', _configure_verify, _run_verify),
     CliCommand('compare', 'Structurally compare two .nmo level files', _configure_compare, _run_compare),
+    CliCommand(
+        'export-scene',
+        'Export a level to GLB via nmo scene export with toggleable diagnostic layers',
+        _configure_export_scene,
+        _run_export_scene,
+    ),
     CliCommand('pipeline', 'Execute a declarative JSON build/verify pipeline', _configure_pipeline, _run_pipeline),
 ):
     CLI_COMMANDS.register(_cmd.name, _cmd)

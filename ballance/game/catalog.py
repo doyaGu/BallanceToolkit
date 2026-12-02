@@ -58,6 +58,7 @@ FLAMES_TEXTURE: dict[str, str] = dict(_RULES['material_roles']['flames_texture']
 GAMEPLAY_MESSAGES: frozenset[str] = frozenset(_RULES['gameplay_messages'])
 SHADOW_RULES: dict[str, float] = {k: float(v) for k, v in _RULES['shadow'].items()}
 CHECK_RULES: dict[str, object] = dict(_RULES['check_rules'])
+RETAIL_TEXTURES: frozenset[str] = frozenset(name.lower() for name in _RULES['retail_textures'])
 
 _COLLISION_PHYS_GROUP: dict[str, str | None] = {
     'none': None,

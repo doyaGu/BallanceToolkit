@@ -23,7 +23,7 @@ from .incremental import write as write_sectors
 from .layout import Layout, Sector
 from .manifest import build_manifest, level_object
 from .motion_stops import prepare as prepare_motion_stops
-from .props import prepare as prepare_props
+from .props import prepare_assets as prepare_props_assets
 from .resources import describe as describe_resources
 from .room_slice import compile_gameplay_semantics
 from .shadow_split import (
@@ -272,10 +272,36 @@ def _build(
         shadow_contexts=shadow_contexts,
     )
     presets = load_presets()
-    built_props = prepare_props(route, layout, out, presets, assets=assets, route_dir=route_dir)
+    all_shadow_boxes = [
+        bb for sec in layout.sectors for _, _, bb, _ in sector_raw_fragments(sec)
+    ] + [bb for ext_list in external_receivers for bb in ext_list]
+    prepared_assets = prepare_props_assets(
+        route,
+        layout,
+        out,
+        presets,
+        assets=assets,
+        route_dir=route_dir,
+        external_shadow_receivers=all_shadow_boxes,
+    )
+    built_props = prepared_assets.props
     if built_props:
         project.write_json(out / 'props.json', {'schema_version': 1, 'props': built_props})
-    manifest = build_manifest(presets, assets, layout, name, towers, sticks, props=built_props)
+    if prepared_assets.anchors:
+        project.write_json(
+            out / 'gltf_anchors.json',
+            {'schema_version': 1, 'anchors': prepared_assets.anchors},
+        )
+    manifest = build_manifest(
+        presets,
+        assets,
+        layout,
+        name,
+        towers,
+        sticks,
+        props=built_props,
+        custom_materials=prepared_assets.custom_materials,
+    )
     attachments.bind_objects(layout, manifest)
     project.write_json(out / 'resources.json', describe_resources(layout, assets, manifest))
     project.write_json(

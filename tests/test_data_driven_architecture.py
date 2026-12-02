@@ -38,6 +38,7 @@ from ballance.route.adapters.dispatch import PIECE_REGISTRY
 from ballance.route.ir.specs import PIECE_CATALOG
 from ballance.verify.gates import VERIFICATION_GATES, to_gate_results
 from ballance.verify.report import summary as verify_summary
+from ballance.view.diagnostic_export import ALL_DIAGNOSTIC_LAYERS, DIAGNOSTIC_LAYER_BUILDERS
 
 
 class DataDrivenArchitectureTests(unittest.TestCase):
@@ -45,7 +46,14 @@ class DataDrivenArchitectureTests(unittest.TestCase):
         spec_names = [p.stem for p in list_spec_files()]
         self.assertEqual(
             spec_names,
-            ['game_rules', 'physics_calibration', 'piece_catalog', 'plan_archetypes', 'room_catalog'],
+            [
+                'game_rules',
+                'gltf_rules',
+                'physics_calibration',
+                'piece_catalog',
+                'plan_archetypes',
+                'room_catalog',
+            ],
         )
         for name in spec_names:
             data = load_spec(name)
@@ -79,6 +87,7 @@ class DataDrivenArchitectureTests(unittest.TestCase):
         self.assertGreaterEqual(len(MAIN_EDGE_EMITTERS), 7)
         self.assertGreaterEqual(len(LEVEL_CHECK_RULES), 11)
         self.assertGreaterEqual(len(VERIFICATION_GATES), 12)
+        self.assertEqual(set(DIAGNOSTIC_LAYER_BUILDERS.names()), set(ALL_DIAGNOSTIC_LAYERS))
 
     def test_mirror_covers_helix_switchback_fan_shaft_and_room(self) -> None:
         mirrored_helix = templates.mirror(

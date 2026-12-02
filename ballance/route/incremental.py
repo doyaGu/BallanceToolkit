@@ -44,6 +44,7 @@ _NON_MESH_ROUTE_KEYS = frozenset(
         'scenery',
         'mechanisms',
         'death_zones',
+        'materials',
         'props',
         'prop_defs',
         'gameplay',

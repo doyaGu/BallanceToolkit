@@ -1,11 +1,10 @@
-"""First-class custom 3D props and architectural structures for route builds.
+"""First-class custom 3D props, glTF 2.0 assets, and embedded materials for route builds.
 
-Authors declare reusable definitions under ``prop_defs`` and placements under
-``props`` in ``route.json``. Definitions can be built procedurally with
-``ballance.kit.sculpt`` parts or loaded from external Wavefront OBJ files.
-Each prop validates materials, normals, triangle area and vertex limits, checks
-gameplay spatial clearance unless opted out, resolves optional physics/sound
-groups, and shares identical meshes via ``mesh.of`` in the manifest.
+Authors declare reusable definitions under ``prop_defs``, placements under ``props``,
+and custom embedded materials under ``materials`` in ``route.json``. Definitions can
+be built procedurally with ``ballance.kit.sculpt`` parts, loaded from external Wavefront
+OBJ files, or imported from glTF 2.0 (``.glb`` / ``.gltf``) assets with explicit semantic
+anchors, automatic 65,535-vertex CKMesh splitting, and Shadow-safe vertical partitioning.
 """
 
 from __future__ import annotations
@@ -14,13 +13,16 @@ import hashlib
 import math
 import re
 import shutil
+from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
-from ..core.obj import MAX_MESH_VERTICES, Triangle, read_obj
+from ..core.obj import MAX_MESH_VERTICES, Box, Triangle, read_obj
 from ..core.space import Volume, bounds
 from ..game.catalog import resolve_collision_groups
 from ..kit.sculpt import build_from_spec
 from .clashes import part_boxes
+from .gltf_import import import_gltf_asset, prepare_custom_materials
 from .spaces import SCENERY_MARGIN, part_id, route_space
 
 MAX_CKMESH_VERTICES = MAX_MESH_VERTICES
@@ -35,6 +37,12 @@ _PROP_KEYS = frozenset(
         'def',
         'obj',
         'parts',
+        'gltf',
+        'node',
+        'scale',
+        'import_materials',
+        'material_map',
+        'max_vertices',
         'uv_scale',
         'position',
         'turn',
@@ -45,7 +53,19 @@ _PROP_KEYS = frozenset(
         'clearance',
     }
 )
-_DEF_KEYS = frozenset({'obj', 'parts', 'uv_scale'})
+_DEF_KEYS = frozenset(
+    {
+        'obj',
+        'parts',
+        'gltf',
+        'node',
+        'scale',
+        'import_materials',
+        'material_map',
+        'max_vertices',
+        'uv_scale',
+    }
+)
 
 # Route space occupancy kinds that non-colliding decorative props must never enter.
 _CLEARANCE_KINDS = frozenset(
@@ -58,6 +78,15 @@ _CLEARANCE_KINDS = frozenset(
         'landing clearance',
     }
 )
+
+
+@dataclass(frozen=True)
+class PreparedAssets:
+    """Custom props, embedded materials, and explicit glTF semantic anchors prepared for a build."""
+
+    props: list[dict[str, Any]]
+    custom_materials: list[dict[str, Any]]
+    anchors: list[dict[str, Any]]
 
 
 def _sanitize_stem(name: str) -> str:
@@ -114,17 +143,44 @@ def _validate_uv_scale(value, label: str) -> float:
     return val
 
 
+def _validate_gltf_options(spec: dict, label: str) -> None:
+    if not isinstance(spec['gltf'], str) or not spec['gltf'].strip():
+        raise ValueError(f'prop {label!r}: "gltf" must be a non-empty path string')
+    if 'node' in spec and (not isinstance(spec['node'], str) or not spec['node'].strip()):
+        raise ValueError(f'prop {label!r}: "node" must be a non-empty string')
+    if 'scale' in spec:
+        scale = spec['scale']
+        if isinstance(scale, bool) or not isinstance(scale, (int, float)) or not math.isfinite(scale) or scale <= 0.0:
+            raise ValueError(f'prop {label!r}: "scale" must be a finite positive number')
+    if 'import_materials' in spec and not isinstance(spec['import_materials'], bool):
+        raise ValueError(f'prop {label!r}: "import_materials" must be boolean')
+    if 'material_map' in spec:
+        mmap = spec['material_map']
+        if not isinstance(mmap, dict) or any(
+            not isinstance(k, str) or not isinstance(v, str) or not k or not v
+            for k, v in mmap.items()
+        ):
+            raise ValueError(f'prop {label!r}: "material_map" must map non-empty strings to material names')
+    if 'max_vertices' in spec:
+        mv = spec['max_vertices']
+        if isinstance(mv, bool) or not isinstance(mv, int) or not 3 <= mv <= MAX_CKMESH_VERTICES:
+            raise ValueError(
+                f'prop {label!r}: "max_vertices" must be an int in 3..{MAX_CKMESH_VERTICES}'
+            )
+
+
 def _validate_def_schema(spec: dict, label: str) -> None:
-    has_obj = 'obj' in spec
-    has_parts = 'parts' in spec
-    if has_obj == has_parts:
-        raise ValueError(f'prop {label!r} must specify exactly one of "obj" or "parts"')
-    if has_obj:
+    sources = sum(k in spec for k in ('obj', 'parts', 'gltf'))
+    if sources != 1:
+        raise ValueError(f'prop {label!r} must specify exactly one of "obj", "parts", or "gltf"')
+    if 'obj' in spec:
         if not isinstance(spec['obj'], str) or not spec['obj']:
             raise ValueError(f'prop {label!r}: "obj" must be a non-empty path string')
-    else:
+    elif 'parts' in spec:
         if not isinstance(spec['parts'], list) or not spec['parts']:
             raise ValueError(f'prop {label!r}: "parts" must be a non-empty list')
+    else:
+        _validate_gltf_options(spec, label)
     if 'uv_scale' in spec:
         _validate_uv_scale(spec['uv_scale'], label)
 
@@ -219,15 +275,14 @@ def _check_clearance(
             )
 
 
-def _resolve_source_obj(raw_path: str, route_dir: Path | None, label: str) -> Path:
+def _resolve_source_file(raw_path: str, route_dir: Path | None, label: str, kind: str) -> Path:
     path = Path(raw_path)
-    if not path.is_absolute():
-        if route_dir is not None:
-            candidate = route_dir / path
-            if candidate.is_file():
-                path = candidate
+    if not path.is_absolute() and route_dir is not None:
+        candidate = route_dir / path
+        if candidate.is_file():
+            path = candidate
     if not path.is_file():
-        raise ValueError(f'prop {label!r}: OBJ file not found: {raw_path}')
+        raise ValueError(f'prop {label!r}: {kind} file not found: {raw_path}')
     return path.resolve()
 
 
@@ -259,7 +314,7 @@ def _materialize_def(
 ) -> tuple[str, list[Triangle], set[str], int]:
     _validate_def_schema(spec, label)
     if 'obj' in spec:
-        src = _resolve_source_obj(spec['obj'], route_dir, label)
+        src = _resolve_source_file(spec['obj'], route_dir, label, 'OBJ')
         if src in external_cache:
             return external_cache[src]
         filename = _unique_filename(out, src.stem, used_files, salt=str(src))
@@ -289,7 +344,14 @@ def _build_clearance_space(layout, assets):
     return space
 
 
-def prepare(
+def _chunk_bbox(tris: list[Triangle]) -> Box | None:
+    pts = [p for t in tris for p in t.points]
+    if not pts:
+        return None
+    return bounds(pts)
+
+
+def prepare_assets(
     route: dict,
     layout,
     out: Path,
@@ -297,21 +359,29 @@ def prepare(
     *,
     assets=None,
     route_dir: Path | None = None,
-) -> list[dict]:
-    """Builds/copies, validates, and clearance-checks custom props in route."""
+    external_shadow_receivers: list[Box] | None = None,
+) -> PreparedAssets:
+    """Prepare custom embedded materials, procedural/OBJ/glTF props, and explicit glTF anchors."""
+    raw_materials = route.get('materials', [])
     raw_defs = route.get('prop_defs', {})
     raw_props = route.get('props', [])
-    if not raw_defs and not raw_props:
-        return []
+    if not raw_materials and not raw_defs and not raw_props:
+        return PreparedAssets(props=[], custom_materials=[], anchors=[])
     if not isinstance(raw_defs, dict):
         raise ValueError('prop_defs must be a JSON object')
     if not isinstance(raw_props, list):
         raise ValueError('props must be a JSON list')
 
-    valid_materials = {m['name'] for m in presets}
     used_files: set[str] = set()
+    custom_materials, valid_materials = prepare_custom_materials(
+        raw_materials, out, presets, route_dir=route_dir, used_files=used_files
+    )
+    custom_mat_names = {m['name'] for m in custom_materials}
+
     external_cache: dict[Path, tuple[str, list[Triangle], set[str], int]] = {}
     compiled_defs: dict[str, tuple[str, list[Triangle], set[str], int]] = {}
+    gltf_mat_cache: dict[tuple[Path, bool, tuple[tuple[str, str], ...]], dict[str, str]] = {}
+    shadow_boxes: list[Box] = list(external_shadow_receivers) if external_shadow_receivers else []
 
     validated_defs: dict[str, dict] = {}
     for def_name, spec in raw_defs.items():
@@ -327,7 +397,8 @@ def prepare(
 
     space = None
     seen_names: set[str] = set()
-    built: list[dict] = []
+    built: list[dict[str, Any]] = []
+    anchors: list[dict[str, Any]] = []
 
     for index, item in enumerate(raw_props):
         if not isinstance(item, dict):
@@ -340,40 +411,11 @@ def prepare(
             raise ValueError(f'props[{index}] requires a non-empty string "name"')
         if name in seen_names:
             raise ValueError(f'duplicate prop name: {name!r}')
-        seen_names.add(name)
 
-        sources = sum(k in item for k in ('def', 'obj', 'parts'))
+        sources = sum(k in item for k in ('def', 'obj', 'parts', 'gltf'))
         if sources != 1:
             raise ValueError(
-                f'prop {name!r} must specify exactly one of "def", "obj", or "parts"'
-            )
-        if 'def' in item:
-            def_name = item['def']
-            if def_name not in validated_defs:
-                raise ValueError(f'prop {name!r} references unknown prop_def: {def_name!r}')
-            if def_name not in compiled_defs:
-                compiled_defs[def_name] = _materialize_def(
-                    validated_defs[def_name],
-                    def_name,
-                    out,
-                    valid_materials,
-                    used_files,
-                    route_dir,
-                    external_cache,
-                    label=f'prop_defs.{def_name}',
-                )
-            filename, tris, mats, verts = compiled_defs[def_name]
-        else:
-            spec = {k: item[k] for k in ('obj', 'parts', 'uv_scale') if k in item}
-            filename, tris, mats, verts = _materialize_def(
-                spec,
-                name,
-                out,
-                valid_materials,
-                used_files,
-                route_dir,
-                external_cache,
-                label=name,
+                f'prop {name!r} must specify exactly one of "def", "obj", "parts", or "gltf"'
             )
 
         raw_pos = item.get('position', [0.0, 0.0, 0.0])
@@ -405,6 +447,127 @@ def prepare(
         if clearance not in CLEARANCE_MODES:
             raise ValueError(f'prop {name!r}: unknown clearance mode {clearance!r}')
 
+        resolved_spec: dict[str, Any]
+        if 'def' in item:
+            def_name = item['def']
+            if def_name not in validated_defs:
+                raise ValueError(f'prop {name!r} references unknown prop_def: {def_name!r}')
+            resolved_spec = dict(validated_defs[def_name])
+            for override_key in ('node', 'scale', 'import_materials', 'material_map', 'max_vertices'):
+                if override_key in item:
+                    resolved_spec[override_key] = item[override_key]
+        else:
+            resolved_spec = {
+                k: item[k]
+                for k in (
+                    'obj',
+                    'parts',
+                    'gltf',
+                    'node',
+                    'scale',
+                    'import_materials',
+                    'material_map',
+                    'max_vertices',
+                    'uv_scale',
+                )
+                if k in item
+            }
+
+        if 'gltf' in resolved_spec:
+            _validate_gltf_options(resolved_spec, name)
+            gltf_src = _resolve_source_file(resolved_spec['gltf'], route_dir, name, 'glTF')
+            imp_mats = bool(resolved_spec.get('import_materials', True))
+            explicit_map = dict(resolved_spec.get('material_map') or {})
+            mat_cache_key = (gltf_src, imp_mats, tuple(sorted(explicit_map.items())))
+            merged_map = dict(gltf_mat_cache.get(mat_cache_key, {}))
+            merged_map.update(explicit_map)
+            res = import_gltf_asset(
+                gltf_src,
+                out,
+                name=name,
+                valid_materials=valid_materials,
+                used_files=used_files,
+                position=(position[0], position[1], position[2]),
+                turn=turn,
+                scale=float(resolved_spec.get('scale', 1.0)),
+                visible=visible,
+                collision=collision,
+                sound=sound,
+                shadow=shadow,
+                node_filter=resolved_spec.get('node'),
+                import_materials=imp_mats,
+                material_map=merged_map or None,
+                material_prefix=item.get('def') or name,
+                max_vertices=int(resolved_spec.get('max_vertices', MAX_CKMESH_VERTICES)),
+                external_shadow_receivers=shadow_boxes,
+            )
+            gltf_mat_cache.setdefault(mat_cache_key, {}).update(res.material_bindings)
+            for cm in res.custom_materials:
+                if cm['name'] not in custom_mat_names:
+                    custom_materials.append(cm)
+                    custom_mat_names.add(cm['name'])
+            anchors.extend(res.anchors)
+            seen_names.add(name)
+
+            for chunk in res.chunks:
+                if chunk.name != name and chunk.name in seen_names:
+                    raise ValueError(f'duplicate prop chunk name: {chunk.name!r}')
+                seen_names.add(chunk.name)
+                do_check = (chunk.collision == 'none') if clearance == 'auto' else (clearance == 'check')
+                if do_check:
+                    if space is None:
+                        space = _build_clearance_space(layout, assets)
+                    _check_clearance(chunk.name, chunk.world_triangles, [0.0, 0.0, 0.0], 0.0, space)
+                if 'Shadow' in chunk.groups:
+                    cbox = _chunk_bbox(chunk.world_triangles)
+                    if cbox is not None:
+                        shadow_boxes.append(cbox)
+                record: dict[str, Any] = {
+                    'name': chunk.name,
+                    'obj': chunk.obj,
+                    'position': chunk.position,
+                    'turn': chunk.turn,
+                    'visible': chunk.visible,
+                    'collision': chunk.collision,
+                    'groups': chunk.groups,
+                    'clearance': 'check' if do_check else 'allow',
+                    'materials': chunk.materials,
+                    'vertices': chunk.vertices,
+                    'triangles': chunk.triangles,
+                    'source_gltf': gltf_src.name,
+                }
+                if chunk.name != name:
+                    record['chunk_of'] = name
+                built.append(record)
+            continue
+
+        seen_names.add(name)
+        if 'def' in item:
+            def_name = item['def']
+            if def_name not in compiled_defs:
+                compiled_defs[def_name] = _materialize_def(
+                    validated_defs[def_name],
+                    def_name,
+                    out,
+                    valid_materials,
+                    used_files,
+                    route_dir,
+                    external_cache,
+                    label=f'prop_defs.{def_name}',
+                )
+            filename, tris, mats, verts = compiled_defs[def_name]
+        else:
+            filename, tris, mats, verts = _materialize_def(
+                resolved_spec,
+                name,
+                out,
+                valid_materials,
+                used_files,
+                route_dir,
+                external_cache,
+                label=name,
+            )
+
         groups = _resolve_groups(collision, sound, shadow)
         do_check = (collision == 'none') if clearance == 'auto' else (clearance == 'check')
         if do_check:
@@ -427,4 +590,17 @@ def prepare(
                 'triangles': len(tris),
             }
         )
-    return built
+    return PreparedAssets(props=built, custom_materials=custom_materials, anchors=anchors)
+
+
+def prepare(
+    route: dict,
+    layout,
+    out: Path,
+    presets: list[dict],
+    *,
+    assets=None,
+    route_dir: Path | None = None,
+) -> list[dict]:
+    """Builds/copies, validates, and clearance-checks custom props in route."""
+    return prepare_assets(route, layout, out, presets, assets=assets, route_dir=route_dir).props

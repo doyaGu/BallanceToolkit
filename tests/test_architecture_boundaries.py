@@ -416,6 +416,7 @@ class BoundaryFixRegressionTests(unittest.TestCase):
         ident = project.tools_identity()
         for spec_name in (
             'ballance/specs/game_rules.json',
+            'ballance/specs/gltf_rules.json',
             'ballance/specs/physics_calibration.json',
             'ballance/specs/piece_catalog.json',
             'ballance/specs/plan_archetypes.json',

@@ -89,8 +89,9 @@ def build_manifest(
     towers: list[list[float]],
     sticks: list[list[float]],
     props: list[dict] | None = None,
+    custom_materials: list[dict] | None = None,
 ) -> dict:
-    """The manifest, with materials from presets (ballance.game.materials)."""
+    """The manifest, with materials from presets (ballance.game.materials) and custom_materials."""
     manifest = Manifest()
     _markers(manifest, assets, layout)
     _floors(manifest, assets, layout)
@@ -127,11 +128,20 @@ def build_manifest(
             visible=False,
         )
         manifest.materials.add('SkyLayer')
+    material_by_name = {m['name']: m for m in presets}
+    ordered_material_names = [m['name'] for m in presets]
+    for custom in custom_materials or ():
+        cname = custom['name']
+        material_by_name[cname] = custom
+        if cname not in ordered_material_names:
+            ordered_material_names.append(cname)
+    selected_materials = [
+        material_by_name[mname] for mname in ordered_material_names if mname in manifest.materials
+    ]
     return {
         'version': 1,
         'document': {'name': name, 'kind': 'objects'},
-        'materials': [m for m in presets if m['name'] in manifest.materials]
-        + ([] if layout.checkpoints else [FLAMES_TEXTURE]),
+        'materials': selected_materials + ([] if layout.checkpoints else [FLAMES_TEXTURE]),
         # every sector's group, even one with no element in it: without
         # Sector_01 the game never sets the balloon up, and the ball falls
         # through where its planks should be

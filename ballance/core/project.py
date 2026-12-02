@@ -26,6 +26,7 @@ SIDE_FILES = (
     'death_zones.json',
     'scenery_placement.json',
     'props.json',
+    'gltf_anchors.json',
     'source_map.json',
     'connections.json',
     'spatial_constraints.json',
@@ -203,6 +204,17 @@ def inputs(folder: Path) -> list[str]:
             mesh = (obj.get('mesh') or {}).get('obj')
             if mesh:
                 files.add(mesh)
+    for mat in manifest.get('materials', []):
+        if not isinstance(mat, dict):
+            continue
+        if str(mat.get('texture_save', 'embedded')).lower() == 'external':
+            continue
+        tex = mat.get('texture')
+        if isinstance(tex, str) and tex:
+            files.add(tex)
+        for slot in mat.get('textures') or ():
+            if isinstance(slot, str) and slot:
+                files.add(slot)
     files.update(name for name in SIDE_FILES if (folder / name).is_file())
     files.update(native_dynamics_dependencies(folder))
     return sorted(files)

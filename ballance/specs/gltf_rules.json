@@ -1,0 +1,93 @@
+{
+  "schema_version": 1,
+  "coordinate_system": {
+    "gltf_handedness": "right",
+    "virtools_handedness": "left",
+    "z_flip": true,
+    "reverse_winding": true
+  },
+  "anchor_prefixes": [
+    { "prefix": "CHECKPOINT_", "kind": "checkpoint" },
+    { "prefix": "BALLOON_", "kind": "balloon" },
+    { "prefix": "PASSAGE_", "kind": "passage" },
+    { "prefix": "STOPPER_", "kind": "stopper" },
+    { "prefix": "ANCHOR_", "kind": "anchor" },
+    { "prefix": "START_", "kind": "start" },
+    { "prefix": "RESET_", "kind": "reset" },
+    { "prefix": "PORT_", "kind": "port" },
+    { "prefix": "ELEM_", "kind": "element" },
+    { "prefix": "PC_", "kind": "checkpoint" },
+    { "prefix": "PS_", "kind": "start" },
+    { "prefix": "PR_", "kind": "reset" },
+    { "prefix": "PE_", "kind": "balloon" },
+    { "prefix": "P_", "kind": "element" }
+  ],
+  "role_prefixes": [
+    { "prefix": "COL_RAILING_", "collision": "railing", "sound": "auto", "shadow": false, "visible": true },
+    { "prefix": "COL_STOPPER_", "collision": "stopper", "sound": "none", "shadow": false, "visible": false },
+    { "prefix": "COL_FLOOR_", "collision": "floor", "sound": "auto", "shadow": "auto", "visible": true },
+    { "prefix": "COL_WOOD_", "collision": "wood", "sound": "auto", "shadow": "auto", "visible": true },
+    { "prefix": "COL_RAIL_", "collision": "rail", "sound": "auto", "shadow": false, "visible": true },
+    { "prefix": "VIS_", "collision": "none", "sound": "none", "shadow": false, "visible": true }
+  ],
+  "texture_policy": {
+    "allowed_extensions": [".png", ".bmp", ".tga", ".jpg", ".jpeg"],
+    "mime_to_extension": {
+      "image/png": ".png",
+      "image/jpeg": ".jpg",
+      "image/jpg": ".jpg",
+      "image/bmp": ".bmp",
+      "image/x-ms-bmp": ".bmp",
+      "image/tga": ".tga",
+      "image/x-tga": ".tga"
+    },
+    "default_save": "embedded",
+    "default_format_opaque": "rgb565",
+    "default_format_alpha": "argb8888",
+    "valid_formats": ["argb8888", "rgb888", "rgb565", "argb1555", "argb4444"],
+    "valid_save_modes": ["embedded", "external"]
+  },
+  "diagnostic_layers": {
+    "default_layers": ["death_zones", "passages", "markers", "anchors", "shadow_chunks"],
+    "layers": {
+      "death_zones": {
+        "node_name": "DIAG_DeathZones",
+        "color": [0.95, 0.15, 0.15, 0.28],
+        "double_sided": true,
+        "description": "DepthTestCubes and fall-zone boxes"
+      },
+      "passages": {
+        "node_name": "DIAG_Passages",
+        "color": [0.15, 0.80, 0.95, 0.25],
+        "double_sided": true,
+        "description": "Authored passages and spatial clearance corridors"
+      },
+      "markers": {
+        "node_name": "DIAG_Markers",
+        "color": [1.0, 0.82, 0.15, 0.85],
+        "double_sided": true,
+        "description": "Start, checkpoint, reset, balloon, and element markers"
+      },
+      "anchors": {
+        "node_name": "DIAG_Anchors",
+        "color": [0.85, 0.25, 0.95, 0.85],
+        "double_sided": true,
+        "description": "Explicit glTF semantic anchors"
+      },
+      "shadow_chunks": {
+        "node_name": "DIAG_ShadowChunks",
+        "color": [0.25, 0.85, 0.35, 0.22],
+        "double_sided": true,
+        "description": "Shadow-group receiver AABB envelopes"
+      },
+      "trace": {
+        "node_name": "DIAG_Trace",
+        "color": [1.0, 0.45, 0.05, 0.95],
+        "double_sided": true,
+        "ribbon_half_width": 0.45,
+        "y_offset": 0.35,
+        "description": "Explicitly supplied ball trajectory trace (--trace only)"
+      }
+    }
+  }
+}

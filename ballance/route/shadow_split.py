@@ -668,6 +668,43 @@ def split_sector_floors(
     return emitted
 
 
+def split_shadow_mesh(
+    mesh: Mesh,
+    external_receivers: list[Box] | None = None,
+    *,
+    max_vertices: int = MAX_MESH_VERTICES,
+) -> list[Mesh]:
+    """Partition an arbitrary world-space Shadow mesh into overlap-free, vertex-bounded chunks."""
+    if mesh.face_count == 0:
+        return []
+    bb = mesh_bbox(mesh)
+    if bb is None:
+        return []
+    ext_boxes = list(external_receivers) if external_receivers else []
+    raw_fragments = [(('mesh', mesh), mesh, bb, mesh.count)]
+    fragments = _subdivide_hazardous_fragments(raw_fragments, ext_boxes)
+    if not fragments:
+        return []
+
+    cell_size = 20.0
+    frag_grid = _index_boxes([box for _, box, _ in fragments], cell_size)
+    ext_grid = _index_boxes(ext_boxes, cell_size)
+    chunks = _pack_shadow_chunks(fragments, frag_grid, ext_boxes, ext_grid, cell_size, max_vertices)
+
+    emitted: list[Mesh] = []
+    for chunk in chunks:
+        combined = _emit_fragment_items([fragments[i][0] for i in chunk.indices])
+        parts = (
+            split_overlapping_faces(extract_faces(combined))
+            if mesh_has_vertical_overlap(combined)
+            else [combined]
+        )
+        for part in parts:
+            if part.face_count:
+                emitted.extend(part.split(max_vertices))
+    return emitted
+
+
 def write_chunked(
     meshes: list[Mesh], stem: str, index: int, out: Path, max_vertices: int = MAX_MESH_VERTICES
 ) -> list[str]:

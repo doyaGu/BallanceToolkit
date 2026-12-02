@@ -39,6 +39,7 @@ from ..game.catalog import (
     ELEMENT_KINDS,
     LEVEL_CLASSES,
     NAMED_GROUPS,
+    RETAIL_TEXTURES,
     SOUND_GROUPS,
     element_kind,
 )
@@ -541,26 +542,75 @@ def _rule_worldaligned_flags(ctx: LevelCheckContext) -> None:
         )
 
 
+_DRIVE_PREFIX_RE = re.compile(r'^[A-Za-z]:')
+
+
+def _unquote_ck_string(value: object) -> str:
+    text = str(value or '').strip()
+    if len(text) >= 2 and text[0] == '"' and text[-1] == '"':
+        return text[1:-1]
+    return text
+
+
+def _has_author_path_leak(filename: str) -> bool:
+    return '/' in filename or '\\' in filename or bool(_DRIVE_PREFIX_RE.match(filename))
+
+
 @LEVEL_CHECK_RULES.decorator('texture_layout')
 def _rule_texture_layout(ctx: LevelCheckContext) -> None:
     if not ctx.names_by_class.get('CKTexture'):
         return
-    bad_textures = []
-    texonly_textures = []
-    missing_ext_filename = []
+    bad_textures: list[str] = []
+    texonly_textures: list[str] = []
+    missing_ext_filename: list[str] = []
+    author_path_leaks: list[str] = []
+    non_retail_external: list[str] = []
+    empty_embedded: list[str] = []
+
     for tex in ctx.nmo.data('object', 'export', '--class', 'CKTexture', str(ctx.level))['objects']:
         tfields = {f['name']: f.get('value') for f in tex['fields']}
+        tex_name = str(tex['name'])
         if tfields.get('has_desired_video_format') and not tfields.get('has_transparent_color'):
-            bad_textures.append(tex['name'])
+            bad_textures.append(tex_name)
         if tfields.get('uses_texonly_identifier'):
-            texonly_textures.append(tex['name'])
-        if 'EXTERNAL' in str(tfields.get('save_options', '')).upper():
-            slots = next(
-                (f.get('items') for f in tex['fields'] if f['name'] == 'slot_filenames'),
-                None,
-            )
-            if slots is not None and not any(slots):
-                missing_ext_filename.append(tex['name'])
+            texonly_textures.append(tex_name)
+
+        raw_slots = next(
+            (f.get('items') for f in tex['fields'] if f['name'] == 'slot_filenames'),
+            None,
+        )
+        clean_slots = [_unquote_ck_string(s) for s in (raw_slots or [])]
+        non_empty_slots = [s for s in clean_slots if s]
+
+        leaked_this_tex = False
+        for slot in non_empty_slots:
+            if _has_author_path_leak(slot):
+                author_path_leaks.append(f'{tex_name} ({slot})')
+                leaked_this_tex = True
+        if tfields.get('has_movie_filename'):
+            movie = _unquote_ck_string(tfields.get('movie_filename'))
+            if movie and _has_author_path_leak(movie):
+                author_path_leaks.append(f'{tex_name} ({movie})')
+                leaked_this_tex = True
+
+        save_opts = str(tfields.get('save_options', '')).upper()
+        bitmap_kind = int(tfields.get('bitmap_kind') or 0)
+        is_embedded = any(tok in save_opts for tok in ('RAWDATA', 'IMAGEFORMAT', 'INCLUDEORIGINALFILE'))
+        if is_embedded:
+            reader_w = int(tfields.get('reader_width') or 0)
+            reader_h = int(tfields.get('reader_height') or 0)
+            if bitmap_kind == 0 or (bitmap_kind == 1 and (reader_w <= 0 or reader_h <= 0)):
+                empty_embedded.append(tex_name)
+
+        is_external = ('EXTERNAL' in save_opts) or (bitmap_kind == 0 and not is_embedded)
+        if is_external:
+            if 'EXTERNAL' in save_opts and raw_slots is not None and not non_empty_slots:
+                missing_ext_filename.append(tex_name)
+            if not leaked_this_tex:
+                for slot in non_empty_slots:
+                    if slot.lower() not in RETAIL_TEXTURES:
+                        non_retail_external.append(f'{tex_name} ({slot})')
+
     if bad_textures:
         ctx.report.add(
             'error',
@@ -575,6 +625,31 @@ def _rule_texture_layout(ctx: LevelCheckContext) -> None:
             'texture_uses_texonly',
             f'{len(texonly_textures)} texture(s) use CK_STATESAVE_TEXONLY instead of '
             f'OLDTEXONLY, which Virtools 2.1 ignores: {", ".join(sorted(texonly_textures)[:10])}',
+        )
+    if author_path_leaks:
+        ctx.report.add(
+            'error',
+            'texture_author_path_leak',
+            f'{len(author_path_leaks)} texture(s) embed author-machine directory paths instead of '
+            f'bare retail filenames or embedded payloads: {", ".join(sorted(author_path_leaks)[:10])}',
+            textures=sorted(author_path_leaks),
+        )
+    if non_retail_external:
+        ctx.report.add(
+            'error',
+            'texture_non_retail_external',
+            f'{len(non_retail_external)} external texture(s) are absent from retail Ballance '
+            'Textures/; embed custom textures with texture_save="embedded" for single-file release: '
+            f'{", ".join(sorted(non_retail_external)[:10])}',
+            textures=sorted(non_retail_external),
+        )
+    if empty_embedded:
+        ctx.report.add(
+            'error',
+            'texture_empty_embedded',
+            f'{len(empty_embedded)} embedded texture(s) declare embedded save options without pixel '
+            f'data: {", ".join(sorted(empty_embedded)[:10])}',
+            textures=sorted(empty_embedded),
         )
     if missing_ext_filename:
         ctx.report.add(
