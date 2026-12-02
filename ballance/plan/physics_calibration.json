@@ -1,0 +1,110 @@
+{
+  "schema_version": 1,
+  "classification": "empirically_measured_stable_range",
+  "disclaimer": "Intervals below record empirically verified stable traversal ranges under the stated control policy and frame timing, NOT theoretical zero-failure maxima.",
+  "measurement_environment": {
+    "engine": "libnmo + libivp + retail Gameplay.nmo",
+    "frame_ms": 16.667,
+    "control_policy": "ballance_guide_autopilot",
+    "gravity_per_frame2": 0.018,
+    "max_horiz_speed_per_frame": 0.75
+  },
+  "balls": {
+    "Wood": {
+      "entry_speed_range_u_per_frame": [0.0, 0.65],
+      "surfaces": {
+        "narrow_v_road": {
+          "max_climb_grade": 0.35,
+          "max_descend_grade": 0.45,
+          "min_curve_radius": 8.0
+        },
+        "wide_road": {
+          "max_climb_grade": 0.35,
+          "max_descend_grade": 0.45,
+          "min_curve_radius": 10.0
+        },
+        "floor_path": {
+          "max_climb_grade": 0.32,
+          "max_descend_grade": 0.40,
+          "min_curve_radius": 8.0
+        },
+        "rail": {
+          "max_climb_grade": 0.25,
+          "max_descend_grade": 0.35,
+          "min_curve_radius": 8.0
+        }
+      },
+      "vertical_primitives": {
+        "fan_shaft_rise_range": [0.0, 0.0],
+        "drop_shaft_range": [3.0, 22.0],
+        "helix_min_radius": 12.0,
+        "helix_min_pitch_floor": 10.2,
+        "switchback_min_pair_clearance": 10.2
+      }
+    },
+    "Stone": {
+      "entry_speed_range_u_per_frame": [0.0, 0.55],
+      "surfaces": {
+        "narrow_v_road": {
+          "max_climb_grade": 0.30,
+          "max_descend_grade": 0.40,
+          "min_curve_radius": 10.0
+        },
+        "wide_road": {
+          "max_climb_grade": 0.30,
+          "max_descend_grade": 0.40,
+          "min_curve_radius": 12.0
+        },
+        "floor_path": {
+          "max_climb_grade": 0.28,
+          "max_descend_grade": 0.35,
+          "min_curve_radius": 10.0
+        },
+        "rail": {
+          "max_climb_grade": 0.22,
+          "max_descend_grade": 0.30,
+          "min_curve_radius": 10.0
+        }
+      },
+      "vertical_primitives": {
+        "fan_shaft_rise_range": [0.0, 0.0],
+        "drop_shaft_range": [3.0, 20.0],
+        "helix_min_radius": 14.0,
+        "helix_min_pitch_floor": 10.2,
+        "switchback_min_pair_clearance": 10.2
+      }
+    },
+    "Paper": {
+      "entry_speed_range_u_per_frame": [0.0, 0.60],
+      "surfaces": {
+        "narrow_v_road": {
+          "max_climb_grade": 0.35,
+          "max_descend_grade": 0.45,
+          "min_curve_radius": 8.0
+        },
+        "wide_road": {
+          "max_climb_grade": 0.35,
+          "max_descend_grade": 0.45,
+          "min_curve_radius": 10.0
+        },
+        "floor_path": {
+          "max_climb_grade": 0.32,
+          "max_descend_grade": 0.40,
+          "min_curve_radius": 8.0
+        },
+        "rail": {
+          "max_climb_grade": 0.25,
+          "max_descend_grade": 0.35,
+          "min_curve_radius": 8.0
+        }
+      },
+      "vertical_primitives": {
+        "fan_shaft_rise_range": [0.0, 15.0],
+        "drop_shaft_range": [3.0, 22.0],
+        "helix_min_radius": 12.0,
+        "helix_min_pitch_floor": 10.2,
+        "switchback_min_pair_clearance": 10.2
+      }
+    }
+  }
+}

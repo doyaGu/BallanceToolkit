@@ -559,6 +559,19 @@ def compile_routes_witness(
                 round(min(zs) - hw, 3),
                 round(max(zs) + hw, 3),
             ]
+            trap_wps = list(prefix + br['waypoints_3d'])
+            if trap_mode == 'death':
+                # Drive past the open trap lip so the steering controller does not brake to a
+                # stop right on the edge instead of committing into the drop.
+                eh = last_p['end_heading']
+                ep = last_p['end_pos']
+                trap_wps.append(
+                    [
+                        round(float(ep[0] + eh[0] * 10.0), 4),
+                        round(float(ep[1]), 4),
+                        round(float(ep[2] + eh[1] * 10.0), 4),
+                    ]
+                )
             planned_probes.append(
                 {
                     'probe_id': bid,
@@ -576,7 +589,7 @@ def compile_routes_witness(
                         'min_escape_frames': 30,
                         'min_obs_frames': 120,
                     },
-                    'steer_waypoints_3d': prefix + br['waypoints_3d'],
+                    'steer_waypoints_3d': trap_wps,
                 }
             )
 
