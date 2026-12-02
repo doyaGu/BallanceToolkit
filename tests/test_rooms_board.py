@@ -26,11 +26,18 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from ballance.core.nmo import Nmo
+from ballance.core.obj import Mesh, read_obj
 from ballance.rooms.board import (
     TILE,
     RoomBoard,
     compile_board,
     derive_board_semantics,
+)
+from ballance.rooms.primitives import (
+    add_bordered_floor_box,
+    add_bridge_corridor,
+    add_sloped_corridor,
+    add_textured_box,
 )
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
@@ -198,6 +205,100 @@ class RoomBoardSemanticsAndValidationTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, 'Z-fighting'):
                 compile_board(b, Path(tmp) / 'out', Path(tmp) / 'elem', Path('nmo'))
 
+    def test_floor_corridor_and_wall_uv_alignment_matches_ballance_textures(self):
+        # 1. X-running and Z-running corridors & ramps map Floor_Top_Flat u in [0, 1] ACROSS lane width.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            fm_x, wm_x = Mesh(), Mesh()
+            add_bridge_corridor(fm_x, wm_x, -39.08, 0.0, 1, 0, 5.0, 0.0, width=5.0, walls=True)
+            fm_x.write(root / 'fx.obj')
+            wm_x.write(root / 'wx.obj')
+            top_x = [t for t in read_obj(root / 'fx.obj') if t.material == 'Floor_Top_Flat']
+            self.assertEqual(len(top_x), 2)
+            for tri in top_x:
+                us = [uv[0] for uv in (tri.uvs or ())]
+                self.assertTrue(all(u in (0.0, 1.0) for u in us), f'X corridor u must span [0,1]: {us}')
+                for pt, uv in zip(tri.points, tri.uvs or ()):
+                    expected_u = 0.0 if pt[2] < 0.0 else 1.0
+                    self.assertAlmostEqual(uv[0], expected_u, places=5)
+            # Wall tops use Floor_Top_Boderless (never misaligned Floor_Top_Flat speckles).
+            wall_top_mats = {
+                t.material for t in read_obj(root / 'wx.obj') if t.normals and t.normals[0][1] > 0.9
+            }
+            self.assertEqual(wall_top_mats, {'Floor_Top_Boderless'})
+
+            # Sloped Z-running ramp off the 5u grid (x in [32.5, 37.5]) must map u in [0, 1], NOT [6.5, 7.5]!
+            fm_z, wm_z = Mesh(), Mesh()
+            add_sloped_corridor(fm_z, wm_z, 35.0, -79.39, 0, -1, 8.0, -2.5, -4.5, width=5.0, walls=True)
+            fm_z.write(root / 'fz.obj')
+            top_z = [t for t in read_obj(root / 'fz.obj') if t.material == 'Floor_Top_Flat']
+            self.assertEqual(len(top_z), 2)
+            for tri in top_z:
+                us = [uv[0] for uv in (tri.uvs or ())]
+                self.assertEqual(set(round(u, 5) for u in us), {0.0, 1.0})
+
+            # 2. Bordered room floors MUST stay zero-subdivision (EXACTLY 2 top triangles per tile)
+            #    so IVP AddConcaveSurface never gets extra internal floor edges that snag sliding P_Box crates.
+            # 2a. All 4 adjacent-corner orientations MUST emit the EXACT same two triangles
+            #     and vertex order as `add_textured_box` so IVP `AddConcaveSurface` ledges are
+            #     100% bit-identical to unbordered floors (zero box-snag regressions).
+            ref_m = Mesh()
+            add_textured_box(ref_m, 0.0, 7.5, -5.0, 0.0, 0.0, 7.5)
+            ref_m.write(root / 'room_ref.obj')
+            ref_top_pts = [
+                [tuple(round(c, 4) for c in p) for p in t.points]
+                for t in read_obj(root / 'room_ref.obj')
+                if t.normals and t.normals[0][1] > 0.9
+            ]
+            for sides in ({'-x', '-z'}, {'+x', '+z'}, {'-x', '+z'}, {'+x', '-z'}):
+                bm = Mesh()
+                add_bordered_floor_box(
+                    bm, 0.0, 7.5, -5.0, 0.0, 0.0, 7.5, sides, wall_insets={s: 0.5 for s in sides}
+                )
+                obj_p = root / f'room_corner_{"".join(sorted(sides))}.obj'
+                bm.write(obj_p)
+                corner_top = [
+                    t for t in read_obj(obj_p) if t.normals and t.normals[0][1] > 0.9
+                ]
+                self.assertEqual(len(corner_top), 2)
+                self.assertEqual({t.material for t in corner_top}, {'Floor_Top_Border'})
+                got_top_pts = [
+                    [tuple(round(c, 4) for c in p) for p in t.points] for t in corner_top
+                ]
+                self.assertEqual(got_top_pts, ref_top_pts)
+                for tri in corner_top:
+                    for uv in tri.uvs or ():
+                        self.assertLessEqual(uv[0], 0.98 + 1e-6)
+                        self.assertGreaterEqual(uv[0], -0.15)
+
+            # 2b. 2-opposite-side corridor tile: single quad Floor_Top_Flat with u=0/1 at visible walls.
+            cm = Mesh()
+            add_bordered_floor_box(
+                cm, 0.0, 7.5, -5.0, 0.0, 0.0, 7.5, {'-x', '+x'}, wall_insets={'-x': 0.5, '+x': 0.5}
+            )
+            cm.write(root / 'room_corr.obj')
+            corr_top = [
+                t for t in read_obj(root / 'room_corr.obj') if t.normals and t.normals[0][1] > 0.9
+            ]
+            self.assertEqual(len(corr_top), 2)
+            self.assertEqual({t.material for t in corr_top}, {'Floor_Top_Flat'})
+
+            # 3. Tall Floor_Side wall (> 5u) stays 1 single quad per side (8 side tris total, zero mid-wall
+            #    IVP ledge seams) and clamps u in [0, 0.99] so the brick cornice never wraps mid-wall.
+            tm = Mesh()
+            add_textured_box(tm, 0.0, 5.0, -12.0, 0.0, 0.0, 5.0, 'Floor_Top_Boderless', 'Floor_Side')
+            tm.write(root / 'tall.obj')
+            side_tris = [
+                t
+                for t in read_obj(root / 'tall.obj')
+                if t.material == 'Floor_Side' and t.normals and abs(t.normals[0][1]) < 0.1
+            ]
+            self.assertEqual(len(side_tris), 8)
+            for tri in side_tris:
+                for uv in tri.uvs or ():
+                    self.assertGreaterEqual(uv[0], -1e-6)
+                    self.assertLessEqual(uv[0], 0.99 + 1e-6)
+
 
 class RoomBoardLiveCompileAndIvpTests(unittest.TestCase):
     @classmethod
@@ -294,6 +395,77 @@ class RoomBoardLiveCompileAndIvpTests(unittest.TestCase):
                 box_x_open,
                 9.5,
                 f'expected flipped stopper on (B,-x) to allow P_Box into C, got box_x={box_x_open:.2f}',
+            )
+
+    def test_empty_box_pit_triggers_ball_off_instead_of_softlocking(self):
+        if self.game is None:
+            self.skipTest('requires BALLANCE_GAME for live IVP check')
+        from ballance.verify import harness
+
+        b = RoomBoard('EmptyPitDeath', start_ball='Wood')
+        b.set_sector(1)
+        b.add_tile('START', -13.64, 0.0, 0.0, size=14.78, native_pad='Floor_Start')
+        b.add_tile('A', -2.5, 0.0, 0.0, size=TILE, guide_width=6.2)
+        b.add_tile('B', -2.5 + TILE + 6.8, 0.0, 0.0, size=TILE, guide_width=6.2)
+        bx = -2.5 + TILE + 6.8
+        b.add_tile('CP1_IN', bx + TILE / 2.0 + 2.5, 0.0, 0.0, size=5.0, top_mat='Floor_Top_Flat', no_walls=True)
+        b.add_checkpoint('CP_1', bx + TILE / 2.0 + 5.0 + 4.92, 0.0, 0.0, '+x', sector_before=1, sector_after=2)
+        b.set_sector(2)
+        b.add_tile('GOAL', bx + TILE / 2.0 + 5.0 + 9.84 + 2.5, 0.0, 0.0, size=5.0, top_mat='Floor_Top_Flat', no_walls=True)
+        b.set_start('START', '+x')
+        b.set_goal('GOAL', '+x')
+        b.connect('START', 'A', '+x', 'open', sector=1)
+        b.connect('A', 'B', '+x', 'box_pit', pit_id='PIT_TEST', pit_capacity=2, sector=1)
+        b.connect('B', 'CP1_IN', '+x', 'open', sector=1)
+        b.connect('CP1_IN', 'CP_1', '+x', 'open', sector=1)
+        b.connect('CP_1', 'GOAL', '+x', 'open', sector=2)
+
+        with tempfile.TemporaryDirectory(prefix='board-pit-death-') as tmp:
+            root = Path(tmp)
+            res = compile_board(b, root / 'out', self.elements, self.nmo)
+            dz = json.loads((root / 'out' / 'death_zones.json').read_text(encoding='utf-8'))
+            # Must contain an internal pit kill box spanning y in [-10.58, -2.25] inside PIT_TEST.
+            pit_boxes = [
+                box for box in dz['boxes'] if abs(box[3] - (-2.25)) < 1e-4 and box[2] <= -10.0
+            ]
+            self.assertEqual(len(pit_boxes), 1, f'expected 1 internal pit kill box in {dz["boxes"]}')
+
+            base = harness.ensure(Nmo(str(self.nmo)))
+            work = root / 'run'
+            work.mkdir()
+            shutil.copyfile(res['nmo'], work / 'Level_01.NMO')
+            env = {**os.environ, 'NMO_DATA_DIR': str(REPO_ROOT / 'data')}
+            proc = subprocess.run(
+                [
+                    str(self.nmo),
+                    'behavior',
+                    'run',
+                    '--physics',
+                    'ivp',
+                    '--write',
+                    str(work),
+                    '--path',
+                    str(self.game),
+                    '-n',
+                    '1100',
+                    '--steer',
+                    f'-2.5,0;{bx:g},0@320',
+                    '--steer-object',
+                    'Ball_Wood',
+                    str(base),
+                ],
+                cwd=self.game,
+                env=env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stdout[-1500:])
+            self.assertIn(
+                'sends "Ball Off"',
+                proc.stdout,
+                'falling into an empty box_pit must trigger Ball Off respawn instead of softlocking alive',
             )
 
 

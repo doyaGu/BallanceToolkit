@@ -185,7 +185,14 @@ def _apply_keepouts(boxes: list[Box], keepouts: list[dict]) -> list[Box]:
     return out
 
 
-def write_fall_zones(objects: list[dict], out: Path, policy=None, *, layout=None) -> list[str]:
+def write_fall_zones(
+    objects: list[dict],
+    out: Path,
+    policy=None,
+    *,
+    layout=None,
+    extra_boxes: list[Box] | None = None,
+) -> list[str]:
     """Default legacy zones, surface-following zones with recovery volumes, or
     Phase 2B layered support + timing-budgeted inter-layer anti-skip zones.
     The audit lists exact invisible boxes in [x0,x1,y0,y1,z0,z1] order.
@@ -253,13 +260,15 @@ def write_fall_zones(objects: list[dict], out: Path, policy=None, *, layout=None
             policy=cfg,
             under_boxes=under_boxes,
         )
-        boxes = report['boxes']
+        boxes = list(report['boxes'])
+        if extra_boxes:
+            boxes.extend(extra_boxes)
         meshes = []
         for index, box in enumerate(boxes, start=1):
             meshes.append(f'depth{index}.obj')
             write_box(out / meshes[-1], box)
         (out / 'death_zones.json').write_text(
-            json.dumps({'policy': cfg or {'mode': 'layered'}, **report}, indent=2) + '\n',
+            json.dumps({'policy': cfg or {'mode': 'layered'}, **report, 'boxes': boxes}, indent=2) + '\n',
             encoding='utf-8',
         )
         return meshes
@@ -296,6 +305,8 @@ def write_fall_zones(objects: list[dict], out: Path, policy=None, *, layout=None
             opts['margin'],
         )
         boxes = _apply_keepouts(boxes, policy.get('keepouts', []))
+    if extra_boxes:
+        boxes = list(boxes) + list(extra_boxes)
     meshes = []
     for index, box in enumerate(boxes, start=1):
         meshes.append(f'depth{index}.obj')

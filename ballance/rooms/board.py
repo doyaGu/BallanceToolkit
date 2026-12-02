@@ -85,6 +85,7 @@ from .primitives import (
     DirName,
     LinkKind,
     SolidBox,
+    add_bordered_floor_box,
     add_bridge_corridor as _add_bridge_corridor,
     add_convex_quad_prism,
     add_oriented_box as _add_oriented_box,
@@ -477,6 +478,9 @@ class _BoardBuildState:
     fan_housings: list[tuple[list[float], int]] = field(default_factory=list)
     trafo_kinds_used: set[str] = field(default_factory=set)
     checkpoint_tiles: list[Any] = field(default_factory=list)
+    pit_fall_zones: list[tuple[float, float, float, float, float, float]] = field(
+        default_factory=list
+    )
     ramp_counter: int = 0
 
     def get_floor_mesh(self, sec: int, deck: int, tag: str) -> tuple[tuple[int, int, str], Mesh]:
@@ -500,6 +504,43 @@ class _BoardBuildState:
     def next_ramp_tag(self) -> str:
         self.ramp_counter += 1
         return f'ramp_{self.ramp_counter:02d}'
+
+
+def _flush_open_sides(ctx: _BoardBuildState, tile: Any) -> set[DirName]:
+    """Sides of `tile` that touch a coplanar neighbor tile flush across an open/lintel seam."""
+    flush: set[DirName] = set()
+    for dname in ('+x', '-x', '+z', '-z'):
+        if dname not in tile.open_sides:
+            continue
+        adj = ctx.adjacency.get((tile.id, dname))
+        if adj is None:
+            continue
+        nb_id, lk = adj
+        if lk.kind not in ('open', 'lintel'):
+            continue
+        nb = ctx.board.tiles.get(nb_id)
+        if nb is None or nb.native_pad is not None or abs(nb.cy - tile.cy) > 1e-3:
+            continue
+        dx, dz = DIR_VEC[dname]
+        u_ext = _tile_half_extent(tile, dname)
+        v_ext = _tile_half_extent(nb, OPP_DIR[dname])
+        gap = ((nb.cx - dx * v_ext) - (tile.cx + dx * u_ext)) * dx + (
+            (nb.cz - dz * v_ext) - (tile.cz + dz * u_ext)
+        ) * dz
+        if gap <= 0.05:
+            flush.add(dname)
+    return flush
+
+
+def _road_uv_axis(tile: Any) -> Literal['world', 'x', 'z']:
+    """Infer travel axis (`x` or `z`) for an explicitly flat road/apron tile."""
+    has_x = ('+x' in tile.open_sides) or ('-x' in tile.open_sides)
+    has_z = ('+z' in tile.open_sides) or ('-z' in tile.open_sides)
+    if has_x and not has_z:
+        return 'x'
+    if has_z and not has_x:
+        return 'z'
+    return 'x'
 
 
 def _emit_board_tiles(ctx: _BoardBuildState) -> None:
@@ -544,18 +585,76 @@ def _emit_board_tiles(ctx: _BoardBuildState) -> None:
         fkey, floor_mesh = ctx.get_floor_mesh(t.sector, t.deck, _y_band(y))
         wall_mesh = ctx.get_wall_mesh(t.sector, t.deck)
         s0 = len(ctx.solids)
+        wt = _tile_wall_t(t)
+        flush_open = _flush_open_sides(ctx, t)
+        bordered_sides: set[DirName] = {'+x', '-x', '+z', '-z'} - flush_open
+        wall_insets: dict[DirName, float] = {
+            d: (0.0 if (t.no_walls or d in t.open_sides) else wt) for d in ('+x', '-x', '+z', '-z')
+        }
 
         if t.has_fan_hole or t.trafo is not None:
             hx0, hx1 = t.cx - 2.5, t.cx + 2.5
             hz0, hz1 = t.cz - 2.5, t.cz + 2.5
             if hx0 - x0 > 1e-4:
-                add_textured_box(floor_mesh, x0, hx0, y - FLOOR_D, y, z0, z1, t.top_mat, 'Floor_Side', solids=ctx.solids, label=f'floor:{t.id}:W')
+                add_bordered_floor_box(
+                    floor_mesh,
+                    x0,
+                    hx0,
+                    y - FLOOR_D,
+                    y,
+                    z0,
+                    z1,
+                    bordered_sides - {'+x'},
+                    wall_insets={**wall_insets, '+x': 0.0},
+                    interior_mat=t.top_mat,
+                    solids=ctx.solids,
+                    label=f'floor:{t.id}:W',
+                )
             if x1 - hx1 > 1e-4:
-                add_textured_box(floor_mesh, hx1, x1, y - FLOOR_D, y, z0, z1, t.top_mat, 'Floor_Side', solids=ctx.solids, label=f'floor:{t.id}:E')
+                add_bordered_floor_box(
+                    floor_mesh,
+                    hx1,
+                    x1,
+                    y - FLOOR_D,
+                    y,
+                    z0,
+                    z1,
+                    bordered_sides - {'-x'},
+                    wall_insets={**wall_insets, '-x': 0.0},
+                    interior_mat=t.top_mat,
+                    solids=ctx.solids,
+                    label=f'floor:{t.id}:E',
+                )
             if hz0 - z0 > 1e-4:
-                add_textured_box(floor_mesh, hx0, hx1, y - FLOOR_D, y, z0, hz0, t.top_mat, 'Floor_Side', solids=ctx.solids, label=f'floor:{t.id}:S')
+                add_bordered_floor_box(
+                    floor_mesh,
+                    hx0,
+                    hx1,
+                    y - FLOOR_D,
+                    y,
+                    z0,
+                    hz0,
+                    bordered_sides & {'-z'},
+                    wall_insets={'-z': wall_insets['-z']},
+                    interior_mat=t.top_mat,
+                    solids=ctx.solids,
+                    label=f'floor:{t.id}:S',
+                )
             if z1 - hz1 > 1e-4:
-                add_textured_box(floor_mesh, hx0, hx1, y - FLOOR_D, y, hz1, z1, t.top_mat, 'Floor_Side', solids=ctx.solids, label=f'floor:{t.id}:N')
+                add_bordered_floor_box(
+                    floor_mesh,
+                    hx0,
+                    hx1,
+                    y - FLOOR_D,
+                    y,
+                    hz1,
+                    z1,
+                    bordered_sides & {'+z'},
+                    wall_insets={'+z': wall_insets['+z']},
+                    interior_mat=t.top_mat,
+                    solids=ctx.solids,
+                    label=f'floor:{t.id}:N',
+                )
 
             if t.has_fan_hole:
                 ctx.record_floor_solids(fkey, s0)
@@ -577,14 +676,43 @@ def _emit_board_tiles(ctx: _BoardBuildState) -> None:
                 ctx.solids.append((hx0, hx1, y - FLOOR_D, y, hz0, hz1, f'trafo_pad:{t.id}'))
                 ctx.record_floor_solids(fkey, s0)
                 ctx.elements.append((f'P_Trafo_{t.trafo}', [t.cx, y + TRAFO_LIFTS[t.trafo], t.cz], 0.0, t.sector, None))
+        elif t.top_mat == 'Floor_Top_Flat':
+            add_textured_box(
+                floor_mesh,
+                x0,
+                x1,
+                y - FLOOR_D,
+                y,
+                z0,
+                z1,
+                t.top_mat,
+                'Floor_Side',
+                solids=ctx.solids,
+                label=f'floor:{t.id}',
+                top_uv_axis=_road_uv_axis(t),
+            )
+            ctx.record_floor_solids(fkey, s0)
         else:
-            add_textured_box(floor_mesh, x0, x1, y - FLOOR_D, y, z0, z1, t.top_mat, 'Floor_Side', solids=ctx.solids, label=f'floor:{t.id}')
+            add_bordered_floor_box(
+                floor_mesh,
+                x0,
+                x1,
+                y - FLOOR_D,
+                y,
+                z0,
+                z1,
+                bordered_sides,
+                wall_insets=wall_insets,
+                interior_mat=t.top_mat,
+                travel_axis=_road_uv_axis(t),
+                solids=ctx.solids,
+                label=f'floor:{t.id}',
+            )
             ctx.record_floor_solids(fkey, s0)
 
         if t.no_walls:
             continue
 
-        wt = _tile_wall_t(t)
         b_len = 2.0 if t.bevel_entrances else 0.0
         tip_t = 0.08
         has_nx = '-x' not in t.open_sides
@@ -599,33 +727,33 @@ def _emit_board_tiles(ctx: _BoardBuildState) -> None:
                     bev_hi = b_len if (b_len > 0 and ctx.adjacency.get((t.id, '+z')) and ctx.adjacency[(t.id, '+z')][1].kind == 'open') else 0.0
                     za, zb = z0 + bev_lo, z1 - bev_hi
                     if dname == '+x':
-                        add_textured_box(wall_mesh, x1 - wt, x1, y, y + WALL_H, za, zb, 'Floor_Top_Flat', 'Floor_Side', solids=ctx.solids, label=f'wall:{t.id}:+x')
+                        add_textured_box(wall_mesh, x1 - wt, x1, y, y + WALL_H, za, zb, 'Floor_Top_Boderless', 'Floor_Side', solids=ctx.solids, label=f'wall:{t.id}:+x')
                         if bev_lo > 0:
-                            add_convex_quad_prism(wall_mesh, [(x1 - tip_t, z0), (x1, z0), (x1, za), (x1 - wt, za)], y, y + WALL_H, 'Floor_Top_Flat', 'Floor_Side', solids=ctx.solids, label=f'bevel:{t.id}:+x:-z')
+                            add_convex_quad_prism(wall_mesh, [(x1 - tip_t, z0), (x1, z0), (x1, za), (x1 - wt, za)], y, y + WALL_H, 'Floor_Top_Boderless', 'Floor_Side', solids=ctx.solids, label=f'bevel:{t.id}:+x:-z')
                         if bev_hi > 0:
-                            add_convex_quad_prism(wall_mesh, [(x1 - wt, zb), (x1, zb), (x1, z1), (x1 - tip_t, z1)], y, y + WALL_H, 'Floor_Top_Flat', 'Floor_Side', solids=ctx.solids, label=f'bevel:{t.id}:+x:+z')
+                            add_convex_quad_prism(wall_mesh, [(x1 - wt, zb), (x1, zb), (x1, z1), (x1 - tip_t, z1)], y, y + WALL_H, 'Floor_Top_Boderless', 'Floor_Side', solids=ctx.solids, label=f'bevel:{t.id}:+x:+z')
                     else:
-                        add_textured_box(wall_mesh, x0, x0 + wt, y, y + WALL_H, za, zb, 'Floor_Top_Flat', 'Floor_Side', solids=ctx.solids, label=f'wall:{t.id}:-x')
+                        add_textured_box(wall_mesh, x0, x0 + wt, y, y + WALL_H, za, zb, 'Floor_Top_Boderless', 'Floor_Side', solids=ctx.solids, label=f'wall:{t.id}:-x')
                         if bev_lo > 0:
-                            add_convex_quad_prism(wall_mesh, [(x0, z0), (x0 + tip_t, z0), (x0 + wt, za), (x0, za)], y, y + WALL_H, 'Floor_Top_Flat', 'Floor_Side', solids=ctx.solids, label=f'bevel:{t.id}:-x:-z')
+                            add_convex_quad_prism(wall_mesh, [(x0, z0), (x0 + tip_t, z0), (x0 + wt, za), (x0, za)], y, y + WALL_H, 'Floor_Top_Boderless', 'Floor_Side', solids=ctx.solids, label=f'bevel:{t.id}:-x:-z')
                         if bev_hi > 0:
-                            add_convex_quad_prism(wall_mesh, [(x0, zb), (x0 + wt, zb), (x0 + tip_t, z1), (x0, z1)], y, y + WALL_H, 'Floor_Top_Flat', 'Floor_Side', solids=ctx.solids, label=f'bevel:{t.id}:-x:+z')
+                            add_convex_quad_prism(wall_mesh, [(x0, zb), (x0 + wt, zb), (x0 + tip_t, z1), (x0, z1)], y, y + WALL_H, 'Floor_Top_Boderless', 'Floor_Side', solids=ctx.solids, label=f'bevel:{t.id}:-x:+z')
                 else:
                     bev_lo = b_len if (b_len > 0 and not has_nx and ctx.adjacency.get((t.id, '-x')) and ctx.adjacency[(t.id, '-x')][1].kind == 'open') else 0.0
                     bev_hi = b_len if (b_len > 0 and not has_px and ctx.adjacency.get((t.id, '+x')) and ctx.adjacency[(t.id, '+x')][1].kind == 'open') else 0.0
                     xa, xb = x_in0 + bev_lo, x_in1 - bev_hi
                     if dname == '+z':
-                        add_textured_box(wall_mesh, xa, xb, y, y + WALL_H, z1 - wt, z1, 'Floor_Top_Flat', 'Floor_Side', solids=ctx.solids, label=f'wall:{t.id}:+z')
+                        add_textured_box(wall_mesh, xa, xb, y, y + WALL_H, z1 - wt, z1, 'Floor_Top_Boderless', 'Floor_Side', solids=ctx.solids, label=f'wall:{t.id}:+z')
                         if bev_lo > 0:
-                            add_convex_quad_prism(wall_mesh, [(x_in0, z1 - tip_t), (xa, z1 - wt), (xa, z1), (x_in0, z1)], y, y + WALL_H, 'Floor_Top_Flat', 'Floor_Side', solids=ctx.solids, label=f'bevel:{t.id}:+z:-x')
+                            add_convex_quad_prism(wall_mesh, [(x_in0, z1 - tip_t), (xa, z1 - wt), (xa, z1), (x_in0, z1)], y, y + WALL_H, 'Floor_Top_Boderless', 'Floor_Side', solids=ctx.solids, label=f'bevel:{t.id}:+z:-x')
                         if bev_hi > 0:
-                            add_convex_quad_prism(wall_mesh, [(xb, z1 - wt), (x_in1, z1 - tip_t), (x_in1, z1), (xb, z1)], y, y + WALL_H, 'Floor_Top_Flat', 'Floor_Side', solids=ctx.solids, label=f'bevel:{t.id}:+z:+x')
+                            add_convex_quad_prism(wall_mesh, [(xb, z1 - wt), (x_in1, z1 - tip_t), (x_in1, z1), (xb, z1)], y, y + WALL_H, 'Floor_Top_Boderless', 'Floor_Side', solids=ctx.solids, label=f'bevel:{t.id}:+z:+x')
                     else:
-                        add_textured_box(wall_mesh, xa, xb, y, y + WALL_H, z0, z0 + wt, 'Floor_Top_Flat', 'Floor_Side', solids=ctx.solids, label=f'wall:{t.id}:-z')
+                        add_textured_box(wall_mesh, xa, xb, y, y + WALL_H, z0, z0 + wt, 'Floor_Top_Boderless', 'Floor_Side', solids=ctx.solids, label=f'wall:{t.id}:-z')
                         if bev_lo > 0:
-                            add_convex_quad_prism(wall_mesh, [(x_in0, z0), (xa, z0), (xa, z0 + wt), (x_in0, z0 + tip_t)], y, y + WALL_H, 'Floor_Top_Flat', 'Floor_Side', solids=ctx.solids, label=f'bevel:{t.id}:-z:-x')
+                            add_convex_quad_prism(wall_mesh, [(x_in0, z0), (xa, z0), (xa, z0 + wt), (x_in0, z0 + tip_t)], y, y + WALL_H, 'Floor_Top_Boderless', 'Floor_Side', solids=ctx.solids, label=f'bevel:{t.id}:-z:-x')
                         if bev_hi > 0:
-                            add_convex_quad_prism(wall_mesh, [(xb, z0), (x_in1, z0), (x_in1, z0 + tip_t), (xb, z0 + wt)], y, y + WALL_H, 'Floor_Top_Flat', 'Floor_Side', solids=ctx.solids, label=f'bevel:{t.id}:-z:+x')
+                            add_convex_quad_prism(wall_mesh, [(xb, z0), (x_in1, z0), (x_in1, z0 + tip_t), (xb, z0 + wt)], y, y + WALL_H, 'Floor_Top_Boderless', 'Floor_Side', solids=ctx.solids, label=f'bevel:{t.id}:-z:+x')
 
 
 @dataclass(frozen=True)
@@ -719,7 +847,7 @@ def _emit_open_link(ctx: _BoardBuildState, lf: _LinkFrame) -> None:
             tv.cy,
             width=5.0 if is_classic_narrow else 6.5,
             walls=not is_classic_narrow,
-            top_mat='Floor_Top_Flat' if is_classic_narrow else 'Floor_Top_Boderless',
+            top_mat='Floor_Top_Flat',
             solids=ctx.solids,
             label=f'ramp:{lk.u}->{lk.v}',
         )
@@ -738,7 +866,7 @@ def _emit_open_link(ctx: _BoardBuildState, lf: _LinkFrame) -> None:
             lf.y,
             width=5.0 if is_classic_narrow else 6.5,
             walls=not is_classic_narrow,
-            top_mat='Floor_Top_Flat' if is_classic_narrow else 'Floor_Top_Boderless',
+            top_mat='Floor_Top_Flat',
             solids=ctx.solids,
             label=f'corr:{lk.u}->{lk.v}',
         )
@@ -816,7 +944,7 @@ def _emit_box_pit_link(ctx: _BoardBuildState, lf: _LinkFrame) -> None:
                 y - FLOOR_D,
                 -pw,
                 pw,
-                'Floor_Top_Flat',
+                'Floor_Top_Boderless',
                 'Floor_Side',
                 solids=ctx.solids,
                 label=f'pit:{lk.pit_id}:{side_lbl}',
@@ -834,11 +962,34 @@ def _emit_box_pit_link(ctx: _BoardBuildState, lf: _LinkFrame) -> None:
             y + WALL_H,
             c0,
             c1,
-            'Floor_Top_Flat',
+            'Floor_Top_Boderless',
             'Floor_Side',
             solids=ctx.solids,
             label=f'pit:{lk.pit_id}:{side_lbl}',
         )
+    # Place an internal DepthTestCubes kill box inside the pit so a player ball falling into
+    # an empty or half-filled box well triggers clean Ball Off respawn instead of softlocking
+    # alive on the pit floor. Top at `y - 2.25` stays ~0.69u below the worst-case 3D rotated
+    # AABB of a ball rolling across a filled pit (`y + 1.90 - 2*sqrt(3) = y - 1.564`), while
+    # overlapping any ball in an empty/half-filled pit (`y_center <= y - 3.02`) by >= 2.77u.
+    # DepthTestCubes only checks the active player ball, leaving P_Box crates unaffected.
+    a_in = max(0.5, hl - 0.4)
+    c_in = max(0.5, pw - 0.4)
+    corners = [
+        (mid_x + lf.dx * sa + lf.rx * sc, mid_z + lf.dz * sa + lf.rz * sc)
+        for sa in (-a_in, a_in)
+        for sc in (-c_in, c_in)
+    ]
+    ctx.pit_fall_zones.append(
+        (
+            min(p[0] for p in corners),
+            max(p[0] for p in corners),
+            y - depth - 0.5,
+            y - 2.25,
+            min(p[1] for p in corners),
+            max(p[1] for p in corners),
+        )
+    )
 
 
 @LINK_EMITTERS.decorator('plates')
@@ -902,7 +1053,7 @@ def _emit_drawbridge_link(ctx: _BoardBuildState, lf: _LinkFrame) -> None:
                     y + WALL_H,
                     c0,
                     c1,
-                    'Floor_Top_Flat',
+                    'Floor_Top_Boderless',
                     'Floor_Side',
                     solids=ctx.solids,
                     label=f'db_jamb:{lk.latch_id}:{side_lbl}:{side_d}',
@@ -1050,7 +1201,7 @@ def _emit_paper_lift_link(ctx: _BoardBuildState, lf: _LinkFrame) -> None:
                 tu.cy + WALL_H,
                 -c_lintel,
                 c_lintel,
-                'Floor_Top_Flat',
+                'Floor_Top_Boderless',
                 'Floor_Side',
                 solids=ctx.solids,
                 label=f'fan_lintel:{tu.id}:{sdir}',
@@ -1073,7 +1224,7 @@ def _emit_paper_lift_link(ctx: _BoardBuildState, lf: _LinkFrame) -> None:
                 top,
                 -c_ext,
                 c_ext,
-                'Floor_Top_Flat',
+                'Floor_Top_Boderless',
                 'Floor_Side',
                 solids=ctx.solids,
                 label=f'fan_tower:{tu.id}:{sdir}',
@@ -1193,7 +1344,7 @@ def _emit_board_chutes(ctx: _BoardBuildState) -> None:
                         s_top,
                         -c_ext,
                         c_ext,
-                        'Floor_Top_Flat',
+                        'Floor_Top_Boderless',
                         'Floor_Side',
                         solids=solids,
                         label=f'chute:{ch.box_tile}:{sdir}',
@@ -1214,7 +1365,7 @@ def _emit_board_chutes(ctx: _BoardBuildState) -> None:
                 top,
                 -sh_cross,
                 sh_cross,
-                'Floor_Top_Flat',
+                'Floor_Top_Boderless',
                 'Floor_Side',
                 solids=solids,
                 label=f'chute:{ch.box_tile}:far',
@@ -1233,7 +1384,7 @@ def _emit_board_chutes(ctx: _BoardBuildState) -> None:
                     near_top,
                     -sh_cross,
                     sh_cross,
-                    'Floor_Top_Flat',
+                    'Floor_Top_Boderless',
                     'Floor_Side',
                     solids=solids,
                     label=f'chute:{ch.box_tile}:near',
@@ -1256,7 +1407,7 @@ def _emit_board_chutes(ctx: _BoardBuildState) -> None:
                     top,
                     c0,
                     c1,
-                    'Floor_Top_Flat',
+                    'Floor_Top_Boderless',
                     'Floor_Side',
                     solids=solids,
                     label=f'chute:{ch.box_tile}:{side_tag}',
@@ -1515,7 +1666,7 @@ def _assemble_and_pack_board(
     manifest.materials.update(FLOOR_MATERIALS | {'Floor_Wood', 'Floor_Stopper_Wood'})
     manifest.materials.update(f'Floor_Trafo_{k}' for k in ctx.trafo_kinds_used)
 
-    fall_meshes = write_fall_zones(manifest.objects, out_dir)
+    fall_meshes = write_fall_zones(manifest.objects, out_dir, extra_boxes=ctx.pit_fall_zones)
     for idx, mesh_name in enumerate(fall_meshes, start=1):
         manifest.add(f'Quader{idx:02d}', mesh_name, [0.0, 0.0, 0.0], ['DepthTestCubes'], visible=False)
 
