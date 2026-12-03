@@ -146,9 +146,12 @@ def mechanism_labels(
     labels, present = [], {}
     for obj in scene:
         mechanism = mechanism_of(obj.name, obj.groups)
-        if mechanism is None or not obj.triangles:
+        if mechanism is None or obj.triangle_count == 0:
             continue
-        pts = np.array([p for t in obj.triangles for p in t.points])
+        if obj.packed is not None:
+            pts = obj.packed.positions.reshape(-1, 3)
+        else:
+            pts = np.array([p for t in obj.triangles for p in t.points])
         cx, cz = float(pts[:, 0].mean()), float(pts[:, 2].mean())
         if not (x0 <= cx <= x1 and z0 <= cz <= z1):
             continue

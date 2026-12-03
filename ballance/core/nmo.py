@@ -17,6 +17,7 @@ from .nmo_native import (
     NativeMeshView,
     NativeNmo,
     NativeNmoError,
+    NativeSceneGeometry,
     discover_data_dir,
     discover_library,
 )
@@ -212,6 +213,28 @@ class Nmo:
             return None
         try:
             return native.mesh_views(path, include_materials=include_materials)
+        except NativeNmoError:
+            return None
+
+    def extract_scene_geometry(
+        self,
+        path: Path,
+        *,
+        include_hidden: bool = False,
+        derive_normals: bool = True,
+        all_3d_entities: bool = False,
+    ) -> NativeSceneGeometry | None:
+        """Extract flat world-space scene triangle buffers directly in C, or None if unavailable."""
+        native = self._get_native()
+        if native is None or not native.has_scene_extract_api:
+            return None
+        try:
+            return native.extract_scene_geometry(
+                path,
+                include_hidden=include_hidden,
+                derive_normals=derive_normals,
+                all_3d_entities=all_3d_entities,
+            )
         except NativeNmoError:
             return None
 

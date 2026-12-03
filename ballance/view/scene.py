@@ -13,6 +13,7 @@ import shutil
 import tempfile
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 from ..core.nmo import NativeMeshView, Nmo, compose_matrix, field_values, matrix_of, place, turn
 from ..core.obj import Triangle, read_obj
@@ -22,13 +23,101 @@ from ..core.project import mesh_owners, object_mesh
 LEFT_OUT = {'SkyLayer'}
 
 
-@dataclass
+@dataclass(frozen=True, slots=True)
+class PackedGeometry:
+    """Contiguous float32 world-space geometry slice for one `SceneObject`."""
+
+    positions: Any  # np.ndarray (N, 3, 3) float32
+    normals: Any  # np.ndarray (N, 3, 3) float32
+    uvs: Any  # np.ndarray (N, 3, 2) float32
+    tri_material_id: Any  # np.ndarray (N,) uint32
+    tri_material_slot: Any  # np.ndarray (N,) uint32
+    material_names_by_id: dict[int, str]
+    bbox_min: tuple[float, float, float]
+    bbox_max: tuple[float, float, float]
+
+    @property
+    def triangle_count(self) -> int:
+        return int(self.positions.shape[0])
+
+    def material_name(self, mat_id: int, slot: int) -> str | None:
+        if mat_id:
+            return self.material_names_by_id.get(mat_id) or f'material_{slot}'
+        if slot != 0xFFFFFFFF:
+            return f'material_{slot}'
+        return None
+
+
+def _materialize_packed_triangles(packed: PackedGeometry | None) -> list[Triangle]:
+    if packed is None or packed.triangle_count == 0:
+        return []
+    pos_list = packed.positions.tolist()
+    nrm_list = packed.normals.tolist()
+    uv_list = packed.uvs.tolist()
+    mat_ids = packed.tri_material_id.tolist()
+    mat_slots = packed.tri_material_slot.tolist()
+    mat_names = packed.material_names_by_id
+    out: list[Triangle] = []
+    for pts, nrms, uvs, mid, slot in zip(pos_list, nrm_list, uv_list, mat_ids, mat_slots):
+        if mid:
+            mat: str | None = mat_names.get(mid) or f'material_{slot}'
+        elif slot != 0xFFFFFFFF:
+            mat = f'material_{slot}'
+        else:
+            mat = None
+        out.append(
+            Triangle(
+                mat,
+                [tuple(pts[0]), tuple(pts[1]), tuple(pts[2])],
+                [tuple(uvs[0]), tuple(uvs[1]), tuple(uvs[2])],
+                [tuple(nrms[0]), tuple(nrms[1]), tuple(nrms[2])],
+            )
+        )
+    return out
+
+
 class SceneObject:
-    name: str
-    groups: list[str]
-    triangles: list[Triangle]  # in the world
-    at: tuple[float, float, float]  # its position
-    visible: bool = True
+    __slots__ = ('name', 'groups', '_triangles', 'at', 'visible', 'packed')
+
+    def __init__(
+        self,
+        name: str,
+        groups: list[str],
+        triangles: list[Triangle] | None,
+        at: tuple[float, float, float],
+        visible: bool = True,
+        *,
+        packed: PackedGeometry | None = None,
+    ) -> None:
+        self.name = name
+        self.groups = groups
+        self._triangles: list[Triangle] | None = triangles
+        self.at = at
+        self.visible = visible
+        self.packed: PackedGeometry | None = packed
+
+    @property
+    def triangle_count(self) -> int:
+        if self.packed is not None:
+            return self.packed.triangle_count
+        return len(self._triangles) if self._triangles is not None else 0
+
+    @property
+    def triangles(self) -> list[Triangle]:
+        if self._triangles is None:
+            self._triangles = _materialize_packed_triangles(self.packed)
+        return self._triangles
+
+    @triangles.setter
+    def triangles(self, value: list[Triangle]) -> None:
+        self._triangles = value
+        self.packed = None
+
+    def __repr__(self) -> str:
+        return (
+            f'SceneObject(name={self.name!r}, groups={self.groups!r}, '
+            f'triangles={self.triangle_count}, at={self.at!r}, visible={self.visible!r})'
+        )
 
 
 def load(source: Path, nmo: Nmo, hidden: bool = False) -> list[SceneObject]:
@@ -199,7 +288,54 @@ def _mesh_view_indexed(
     return positions, normals, uvs, faces
 
 
+def _load_level_native_extracted(
+    path: Path, nmo: Nmo, hidden: bool = False
+) -> list[SceneObject] | None:
+    extract_fn = getattr(nmo, 'extract_scene_geometry', None)
+    if not callable(extract_fn):
+        return None
+    geom = extract_fn(path, include_hidden=hidden, derive_normals=True)
+    if geom is None:
+        return None
+
+    scene: list[SceneObject] = []
+    positions = geom.positions_xyz
+    normals = geom.normals_xyz
+    uvs = geom.uvs_uv
+    tri_mat_id = geom.tri_material_id
+    tri_mat_slot = geom.tri_material_slot
+    mat_names = geom.material_names_by_id
+    for ent in geom.entities:
+        start = ent.first_triangle
+        end = start + ent.triangle_count
+        packed = PackedGeometry(
+            positions=positions[start:end],
+            normals=normals[start:end],
+            uvs=uvs[start:end],
+            tri_material_id=tri_mat_id[start:end],
+            tri_material_slot=tri_mat_slot[start:end],
+            material_names_by_id=mat_names,
+            bbox_min=ent.bbox_min,
+            bbox_max=ent.bbox_max,
+        )
+        wm = ent.world_matrix
+        scene.append(
+            SceneObject(
+                ent.name,
+                list(ent.groups),
+                None,
+                (wm[12], wm[13], wm[14]),
+                visible=ent.visible,
+                packed=packed,
+            )
+        )
+    return scene
+
+
 def _load_level_native(path: Path, nmo: Nmo, hidden: bool = False) -> list[SceneObject] | None:
+    extracted = _load_level_native_extracted(path, nmo, hidden)
+    if extracted is not None:
+        return extracted
     mesh_views_fn = getattr(nmo, 'mesh_views', None)
     if not callable(mesh_views_fn):
         return None

@@ -21,9 +21,10 @@ from dataclasses import dataclass
 import json
 import os
 from pathlib import Path
+import shutil
 import struct
 import sys
-from typing import Any, Iterator
+from typing import Any, Iterator, Sequence
 import weakref
 
 __all__ = [
@@ -31,19 +32,41 @@ __all__ = [
     'NativeMeshView',
     'NativeNmo',
     'NativeNmoError',
+    'NativeSceneBvh',
+    'NativeSceneEntity',
+    'NativeSceneGeometry',
+    'RASTER_TRI_HAS_TEXTURE',
+    'RASTER_TRI_SMOOTH_NORMALS',
+    'RASTER_TRI_SPECULAR',
+    'SCENE_EXTRACT_ALL_3D_ENTITIES',
+    'SCENE_EXTRACT_DERIVE_NORMALS',
+    'SCENE_EXTRACT_INCLUDE_HIDDEN',
     'VXMESH_PRELITMODE',
     'discover_data_dir',
     'discover_library',
+    'has_native_scene_query',
+    'has_native_scene_raster',
+    'native_raster_ortho',
+    'native_raster_perspective',
 ]
 
 EXPECTED_ABI_VERSION = (0, 3)
 VXMESH_PRELITMODE = 0x00000080
+NMO_CKOBJECT_VISIBLE = 0x01
+RASTER_TRI_SMOOTH_NORMALS = 1 << 0
+RASTER_TRI_SPECULAR = 1 << 1
+RASTER_TRI_HAS_TEXTURE = 1 << 2
+SCENE_EXTRACT_INCLUDE_HIDDEN = 1 << 0
+SCENE_EXTRACT_DERIVE_NORMALS = 1 << 1
+SCENE_EXTRACT_ALL_3D_ENTITIES = 1 << 2
 
 c_bool = ctypes.c_bool
 c_char_p = ctypes.c_char_p
+c_float = ctypes.c_float
 c_int = ctypes.c_int
 c_int32 = ctypes.c_int32
 c_size_t = ctypes.c_size_t
+c_uint8 = ctypes.c_uint8
 c_uint32 = ctypes.c_uint32
 c_uint64 = ctypes.c_uint64
 c_void_p = ctypes.c_void_p
@@ -88,6 +111,37 @@ class NativeMeshView:
             if sys.byteorder != 'little':
                 indices.byteswap()
         return indices
+
+
+@dataclass(frozen=True, slots=True)
+class NativeSceneEntity:
+    """One extracted 3D entity span referencing slices of a `NativeSceneGeometry`."""
+
+    entity_id: int
+    name: str
+    mesh_id: int
+    first_triangle: int
+    triangle_count: int
+    visible: bool
+    visibility_flags: int
+    world_matrix: tuple[float, ...]
+    bbox_min: tuple[float, float, float]
+    bbox_max: tuple[float, float, float]
+    groups: tuple[str, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class NativeSceneGeometry:
+    """Owned flat world-space triangle buffers extracted directly from a libnmo document."""
+
+    entities: tuple[NativeSceneEntity, ...]
+    positions_xyz: Any  # np.ndarray (T, 3, 3) float32
+    normals_xyz: Any  # np.ndarray (T, 3, 3) float32
+    uvs_uv: Any  # np.ndarray (T, 3, 2) float32
+    tri_entity_index: Any  # np.ndarray (T,) uint32
+    tri_material_id: Any  # np.ndarray (T,) uint32
+    tri_material_slot: Any  # np.ndarray (T,) uint32
+    material_names_by_id: dict[int, str]
 
 
 class _ContextDesc(ctypes.Structure):
@@ -183,6 +237,91 @@ class _MeshView(ctypes.Structure):
     ]
 
 
+class _Entity3dView(ctypes.Structure):
+    _fields_ = [
+        ('world_matrix', c_float * 16),
+        ('visibility_flags', c_uint32),
+        ('entity_flags', c_uint32),
+        ('moveable_flags', c_uint32),
+        ('current_mesh_id', c_uint32),
+        ('parent_id', c_uint32),
+    ]
+
+
+class _SceneEntitySpan(ctypes.Structure):
+    _fields_ = [
+        ('entity_id', c_uint32),
+        ('mesh_id', c_uint32),
+        ('first_triangle', c_uint32),
+        ('triangle_count', c_uint32),
+        ('visibility_flags', c_uint32),
+        ('world_matrix', c_float * 16),
+        ('bbox_min', c_float * 3),
+        ('bbox_max', c_float * 3),
+    ]
+
+
+class _SceneGeometryView(ctypes.Structure):
+    _fields_ = [
+        ('entity_count', c_uint32),
+        ('triangle_count', c_uint32),
+        ('entities', POINTER(_SceneEntitySpan)),
+        ('positions_xyz', c_void_p),
+        ('normals_xyz', c_void_p),
+        ('uvs_uv', c_void_p),
+        ('tri_entity_index', c_void_p),
+        ('tri_material_id', c_void_p),
+        ('tri_material_slot', c_void_p),
+    ]
+
+
+class _RasterTexture(ctypes.Structure):
+    _fields_ = [
+        ('rgb', c_void_p),
+        ('width', c_uint32),
+        ('height', c_uint32),
+    ]
+
+
+class _RasterOrthoCamera(ctypes.Structure):
+    _fields_ = [
+        ('rot', c_float * 9),
+        ('bounds', c_float * 6),
+        ('left', c_float),
+        ('top', c_float),
+        ('scale', c_float),
+        ('light', c_float * 3),
+        ('ambient', c_float),
+        ('diffuse', c_float),
+        ('specular_ambient', c_float),
+        ('specular_diffuse', c_float),
+        ('specular_strength', c_float),
+        ('specular_power', c_float),
+        ('background', c_uint8 * 3),
+        ('clear_buffers', c_uint8),
+        ('width', c_uint32),
+        ('height', c_uint32),
+    ]
+
+
+class _RasterPerspCamera(ctypes.Structure):
+    _fields_ = [
+        ('eye', c_float * 3),
+        ('basis', c_float * 9),
+        ('focal_scale', c_float),
+        ('aspect', c_float),
+        ('near_plane', c_float),
+        ('far_plane', c_float),
+        ('light', c_float * 3),
+        ('ambient', c_float),
+        ('diffuse', c_float),
+        ('background', c_uint8 * 3),
+        ('clear_buffers', c_uint8),
+        ('width', c_uint32),
+        ('height', c_uint32),
+    ]
+
+
 _BEHAVIOR_ACTION_FN = ctypes.CFUNCTYPE(c_int32, c_void_p, c_void_p)
 
 _CORE_PROTOTYPES: dict[str, tuple[Any, list[Any]]] = {
@@ -272,7 +411,89 @@ _MESH_VIEW_PROTOTYPES: dict[str, tuple[Any, list[Any]]] = {
     ),
 }
 
-_LOADED_LIBS: dict[str, tuple[ctypes.CDLL, bool, bool]] = {}
+_ENTITY_GROUP_PROTOTYPES: dict[str, tuple[Any, list[Any]]] = {
+    'nmo_document_entity3d_view': (c_int32, [c_void_p, c_uint32, POINTER(_Entity3dView)]),
+    'nmo_document_group_members': (
+        c_int32,
+        [c_void_p, c_uint32, POINTER(c_uint32), c_size_t, POINTER(c_size_t)],
+    ),
+}
+
+_SCENE_EXTRACT_PROTOTYPES: dict[str, tuple[Any, list[Any]]] = {
+    'nmo_document_extract_scene_geometry': (
+        c_int32,
+        [c_void_p, c_uint32, POINTER(c_void_p)],
+    ),
+    'nmo_scene_geometry_destroy': (None, [c_void_p]),
+    'nmo_scene_geometry_view': (c_int32, [c_void_p, POINTER(_SceneGeometryView)]),
+}
+
+_SCENE_QUERY_PROTOTYPES: dict[str, tuple[Any, list[Any]]] = {
+    'nmo_scene_bvh_create': (
+        c_int32,
+        [c_void_p, c_void_p, c_uint32, POINTER(c_void_p)],
+    ),
+    'nmo_scene_bvh_destroy': (None, [c_void_p]),
+    'nmo_scene_bvh_triangle_count': (c_uint32, [c_void_p]),
+    'nmo_scene_bvh_node_count': (c_uint32, [c_void_p]),
+    'nmo_scene_bvh_cast_parallel_batch': (
+        c_int32,
+        [c_void_p, c_void_p, c_uint32, c_float * 3, c_float, c_float, c_void_p, c_void_p],
+    ),
+    'nmo_scene_bvh_cast_rays': (
+        c_int32,
+        [c_void_p, c_void_p, c_void_p, c_uint32, c_float, c_float, c_void_p, c_void_p],
+    ),
+}
+
+_SCENE_RASTER_PROTOTYPES: dict[str, tuple[Any, list[Any]]] = {
+    'nmo_scene_raster_ortho': (
+        c_int32,
+        [
+            c_void_p,
+            c_void_p,
+            c_void_p,
+            c_void_p,
+            c_void_p,
+            c_void_p,
+            c_uint32,
+            c_void_p,
+            c_uint32,
+            POINTER(_RasterOrthoCamera),
+            c_void_p,
+            c_void_p,
+        ],
+    ),
+    'nmo_scene_raster_perspective': (
+        c_int32,
+        [
+            c_void_p,
+            c_void_p,
+            c_uint32,
+            POINTER(_RasterPerspCamera),
+            c_void_p,
+            c_void_p,
+        ],
+    ),
+}
+
+
+@dataclass(frozen=True, slots=True)
+class _LoadedLibrary:
+    cdll: ctypes.CDLL
+    has_edit_api: bool
+    has_mesh_view_api: bool
+    has_entity_group_api: bool
+    has_scene_extract_api: bool
+    has_scene_query_api: bool
+    has_scene_raster_api: bool
+
+
+_LOADED_LIBS: dict[str, _LoadedLibrary] = {}
+
+
+def _is_native_disabled() -> bool:
+    return os.environ.get('NMO_DISABLE_NATIVE', '').strip().lower() in ('1', 'true', 'yes')
 
 
 class NativeNmoError(RuntimeError):
@@ -315,7 +536,7 @@ def discover_data_dir() -> Path | None:
 
 def discover_library(executable: str | None = None) -> Path | None:
     """Discover a shared libnmo library matching the configured CLI executable."""
-    if os.environ.get('NMO_DISABLE_NATIVE', '').strip().lower() in ('1', 'true', 'yes'):
+    if _is_native_disabled():
         return None
     env_lib = os.environ.get('NMO_LIBRARY')
     if env_lib:
@@ -348,7 +569,20 @@ def discover_library(executable: str | None = None) -> Path | None:
     return None
 
 
-def _load_cdll(library_path: Path) -> tuple[ctypes.CDLL, bool, bool]:
+def _bind_optional_prototypes(
+    cdll: ctypes.CDLL,
+    prototypes: dict[str, tuple[Any, list[Any]]],
+) -> bool:
+    for fn_name, (restype, argtypes) in prototypes.items():
+        fn = getattr(cdll, fn_name, None)
+        if fn is None:
+            return False
+        fn.restype = restype
+        fn.argtypes = argtypes
+    return True
+
+
+def _load_cdll(library_path: Path) -> _LoadedLibrary:
     key = str(library_path.resolve())
     cached = _LOADED_LIBS.get(key)
     if cached is not None:
@@ -365,24 +599,70 @@ def _load_cdll(library_path: Path) -> tuple[ctypes.CDLL, bool, bool]:
             f'libnmo ABI {abi[0]}.{abi[1]} at {key} does not match expected '
             f'{EXPECTED_ABI_VERSION[0]}.{EXPECTED_ABI_VERSION[1]}'
         )
-    has_edit_api = True
-    for fn_name, (restype, argtypes) in _EDIT_PROTOTYPES.items():
-        fn = getattr(cdll, fn_name, None)
-        if fn is None:
-            has_edit_api = False
-            break
-        fn.restype = restype
-        fn.argtypes = argtypes
-    has_mesh_view_api = True
-    for fn_name, (restype, argtypes) in _MESH_VIEW_PROTOTYPES.items():
-        fn = getattr(cdll, fn_name, None)
-        if fn is None:
-            has_mesh_view_api = False
-            break
-        fn.restype = restype
-        fn.argtypes = argtypes
-    _LOADED_LIBS[key] = (cdll, has_edit_api, has_mesh_view_api)
-    return cdll, has_edit_api, has_mesh_view_api
+    loaded = _LoadedLibrary(
+        cdll=cdll,
+        has_edit_api=_bind_optional_prototypes(cdll, _EDIT_PROTOTYPES),
+        has_mesh_view_api=_bind_optional_prototypes(cdll, _MESH_VIEW_PROTOTYPES),
+        has_entity_group_api=_bind_optional_prototypes(cdll, _ENTITY_GROUP_PROTOTYPES),
+        has_scene_extract_api=_bind_optional_prototypes(cdll, _SCENE_EXTRACT_PROTOTYPES),
+        has_scene_query_api=_bind_optional_prototypes(cdll, _SCENE_QUERY_PROTOTYPES),
+        has_scene_raster_api=_bind_optional_prototypes(cdll, _SCENE_RASTER_PROTOTYPES),
+    )
+    _LOADED_LIBS[key] = loaded
+    return loaded
+
+
+def _check_lib_status(lib: ctypes.CDLL, status: int, what: str) -> None:
+    if status == 0:
+        return
+    msg_ptr = lib.nmo_last_error_message() if lib.nmo_last_error_code() == status else None
+    detail = _decode_text(msg_ptr) or _decode_text(lib.nmo_error_string(status)) or 'error'
+    raise NativeNmoError(status, f'{what}: {detail}')
+
+
+def _resolve_compute_library(executable: str | None = None) -> _LoadedLibrary | None:
+    """Resolve a shared libnmo handle for stateless scene compute kernels."""
+    if _is_native_disabled():
+        return None
+    if executable:
+        lib_path = discover_library(executable)
+        if lib_path is None:
+            return None
+        try:
+            return _load_cdll(lib_path)
+        except (OSError, ImportError):
+            return None
+
+    env_lib = os.environ.get('NMO_LIBRARY')
+    if env_lib:
+        p = Path(env_lib)
+        if not p.is_file():
+            return None
+        try:
+            return _load_cdll(p)
+        except (OSError, ImportError):
+            return None
+
+    # Reuse the active in-process library if Nmo already loaded one (e.g. from `--nmo`).
+    for loaded in reversed(tuple(_LOADED_LIBS.values())):
+        if loaded.has_scene_query_api or loaded.has_scene_raster_api:
+            return loaded
+
+    candidates: list[str | None] = [
+        os.environ.get('NMO_BIN'),
+        os.environ.get('NMO_TEST_CLI'),
+        shutil.which('nmo'),
+        None,
+    ]
+    for cand in candidates:
+        lib_path = discover_library(cand) if cand else discover_library(None)
+        if lib_path is None:
+            continue
+        try:
+            return _load_cdll(lib_path)
+        except (OSError, ImportError):
+            continue
+    return None
 
 
 class _CachedDocument:
@@ -428,7 +708,14 @@ class NativeNmo:
     ) -> None:
         self.library_path = Path(library_path).resolve()
         self.data_dir = data_dir if data_dir is not None else discover_data_dir()
-        self._lib, self.has_edit_api, self.has_mesh_view_api = _load_cdll(self.library_path)
+        loaded = _load_cdll(self.library_path)
+        self._lib = loaded.cdll
+        self.has_edit_api = loaded.has_edit_api
+        self.has_mesh_view_api = loaded.has_mesh_view_api
+        self.has_entity_group_api = loaded.has_entity_group_api
+        self.has_scene_extract_api = loaded.has_scene_extract_api
+        self.has_scene_query_api = loaded.has_scene_query_api
+        self.has_scene_raster_api = loaded.has_scene_raster_api
         self._max_open = max(1, int(max_open))
         self._cache: OrderedDict[tuple[str, int, int], _CachedDocument] = OrderedDict()
 
@@ -468,15 +755,7 @@ class NativeNmo:
         return self._ctx
 
     def _check(self, status: int, what: str) -> None:
-        if status == 0:
-            return
-        msg_ptr = (
-            self._lib.nmo_last_error_message()
-            if self._lib.nmo_last_error_code() == status
-            else None
-        )
-        detail = _decode_text(msg_ptr) or _decode_text(self._lib.nmo_error_string(status)) or 'error'
-        raise NativeNmoError(status, f'{what}: {detail}')
+        _check_lib_status(self._lib, status, what)
 
     def invalidate(self, path: Path | str | None = None) -> None:
         """Evict cached document(s) for `path` (or all cached documents if None)."""
@@ -649,15 +928,59 @@ class NativeNmo:
             return entry.group_dicts
         self._ensure_index(entry)
         assert entry.by_id is not None
-        groups = self.export_class(entry.key[0], 'CKGroup', derived=True)
         records: list[dict[str, Any]] = []
+        if self.has_entity_group_api:
+            try:
+                grp_objs = self._matching_objects(entry, 'CKGroup', derived=True)
+            except NativeNmoError:
+                grp_objs = []
+            for grp in grp_objs:
+                gid = int(grp['id'])
+                total = c_size_t(0)
+                self._check(
+                    self._lib.nmo_document_group_members(
+                        entry.handle, gid, None, 0, ctypes.byref(total)
+                    ),
+                    f'Cannot read group {gid} member count',
+                )
+                n_mem = int(total.value)
+                member_ids: list[int] = []
+                if n_mem > 0:
+                    buf = (c_uint32 * n_mem)()
+                    self._check(
+                        self._lib.nmo_document_group_members(
+                            entry.handle, gid, buf, n_mem, ctypes.byref(total)
+                        ),
+                        f'Cannot read group {gid} members',
+                    )
+                    member_ids = [int(mid) for mid in buf]
+                members: list[dict[str, Any]] = []
+                for mid in member_ids:
+                    info = entry.by_id.get(mid)
+                    if info is not None:
+                        _, mcls, mname = info
+                        members.append({'id': mid, 'class': mcls or '-', 'name': mname})
+                    else:
+                        members.append({'id': mid, 'class': '-', 'name': ''})
+                records.append(
+                    {
+                        'id': gid,
+                        'name': str(grp.get('name') or ''),
+                        'member_count': len(members),
+                        'members': members,
+                    }
+                )
+            entry.group_dicts = records
+            return records
+
+        groups = self.export_class(entry.key[0], 'CKGroup', derived=True)
         for grp in groups:
-            member_ids: list[int] = []
+            member_ids = []
             for field in grp.get('fields', []):
                 if field.get('name') == 'object_ids':
                     member_ids = [int(mid) for mid in (field.get('items') or ())]
                     break
-            members: list[dict[str, Any]] = []
+            members = []
             for mid in member_ids:
                 info = entry.by_id.get(mid)
                 if info is not None:
@@ -853,6 +1176,125 @@ class NativeNmo:
         entry.mesh_list_cache = out
         return [dict(m) for m in out]
 
+    def extract_scene_geometry(
+        self,
+        path: Path | str,
+        *,
+        include_hidden: bool = False,
+        derive_normals: bool = True,
+        all_3d_entities: bool = False,
+    ) -> NativeSceneGeometry:
+        """Extract flat world-space scene triangle arrays directly in C without JSON."""
+        if not self.has_scene_extract_api:
+            raise NativeNmoError(1, 'libnmo scene geometry extraction API unavailable')
+        import numpy as np
+
+        entry = self._open_cached(path)
+        self._ensure_index(entry)
+        assert entry.by_id is not None
+
+        flags = 0
+        if include_hidden:
+            flags |= SCENE_EXTRACT_INCLUDE_HIDDEN
+        if derive_normals:
+            flags |= SCENE_EXTRACT_DERIVE_NORMALS
+        if all_3d_entities:
+            flags |= SCENE_EXTRACT_ALL_3D_ENTITIES
+
+        geom_ptr = c_void_p()
+        self._check(
+            self._lib.nmo_document_extract_scene_geometry(
+                entry.handle, flags, ctypes.byref(geom_ptr)
+            ),
+            f'Cannot extract scene geometry from {path}',
+        )
+        try:
+            view = _SceneGeometryView()
+            self._check(
+                self._lib.nmo_scene_geometry_view(geom_ptr.value, ctypes.byref(view)),
+                f'Cannot view scene geometry for {path}',
+            )
+
+            groups_by_id: dict[int, list[str]] = {}
+            for grp in self._group_records(entry):
+                gname = grp['name']
+                for mem in grp['members']:
+                    groups_by_id.setdefault(int(mem['id']), []).append(gname)
+
+            mat_names_by_id = {
+                oid: name
+                for oid, (_cid, cname, name) in entry.by_id.items()
+                if cname == 'CKMaterial'
+            }
+
+            ent_count = int(view.entity_count)
+            tri_count = int(view.triangle_count)
+
+            entities: list[NativeSceneEntity] = []
+            for i in range(ent_count):
+                span = view.entities[i]
+                eid = int(span.entity_id)
+                info = entry.by_id.get(eid)
+                ename = info[2] if info is not None else ''
+                vis_flags = int(span.visibility_flags)
+                entities.append(
+                    NativeSceneEntity(
+                        entity_id=eid,
+                        name=ename,
+                        mesh_id=int(span.mesh_id),
+                        first_triangle=int(span.first_triangle),
+                        triangle_count=int(span.triangle_count),
+                        visible=bool(vis_flags & NMO_CKOBJECT_VISIBLE),
+                        visibility_flags=vis_flags,
+                        world_matrix=tuple(float(span.world_matrix[k]) for k in range(16)),
+                        bbox_min=(
+                            float(span.bbox_min[0]),
+                            float(span.bbox_min[1]),
+                            float(span.bbox_min[2]),
+                        ),
+                        bbox_max=(
+                            float(span.bbox_max[0]),
+                            float(span.bbox_max[1]),
+                            float(span.bbox_max[2]),
+                        ),
+                        groups=tuple(groups_by_id.get(eid, ())),
+                    )
+                )
+
+            if tri_count > 0:
+                positions = np.empty((tri_count, 3, 3), dtype=np.float32)
+                normals = np.empty((tri_count, 3, 3), dtype=np.float32)
+                uvs = np.empty((tri_count, 3, 2), dtype=np.float32)
+                tri_ent = np.empty(tri_count, dtype=np.uint32)
+                tri_mat = np.empty(tri_count, dtype=np.uint32)
+                tri_slot = np.empty(tri_count, dtype=np.uint32)
+                ctypes.memmove(positions.ctypes.data, view.positions_xyz, positions.nbytes)
+                ctypes.memmove(normals.ctypes.data, view.normals_xyz, normals.nbytes)
+                ctypes.memmove(uvs.ctypes.data, view.uvs_uv, uvs.nbytes)
+                ctypes.memmove(tri_ent.ctypes.data, view.tri_entity_index, tri_ent.nbytes)
+                ctypes.memmove(tri_mat.ctypes.data, view.tri_material_id, tri_mat.nbytes)
+                ctypes.memmove(tri_slot.ctypes.data, view.tri_material_slot, tri_slot.nbytes)
+            else:
+                positions = np.empty((0, 3, 3), dtype=np.float32)
+                normals = np.empty((0, 3, 3), dtype=np.float32)
+                uvs = np.empty((0, 3, 2), dtype=np.float32)
+                tri_ent = np.empty(0, dtype=np.uint32)
+                tri_mat = np.empty(0, dtype=np.uint32)
+                tri_slot = np.empty(0, dtype=np.uint32)
+
+            return NativeSceneGeometry(
+                entities=tuple(entities),
+                positions_xyz=positions,
+                normals_xyz=normals,
+                uvs_uv=uvs,
+                tri_entity_index=tri_ent,
+                tri_material_id=tri_mat,
+                tri_material_slot=tri_slot,
+                material_names_by_id=mat_names_by_id,
+            )
+        finally:
+            self._lib.nmo_scene_geometry_destroy(geom_ptr.value)
+
     def export_gltf(
         self,
         path: Path | str,
@@ -1012,3 +1454,393 @@ class NativeNmo:
             self.invalidate(out_resolved)
         finally:
             self._lib.nmo_edit_plan_manifest_dispose(ctypes.byref(manifest))
+
+
+def has_native_scene_query(executable: str | None = None) -> bool:
+    """Return True when the active shared libnmo exposes `nmo_scene_bvh_*`."""
+    loaded = _resolve_compute_library(executable)
+    return bool(loaded is not None and loaded.has_scene_query_api)
+
+
+def has_native_scene_raster(executable: str | None = None) -> bool:
+    """Return True when the active shared libnmo exposes `nmo_scene_raster_*`."""
+    loaded = _resolve_compute_library(executable)
+    return bool(loaded is not None and loaded.has_scene_raster_api)
+
+
+class NativeSceneBvh:
+    """Owned handle to a libnmo binned-SAH flat BVH for fast batch raycasting."""
+
+    def __init__(self, lib: ctypes.CDLL, handle: int) -> None:
+        self._lib = lib
+        self._handle: int | None = int(handle)
+        self._finalizer = weakref.finalize(self, lib.nmo_scene_bvh_destroy, self._handle)
+
+    @classmethod
+    def create(
+        cls,
+        triangles_xyz: Any,
+        object_ids: Any = None,
+        *,
+        executable: str | None = None,
+    ) -> NativeSceneBvh | None:
+        """Build a native BVH over `(N, 3, 3)` or `(N, 9)` float32 triangles, or return None."""
+        loaded = _resolve_compute_library(executable)
+        if loaded is None or not loaded.has_scene_query_api:
+            return None
+        import numpy as np
+
+        tris = np.ascontiguousarray(triangles_xyz, dtype=np.float32)
+        if tris.size == 0:
+            tri_count = 0
+            tris_ptr = None
+            ids_arr = None
+            ids_ptr = None
+        else:
+            if tris.ndim == 3 and tris.shape[1:] == (3, 3):
+                tri_count = int(tris.shape[0])
+            elif tris.ndim == 2 and tris.shape[1] == 9:
+                tri_count = int(tris.shape[0])
+            else:
+                raise ValueError(f'Expected triangles shaped (N, 3, 3) or (N, 9), got {tris.shape}')
+            tris_ptr = c_void_p(tris.ctypes.data)
+            if object_ids is not None:
+                ids_arr = np.ascontiguousarray(object_ids, dtype=np.uint32).reshape(-1)
+                if int(ids_arr.shape[0]) != tri_count:
+                    raise ValueError(
+                        f'object_ids length {ids_arr.shape[0]} != triangle count {tri_count}'
+                    )
+                ids_ptr = c_void_p(ids_arr.ctypes.data)
+            else:
+                ids_arr = None
+                ids_ptr = None
+
+        handle = c_void_p()
+        _check_lib_status(
+            loaded.cdll,
+            int(loaded.cdll.nmo_scene_bvh_create(tris_ptr, ids_ptr, tri_count, ctypes.byref(handle))),
+            'Cannot create native scene BVH',
+        )
+        # Keep local buffers alive until C call finishes (reference held above).
+        _ = (tris, ids_arr)
+        return cls(loaded.cdll, int(handle.value))
+
+    def close(self) -> None:
+        """Release the underlying native BVH immediately."""
+        self._finalizer()
+        self._handle = None
+
+    def __enter__(self) -> NativeSceneBvh:
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        self.close()
+
+    def _live_handle(self) -> int:
+        if not self._handle:
+            raise NativeNmoError(1, 'NativeSceneBvh handle is closed')
+        return self._handle
+
+    @property
+    def triangle_count(self) -> int:
+        if not self._handle:
+            return 0
+        return int(self._lib.nmo_scene_bvh_triangle_count(self._handle))
+
+    @property
+    def node_count(self) -> int:
+        if not self._handle:
+            return 0
+        return int(self._lib.nmo_scene_bvh_node_count(self._handle))
+
+    def cast_parallel_batch(
+        self,
+        origins_xyz: Any,
+        direction: Sequence[float] | Any,
+        t_min: float,
+        t_max: float,
+    ) -> tuple[Any, Any]:
+        """Cast `M` parallel rays sharing `direction`; return `(hit_t_f32, hit_obj_i32)`."""
+        import numpy as np
+
+        origins = np.ascontiguousarray(origins_xyz, dtype=np.float32)
+        if origins.size == 0:
+            return np.empty(0, dtype=np.float32), np.empty(0, dtype=np.int32)
+        origins = origins.reshape(-1, 3)
+        ray_count = int(origins.shape[0])
+        out_t = np.empty(ray_count, dtype=np.float32)
+        out_id = np.empty(ray_count, dtype=np.int32)
+        if t_max <= t_min:
+            out_t.fill(float(t_max))
+            out_id.fill(-1)
+            return out_t, out_id
+
+        dir_arr = (c_float * 3)(float(direction[0]), float(direction[1]), float(direction[2]))
+        _check_lib_status(
+            self._lib,
+            int(
+                self._lib.nmo_scene_bvh_cast_parallel_batch(
+                    self._live_handle(),
+                    c_void_p(origins.ctypes.data),
+                    ray_count,
+                    dir_arr,
+                    float(t_min),
+                    float(t_max),
+                    c_void_p(out_t.ctypes.data),
+                    c_void_p(out_id.ctypes.data),
+                )
+            ),
+            'Native BVH parallel raycast failed',
+        )
+        return out_t, out_id
+
+    def cast_rays(
+        self,
+        origins_xyz: Any,
+        dirs_xyz: Any,
+        t_min: float,
+        t_max: float,
+    ) -> tuple[Any, Any]:
+        """Cast `M` general rays with per-ray origins and unit directions."""
+        import numpy as np
+
+        origins = np.ascontiguousarray(origins_xyz, dtype=np.float32)
+        dirs = np.ascontiguousarray(dirs_xyz, dtype=np.float32)
+        if origins.size == 0:
+            return np.empty(0, dtype=np.float32), np.empty(0, dtype=np.int32)
+        origins = origins.reshape(-1, 3)
+        dirs = dirs.reshape(-1, 3)
+        ray_count = int(origins.shape[0])
+        if int(dirs.shape[0]) != ray_count:
+            raise ValueError(f'dirs count {dirs.shape[0]} != origins count {ray_count}')
+        out_t = np.empty(ray_count, dtype=np.float32)
+        out_id = np.empty(ray_count, dtype=np.int32)
+        if t_max <= t_min:
+            out_t.fill(float(t_max))
+            out_id.fill(-1)
+            return out_t, out_id
+
+        _check_lib_status(
+            self._lib,
+            int(
+                self._lib.nmo_scene_bvh_cast_rays(
+                    self._live_handle(),
+                    c_void_p(origins.ctypes.data),
+                    c_void_p(dirs.ctypes.data),
+                    ray_count,
+                    float(t_min),
+                    float(t_max),
+                    c_void_p(out_t.ctypes.data),
+                    c_void_p(out_id.ctypes.data),
+                )
+            ),
+            'Native BVH raycast failed',
+        )
+        return out_t, out_id
+
+
+def native_raster_ortho(
+    triangles_xyz: Any,
+    tri_rgb: Any,
+    *,
+    rot: Any,
+    bounds: Sequence[float],
+    left: float,
+    top: float,
+    scale: float,
+    light: Sequence[float],
+    background: Sequence[int],
+    width: int,
+    height: int,
+    normals_xyz: Any = None,
+    uvs_uv: Any = None,
+    tri_flags: Any = None,
+    tri_tex_ids: Any = None,
+    textures: Sequence[Any] = (),
+    ambient: float = 0.0,
+    diffuse: float = 0.0,
+    specular_ambient: float = 0.0,
+    specular_diffuse: float = 0.0,
+    specular_strength: float = 0.0,
+    specular_power: float = 0.0,
+    clear_buffers: bool = True,
+    out_rgb: Any = None,
+    out_depth: Any = None,
+    executable: str | None = None,
+) -> tuple[Any, Any] | None:
+    """Rasterize orthographic triangles in C via `nmo_scene_raster_ortho`, or return None."""
+    loaded = _resolve_compute_library(executable)
+    if loaded is None or not loaded.has_scene_raster_api:
+        return None
+    import numpy as np
+
+    w, h = int(width), int(height)
+    if out_rgb is None:
+        rgb_buf = np.empty((h, w, 3), dtype=np.uint8)
+    else:
+        rgb_buf = np.ascontiguousarray(out_rgb, dtype=np.uint8)
+    if out_depth is None:
+        depth_buf = np.empty((h, w), dtype=np.float32)
+    else:
+        depth_buf = np.ascontiguousarray(out_depth, dtype=np.float32)
+
+    tris = np.ascontiguousarray(triangles_xyz, dtype=np.float32)
+    tri_count = 0 if tris.size == 0 else int(tris.shape[0])
+    rgb_in = np.ascontiguousarray(tri_rgb, dtype=np.uint8) if tri_count > 0 else None
+    normals_in = (
+        np.ascontiguousarray(normals_xyz, dtype=np.float32)
+        if (tri_count > 0 and normals_xyz is not None)
+        else None
+    )
+    uvs_in = (
+        np.ascontiguousarray(uvs_uv, dtype=np.float32)
+        if (tri_count > 0 and uvs_uv is not None)
+        else None
+    )
+    flags_in = (
+        np.ascontiguousarray(tri_flags, dtype=np.uint8)
+        if (tri_count > 0 and tri_flags is not None)
+        else None
+    )
+    tex_ids_in = (
+        np.ascontiguousarray(tri_tex_ids, dtype=np.int32)
+        if (tri_count > 0 and tri_tex_ids is not None)
+        else None
+    )
+
+    tex_keepalive: list[Any] = []
+    if textures:
+        tex_arr = (_RasterTexture * len(textures))()
+        for i, tex in enumerate(textures):
+            arr = np.ascontiguousarray(tex, dtype=np.uint8)
+            tex_keepalive.append(arr)
+            tex_arr[i] = _RasterTexture(
+                rgb=c_void_p(arr.ctypes.data),
+                width=int(arr.shape[1]),
+                height=int(arr.shape[0]),
+            )
+        tex_ptr = ctypes.cast(tex_arr, c_void_p)
+        tex_count = len(textures)
+    else:
+        tex_arr = None
+        tex_ptr = None
+        tex_count = 0
+
+    rot_flat = np.asarray(rot, dtype=np.float32).reshape(9)
+    cam = _RasterOrthoCamera(
+        rot=(c_float * 9)(*[float(v) for v in rot_flat]),
+        bounds=(c_float * 6)(*[float(v) for v in bounds[:6]]),
+        left=float(left),
+        top=float(top),
+        scale=float(scale),
+        light=(c_float * 3)(float(light[0]), float(light[1]), float(light[2])),
+        ambient=float(ambient),
+        diffuse=float(diffuse),
+        specular_ambient=float(specular_ambient),
+        specular_diffuse=float(specular_diffuse),
+        specular_strength=float(specular_strength),
+        specular_power=float(specular_power),
+        background=(c_uint8 * 3)(int(background[0]), int(background[1]), int(background[2])),
+        clear_buffers=1 if clear_buffers else 0,
+        width=w,
+        height=h,
+    )
+
+    _check_lib_status(
+        loaded.cdll,
+        int(
+            loaded.cdll.nmo_scene_raster_ortho(
+                c_void_p(tris.ctypes.data) if tri_count > 0 else None,
+                c_void_p(normals_in.ctypes.data) if normals_in is not None else None,
+                c_void_p(uvs_in.ctypes.data) if uvs_in is not None else None,
+                c_void_p(rgb_in.ctypes.data) if rgb_in is not None else None,
+                c_void_p(flags_in.ctypes.data) if flags_in is not None else None,
+                c_void_p(tex_ids_in.ctypes.data) if tex_ids_in is not None else None,
+                tri_count,
+                tex_ptr,
+                tex_count,
+                ctypes.byref(cam),
+                c_void_p(rgb_buf.ctypes.data),
+                c_void_p(depth_buf.ctypes.data),
+            )
+        ),
+        'Native orthographic rasterizer failed',
+    )
+    _ = (tris, rgb_in, normals_in, uvs_in, flags_in, tex_ids_in, tex_arr, tex_keepalive)
+    return rgb_buf, depth_buf
+
+
+def native_raster_perspective(
+    triangles_xyz: Any,
+    tri_rgb: Any,
+    *,
+    eye: Sequence[float],
+    basis: Any,
+    focal_scale: float,
+    aspect: float,
+    near_plane: float,
+    far_plane: float,
+    light: Sequence[float],
+    background: Sequence[int],
+    width: int,
+    height: int,
+    ambient: float = 0.0,
+    diffuse: float = 0.0,
+    clear_buffers: bool = True,
+    out_rgb: Any = None,
+    out_inv_depth: Any = None,
+    executable: str | None = None,
+) -> tuple[Any, Any] | None:
+    """Rasterize perspective triangles in C via `nmo_scene_raster_perspective`, or return None."""
+    loaded = _resolve_compute_library(executable)
+    if loaded is None or not loaded.has_scene_raster_api:
+        return None
+    import numpy as np
+
+    w, h = int(width), int(height)
+    if out_rgb is None:
+        rgb_buf = np.empty((h, w, 3), dtype=np.uint8)
+    else:
+        rgb_buf = np.ascontiguousarray(out_rgb, dtype=np.uint8)
+    if out_inv_depth is None:
+        inv_depth_buf = np.empty((h, w), dtype=np.float32)
+    else:
+        inv_depth_buf = np.ascontiguousarray(out_inv_depth, dtype=np.float32)
+
+    tris = np.ascontiguousarray(triangles_xyz, dtype=np.float32)
+    tri_count = 0 if tris.size == 0 else int(tris.shape[0])
+    rgb_in = np.ascontiguousarray(tri_rgb, dtype=np.uint8) if tri_count > 0 else None
+
+    basis_flat = np.asarray(basis, dtype=np.float32).reshape(9)
+    cam = _RasterPerspCamera(
+        eye=(c_float * 3)(float(eye[0]), float(eye[1]), float(eye[2])),
+        basis=(c_float * 9)(*[float(v) for v in basis_flat]),
+        focal_scale=float(focal_scale),
+        aspect=float(aspect),
+        near_plane=float(near_plane),
+        far_plane=float(far_plane),
+        light=(c_float * 3)(float(light[0]), float(light[1]), float(light[2])),
+        ambient=float(ambient),
+        diffuse=float(diffuse),
+        background=(c_uint8 * 3)(int(background[0]), int(background[1]), int(background[2])),
+        clear_buffers=1 if clear_buffers else 0,
+        width=w,
+        height=h,
+    )
+
+    _check_lib_status(
+        loaded.cdll,
+        int(
+            loaded.cdll.nmo_scene_raster_perspective(
+                c_void_p(tris.ctypes.data) if tri_count > 0 else None,
+                c_void_p(rgb_in.ctypes.data) if rgb_in is not None else None,
+                tri_count,
+                ctypes.byref(cam),
+                c_void_p(rgb_buf.ctypes.data),
+                c_void_p(inv_depth_buf.ctypes.data),
+            )
+        ),
+        'Native perspective rasterizer failed',
+    )
+    _ = (tris, rgb_in)
+    return rgb_buf, inv_depth_buf

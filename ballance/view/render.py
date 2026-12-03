@@ -12,12 +12,23 @@ their normals with a highlight.
 
 from __future__ import annotations
 
+from collections import OrderedDict
+from dataclasses import dataclass
 import math
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 from PIL import Image, ImageDraw
 
+from ..core.nmo_native import (
+    RASTER_TRI_HAS_TEXTURE,
+    RASTER_TRI_SMOOTH_NORMALS,
+    RASTER_TRI_SPECULAR,
+    has_native_scene_raster,
+    native_raster_ortho,
+    native_raster_perspective,
+)
 from ..game.catalog import CAMERA_RULES, mechanism_of
 from ..game.materials import textures_by_material
 from .scene import SceneObject
@@ -62,6 +73,7 @@ class Textures:
             self.files = textures_by_material()
             self.names = {p.name.lower(): p for p in folder.iterdir()}
         self.cache: dict[str, np.ndarray | None] = {}
+        self._u8_cache: dict[str, tuple[int, np.ndarray]] = {}
 
     def get(self, material: str | None) -> np.ndarray | None:
         if self.folder is None or material is None:
@@ -73,6 +85,19 @@ class Textures:
                 np.asarray(Image.open(path).convert('RGB'), dtype=np.float32) if path else None
             )
         return self.cache[material]
+
+    def get_u8(self, material: str | None) -> np.ndarray | None:
+        """Return a contiguous uint8 `(H, W, 3)` texture view for native C rasterization."""
+        arr = self.get(material)
+        if arr is None or material is None:
+            return None
+        cached = self._u8_cache.get(material)
+        arr_id = id(arr)
+        if cached is not None and cached[0] == arr_id:
+            return cached[1]
+        u8 = np.ascontiguousarray(np.clip(arr, 0, 255).astype(np.uint8))
+        self._u8_cache[material] = (arr_id, u8)
+        return u8
 
 
 class Camera:
@@ -116,8 +141,365 @@ class Camera:
         return x0 <= point[0] <= x1 and z0 <= point[2] <= z1
 
 
+@dataclass(slots=True)
+class _PackedOrthoScene:
+    triangles_xyz: np.ndarray
+    normals_xyz: np.ndarray | None
+    uvs_uv: np.ndarray | None
+    tri_rgb: np.ndarray
+    tri_flags: np.ndarray
+    tri_tex_ids: np.ndarray
+    textures: list[np.ndarray]
+
+
+@dataclass(slots=True)
+class _PackedPerspScene:
+    triangles_xyz: np.ndarray
+    tri_rgb: np.ndarray
+
+
+_PACK_CACHE_MIN_TRIS = 2048
+_PACK_CACHE_MAX_ENTRIES = 4
+_ORTHO_PACK_CACHE: OrderedDict[Any, _PackedOrthoScene] = OrderedDict()
+_PERSP_PACK_CACHE: OrderedDict[Any, _PackedPerspScene] = OrderedDict()
+
+
+def _scene_cache_sig(scene: list[SceneObject]) -> tuple[tuple[int, int, int, bool, tuple[str, ...]], ...]:
+    return tuple(
+        (
+            id(obj),
+            id(obj.packed) if obj.packed is not None else id(obj.triangles),
+            obj.triangle_count,
+            obj.visible,
+            tuple(obj.groups),
+        )
+        for obj in scene
+    )
+
+
+def _pack_ortho_scene(scene: list[SceneObject], textures: Textures) -> _PackedOrthoScene:
+    total_raw = sum(obj.triangle_count for obj in scene)
+    cache_key: Any = None
+    if total_raw >= _PACK_CACHE_MIN_TRIS:
+        cache_key = (_scene_cache_sig(scene), id(textures), textures.folder)
+        cached = _ORTHO_PACK_CACHE.get(cache_key)
+        if cached is not None:
+            _ORTHO_PACK_CACHE.move_to_end(cache_key)
+            return cached
+
+    tri_chunks: list[np.ndarray] = []
+    nrm_chunks: list[np.ndarray | None] = []
+    uv_chunks: list[np.ndarray | None] = []
+    rgb_chunks: list[np.ndarray] = []
+    flag_chunks: list[np.ndarray] = []
+    tex_id_chunks: list[np.ndarray] = []
+
+    tex_list: list[np.ndarray] = []
+    tex_index_by_mat: dict[str, int] = {}
+    any_normals = False
+    any_uvs = False
+
+    def _tex_id_for(material: str | None) -> int:
+        if material is None or textures.folder is None:
+            return -1
+        existing = tex_index_by_mat.get(material)
+        if existing is not None:
+            return existing
+        u8 = textures.get_u8(material)
+        if u8 is None:
+            tex_index_by_mat[material] = -1
+            return -1
+        tid = len(tex_list)
+        tex_list.append(u8)
+        tex_index_by_mat[material] = tid
+        return tid
+
+    for obj in scene:
+        packed_geom = obj.packed
+        if packed_geom is not None:
+            n = packed_geom.triangle_count
+            if n == 0:
+                continue
+            tri_chunks.append(packed_geom.positions)
+            any_normals = True
+            nrm_chunks.append(packed_geom.normals)
+
+            mids = packed_geom.tri_material_id
+            unique_mids = np.unique(mids)
+            rgb_arr = np.empty((n, 3), dtype=np.uint8)
+            flags_arr = np.full(n, RASTER_TRI_SMOOTH_NORMALS, dtype=np.uint8)
+            tid_arr = np.full(n, -1, dtype=np.int32)
+            obj_has_tex = False
+
+            if unique_mids.size == 1:
+                mid = int(unique_mids[0])
+                slot = int(packed_geom.tri_material_slot[0])
+                mat = packed_geom.material_name(mid, slot)
+                rail = is_rail(obj, mat)
+                col = RAIL if rail else colour_of(obj, mat)
+                tid = -1 if rail else _tex_id_for(mat)
+                rgb_arr[:, 0] = col[0]
+                rgb_arr[:, 1] = col[1]
+                rgb_arr[:, 2] = col[2]
+                flag_val = RASTER_TRI_SMOOTH_NORMALS | (RASTER_TRI_SPECULAR if rail else 0)
+                if tid >= 0:
+                    flag_val |= RASTER_TRI_HAS_TEXTURE
+                    tid_arr.fill(tid)
+                    obj_has_tex = True
+                flags_arr.fill(flag_val)
+            else:
+                for mid_val in unique_mids.tolist():
+                    mask = mids == mid_val
+                    first_idx = int(np.flatnonzero(mask)[0])
+                    mat = packed_geom.material_name(
+                        int(mid_val), int(packed_geom.tri_material_slot[first_idx])
+                    )
+                    rail = is_rail(obj, mat)
+                    col = RAIL if rail else colour_of(obj, mat)
+                    tid = -1 if rail else _tex_id_for(mat)
+                    rgb_arr[mask] = col
+                    flag_val = RASTER_TRI_SMOOTH_NORMALS | (RASTER_TRI_SPECULAR if rail else 0)
+                    if tid >= 0:
+                        flag_val |= RASTER_TRI_HAS_TEXTURE
+                        tid_arr[mask] = tid
+                        obj_has_tex = True
+                    flags_arr[mask] = flag_val
+
+            rgb_chunks.append(rgb_arr)
+            flag_chunks.append(flags_arr)
+            tex_id_chunks.append(tid_arr)
+            if obj_has_tex:
+                any_uvs = True
+                uv_chunks.append(packed_geom.uvs)
+            else:
+                uv_chunks.append(None)
+            continue
+
+        if not obj.triangles:
+            continue
+        tris = [t for t in obj.triangles if len(t.points) == 3]
+        if not tris:
+            continue
+        n = len(tris)
+        pts = np.asarray([t.points for t in tris], dtype=np.float32)
+        tri_chunks.append(pts)
+
+        # Cache per-material shading metadata once per object instead of per triangle.
+        mat_info: dict[str | None, tuple[tuple[int, int, int], bool, int]] = {}
+        rgb_arr = np.empty((n, 3), dtype=np.uint8)
+        flags_arr = np.zeros(n, dtype=np.uint8)
+        tid_arr = np.full(n, -1, dtype=np.int32)
+
+        obj_has_nrm = False
+        obj_has_uv = False
+        nrm_rows: list[Any] | None = None
+        uv_rows: list[Any] | None = None
+
+        for i, tri in enumerate(tris):
+            mat = tri.material
+            info = mat_info.get(mat)
+            if info is None:
+                rail = is_rail(obj, mat)
+                col = RAIL if rail else colour_of(obj, mat)
+                tid = -1 if rail else _tex_id_for(mat)
+                info = (col, rail, tid)
+                mat_info[mat] = info
+            col, rail, tid = info
+            rgb_arr[i, 0] = col[0]
+            rgb_arr[i, 1] = col[1]
+            rgb_arr[i, 2] = col[2]
+
+            flag = RASTER_TRI_SPECULAR if rail else 0
+            if tri.normals is not None and len(tri.normals) == 3:
+                flag |= RASTER_TRI_SMOOTH_NORMALS
+                if not obj_has_nrm:
+                    obj_has_nrm = True
+                    nrm_rows = [((0.0, 0.0, 0.0), (0.0, 0.0, 0.0), (0.0, 0.0, 0.0))] * n
+                assert nrm_rows is not None
+                nrm_rows[i] = tri.normals
+            if tid >= 0 and tri.uvs is not None and len(tri.uvs) == 3:
+                flag |= RASTER_TRI_HAS_TEXTURE
+                tid_arr[i] = tid
+                if not obj_has_uv:
+                    obj_has_uv = True
+                    uv_rows = [((0.0, 0.0), (0.0, 0.0), (0.0, 0.0))] * n
+                assert uv_rows is not None
+                uv_rows[i] = tri.uvs
+            flags_arr[i] = flag
+
+        rgb_chunks.append(rgb_arr)
+        flag_chunks.append(flags_arr)
+        tex_id_chunks.append(tid_arr)
+        if obj_has_nrm and nrm_rows is not None:
+            any_normals = True
+            nrm_chunks.append(np.asarray(nrm_rows, dtype=np.float32))
+        else:
+            nrm_chunks.append(None)
+        if obj_has_uv and uv_rows is not None:
+            any_uvs = True
+            uv_chunks.append(np.asarray(uv_rows, dtype=np.float32))
+        else:
+            uv_chunks.append(None)
+
+    if not tri_chunks:
+        packed = _PackedOrthoScene(
+            triangles_xyz=np.empty((0, 3, 3), dtype=np.float32),
+            normals_xyz=None,
+            uvs_uv=None,
+            tri_rgb=np.empty((0, 3), dtype=np.uint8),
+            tri_flags=np.empty(0, dtype=np.uint8),
+            tri_tex_ids=np.empty(0, dtype=np.int32),
+            textures=[],
+        )
+    else:
+        all_tris = np.ascontiguousarray(np.concatenate(tri_chunks, axis=0), dtype=np.float32)
+        all_rgb = np.ascontiguousarray(np.concatenate(rgb_chunks, axis=0), dtype=np.uint8)
+        all_flags = np.ascontiguousarray(np.concatenate(flag_chunks, axis=0), dtype=np.uint8)
+        all_tids = np.ascontiguousarray(np.concatenate(tex_id_chunks, axis=0), dtype=np.int32)
+        all_nrm: np.ndarray | None = None
+        if any_normals:
+            filled_nrm = [
+                c if c is not None else np.zeros((t.shape[0], 3, 3), dtype=np.float32)
+                for t, c in zip(tri_chunks, nrm_chunks)
+            ]
+            all_nrm = np.ascontiguousarray(np.concatenate(filled_nrm, axis=0), dtype=np.float32)
+        all_uv: np.ndarray | None = None
+        if any_uvs:
+            filled_uv = [
+                c if c is not None else np.zeros((t.shape[0], 3, 2), dtype=np.float32)
+                for t, c in zip(tri_chunks, uv_chunks)
+            ]
+            all_uv = np.ascontiguousarray(np.concatenate(filled_uv, axis=0), dtype=np.float32)
+        packed = _PackedOrthoScene(
+            triangles_xyz=all_tris,
+            normals_xyz=all_nrm,
+            uvs_uv=all_uv,
+            tri_rgb=all_rgb,
+            tri_flags=all_flags,
+            tri_tex_ids=all_tids,
+            textures=tex_list,
+        )
+
+    if cache_key is not None:
+        _ORTHO_PACK_CACHE[cache_key] = packed
+        while len(_ORTHO_PACK_CACHE) > _PACK_CACHE_MAX_ENTRIES:
+            _ORTHO_PACK_CACHE.popitem(last=False)
+    return packed
+
+
+def _pack_persp_scene(scene: list[SceneObject]) -> _PackedPerspScene:
+    total_raw = sum(obj.triangle_count for obj in scene)
+    cache_key: Any = None
+    if total_raw >= _PACK_CACHE_MIN_TRIS:
+        cache_key = _scene_cache_sig(scene)
+        cached = _PERSP_PACK_CACHE.get(cache_key)
+        if cached is not None:
+            _PERSP_PACK_CACHE.move_to_end(cache_key)
+            return cached
+
+    tri_chunks: list[np.ndarray] = []
+    rgb_chunks: list[np.ndarray] = []
+    for obj in scene:
+        if not obj.visible or obj.triangle_count == 0:
+            continue
+        if _POV_IGNORED_GROUPS.intersection(obj.groups):
+            continue
+        if obj.name.startswith('SkyLayer'):
+            continue
+        packed_geom = obj.packed
+        if packed_geom is not None:
+            n = packed_geom.triangle_count
+            tri_chunks.append(packed_geom.positions)
+            mids = packed_geom.tri_material_id
+            unique_mids = np.unique(mids)
+            rgb_arr = np.empty((n, 3), dtype=np.uint8)
+            if unique_mids.size == 1:
+                col = colour_of(
+                    obj,
+                    packed_geom.material_name(
+                        int(unique_mids[0]), int(packed_geom.tri_material_slot[0])
+                    ),
+                )
+                rgb_arr[:, 0] = col[0]
+                rgb_arr[:, 1] = col[1]
+                rgb_arr[:, 2] = col[2]
+            else:
+                for mid_val in unique_mids.tolist():
+                    mask = mids == mid_val
+                    first_idx = int(np.flatnonzero(mask)[0])
+                    col = colour_of(
+                        obj,
+                        packed_geom.material_name(
+                            int(mid_val), int(packed_geom.tri_material_slot[first_idx])
+                        ),
+                    )
+                    rgb_arr[mask] = col
+            rgb_chunks.append(rgb_arr)
+            continue
+
+        tris = [t for t in obj.triangles if len(t.points) == 3]
+        if not tris:
+            continue
+        n = len(tris)
+        tri_chunks.append(np.asarray([t.points for t in tris], dtype=np.float32))
+        mat_cols: dict[str | None, tuple[int, int, int]] = {}
+        rgb_arr = np.empty((n, 3), dtype=np.uint8)
+        for i, tri in enumerate(tris):
+            mat = tri.material
+            col = mat_cols.get(mat)
+            if col is None:
+                col = colour_of(obj, mat)
+                mat_cols[mat] = col
+            rgb_arr[i, 0] = col[0]
+            rgb_arr[i, 1] = col[1]
+            rgb_arr[i, 2] = col[2]
+        rgb_chunks.append(rgb_arr)
+
+    if not tri_chunks:
+        packed = _PackedPerspScene(
+            triangles_xyz=np.empty((0, 3, 3), dtype=np.float32),
+            tri_rgb=np.empty((0, 3), dtype=np.uint8),
+        )
+    else:
+        packed = _PackedPerspScene(
+            triangles_xyz=np.ascontiguousarray(np.concatenate(tri_chunks, axis=0), dtype=np.float32),
+            tri_rgb=np.ascontiguousarray(np.concatenate(rgb_chunks, axis=0), dtype=np.uint8),
+        )
+
+    if cache_key is not None:
+        _PERSP_PACK_CACHE[cache_key] = packed
+        while len(_PERSP_PACK_CACHE) > _PACK_CACHE_MAX_ENTRIES:
+            _PERSP_PACK_CACHE.popitem(last=False)
+    return packed
+
+
 def render(scene: list[SceneObject], textures: Textures, camera: Camera) -> Image.Image:
     """The scene's triangles within the camera's bounds, nearest in front."""
+    if has_native_scene_raster():
+        packed = _pack_ortho_scene(scene, textures)
+        x0, x1, y0, y1, z0, z1 = camera.bounds
+        res = native_raster_ortho(
+            packed.triangles_xyz,
+            packed.tri_rgb,
+            rot=camera.rot,
+            bounds=(x0, x1, y0 - 50.0, y1 + 50.0, z0, z1),
+            left=camera.left,
+            top=camera.top,
+            scale=camera.scale,
+            light=LIGHT,
+            background=BACKGROUND,
+            width=camera.width,
+            height=camera.height,
+            normals_xyz=packed.normals_xyz,
+            uvs_uv=packed.uvs_uv,
+            tri_flags=packed.tri_flags,
+            tri_tex_ids=packed.tri_tex_ids,
+            textures=packed.textures,
+        )
+        if res is not None:
+            rgb_buf, _depth = res
+            return Image.fromarray(rgb_buf)
+
     image = np.full((camera.height, camera.width, 3), BACKGROUND, dtype=np.float32)
     depth = np.full((camera.height, camera.width), -np.inf)
     for obj in scene:
@@ -332,84 +714,107 @@ def render_perspective(
     cyan lookahead road marker.
     """
     w, h = camera.width, camera.height
-    image = np.full((h, w, 3), BACKGROUND, dtype=np.float32)
-    inv_depth = np.zeros((h, w), dtype=np.float64)
-    scale_x = 0.5 * camera.focal_scale * w
-    scale_y = 0.5 * camera.focal_scale * camera.aspect * h
-    cx0, cy0 = 0.5 * w, 0.5 * h
+    inv_depth: np.ndarray | None = None
+    out_img: Image.Image | None = None
+    if has_native_scene_raster():
+        packed = _pack_persp_scene(scene)
+        res = native_raster_perspective(
+            packed.triangles_xyz,
+            packed.tri_rgb,
+            eye=camera.eye,
+            basis=camera.basis,
+            focal_scale=camera.focal_scale,
+            aspect=camera.aspect,
+            near_plane=camera.near,
+            far_plane=camera.far,
+            light=LIGHT,
+            background=BACKGROUND,
+            width=w,
+            height=h,
+        )
+        if res is not None:
+            rgb_buf, inv_depth = res
+            out_img = Image.fromarray(rgb_buf)
 
-    for obj in scene:
-        if not obj.visible or not obj.triangles:
-            continue
-        if _POV_IGNORED_GROUPS.intersection(obj.groups):
-            continue
-        if obj.name.startswith('SkyLayer'):
-            continue
+    if out_img is None or inv_depth is None:
+        image = np.full((h, w, 3), BACKGROUND, dtype=np.float32)
+        inv_depth = np.zeros((h, w), dtype=np.float64)
+        scale_x = 0.5 * camera.focal_scale * w
+        scale_y = 0.5 * camera.focal_scale * camera.aspect * h
+        cx0, cy0 = 0.5 * w, 0.5 * h
 
-        # Vectorized object-level frustum + per-triangle frustum culling.
-        valid_tris = [tri for tri in obj.triangles if len(tri.points) == 3]
-        if not valid_tris:
-            continue
-        p_tris = np.asarray([tri.points for tri in valid_tris], dtype=np.float64)  # (N, 3, 3)
-        flat = p_tris.reshape(-1, 3)
-        c_min = flat.min(axis=0)
-        c_max = flat.max(axis=0)
-        center = 0.5 * (c_min + c_max)
-        radius = 0.5 * float(np.linalg.norm(c_max - c_min))
-        c_cen = camera.to_camera(center)
-        if c_cen[2] + radius < camera.near or c_cen[2] - radius > camera.far:
-            continue
-        # Reject objects completely outside horizontal/vertical FOV cone.
-        max_x_cone = (c_cen[2] + radius) / camera.focal_scale + radius * 1.5
-        max_y_cone = (c_cen[2] + radius) / (camera.focal_scale * camera.aspect) + radius * 1.5
-        if abs(c_cen[0]) > max_x_cone or abs(c_cen[1]) > max_y_cone:
-            continue
-
-        c_tris = camera.to_camera(flat).reshape(-1, 3, 3)  # (N, 3, 3)
-        cz_all = c_tris[:, :, 2]
-        in_z = (cz_all.max(axis=1) >= camera.near) & (cz_all.min(axis=1) <= camera.far)
-        cand_indices = np.flatnonzero(in_z)
-        if cand_indices.size == 0:
-            continue
-
-        for tri_i in cand_indices.tolist():
-            triangle = valid_tris[tri_i]
-            material = triangle[0]
-            p = p_tris[tri_i]
-            c_pts = c_tris[tri_i]
-            normal = np.cross(p[1] - p[0], p[2] - p[0])
-            length = float(np.linalg.norm(normal))
-            if length < 1e-9:
+        for obj in scene:
+            if not obj.visible or not obj.triangles:
                 continue
-            shade = 0.50 + 0.50 * abs(float(np.dot(normal / length, LIGHT)))
-            base_col = np.array(colour_of(obj, material), dtype=np.float32) * shade
+            if _POV_IGNORED_GROUPS.intersection(obj.groups):
+                continue
+            if obj.name.startswith('SkyLayer'):
+                continue
 
-            for tri_c in _clip_near_polygon(c_pts, camera.near):
-                inv_z = 1.0 / tri_c[:, 2]
-                sx = cx0 + (tri_c[:, 0] * inv_z) * scale_x
-                sy = cy0 - (tri_c[:, 1] * inv_z) * scale_y
-                lo_x = int(max(math.floor(sx.min()), 0))
-                hi_x = int(min(math.ceil(sx.max()), w))
-                lo_y = int(max(math.floor(sy.min()), 0))
-                hi_y = int(min(math.ceil(sy.max()), h))
-                if lo_x >= hi_x or lo_y >= hi_y:
-                    continue
-                d = (sy[1] - sy[2]) * (sx[0] - sx[2]) + (sx[2] - sx[1]) * (sy[0] - sy[2])
-                if abs(d) < 1e-9:
-                    continue
-                gx, gy = np.meshgrid(np.arange(lo_x, hi_x) + 0.5, np.arange(lo_y, hi_y) + 0.5)
-                l1 = ((sy[1] - sy[2]) * (gx - sx[2]) + (sx[2] - sx[1]) * (gy - sy[2])) / d
-                l2 = ((sy[2] - sy[0]) * (gx - sx[2]) + (sx[0] - sx[2]) * (gy - sy[2])) / d
-                l3 = 1.0 - l1 - l2
-                inside = (l1 >= -1e-6) & (l2 >= -1e-6) & (l3 >= -1e-6)
-                z_pix = l1 * inv_z[0] + l2 * inv_z[1] + l3 * inv_z[2]
-                region = inv_depth[lo_y:hi_y, lo_x:hi_x]
-                ok = inside & (z_pix > region)
-                if ok.any():
-                    image[lo_y:hi_y, lo_x:hi_x][ok] = base_col
-                    region[ok] = z_pix[ok]
+            # Vectorized object-level frustum + per-triangle frustum culling.
+            valid_tris = [tri for tri in obj.triangles if len(tri.points) == 3]
+            if not valid_tris:
+                continue
+            p_tris = np.asarray([tri.points for tri in valid_tris], dtype=np.float64)  # (N, 3, 3)
+            flat = p_tris.reshape(-1, 3)
+            c_min = flat.min(axis=0)
+            c_max = flat.max(axis=0)
+            center = 0.5 * (c_min + c_max)
+            radius = 0.5 * float(np.linalg.norm(c_max - c_min))
+            c_cen = camera.to_camera(center)
+            if c_cen[2] + radius < camera.near or c_cen[2] - radius > camera.far:
+                continue
+            # Reject objects completely outside horizontal/vertical FOV cone.
+            max_x_cone = (c_cen[2] + radius) / camera.focal_scale + radius * 1.5
+            max_y_cone = (c_cen[2] + radius) / (camera.focal_scale * camera.aspect) + radius * 1.5
+            if abs(c_cen[0]) > max_x_cone or abs(c_cen[1]) > max_y_cone:
+                continue
 
-    out_img = Image.fromarray(np.clip(image, 0, 255).astype(np.uint8))
+            c_tris = camera.to_camera(flat).reshape(-1, 3, 3)  # (N, 3, 3)
+            cz_all = c_tris[:, :, 2]
+            in_z = (cz_all.max(axis=1) >= camera.near) & (cz_all.min(axis=1) <= camera.far)
+            cand_indices = np.flatnonzero(in_z)
+            if cand_indices.size == 0:
+                continue
+
+            for tri_i in cand_indices.tolist():
+                triangle = valid_tris[tri_i]
+                material = triangle[0]
+                p = p_tris[tri_i]
+                c_pts = c_tris[tri_i]
+                normal = np.cross(p[1] - p[0], p[2] - p[0])
+                length = float(np.linalg.norm(normal))
+                if length < 1e-9:
+                    continue
+                shade = 0.50 + 0.50 * abs(float(np.dot(normal / length, LIGHT)))
+                base_col = np.array(colour_of(obj, material), dtype=np.float32) * shade
+
+                for tri_c in _clip_near_polygon(c_pts, camera.near):
+                    inv_z = 1.0 / tri_c[:, 2]
+                    sx = cx0 + (tri_c[:, 0] * inv_z) * scale_x
+                    sy = cy0 - (tri_c[:, 1] * inv_z) * scale_y
+                    lo_x = int(max(math.floor(sx.min()), 0))
+                    hi_x = int(min(math.ceil(sx.max()), w))
+                    lo_y = int(max(math.floor(sy.min()), 0))
+                    hi_y = int(min(math.ceil(sy.max()), h))
+                    if lo_x >= hi_x or lo_y >= hi_y:
+                        continue
+                    d = (sy[1] - sy[2]) * (sx[0] - sx[2]) + (sx[2] - sx[1]) * (sy[0] - sy[2])
+                    if abs(d) < 1e-9:
+                        continue
+                    gx, gy = np.meshgrid(np.arange(lo_x, hi_x) + 0.5, np.arange(lo_y, hi_y) + 0.5)
+                    l1 = ((sy[1] - sy[2]) * (gx - sx[2]) + (sx[2] - sx[1]) * (gy - sy[2])) / d
+                    l2 = ((sy[2] - sy[0]) * (gx - sx[2]) + (sx[0] - sx[2]) * (gy - sy[2])) / d
+                    l3 = 1.0 - l1 - l2
+                    inside = (l1 >= -1e-6) & (l2 >= -1e-6) & (l3 >= -1e-6)
+                    z_pix = l1 * inv_z[0] + l2 * inv_z[1] + l3 * inv_z[2]
+                    region = inv_depth[lo_y:hi_y, lo_x:hi_x]
+                    ok = inside & (z_pix > region)
+                    if ok.any():
+                        image[lo_y:hi_y, lo_x:hi_x][ok] = base_col
+                        region[ok] = z_pix[ok]
+
+        out_img = Image.fromarray(np.clip(image, 0, 255).astype(np.uint8))
     if target_marker is not None or lookahead_marker is not None:
         draw = ImageDraw.Draw(out_img)
         if lookahead_marker is not None:

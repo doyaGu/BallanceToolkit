@@ -16,6 +16,7 @@ from typing import Any, Iterable, Sequence
 
 import numpy as np
 
+from ..core.nmo_native import NativeSceneBvh, has_native_scene_query
 from ..game.catalog import CAMERA_DIRECTIONS, CAMERA_RULES
 from ..game.measures import BALL_RADIUS
 from ..view.scene import SceneObject
@@ -69,7 +70,7 @@ class _MeshOccluder:
 
 
 class _SceneRayIndex:
-    """AABB-accelerated vectorized ray-triangle occluder index over visible scene objects."""
+    """Native libnmo BVH (or vectorized NumPy fallback) ray-triangle occluder index."""
 
     def __init__(
         self,
@@ -78,10 +79,17 @@ class _SceneRayIndex:
         ignored_prefixes: Sequence[str] = _IGNORED_PREFIXES,
     ) -> None:
         self._meshes: list[_MeshOccluder] = []
+        self._names: list[str] = []
+        self._bounds: list[tuple[np.ndarray, np.ndarray]] = []
+        self._bvh: NativeSceneBvh | None = None
         prefixes = tuple(ignored_prefixes)
 
+        use_native = has_native_scene_query()
+        native_tri_chunks: list[np.ndarray] = []
+        native_id_chunks: list[np.ndarray] = []
+
         for obj in scene:
-            if not obj.visible or not obj.triangles:
+            if not obj.visible or obj.triangle_count == 0:
                 continue
             if any(obj.name.startswith(p) for p in prefixes):
                 continue
@@ -89,43 +97,131 @@ class _SceneRayIndex:
                 obj.groups
             ):
                 continue
+
+            mesh_idx = len(self._names)
+            packed_geom = obj.packed
+            if packed_geom is not None:
+                arr32 = packed_geom.positions
+                bmin = np.asarray(packed_geom.bbox_min, dtype=np.float64)
+                bmax = np.asarray(packed_geom.bbox_max, dtype=np.float64)
+                self._names.append(obj.name)
+                self._bounds.append((bmin, bmax))
+                if use_native:
+                    native_tri_chunks.append(arr32)
+                    native_id_chunks.append(np.full(arr32.shape[0], mesh_idx, dtype=np.uint32))
+                else:
+                    arr = arr32.astype(np.float64)
+                    v0 = arr[:, 0, :]
+                    e1 = arr[:, 1, :] - v0
+                    e2 = arr[:, 2, :] - v0
+                    n_tri = np.cross(e1, e2)
+                    dot_v0_n = np.einsum('ij,ij->i', v0, n_tri)
+                    self._meshes.append(
+                        _MeshOccluder(
+                            name=obj.name,
+                            bmin=bmin,
+                            bmax=bmax,
+                            v0=v0,
+                            e1=e1,
+                            e2=e2,
+                            n_tri=n_tri,
+                            dot_v0_n=dot_v0_n,
+                        )
+                    )
+                continue
+
             tris = [t.points for t in obj.triangles if len(t.points) == 3]
             if not tris:
                 continue
-            arr = np.asarray(tris, dtype=np.float64)  # (N, 3, 3)
-            v0 = arr[:, 0, :]
-            e1 = arr[:, 1, :] - v0
-            e2 = arr[:, 2, :] - v0
-            n_tri = np.cross(e1, e2)
-            dot_v0_n = np.einsum('ij,ij->i', v0, n_tri)
-            flat = arr.reshape(-1, 3)
-            self._meshes.append(
-                _MeshOccluder(
-                    name=obj.name,
-                    bmin=flat.min(axis=0),
-                    bmax=flat.max(axis=0),
-                    v0=v0,
-                    e1=e1,
-                    e2=e2,
-                    n_tri=n_tri,
-                    dot_v0_n=dot_v0_n,
+
+            if use_native:
+                arr32 = np.asarray(tris, dtype=np.float32)  # (N, 3, 3)
+                flat32 = arr32.reshape(-1, 3)
+                self._names.append(obj.name)
+                self._bounds.append(
+                    (
+                        flat32.min(axis=0).astype(np.float64),
+                        flat32.max(axis=0).astype(np.float64),
+                    )
                 )
-            )
+                native_tri_chunks.append(arr32)
+                native_id_chunks.append(np.full(arr32.shape[0], mesh_idx, dtype=np.uint32))
+            else:
+                arr = np.asarray(tris, dtype=np.float64)  # (N, 3, 3)
+                v0 = arr[:, 0, :]
+                e1 = arr[:, 1, :] - v0
+                e2 = arr[:, 2, :] - v0
+                n_tri = np.cross(e1, e2)
+                dot_v0_n = np.einsum('ij,ij->i', v0, n_tri)
+                flat = arr.reshape(-1, 3)
+                bmin = flat.min(axis=0)
+                bmax = flat.max(axis=0)
+                self._names.append(obj.name)
+                self._bounds.append((bmin, bmax))
+                self._meshes.append(
+                    _MeshOccluder(
+                        name=obj.name,
+                        bmin=bmin,
+                        bmax=bmax,
+                        v0=v0,
+                        e1=e1,
+                        e2=e2,
+                        n_tri=n_tri,
+                        dot_v0_n=dot_v0_n,
+                    )
+                )
+
+        if use_native and native_tri_chunks:
+            all_tris = np.ascontiguousarray(np.concatenate(native_tri_chunks, axis=0), dtype=np.float32)
+            all_ids = np.ascontiguousarray(np.concatenate(native_id_chunks, axis=0), dtype=np.uint32)
+            self._bvh = NativeSceneBvh.create(all_tris, all_ids)
+            if self._bvh is None:
+                # Defensive fallback if library became unavailable mid-call.
+                for idx_i, (arr32, name, (bmin, bmax)) in enumerate(
+                    zip(native_tri_chunks, self._names, self._bounds)
+                ):
+                    arr = arr32.astype(np.float64)
+                    v0 = arr[:, 0, :]
+                    e1 = arr[:, 1, :] - v0
+                    e2 = arr[:, 2, :] - v0
+                    n_tri = np.cross(e1, e2)
+                    dot_v0_n = np.einsum('ij,ij->i', v0, n_tri)
+                    self._meshes.append(
+                        _MeshOccluder(
+                            name=name,
+                            bmin=bmin,
+                            bmax=bmax,
+                            v0=v0,
+                            e1=e1,
+                            e2=e2,
+                            n_tri=n_tri,
+                            dot_v0_n=dot_v0_n,
+                        )
+                    )
+
+    def close(self) -> None:
+        if self._bvh is not None:
+            self._bvh.close()
+            self._bvh = None
+
+    @property
+    def uses_native_bvh(self) -> bool:
+        return self._bvh is not None
 
     @property
     def occluder_count(self) -> int:
-        return len(self._meshes)
+        return len(self._names)
 
     def mesh_name(self, idx: int) -> str:
-        return self._meshes[idx].name
+        return self._names[idx]
 
     def mesh_bounds(self, name: str) -> tuple[float, float, float, float, float, float] | None:
         lo: np.ndarray | None = None
         hi: np.ndarray | None = None
-        for mesh in self._meshes:
-            if mesh.name == name:
-                lo = mesh.bmin.copy() if lo is None else np.minimum(lo, mesh.bmin)
-                hi = mesh.bmax.copy() if hi is None else np.maximum(hi, mesh.bmax)
+        for mname, (bmin, bmax) in zip(self._names, self._bounds):
+            if mname == name:
+                lo = bmin.copy() if lo is None else np.minimum(lo, bmin)
+                hi = bmax.copy() if hi is None else np.maximum(hi, bmax)
         if lo is None or hi is None:
             return None
         return (
@@ -146,15 +242,22 @@ class _SceneRayIndex:
     ) -> tuple[np.ndarray, np.ndarray]:
         """Cast `M` parallel rays sharing one unit `direction` against all visible meshes.
 
-        Uses precomputed mesh-direction linear terms and BLAS matrix multiplies
-        for exact Möller–Trumbore intersection. Returns `(best_t, best_mesh_idx)`
+        Delegates to `libnmo`'s C17 binned-SAH BVH when available, otherwise runs
+        vectorized BLAS Möller–Trumbore intersection. Returns `(best_t, best_mesh_idx)`
         where misses have `best_mesh_idx[i] == -1`.
         """
         m = int(origins.shape[0])
+        if m == 0 or t_max <= t_min or not self._names:
+            return (
+                np.full(m, float(t_max), dtype=np.float64),
+                np.full(m, -1, dtype=np.int32),
+            )
+        if self._bvh is not None:
+            hit_t, hit_obj = self._bvh.cast_parallel_batch(origins, direction, t_min, t_max)
+            return hit_t.astype(np.float64), hit_obj
+
         best_t = np.full(m, float(t_max), dtype=np.float64)
         best_mesh = np.full(m, -1, dtype=np.int32)
-        if not self._meshes or m == 0 or t_max <= t_min:
-            return best_t, best_mesh
 
         d = np.asarray(direction, dtype=np.float64)
         eps = 1e-9
@@ -243,7 +346,7 @@ class _SceneRayIndex:
         m_idx = int(best_mesh[0])
         if m_idx < 0:
             return None
-        return float(best_t[0]), self._meshes[m_idx].name
+        return float(best_t[0]), self._names[m_idx]
 
 
 def _resample_segment(
@@ -348,6 +451,20 @@ def extract_sample_points(
         if not obj.visible or not _TRACK_GROUPS.intersection(obj.groups):
             continue
         if has_drivable_tags and not _DRIVABLE_SURFACE_GROUPS.intersection(obj.groups):
+            continue
+        if obj.packed is not None:
+            if obj.packed.triangle_count == 0:
+                continue
+            pts = obj.packed.positions.astype(np.float64)
+            u = pts[:, 1, :] - pts[:, 0, :]
+            v = pts[:, 2, :] - pts[:, 0, :]
+            nrm = np.cross(u, v)
+            ln = np.linalg.norm(nrm, axis=1)
+            ok = (ln >= min_twice_area) & (nrm[:, 1] > 0.5 * ln)
+            if np.any(ok):
+                centroids = pts[ok].mean(axis=1)
+                for cx, cy, cz in centroids.tolist():
+                    raw.append(CameraSample((cx, cy, cz), obj.name))
             continue
         for tri in obj.triangles:
             if len(tri.points) != 3:
@@ -654,72 +771,75 @@ def analyze_camera_occlusion(
         samples = extract_sample_points(scene, layout, sample_step=sample_step)
 
     index = _SceneRayIndex(scene)
-    ray_radius = BALL_RADIUS * ball_ray_radius_scale
+    try:
+        ray_radius = BALL_RADIUS * ball_ray_radius_scale
 
-    # Precompute camera offset vector and orthogonal 5-ray bundle offsets per direction.
-    dir_specs: list[tuple[str, np.ndarray, list[np.ndarray]]] = []
-    for dname in dir_names:
-        cam_off = np.asarray(CAMERA_DIRECTIONS[dname], dtype=np.float64)
-        to_ball = -cam_off
-        to_ball_unit = to_ball / np.linalg.norm(to_ball)
-        dir_specs.append((dname, cam_off, _bundle_offsets(to_ball_unit, ray_radius)))
+        # Precompute camera offset vector and orthogonal 5-ray bundle offsets per direction.
+        dir_specs: list[tuple[str, np.ndarray, list[np.ndarray]]] = []
+        for dname in dir_names:
+            cam_off = np.asarray(CAMERA_DIRECTIONS[dname], dtype=np.float64)
+            to_ball = -cam_off
+            to_ball_unit = to_ball / np.linalg.norm(to_ball)
+            dir_specs.append((dname, cam_off, _bundle_offsets(to_ball_unit, ray_radius)))
 
-    dir_occluded_counts: dict[str, int] = {d: 0 for d in dir_names}
-    dir_full_counts: dict[str, int] = {d: 0 for d in dir_names}
-    dir_occluders: dict[str, Counter[str]] = {d: Counter() for d in dir_names}
+        dir_occluded_counts: dict[str, int] = {d: 0 for d in dir_names}
+        dir_full_counts: dict[str, int] = {d: 0 for d in dir_names}
+        dir_occluders: dict[str, Counter[str]] = {d: Counter() for d in dir_names}
 
-    total = len(samples)
-    # Cast all 5 bundle rays across all N samples in 20 vectorized batches (4 dirs × 5 rays).
-    ball_centers = (
-        np.array(
-            [[s.position[0], s.position[1] + BALL_RADIUS, s.position[2]] for s in samples],
-            dtype=np.float64,
-        )
-        if total
-        else np.empty((0, 3), dtype=np.float64)
-    )
-    batch_hits: dict[str, tuple[np.ndarray, np.ndarray]] = {}
-    for dname, cam_off, bundle in dir_specs:
-        n_rays = len(bundle)
-        hit_mesh = np.full((total, n_rays), -1, dtype=np.int32)
-        hit_dist = np.full((total, n_rays), np.inf, dtype=np.float64)
-        if total:
-            origins = ball_centers + cam_off  # (N, 3)
-            for ray_i, offset in enumerate(bundle):
-                vec = offset - cam_off
-                dist = float(np.linalg.norm(vec))
-                if dist <= self_clearance + 0.1:
-                    continue
-                bt, bm = index.cast_batch(origins, vec / dist, 0.05, dist - self_clearance)
-                hit_mesh[:, ray_i] = bm
-                hit_dist[:, ray_i] = bt
-        batch_hits[dname] = (hit_mesh, hit_dist)
-
-    # Heading-grouped vectorized lookahead raycast (camera at `ball + cam_off` -> road ahead `+L`).
-    lookahead_hits: dict[str, np.ndarray] = {
-        d: np.full(total, -1, dtype=np.int32) for d in dir_names
-    }
-    if total and lookahead_distance > 0.5:
-        heading_groups: dict[tuple[float, float, float], list[int]] = {}
-        for s_idx, sample in enumerate(samples):
-            if sample.heading is not None:
-                hx, hz = sample.heading
-                key = (round(float(hx), 3), round(float(sample.slope), 3), round(float(hz), 3))
-                heading_groups.setdefault(key, []).append(s_idx)
-        for (hx, slp, hz), s_indices in heading_groups.items():
-            idx_arr = np.asarray(s_indices, dtype=np.int64)
-            fwd_off = np.array(
-                [hx * lookahead_distance, slp * lookahead_distance, hz * lookahead_distance],
+        total = len(samples)
+        # Cast all 5 bundle rays across all N samples in 20 batches (4 dirs × 5 rays).
+        ball_centers = (
+            np.array(
+                [[s.position[0], s.position[1] + BALL_RADIUS, s.position[2]] for s in samples],
                 dtype=np.float64,
             )
-            for dname, cam_off, _bundle in dir_specs:
-                origins = ball_centers[idx_arr] + cam_off
-                vec = fwd_off - cam_off
-                dist = float(np.linalg.norm(vec))
-                if dist <= self_clearance + 0.1:
-                    continue
-                _bt, bm = index.cast_batch(origins, vec / dist, 0.05, dist - self_clearance)
-                lookahead_hits[dname][idx_arr] = bm
+            if total
+            else np.empty((0, 3), dtype=np.float64)
+        )
+        batch_hits: dict[str, tuple[np.ndarray, np.ndarray]] = {}
+        for dname, cam_off, bundle in dir_specs:
+            n_rays = len(bundle)
+            hit_mesh = np.full((total, n_rays), -1, dtype=np.int32)
+            hit_dist = np.full((total, n_rays), np.inf, dtype=np.float64)
+            if total:
+                origins = ball_centers + cam_off  # (N, 3)
+                for ray_i, offset in enumerate(bundle):
+                    vec = offset - cam_off
+                    dist = float(np.linalg.norm(vec))
+                    if dist <= self_clearance + 0.1:
+                        continue
+                    bt, bm = index.cast_batch(origins, vec / dist, 0.05, dist - self_clearance)
+                    hit_mesh[:, ray_i] = bm
+                    hit_dist[:, ray_i] = bt
+            batch_hits[dname] = (hit_mesh, hit_dist)
+
+        # Heading-grouped lookahead raycast (camera at `ball + cam_off` -> road ahead `+L`).
+        lookahead_hits: dict[str, np.ndarray] = {
+            d: np.full(total, -1, dtype=np.int32) for d in dir_names
+        }
+        if total and lookahead_distance > 0.5:
+            heading_groups: dict[tuple[float, float, float], list[int]] = {}
+            for s_idx, sample in enumerate(samples):
+                if sample.heading is not None:
+                    hx, hz = sample.heading
+                    key = (round(float(hx), 3), round(float(sample.slope), 3), round(float(hz), 3))
+                    heading_groups.setdefault(key, []).append(s_idx)
+            for (hx, slp, hz), s_indices in heading_groups.items():
+                idx_arr = np.asarray(s_indices, dtype=np.int64)
+                fwd_off = np.array(
+                    [hx * lookahead_distance, slp * lookahead_distance, hz * lookahead_distance],
+                    dtype=np.float64,
+                )
+                for dname, cam_off, _bundle in dir_specs:
+                    origins = ball_centers[idx_arr] + cam_off
+                    vec = fwd_off - cam_off
+                    dist = float(np.linalg.norm(vec))
+                    if dist <= self_clearance + 0.1:
+                        continue
+                    _bt, bm = index.cast_batch(origins, vec / dist, 0.05, dist - self_clearance)
+                    lookahead_hits[dname][idx_arr] = bm
+    finally:
+        index.close()
 
     findings: list[dict[str, Any]] = []
     blind_spots = 0

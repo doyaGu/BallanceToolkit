@@ -5,7 +5,9 @@ views a row of their own, and a legend of the mechanisms in it."""
 from __future__ import annotations
 
 from dataclasses import dataclass
+from typing import Any
 
+import numpy as np
 from PIL import Image, ImageDraw
 
 from ..game.catalog import MECHANISMS, Mechanism
@@ -35,7 +37,7 @@ class Frame:
     z1: float
     y0: float
     y1: float
-    floors: list
+    floors: Any
 
     @property
     def bounds(self) -> tuple:
@@ -47,34 +49,76 @@ class Frame:
 
     def floor_y(self, x: float, z: float) -> float:
         """Just above the highest floor near (x, z), or the middle height."""
+        if isinstance(self.floors, np.ndarray):
+            if self.floors.size > 0:
+                mask = (np.abs(self.floors[:, 0] - x) < 3.0) & (np.abs(self.floors[:, 2] - z) < 3.0)
+                if np.any(mask):
+                    return float(self.floors[mask, 1].max()) + 0.3
+            return (self.y0 + self.y1) / 2 + 0.3
         near = [p[1] for p in self.floors if abs(p[0] - x) < 3 and abs(p[2] - z) < 3]
         return (max(near) if near else (self.y0 + self.y1) / 2) + 0.3
+
+
+def _collect_points_array(objs: list[SceneObject]) -> np.ndarray:
+    chunks: list[np.ndarray] = []
+    for obj in objs:
+        if obj.packed is not None:
+            if obj.packed.triangle_count > 0:
+                chunks.append(obj.packed.positions.reshape(-1, 3))
+        elif obj.triangles:
+            pts = [p for t in obj.triangles for p in t.points]
+            if pts:
+                chunks.append(np.asarray(pts, dtype=np.float32))
+    if not chunks:
+        return np.empty((0, 3), dtype=np.float32)
+    return np.concatenate(chunks, axis=0)
 
 
 def frame(scene: list[SceneObject], route: list, box: tuple | None, heights: tuple | None) -> Frame:
     """The frame of box (x0, x1, z0, z1), or of all the floors and the
     route; its heights those given, or the floors' in it with room above and
     below."""
-    floors = [
-        p for obj in scene if 'Phys_Floors' in obj.groups for t in obj.triangles for p in t.points
-    ]
+    floors_arr = _collect_points_array([obj for obj in scene if 'Phys_Floors' in obj.groups])
     if box is not None:
         x0, x1, z0, z1 = box
     else:
-        pts = floors + [(p[0], 0, p[1]) for p in route]
-        if not pts:
-            pts = [p for obj in scene for t in obj.triangles for p in t.points]
-        if not pts:
+        route_arr = (
+            np.asarray([(p[0], 0.0, p[1]) for p in route], dtype=np.float32)
+            if route
+            else np.empty((0, 3), dtype=np.float32)
+        )
+        if floors_arr.size > 0 and route_arr.size > 0:
+            pts_arr = np.concatenate([floors_arr, route_arr], axis=0)
+        elif floors_arr.size > 0:
+            pts_arr = floors_arr
+        elif route_arr.size > 0:
+            pts_arr = route_arr
+        else:
+            pts_arr = _collect_points_array(scene)
+        if pts_arr.size == 0:
             raise ValueError('scene contains no geometry or route points to frame')
-        x0, x1 = min(p[0] for p in pts) - 5, max(p[0] for p in pts) + 5
-        z0, z1 = min(p[2] for p in pts) - 5, max(p[2] for p in pts) + 5
-    inside = [p for p in floors if x0 <= p[0] <= x1 and z0 <= p[2] <= z1]
+        x0, x1 = float(pts_arr[:, 0].min()) - 5.0, float(pts_arr[:, 0].max()) + 5.0
+        z0, z1 = float(pts_arr[:, 2].min()) - 5.0, float(pts_arr[:, 2].max()) + 5.0
+
+    if floors_arr.size > 0:
+        in_mask = (
+            (floors_arr[:, 0] >= x0)
+            & (floors_arr[:, 0] <= x1)
+            & (floors_arr[:, 2] >= z0)
+            & (floors_arr[:, 2] <= z1)
+        )
+        inside_arr = floors_arr[in_mask]
+    else:
+        inside_arr = np.empty((0, 3), dtype=np.float32)
+
     if heights is not None:
         y0, y1 = heights
     else:
-        ys = [p[1] for p in inside] or [0.0]
-        y0, y1 = min(ys) - 8, max(ys) + 12
-    return Frame(x0, x1, z0, z1, y0, y1, inside)
+        if inside_arr.size > 0:
+            y0, y1 = float(inside_arr[:, 1].min()) - 8.0, float(inside_arr[:, 1].max()) + 12.0
+        else:
+            y0, y1 = -8.0, 12.0
+    return Frame(x0, x1, z0, z1, y0, y1, inside_arr)
 
 
 Panel = tuple[str, Image.Image]
