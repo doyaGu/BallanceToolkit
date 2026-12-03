@@ -28,6 +28,7 @@ class SceneObject:
     groups: list[str]
     triangles: list[Triangle]  # in the world
     at: tuple[float, float, float]  # its position
+    visible: bool = True
 
 
 def load(source: Path, nmo: Nmo, hidden: bool = False) -> list[SceneObject]:
@@ -279,7 +280,15 @@ def _load_level_native(path: Path, nmo: Nmo, hidden: bool = False) -> list[Scene
             )
             for mat, ia, ib, ic in faces
         ]
-        scene.append(SceneObject(obj['name'], obj['groups'], triangles, (m12, m13, m14)))
+        scene.append(
+            SceneObject(
+                obj['name'],
+                obj['groups'],
+                triangles,
+                (m12, m13, m14),
+                visible=bool(obj['visible']),
+            )
+        )
     return scene
 
 
@@ -308,7 +317,15 @@ def load_level(path: Path, nmo: Nmo, hidden: bool = False) -> list[SceneObject]:
             )
             for t in read_obj(meshes[int(mesh)])
         ]
-        scene.append(SceneObject(obj['name'], obj['groups'], triangles, (m[12], m[13], m[14])))
+        scene.append(
+            SceneObject(
+                obj['name'],
+                obj['groups'],
+                triangles,
+                (m[12], m[13], m[14]),
+                visible=bool(obj['visible']),
+            )
+        )
     return scene
 
 
@@ -341,5 +358,13 @@ def load_project(folder: Path, hidden: bool = False) -> list[SceneObject]:
                 )
                 for t in read_obj(folder / mesh)
             ]
-            scene.append(SceneObject(obj['name'], obj.get('groups', []), triangles, tuple(pos)))
+            scene.append(
+                SceneObject(
+                    obj['name'],
+                    obj.get('groups', []),
+                    triangles,
+                    tuple(pos),
+                    visible=obj.get('visible') is not False,
+                )
+            )
     return scene

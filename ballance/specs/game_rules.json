@@ -99,6 +99,71 @@
     "checkpoint_tolerance": 1.0,
     "upward_normal_threshold": 0.5
   },
+  "camera": {
+    "source": "3D Entities/Camera.nmo (InGameCam + Cam_Pos) & Gameplay.nmo (Cam Navigation #2181)",
+    "fov_rad": 1.0122909545898438,
+    "fov_deg": 58.0,
+    "near_plane": 3.0,
+    "far_plane": 1200.0,
+    "horizontal_distance": 22.0,
+    "height_offset": 35.0,
+    "directions": {
+      "+X": [22.0, 35.0, 0.0],
+      "+Z": [0.0, 35.0, 22.0],
+      "-X": [-22.0, 35.0, 0.0],
+      "-Z": [0.0, 35.0, -22.0]
+    },
+    "occlusion": {
+      "sample_step": 2.5,
+      "ball_ray_radius_scale": 0.7,
+      "self_clearance_radius": 1.65,
+      "occluded_ray_fraction": 0.5,
+      "standalone_min_triangle_area": 0.35,
+      "drivable_surface_groups": [
+        "Shadow",
+        "Sound_RollID_01",
+        "Sound_RollID_02",
+        "Sound_RollID_03"
+      ],
+      "ignored_occluder_groups": [
+        "DepthTestCubes",
+        "Phys_FloorStopper",
+        "SkyLayer",
+        "PS_Levelstart",
+        "PC_Checkpoints",
+        "PR_Resetpoints",
+        "PE_Levelende",
+        "P_Box",
+        "P_Ball_Wood",
+        "P_Ball_Stone",
+        "P_Ball_Paper",
+        "P_Extra_Life",
+        "P_Extra_Point"
+      ],
+      "ignored_object_prefixes": [
+        "SkyLayer",
+        "PS_FourFlames",
+        "PC_TwoFlames",
+        "PR_Resetpoint",
+        "PE_Balloon"
+      ]
+    }
+  },
+  "shadow_regression": {
+    "source": "3D Entities/Balls.nmo (Ball_Shadow #2029 / TT Simple Shadow #2010)",
+    "shadow_size_scale": 1.3,
+    "shadow_max_height": 20.0,
+    "frame_ms": 16,
+    "default_shot_frame": 400,
+    "pixel_delta_threshold": 15.0,
+    "active_shadow_min_peak_delta": 25.0,
+    "active_shadow_min_changed_pixels": 40,
+    "bleed_max_peak_delta": 20.0,
+    "bleed_max_changed_pixels": 20,
+    "lower_roi_world_radius": 3.2,
+    "upper_roi_world_radius": 3.5,
+    "upper_deck_min_gap": 2.5
+  },
   "retail_textures": [
     "Ball_LightningSphere1.bmp",
     "Ball_LightningSphere2.bmp",

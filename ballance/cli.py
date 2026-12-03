@@ -17,10 +17,11 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable
 
-from .core import project
+from .core import evidence, project
 from .core.nmo import Nmo
 from .core.registry import Registry
 from .extract.check import LEVEL_CHECK_RULES, check as level_check
+from .game.catalog import CAMERA_RULES, SHADOW_REGRESSION_RULES
 from .game.scripts import script_catalog
 from .plan import (
     BRANCH_EMITTERS,
@@ -36,15 +37,24 @@ from .route.adapters.dispatch import PIECE_REGISTRY
 from .route.build import build as build_route
 from .route.gltf_import import ANCHOR_PREFIXES, GLTF_RULES, ROLE_PREFIXES
 from .route.ir.specs import PIECE_CATALOG
+from .route.layout import Layout
+from .verify.camera_occlusion import analyze_camera_occlusion
 from .verify.compare import compare_nmo
 from .verify.gates import VERIFICATION_GATES
 from .verify.report import summary as verify_summary, verify as verify_level, write as write_report
+from .verify.shadow_render import (
+    compare_shadow_regression,
+    render_headless_shot,
+    verify_shadow_render,
+)
 from .view.diagnostic_export import (
     ALL_DIAGNOSTIC_LAYERS,
     DEFAULT_DIAGNOSTIC_LAYERS,
     DIAGNOSTIC_LAYER_BUILDERS,
     export_diagnostic_glb,
 )
+from .view.preview import render_preview_bundle
+from .view.scene import load as load_scene
 
 
 @dataclass(frozen=True)
@@ -84,7 +94,19 @@ def _configure_catalog(parser: argparse.ArgumentParser) -> None:
         'section',
         nargs='?',
         default='all',
-        choices=('all', 'pieces', 'rooms', 'plan', 'calibration', 'gltf', 'scripts', 'checks', 'gates'),
+        choices=(
+            'all',
+            'pieces',
+            'rooms',
+            'plan',
+            'calibration',
+            'gltf',
+            'scripts',
+            'camera',
+            'shadow_regression',
+            'checks',
+            'gates',
+        ),
         help='Declarative catalog section to inspect',
     )
     parser.add_argument('--json', action='store_true', help='Emit machine-readable JSON')
@@ -122,6 +144,8 @@ def _run_catalog(args: argparse.Namespace) -> int:
             'registered_layer_builders': list(DIAGNOSTIC_LAYER_BUILDERS.names()),
         },
         'scripts': script_catalog(),
+        'camera': dict(CAMERA_RULES),
+        'shadow_regression': dict(SHADOW_REGRESSION_RULES),
         'checks': {'rules': list(LEVEL_CHECK_RULES.names())},
         'gates': {'gates': list(VERIFICATION_GATES.names())},
     }
@@ -447,6 +471,185 @@ def _run_pipeline(args: argparse.Namespace) -> int:
     return 0 if status == 'passed' else 1
 
 
+def _configure_camera(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument('source', type=Path, help='Input .nmo file or built project folder')
+    parser.add_argument('--nmo', help='Path to nmo CLI (default: $NMO)')
+    parser.add_argument('--step', type=float, default=2.5, help='Route sampling interval in world units')
+    parser.add_argument('--strict', action='store_true', help='Fail on any partial single-direction occlusion')
+    parser.add_argument('--json', action='store_true')
+
+
+def _run_camera(args: argparse.Namespace) -> int:
+    source = args.source.resolve()
+    nmo = _resolve_nmo(args.nmo)
+    scene = load_scene(source, nmo, hidden=True)
+    route_snap = source / project.ROUTE_SNAPSHOT
+    layout = (
+        Layout(json.loads(route_snap.read_text(encoding='utf-8')))
+        if source.is_dir() and route_snap.is_file()
+        else None
+    )
+    result = analyze_camera_occlusion(scene, layout=layout, sample_step=args.step, strict=args.strict)
+    per_dir = ', '.join(
+        f'{d}:{info["occluded_samples"]}/{info["samples"]}'
+        for d, info in result['per_direction'].items()
+    )
+    lines = [
+        f'camera occlusion: {result["status"]} '
+        f'({result["samples_tested"]} samples, {result["occluded_samples"]} occluded, '
+        f'{result["blind_spots"]} 4-way blind spots; {per_dir})'
+    ]
+    for finding in result['findings'][:12]:
+        lines.append(
+            f'  {finding["severity"]}: {finding["kind"]} at {tuple(finding["position"])} '
+            f'({finding["label"]}) blocked={finding["occluded_directions"]} '
+            f'clear={finding["clear_directions"]}'
+        )
+    _emit(result, as_json=args.json, text_lines=lines)
+    return 0 if result['status'] != 'failed' else 1
+
+
+def _configure_shadow_check(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument('level', type=Path, help='Target .nmo level file to verify')
+    parser.add_argument('--game', type=Path, help='Ballance installation directory (default: $BALLANCE)')
+    parser.add_argument('--nmo', help='Path to nmo CLI (default: $NMO)')
+    parser.add_argument('--frame', type=int, default=400, help='Headless shot frame number (default: 400)')
+    parser.add_argument('--compare-old', type=Path, default=None, help='Optional unfixed old .nmo for 3-way regression')
+    parser.add_argument('--upper-y', type=float, default=None, help='Optional explicit upper deck height to probe')
+    parser.add_argument('--disable-shadows', action='store_true', help='Positive-control check: disable shadow system (must fail)')
+    parser.add_argument('--diff-out', type=Path, default=None, help='Output PNG (or directory with --compare-old)')
+    parser.add_argument('--json', action='store_true')
+
+
+def _run_shadow_check(args: argparse.Namespace) -> int:
+    game = _resolve_game(str(args.game) if args.game else None)
+    if game is None:
+        raise ValueError('shadow-check requires --game or $BALLANCE')
+    nmo = _resolve_nmo(args.nmo)
+    if args.compare_old is not None:
+        result = compare_shadow_regression(
+            args.compare_old,
+            args.level,
+            nmo,
+            game,
+            frame=args.frame,
+            upper_deck_y=args.upper_y,
+            diff_dir=args.diff_out,
+        )
+        lines = [
+            f'shadow regression: {result["status"]} '
+            f'(old_bleed_caught={result["old_bleed_caught"]}, '
+            f'new_clean_passed={result["new_clean_passed"]}, '
+            f'shadow_off_caught={result["shadow_off_caught"]})'
+        ]
+    else:
+        result = verify_shadow_render(
+            args.level,
+            nmo,
+            game,
+            frame=args.frame,
+            upper_deck_y=args.upper_y,
+            disable_shadow_system=args.disable_shadows,
+            diff_out=args.diff_out,
+        )
+        lines = [
+            f'shadow check: {result["status"]} '
+            f'(active_px={result["active_shadow"]["changed_pixels"]}, '
+            f'bleed_px={result["upper_bleed"]["changed_pixels"]}, '
+            f'codes={result["codes"]})'
+        ]
+        lines.extend(f'  {msg}' for msg in result['messages'])
+    _emit(result, as_json=args.json, text_lines=lines)
+    return 0 if result['status'] == 'passed' else 1
+
+
+def _configure_preview(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument('source', type=Path, help='Input .nmo file or built project folder')
+    parser.add_argument('-o', '--out', type=Path, required=True, help='Output preview directory')
+    parser.add_argument('--game', type=Path, help='Ballance installation directory (default: $BALLANCE)')
+    parser.add_argument('--nmo', help='Path to nmo CLI (default: $NMO)')
+    parser.add_argument('--yaw', type=float, default=35.0)
+    parser.add_argument('--pitch', type=float, default=38.0)
+    parser.add_argument('--scale', type=float, default=None)
+    parser.add_argument('--max-width', type=int, default=1280)
+    parser.add_argument('--iso-4way', action='store_true', help='Also render 4-direction isometric sheet')
+    parser.add_argument('--camera-overlay', action='store_true', help='Overlay 4-way camera occlusion markers')
+    parser.add_argument('--headless-frames', default=None, help='Comma-separated frames to render via --headless --shot (needs --game)')
+    parser.add_argument('--json', action='store_true')
+
+
+def _run_preview(args: argparse.Namespace) -> int:
+    source = args.source.resolve()
+    game = _resolve_game(str(args.game) if args.game else None)
+    nmo = _resolve_nmo(args.nmo)
+
+    partial_pts: list[list[float]] = []
+    blind_pts: list[list[float]] = []
+    camera_summary: dict[str, Any] | None = None
+    if args.camera_overlay:
+        full_scene = load_scene(source, nmo, hidden=True)
+        route_snap = source / project.ROUTE_SNAPSHOT
+        layout = (
+            Layout(json.loads(route_snap.read_text(encoding='utf-8')))
+            if source.is_dir() and route_snap.is_file()
+            else None
+        )
+        cam_rep = analyze_camera_occlusion(full_scene, layout=layout)
+        partial_pts = cam_rep['partial_occlusion_positions']
+        blind_pts = cam_rep['blind_spot_positions']
+        camera_summary = {
+            'status': cam_rep['status'],
+            'samples_tested': cam_rep['samples_tested'],
+            'occluded_samples': cam_rep['occluded_samples'],
+            'blind_spots': cam_rep['blind_spots'],
+        }
+
+    manifest = render_preview_bundle(
+        source,
+        args.out,
+        nmo,
+        game=game,
+        yaw=args.yaw,
+        pitch=args.pitch,
+        scale=args.scale,
+        max_width=args.max_width,
+        include_iso_4way=args.iso_4way,
+        partial_occlusion_points=partial_pts,
+        blind_spot_points=blind_pts,
+    )
+    if camera_summary is not None:
+        manifest['camera_occlusion'] = camera_summary
+
+    if args.headless_frames:
+        if game is None:
+            raise ValueError('--headless-frames requires --game or $BALLANCE')
+        frames = [int(tok.strip()) for tok in args.headless_frames.split(',') if tok.strip()]
+        level_nmo = source if source.is_file() else project.pack(source, nmo)
+        shots: list[dict[str, Any]] = []
+        for frame_no in frames:
+            shot_path = args.out.resolve() / f'headless_f{frame_no}.png'
+            meta = render_headless_shot(level_nmo, nmo, game, shot_path, frame=frame_no)
+            prov = evidence.capture(
+                source,
+                'headless-preview-shot',
+                {'frame': frame_no, 'game': str(game)},
+                [p for p in (level_nmo, Path(nmo.executable)) if p.is_file()],
+            )
+            evidence.attach(shot_path, prov)
+            manifest['files'][f'headless_f{frame_no}'] = str(shot_path)
+            shots.append(meta)
+        manifest['headless_shots'] = shots
+
+    manifest_path = Path(manifest['manifest'])
+    manifest_path.write_text(json.dumps(manifest, indent=2, ensure_ascii=False) + '\n', encoding='utf-8')
+    _emit(
+        manifest,
+        as_json=args.json,
+        text_lines=[f'rendered {len(manifest["files"])} preview(s) -> {args.out.resolve()}'],
+    )
+    return 0
+
+
 for _cmd in (
     CliCommand('catalog', 'Inspect declarative toolchain specs and registries', _configure_catalog, _run_catalog),
     CliCommand('plan', 'Compile level_graph.json into standard route.json', _configure_plan, _run_plan),
@@ -455,6 +658,9 @@ for _cmd in (
     CliCommand('check', 'Run static Virtools/Ballance checks on an .nmo file', _configure_check, _run_check),
     CliCommand('verify', 'Run declarative verification gates on a level', _configure_verify, _run_verify),
     CliCommand('compare', 'Structurally compare two .nmo level files', _configure_compare, _run_compare),
+    CliCommand('camera', 'Run independent 4-way overhead camera occlusion analysis', _configure_camera, _run_camera),
+    CliCommand('shadow-check', 'Run headless positive-control shadow differential regression', _configure_shadow_check, _run_shadow_check),
+    CliCommand('preview', 'Render automated review previews (orthographic + optional headless shots)', _configure_preview, _run_preview),
     CliCommand(
         'export-scene',
         'Export a level to GLB via nmo scene export with toggleable diagnostic layers',

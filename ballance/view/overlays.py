@@ -162,3 +162,49 @@ def mechanism_labels(
         )
         present[mechanism] = present.get(mechanism, 0) + 1
     return labels, present
+
+
+def _cluster_points(
+    points: list[tuple[float, float, float]] | list[list[float]],
+    cell: float,
+) -> list[tuple[float, float, float]]:
+    if cell <= 0.0 or not points:
+        return [(float(pt[0]), float(pt[1]), float(pt[2])) for pt in points]
+    inv = 1.0 / cell
+    buckets: dict[tuple[int, int, int], list[tuple[float, float, float]]] = {}
+    for pt in points:
+        x, y, z = float(pt[0]), float(pt[1]), float(pt[2])
+        key = (round(x * inv), round(y * inv), round(z * inv))
+        buckets.setdefault(key, []).append((x, y, z))
+    out: list[tuple[float, float, float]] = []
+    for pts in buckets.values():
+        n = float(len(pts))
+        out.append(
+            (
+                sum(p[0] for p in pts) / n,
+                sum(p[1] for p in pts) / n,
+                sum(p[2] for p in pts) / n,
+            )
+        )
+    return out
+
+
+def occlusion_overlays(
+    partial_points: list[tuple[float, float, float]] | list[list[float]] = (),  # type: ignore[assignment]
+    blind_spot_points: list[tuple[float, float, float]] | list[list[float]] = (),  # type: ignore[assignment]
+    *,
+    partial_cluster_cell: float = 10.0,
+    blind_cluster_cell: float = 8.0,
+) -> list:
+    """Visual camera-occlusion markers (amber for partial, red for 4-way blind spots).
+
+    Spatially clusters dense track samples so overview annotations stay legible.
+    """
+    out: list = []
+    for x, y, z in _cluster_points(partial_points, partial_cluster_cell):
+        out.append(Dot((x, y + 1.0, z), (255, 180, 40), 3))
+    for x, y, z in _cluster_points(blind_spot_points, blind_cluster_cell):
+        p = (x, y + 1.0, z)
+        out.append(Dot(p, (255, 48, 48), 5))
+        out.append(Text(p, (255, 80, 80), 'BLIND'))
+    return out

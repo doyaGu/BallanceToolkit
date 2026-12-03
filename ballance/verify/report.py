@@ -21,6 +21,7 @@ from ..route.assets import Assets
 from ..route.layout import Layout
 from ..route.motion_stops import prepare as prepare_motion_stops
 from ..view.scene import load
+from .camera_occlusion import analyze_camera_occlusion
 from .clearance import check as clearance_check
 from .gameplay import inspect as gameplay_check
 from .gates import (
@@ -386,6 +387,30 @@ def _gate_landings(ctx: VerifyContext) -> dict:
         return {'status': 'failed', 'error': str(error)}
 
 
+def _gate_camera_occlusion(ctx: VerifyContext) -> dict:
+    return analyze_camera_occlusion(ctx.scene, layout=ctx.layout, strict=ctx.strict)
+
+
+def _fmt_camera_occlusion(check: dict[str, Any]) -> tuple[str, list[str]]:
+    if 'samples_tested' not in check:
+        return default_summary_formatter(check)
+    per_dir = check.get('per_direction', {})
+    dir_summary = ', '.join(
+        f'{d}:{info["occluded_samples"]}/{info["samples"]}' for d, info in per_dir.items()
+    )
+    detail = (
+        f'{check["samples_tested"]} samples, {check["occluded_samples"]} occluded, '
+        f'{check["blind_spots"]} 4-way blind spots'
+        + (f' ({dir_summary})' if dir_summary else '')
+    )
+    extra = [
+        f'  {f["kind"]} at {tuple(f["position"])} ({f["label"]}): '
+        f'blocked={f["occluded_directions"]}, clear={f["clear_directions"]}'
+        for f in check.get('findings', [])[:10]
+    ]
+    return detail, extra
+
+
 def _register_builtin_gates() -> None:
     builtin = (
         VerificationGate('build', 'source', _gate_build, _fmt_build, 'Build provenance integrity'),
@@ -396,6 +421,13 @@ def _register_builtin_gates() -> None:
         VerificationGate('scenery', 'route', _gate_scenery, _fmt_scenery, 'Scenery clearance and attachments'),
         VerificationGate('mechanisms', 'route', _gate_mechanisms, _fmt_mechanisms, 'Mechanism sweep envelopes'),
         VerificationGate('clearance', 'route', _gate_clearance, default_summary_formatter, 'Track spatial clearance'),
+        VerificationGate(
+            'camera_occlusion',
+            'route',
+            _gate_camera_occlusion,
+            _fmt_camera_occlusion,
+            'Independent 4-way overhead camera occlusion analysis',
+        ),
         VerificationGate('play', 'play', _gate_play, _fmt_play, 'Headless IVP play run'),
         VerificationGate('gameplay', 'post_play', _gate_gameplay, _fmt_gameplay, 'Authored gameplay contracts'),
         VerificationGate('mechanism_motion', 'post_play', _gate_mechanism_motion, _fmt_mechanism_motion, 'Observed mechanism trace envelopes'),
