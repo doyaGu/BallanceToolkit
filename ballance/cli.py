@@ -12,6 +12,7 @@ import contextlib
 import io
 import json
 import os
+import shutil
 import sys
 from dataclasses import dataclass
 from pathlib import Path
@@ -19,6 +20,7 @@ from typing import Any, Callable
 
 from .core import evidence, project
 from .core.nmo import Nmo
+from .core.nmo_native import discover_data_dir, discover_library
 from .core.registry import Registry
 from .extract.check import LEVEL_CHECK_RULES, check as level_check
 from .game.catalog import CAMERA_RULES, SHADOW_REGRESSION_RULES
@@ -38,10 +40,16 @@ from .route.build import build as build_route
 from .route.gltf_import import ANCHOR_PREFIXES, GLTF_RULES, ROLE_PREFIXES
 from .route.ir.specs import PIECE_CATALOG
 from .route.layout import Layout
-from .verify.camera_occlusion import analyze_camera_occlusion
+from .verify.anti_cheese import fuzz_anti_cheese
+from .verify.camera_occlusion import analyze_camera_occlusion, hotspot_points
 from .verify.compare import compare_nmo
 from .verify.gates import VERIFICATION_GATES
 from .verify.report import summary as verify_summary, verify as verify_level, write as write_report
+from .verify.semantic_solver import (
+    benchmark_room_solver_throughput,
+    solve_level_hierarchical,
+    supports_checkpoint_pool,
+)
 from .verify.shadow_render import (
     compare_shadow_regression,
     render_headless_shot,
@@ -53,7 +61,7 @@ from .view.diagnostic_export import (
     DIAGNOSTIC_LAYER_BUILDERS,
     export_diagnostic_glb,
 )
-from .view.preview import render_preview_bundle
+from .view.preview import render_camera_pov_sheet, render_preview_bundle
 from .view.scene import load as load_scene
 
 
@@ -427,7 +435,16 @@ def _run_pipeline(args: argparse.Namespace) -> int:
 
     build_dir = out_dir / 'project'
     level_name = str(spec.get('name') or out_dir.name)
-    nmo = _resolve_nmo(nmo_arg) if (nmo_arg or spec.get('pack') or spec.get('verify')) else None
+    needs_nmo = bool(
+        nmo_arg
+        or spec.get('pack')
+        or spec.get('verify')
+        or spec.get('camera')
+        or spec.get('preview')
+        or spec.get('solve')
+        or spec.get('fuzz')
+    )
+    nmo = _resolve_nmo(nmo_arg) if needs_nmo else None
     manifest_path = _invoke_build(
         route_data,
         build_dir,
@@ -439,12 +456,13 @@ def _run_pipeline(args: argparse.Namespace) -> int:
     )
     stages['build'] = {'manifest': str(manifest_path), 'dir': str(build_dir)}
 
+    packed_path: Path | None = None
     if spec.get('pack'):
         pack_cfg = spec['pack'] if isinstance(spec['pack'], dict) else {}
-        pack_out = (out_dir / pack_cfg.get('out', 'Level_01.NMO')).resolve()
+        packed_path = (out_dir / pack_cfg.get('out', 'Level_01.NMO')).resolve()
         stages['pack'] = project.pack_release(
             build_dir,
-            pack_out,
+            packed_path,
             nmo or _resolve_nmo(nmo_arg),
             compress=int(pack_cfg.get('compress', 9)),
             strict=bool(pack_cfg.get('strict', False)),
@@ -466,7 +484,138 @@ def _run_pipeline(args: argparse.Namespace) -> int:
         if report['status'] != 'passed':
             status = report['status']
 
+    cam_rep: dict[str, Any] | None = None
+    cached_scene = None
+    if spec.get('camera'):
+        ccfg = spec['camera'] if isinstance(spec['camera'], dict) else {}
+        nmo_use = nmo or _resolve_nmo(nmo_arg)
+        cached_scene = load_scene(build_dir, nmo_use, hidden=True)
+        route_snap = build_dir / project.ROUTE_SNAPSHOT
+        layout_obj = (
+            Layout(json.loads(route_snap.read_text(encoding='utf-8')))
+            if route_snap.is_file()
+            else None
+        )
+        cam_rep = analyze_camera_occlusion(
+            cached_scene,
+            layout=layout_obj,
+            sample_step=float(ccfg.get('step', 2.5)),
+            strict=bool(ccfg.get('strict', False)),
+        )
+        pov_files: list[str] = []
+        pov_top = int(ccfg.get('pov_top', 0))
+        if pov_top > 0:
+            pov_dir = (out_dir / str(ccfg.get('pov_dir', 'camera_pov'))).resolve()
+            pov_dir.mkdir(parents=True, exist_ok=True)
+            for idx, spot in enumerate(hotspot_points(cam_rep, limit=pov_top), start=1):
+                sp = pov_dir / f'pov_{idx:02d}_{spot["kind"]}.png'
+                render_camera_pov_sheet(
+                    cached_scene,
+                    spot['position'],
+                    sp,
+                    label=str(spot.get('label', '')),
+                    kind=str(spot.get('kind', 'hotspot')),
+                    details=spot.get('details'),
+                    heading=spot.get('heading'),
+                    game=game,
+                )
+                pov_files.append(str(sp))
+        stages['camera'] = {
+            'status': cam_rep['status'],
+            'samples_tested': cam_rep['samples_tested'],
+            'occluded_samples': cam_rep['occluded_samples'],
+            'blind_spots': cam_rep['blind_spots'],
+            'forced_switches': cam_rep['forced_switches'],
+            'lookahead_blocked_samples': cam_rep['lookahead_blocked_samples'],
+            'head_on_only_samples': cam_rep['head_on_only_samples'],
+            'top_suggestions': cam_rep['suggestions'][:3],
+            'pov_sheets': pov_files,
+        }
+        if cam_rep['status'] == 'failed':
+            status = 'failed'
+        elif cam_rep['status'] == 'review' and status == 'passed':
+            status = 'review'
+
+    if spec.get('preview'):
+        pcfg = spec['preview'] if isinstance(spec['preview'], dict) else {}
+        nmo_use = nmo or _resolve_nmo(nmo_arg)
+        prev_dir = (out_dir / str(pcfg.get('out', 'preview'))).resolve()
+        partial_pts = cam_rep['partial_occlusion_positions'] if cam_rep is not None else []
+        blind_pts = cam_rep['blind_spot_positions'] if cam_rep is not None else []
+        prev_manifest = render_preview_bundle(
+            build_dir,
+            prev_dir,
+            nmo_use,
+            game=game,
+            yaw=float(pcfg.get('yaw', 35.0)),
+            pitch=float(pcfg.get('pitch', 38.0)),
+            include_iso_4way=bool(pcfg.get('iso_4way', False)),
+            partial_occlusion_points=partial_pts,
+            blind_spot_points=blind_pts,
+        )
+        stages['preview'] = {
+            'dir': str(prev_dir),
+            'files': prev_manifest['files'],
+            'manifest': prev_manifest['manifest'],
+        }
+
+    if spec.get('solve'):
+        scfg = spec['solve'] if isinstance(spec['solve'], dict) else {}
+        if game is None:
+            raise ValueError('pipeline "solve" stage requires "game" or --game / $BALLANCE')
+        solve_res = solve_level_hierarchical(
+            build_dir,
+            nmo or _resolve_nmo(nmo_arg),
+            game,
+            workers=int(scfg.get('workers', 1)),
+            node_budget=int(scfg.get('node_budget', 240)),
+            max_frames=int(scfg.get('max_frames', 3600)),
+            step_frames=int(scfg.get('step_frames', 20)),
+            sector=int(scfg.get('sector', 1)),
+            ball=str(scfg.get('ball', 'Wood')),
+            room_goals=scfg.get('room_goals'),
+            require_finish=bool(scfg.get('require_finish', True)),
+        )
+        stages['solve'] = {
+            'status': solve_res['status'],
+            'verdict': solve_res['verdict'],
+            'nodes_expanded': solve_res['nodes_expanded'],
+            'solve_seconds': solve_res['solve_seconds'],
+            'replay_verified': bool((solve_res.get('replay') or {}).get('replay_verified')),
+        }
+        if solve_res['status'] != 'passed':
+            status = 'failed' if solve_res['status'] == 'failed' else 'review'
+
+    if spec.get('fuzz'):
+        fcfg = spec['fuzz'] if isinstance(spec['fuzz'], dict) else {}
+        if game is None:
+            raise ValueError('pipeline "fuzz" stage requires "game" or --game / $BALLANCE')
+        fuzz_res = fuzz_anti_cheese(
+            build_dir,
+            nmo or _resolve_nmo(nmo_arg),
+            game,
+            seed=int(fcfg.get('seed', 1)),
+            episodes=int(fcfg.get('episodes', 24)),
+            steps_per_episode=int(fcfg.get('steps_per_episode', 6)),
+            step_frames=int(fcfg.get('step_frames', 35)),
+            workers=int(fcfg.get('workers', 1)),
+            sector=int(fcfg.get('sector', 1)),
+            ball=str(fcfg.get('ball', 'Wood')),
+        )
+        stages['fuzz'] = {
+            'status': fuzz_res['status'],
+            'verdict': fuzz_res['verdict'],
+            'seed': fuzz_res['seed'],
+            'episodes_run': fuzz_res['episodes_run'],
+            'breaches': len(fuzz_res['breaches']),
+        }
+        if fuzz_res['status'] == 'failed':
+            status = 'failed'
+
     payload = {'status': status, 'stages': stages}
+    summary_path = out_dir / 'pipeline_summary.json'
+    project.write_json(summary_path, payload)
+    payload['summary_file'] = str(summary_path)
     _emit(payload, as_json=args.json, text_lines=[f'pipeline: {status} ({", ".join(stages)})'])
     return 0 if status == 'passed' else 1
 
@@ -474,7 +623,10 @@ def _run_pipeline(args: argparse.Namespace) -> int:
 def _configure_camera(parser: argparse.ArgumentParser) -> None:
     parser.add_argument('source', type=Path, help='Input .nmo file or built project folder')
     parser.add_argument('--nmo', help='Path to nmo CLI (default: $NMO)')
+    parser.add_argument('--game', type=Path, help='Ballance installation directory (optional textures for POV sheets)')
     parser.add_argument('--step', type=float, default=2.5, help='Route sampling interval in world units')
+    parser.add_argument('--pov-out', type=Path, default=None, help='Render 2x2 InGameCam player-POV sheets for top hotspots')
+    parser.add_argument('--pov-top', type=int, default=3, help='Maximum hotspot POV sheets to render (default: 3)')
     parser.add_argument('--strict', action='store_true', help='Fail on any partial single-direction occlusion')
     parser.add_argument('--json', action='store_true')
 
@@ -482,6 +634,7 @@ def _configure_camera(parser: argparse.ArgumentParser) -> None:
 def _run_camera(args: argparse.Namespace) -> int:
     source = args.source.resolve()
     nmo = _resolve_nmo(args.nmo)
+    game = _resolve_game(str(args.game) if args.game else None)
     scene = load_scene(source, nmo, hidden=True)
     route_snap = source / project.ROUTE_SNAPSHOT
     layout = (
@@ -490,6 +643,25 @@ def _run_camera(args: argparse.Namespace) -> int:
         else None
     )
     result = analyze_camera_occlusion(scene, layout=layout, sample_step=args.step, strict=args.strict)
+    pov_sheets: list[str] = []
+    if args.pov_out is not None and args.pov_top > 0:
+        pov_dir = args.pov_out.resolve()
+        pov_dir.mkdir(parents=True, exist_ok=True)
+        for idx, spot in enumerate(hotspot_points(result, limit=args.pov_top), start=1):
+            sheet_path = pov_dir / f'pov_{idx:02d}_{spot["kind"]}.png'
+            render_camera_pov_sheet(
+                scene,
+                spot['position'],
+                sheet_path,
+                label=str(spot.get('label', '')),
+                kind=str(spot.get('kind', 'hotspot')),
+                details=spot.get('details'),
+                heading=spot.get('heading'),
+                game=game,
+            )
+            pov_sheets.append(str(sheet_path))
+        result['pov_sheets'] = pov_sheets
+
     per_dir = ', '.join(
         f'{d}:{info["occluded_samples"]}/{info["samples"]}'
         for d, info in result['per_direction'].items()
@@ -497,14 +669,27 @@ def _run_camera(args: argparse.Namespace) -> int:
     lines = [
         f'camera occlusion: {result["status"]} '
         f'({result["samples_tested"]} samples, {result["occluded_samples"]} occluded, '
-        f'{result["blind_spots"]} 4-way blind spots; {per_dir})'
+        f'{result["blind_spots"]} 4-way blind spots, {result["forced_switches"]} forced switches, '
+        f'{result["lookahead_blocked_samples"]} lookahead blocked, '
+        f'{result["head_on_only_samples"]} head-on only; {per_dir})'
     ]
-    for finding in result['findings'][:12]:
+    for finding in result['findings'][:10]:
         lines.append(
             f'  {finding["severity"]}: {finding["kind"]} at {tuple(finding["position"])} '
             f'({finding["label"]}) blocked={finding["occluded_directions"]} '
             f'clear={finding["clear_directions"]}'
         )
+    for fs in result['forced_switch_findings'][:6]:
+        lines.append(
+            f'  error: forced_switch [{fs["chain_id"]}] -> {tuple(fs["position"])} '
+            f'{fs["from_clear_directions"]} -> {fs["to_clear_directions"]} '
+            f'blocked_by={fs["blocking_occluders"]}'
+        )
+    for sug in result['suggestions'][:4]:
+        if sug.get('recommended_actions'):
+            lines.append(f'  fix ({sug["occluder"]}): {sug["recommended_actions"][0]}')
+    for sp in pov_sheets:
+        lines.append(f'  pov sheet: {sp}')
     _emit(result, as_json=args.json, text_lines=lines)
     return 0 if result['status'] != 'failed' else 1
 
@@ -573,7 +758,20 @@ def _configure_preview(parser: argparse.ArgumentParser) -> None:
     parser.add_argument('--scale', type=float, default=None)
     parser.add_argument('--max-width', type=int, default=1280)
     parser.add_argument('--iso-4way', action='store_true', help='Also render 4-direction isometric sheet')
-    parser.add_argument('--camera-overlay', action='store_true', help='Overlay 4-way camera occlusion markers')
+    parser.add_argument(
+        '--camera-overlay',
+        dest='camera_overlay',
+        action='store_true',
+        default=True,
+        help='Overlay 4-way camera occlusion markers (enabled by default)',
+    )
+    parser.add_argument(
+        '--no-camera-overlay',
+        dest='camera_overlay',
+        action='store_false',
+        help='Disable camera occlusion analysis and markers',
+    )
+    parser.add_argument('--pov-top', type=int, default=0, help='Render top-K 2x2 InGameCam POV sheets into preview dir')
     parser.add_argument('--headless-frames', default=None, help='Comma-separated frames to render via --headless --shot (needs --game)')
     parser.add_argument('--json', action='store_true')
 
@@ -586,7 +784,9 @@ def _run_preview(args: argparse.Namespace) -> int:
     partial_pts: list[list[float]] = []
     blind_pts: list[list[float]] = []
     camera_summary: dict[str, Any] | None = None
-    if args.camera_overlay:
+    cam_rep: dict[str, Any] | None = None
+    full_scene = None
+    if args.camera_overlay or args.pov_top > 0:
         full_scene = load_scene(source, nmo, hidden=True)
         route_snap = source / project.ROUTE_SNAPSHOT
         layout = (
@@ -595,13 +795,18 @@ def _run_preview(args: argparse.Namespace) -> int:
             else None
         )
         cam_rep = analyze_camera_occlusion(full_scene, layout=layout)
-        partial_pts = cam_rep['partial_occlusion_positions']
-        blind_pts = cam_rep['blind_spot_positions']
+        if args.camera_overlay:
+            partial_pts = cam_rep['partial_occlusion_positions']
+            blind_pts = cam_rep['blind_spot_positions']
         camera_summary = {
             'status': cam_rep['status'],
             'samples_tested': cam_rep['samples_tested'],
             'occluded_samples': cam_rep['occluded_samples'],
             'blind_spots': cam_rep['blind_spots'],
+            'forced_switches': cam_rep['forced_switches'],
+            'lookahead_blocked_samples': cam_rep['lookahead_blocked_samples'],
+            'head_on_only_samples': cam_rep['head_on_only_samples'],
+            'top_suggestions': cam_rep['suggestions'][:3],
         }
 
     manifest = render_preview_bundle(
@@ -619,6 +824,20 @@ def _run_preview(args: argparse.Namespace) -> int:
     )
     if camera_summary is not None:
         manifest['camera_occlusion'] = camera_summary
+    if args.pov_top > 0 and cam_rep is not None and full_scene is not None:
+        for idx, spot in enumerate(hotspot_points(cam_rep, limit=args.pov_top), start=1):
+            pov_path = args.out.resolve() / f'pov_{idx:02d}_{spot["kind"]}.png'
+            render_camera_pov_sheet(
+                full_scene,
+                spot['position'],
+                pov_path,
+                label=str(spot.get('label', '')),
+                kind=str(spot.get('kind', 'hotspot')),
+                details=spot.get('details'),
+                heading=spot.get('heading'),
+                game=game,
+            )
+            manifest['files'][f'pov_{idx:02d}'] = str(pov_path)
 
     if args.headless_frames:
         if game is None:
@@ -650,7 +869,291 @@ def _run_preview(args: argparse.Namespace) -> int:
     return 0
 
 
+def _configure_doctor(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument('--nmo', help='Path to nmo CLI (default: $NMO)')
+    parser.add_argument('--game', type=Path, help='Ballance installation directory (default: $BALLANCE)')
+    parser.add_argument('--elements', type=Path, help='Extracted native elements folder (default: $BALLANCE_ELEMENTS_DIR)')
+    parser.add_argument('--json', action='store_true')
+
+
+def _run_doctor(args: argparse.Namespace) -> int:
+    nmo = _resolve_nmo(args.nmo)
+    exe_resolved = shutil.which(nmo.executable) or (
+        str(Path(nmo.executable).resolve()) if Path(nmo.executable).is_file() else None
+    )
+    nmo_ok = exe_resolved is not None
+    native_lib = discover_library(exe_resolved or nmo.executable) if nmo_ok else None
+    data_dir = discover_data_dir()
+    pool_ok = supports_checkpoint_pool(nmo) if nmo_ok else False
+
+    game = _resolve_game(str(args.game) if args.game else None)
+    game_ok = bool(game and (game / '3D Entities' / 'Gameplay.nmo').is_file())
+    elem_raw = args.elements or (
+        Path(os.environ['BALLANCE_ELEMENTS_DIR']) if os.environ.get('BALLANCE_ELEMENTS_DIR') else None
+    )
+    elem_path = elem_raw.resolve() if elem_raw is not None else None
+    elem_ok = bool(elem_path and (elem_path / 'resource_index.json').is_file())
+
+    hints: list[str] = []
+    if not nmo_ok:
+        hints.append('Set --nmo or $NMO to a built libnmo CLI executable.')
+    if nmo_ok and native_lib is None:
+        hints.append('Build libnmo with -DNMO_BUILD_SHARED=ON so the in-process native bridge activates (10x faster verify/load).')
+    if nmo_ok and not pool_ok:
+        hints.append('Build a checkpoints-enabled nmo (-DNMO_ENABLE_CHECKPOINTS=ON) to unlock multi-worker solve/fuzz pools.')
+    if not game_ok:
+        hints.append('Set --game or $BALLANCE to the Ballance Resources directory for IVP simulation, headless shots, and textured previews.')
+    if not elem_ok:
+        hints.append('Set --elements or $BALLANCE_ELEMENTS_DIR to an extracted _elements directory (run ballance_level_elements.py) for native builds.')
+
+    status = 'error' if not nmo_ok else ('ready' if (game_ok and elem_ok and pool_ok) else 'partial')
+    payload = {
+        'status': status,
+        'python': sys.version.split()[0],
+        'nmo_cli': {'ok': nmo_ok, 'path': exe_resolved},
+        'nmo_native_bridge': {'ok': native_lib is not None, 'library': str(native_lib) if native_lib else None},
+        'checkpoint_pool': {'ok': pool_ok},
+        'nmo_data_dir': {'ok': data_dir is not None, 'path': str(data_dir) if data_dir else None},
+        'game_dir': {'ok': game_ok, 'path': str(game) if game else None},
+        'elements_dir': {'ok': elem_ok, 'path': str(elem_path) if elem_path else None},
+        'hints': hints,
+    }
+    lines = [
+        f'doctor: {status} (python={payload["python"]})',
+        f'  nmo CLI:        {"OK" if nmo_ok else "MISSING"} ({exe_resolved or nmo.executable})',
+        f'  native bridge:  {"OK" if native_lib else "CLI fallback"} ({native_lib or "no shared libnmo"})',
+        f'  checkpoint pool:{"OK" if pool_ok else "OFF (fork fallback)"}',
+        f'  data dir:       {"OK" if data_dir else "MISSING"} ({data_dir or "unset"})',
+        f'  game dir:       {"OK" if game_ok else "UNSET"} ({game or "unset"})',
+        f'  elements dir:   {"OK" if elem_ok else "UNSET"} ({elem_path or "unset"})',
+    ]
+    lines.extend(f'  hint: {h}' for h in hints)
+    _emit(payload, as_json=args.json, text_lines=lines)
+    return 0 if status != 'error' else 1
+
+
+def _configure_init(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument('dir', type=Path, help='Target project folder to scaffold')
+    parser.add_argument(
+        '--template',
+        choices=('route', 'graph', 'room'),
+        default='route',
+        help='Starter template: route.json, level_graph.json, or room-puzzle route.json',
+    )
+    parser.add_argument('--name', default=None, help='Level name (default: folder name)')
+    parser.add_argument('--elements', default=None, help='Optional relative/absolute elements dir for pipeline.json')
+    parser.add_argument('--force', action='store_true', help='Overwrite existing template files')
+    parser.add_argument('--json', action='store_true')
+
+
+def _run_init(args: argparse.Namespace) -> int:
+    target_dir = args.dir.resolve()
+    target_dir.mkdir(parents=True, exist_ok=True)
+    level_name = str(args.name or target_dir.name)
+    written: list[str] = []
+
+    def _write_if_allowed(path: Path, data: dict[str, Any]) -> None:
+        if path.exists() and not args.force:
+            raise FileExistsError(f'{path} already exists (pass --force to overwrite)')
+        project.write_json(path, data)
+        written.append(str(path))
+
+    pipe_spec: dict[str, Any] = {
+        'name': level_name,
+        'out': 'build',
+        'verify': {'strict': False},
+        'camera': {'step': 2.5, 'pov_top': 2},
+        'preview': {'out': 'preview', 'iso_4way': False},
+    }
+    if args.elements:
+        pipe_spec['elements'] = args.elements
+
+    if args.template == 'route':
+        route_doc = {
+            'schema_version': 1,
+            'name': level_name,
+            'start': {'x': 0.0, 'z': 0.0, 'heading': '+x'},
+            'sectors': [
+                [{'road': 25, 'railings': 'both'}],
+                [{'road': 25, 'railings': 'both'}],
+            ],
+        }
+        _write_if_allowed(target_dir / 'route.json', route_doc)
+        pipe_spec['route'] = 'route.json'
+    elif args.template == 'graph':
+        graph_doc = {
+            'schema_version': 1,
+            'name': level_name,
+            'start': {'x': 0.0, 'z': 0.0, 'heading': '+x'},
+            'decks': [{'id': 0, 'y': 0.0}, {'id': 1, 'y': 15.0}],
+            'nodes': [
+                {'id': 'start', 'sector': 1, 'deck': 0, 'kind': 'start', 'order': 0},
+                {'id': 'hub_a', 'sector': 1, 'deck': 0, 'kind': 'hub', 'order': 1, 'area': [20, 20]},
+                {'id': 'cp_1', 'sector': 2, 'deck': 0, 'kind': 'checkpoint', 'order': 2},
+                {'id': 'goal', 'sector': 2, 'deck': 0, 'kind': 'goal', 'order': 3},
+            ],
+            'edges': [
+                {'id': 'e_start_hub', 'from': 'start', 'to': 'hub_a', 'sector': 1, 'role': 'main', 'kind': 'road', 'priority': 1, 'params': {'length': 20}},
+                {'id': 'e_hub_cp', 'from': 'hub_a', 'to': 'cp_1', 'sector': 1, 'role': 'main', 'kind': 'road', 'priority': 2, 'params': {'length': 20}},
+                {'id': 'e_cp_goal', 'from': 'cp_1', 'to': 'goal', 'sector': 2, 'role': 'main', 'kind': 'road', 'priority': 3, 'params': {'length': 20}},
+            ],
+        }
+        _write_if_allowed(target_dir / 'level_graph.json', graph_doc)
+        pipe_spec['graph'] = 'level_graph.json'
+    else:
+        room_route = {
+            'schema_version': 1,
+            'name': level_name,
+            'start': {'x': 0.0, 'z': 0.0, 'heading': '+x'},
+            'sectors': [
+                [
+                    {'road': 10},
+                    {
+                        'id': 'vault_room',
+                        'room': {
+                            'tile_size': 7.5,
+                            'entry_tile': 't0',
+                            'exit_tile': 't2',
+                            'tiles': [
+                                {'id': 't0', 'gx': 0, 'gz': 0},
+                                {'id': 't1', 'gx': 1, 'gz': 0},
+                                {'id': 't2', 'gx': 2, 'gz': 0},
+                                {'id': 't3', 'gx': 1, 'gz': 1},
+                                {'id': 't4', 'gx': 1, 'gz': -1},
+                            ],
+                            'links': [
+                                {'u': 't0', 'v': 't1', 'dir': '+x', 'kind': 'open'},
+                                {'u': 't1', 'v': 't2', 'dir': '+x', 'kind': 'open'},
+                                {'u': 't4', 'v': 't1', 'dir': '+z', 'kind': 'open'},
+                                {'u': 't1', 'v': 't3', 'dir': '+z', 'kind': 'push_opening'},
+                            ],
+                            'stoppers': [{'id': 'stop_n', 'tile': 't1', 'side': '+z'}],
+                            'boxes': [{'id': 'box_01', 'tile': 't1'}],
+                        },
+                    },
+                    {'road': 10},
+                ]
+            ],
+        }
+        _write_if_allowed(target_dir / 'route.json', room_route)
+        pipe_spec['route'] = 'route.json'
+
+    _write_if_allowed(target_dir / 'pipeline.json', pipe_spec)
+    payload = {'dir': str(target_dir), 'template': args.template, 'name': level_name, 'files': written}
+    _emit(payload, as_json=args.json, text_lines=[f'initialized {args.template} project in {target_dir} ({len(written)} files)'])
+    return 0
+
+
+def _configure_solve(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument('source', type=Path, help='Project folder (with gameplay_semantics.json) or .nmo file')
+    parser.add_argument('--game', type=Path, help='Ballance installation directory (default: $BALLANCE)')
+    parser.add_argument('--nmo', help='Path to nmo CLI (default: $NMO)')
+    parser.add_argument('--workers', type=int, default=1, help='Checkpoint pool workers (default: 1)')
+    parser.add_argument('--budget', type=int, default=240, help='Maximum search nodes expanded (default: 240)')
+    parser.add_argument('--max-frames', type=int, default=3600, help='Maximum frame horizon (default: 3600)')
+    parser.add_argument('--step-frames', type=int, default=20, help='Action step frames (default: 20)')
+    parser.add_argument('--sector', type=int, default=1)
+    parser.add_argument('--ball', default='Wood', choices=('Wood', 'Stone', 'Paper'))
+    parser.add_argument('--benchmark', action='store_true', help='Run single-room checkpoint-pool throughput benchmark instead')
+    parser.add_argument('--bench-workers', default='1,4', help='Comma-separated worker counts for --benchmark')
+    parser.add_argument('--json', action='store_true')
+
+
+def _run_solve(args: argparse.Namespace) -> int:
+    game = _resolve_game(str(args.game) if args.game else None)
+    if game is None:
+        raise ValueError('solve requires --game or $BALLANCE')
+    nmo = _resolve_nmo(args.nmo)
+    source = args.source.resolve()
+
+    if args.benchmark:
+        level_nmo = source if source.is_file() else project.pack(source, nmo)
+        w_list = [int(tok.strip()) for tok in args.bench_workers.split(',') if tok.strip()]
+        result = benchmark_room_solver_throughput(
+            nmo,
+            game,
+            level_nmo,
+            workers_list=w_list,
+            step_frames=args.step_frames,
+            sector=args.sector,
+            ball=args.ball,
+        )
+        lines = [f'solver benchmark: {level_nmo.name}']
+        for run in result['runs']:
+            lines.append(
+                f'  pool={run["workers"]}: {run["frames_per_sec"]} frames/s, '
+                f'{run["nodes_per_sec"]} nodes/s, restore_med={run["median_restore_us"]}us, '
+                f'speedup={run["speedup_vs_first"]}x'
+            )
+        _emit(result, as_json=args.json, text_lines=lines)
+        return 0
+
+    result = solve_level_hierarchical(
+        source,
+        nmo,
+        game,
+        workers=args.workers,
+        node_budget=args.budget,
+        max_frames=args.max_frames,
+        step_frames=args.step_frames,
+        sector=args.sector,
+        ball=args.ball,
+    )
+    lines = [
+        f'solve: {result["verdict"]} ({result["nodes_expanded"]}/{result["node_budget"]} nodes, '
+        f'{result["solve_seconds"]}s, replay_verified={bool((result.get("replay") or {}).get("replay_verified"))})'
+    ]
+    _emit(result, as_json=args.json, text_lines=lines)
+    return 0 if result['status'] == 'passed' else 1
+
+
+def _configure_fuzz(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument('source', type=Path, help='Project folder (with gameplay_semantics.json) or .nmo file')
+    parser.add_argument('--game', type=Path, help='Ballance installation directory (default: $BALLANCE)')
+    parser.add_argument('--nmo', help='Path to nmo CLI (default: $NMO)')
+    parser.add_argument('--seed', type=int, default=1, help='Deterministic RNG seed (default: 1)')
+    parser.add_argument('--episodes', type=int, default=24, help='Adversarial fuzz episodes (default: 24)')
+    parser.add_argument('--steps', type=int, default=6, help='Steps per episode (default: 6)')
+    parser.add_argument('--step-frames', type=int, default=35, help='Frames per step (default: 35)')
+    parser.add_argument('--workers', type=int, default=1, help='Checkpoint pool workers (default: 1)')
+    parser.add_argument('--sector', type=int, default=1)
+    parser.add_argument('--ball', default='Wood', choices=('Wood', 'Stone', 'Paper'))
+    parser.add_argument('--json', action='store_true')
+
+
+def _run_fuzz(args: argparse.Namespace) -> int:
+    game = _resolve_game(str(args.game) if args.game else None)
+    if game is None:
+        raise ValueError('fuzz requires --game or $BALLANCE')
+    nmo = _resolve_nmo(args.nmo)
+    result = fuzz_anti_cheese(
+        args.source.resolve(),
+        nmo,
+        game,
+        seed=args.seed,
+        episodes=args.episodes,
+        steps_per_episode=args.steps,
+        step_frames=args.step_frames,
+        workers=args.workers,
+        sector=args.sector,
+        ball=args.ball,
+    )
+    lines = [
+        f'fuzz: {result["verdict"]} (seed={result["seed"]}, episodes={result["episodes_run"]}, '
+        f'breaches={len(result["breaches"])})'
+    ]
+    for b in result['breaches']:
+        lines.append(
+            f'  BREACHED {b["invariant_id"]} @ frame {b["frame"]} pos={b["position"]} '
+            f'cmds={b["commands"]}'
+        )
+    _emit(result, as_json=args.json, text_lines=lines)
+    return 0 if result['status'] != 'failed' else 1
+
+
 for _cmd in (
+    CliCommand('doctor', 'Diagnose local libnmo, native bridge, pool, and Ballance environment', _configure_doctor, _run_doctor),
+    CliCommand('init', 'Scaffold a starter Ballance route/graph/room project and pipeline.json', _configure_init, _run_init),
     CliCommand('catalog', 'Inspect declarative toolchain specs and registries', _configure_catalog, _run_catalog),
     CliCommand('plan', 'Compile level_graph.json into standard route.json', _configure_plan, _run_plan),
     CliCommand('build', 'Compile route.json into a Ballance project folder', _configure_build, _run_build),
@@ -658,16 +1161,18 @@ for _cmd in (
     CliCommand('check', 'Run static Virtools/Ballance checks on an .nmo file', _configure_check, _run_check),
     CliCommand('verify', 'Run declarative verification gates on a level', _configure_verify, _run_verify),
     CliCommand('compare', 'Structurally compare two .nmo level files', _configure_compare, _run_compare),
-    CliCommand('camera', 'Run independent 4-way overhead camera occlusion analysis', _configure_camera, _run_camera),
-    CliCommand('shadow-check', 'Run headless positive-control shadow differential regression', _configure_shadow_check, _run_shadow_check),
-    CliCommand('preview', 'Render automated review previews (orthographic + optional headless shots)', _configure_preview, _run_preview),
+    CliCommand('camera', 'Run 4-way camera occlusion, continuity, lookahead, and 2x2 POV diagnostics', _configure_camera, _run_camera),
+    CliCommand('solve', 'Run semantic hierarchical solver with fresh-world replay or throughput benchmark', _configure_solve, _run_solve),
+    CliCommand('fuzz', 'Run fixed-seed anti-cheese fuzzer with fresh-world replay confirmation', _configure_fuzz, _run_fuzz),
+    CliCommand('shadow-check', 'Run optional headless positive-control shadow differential regression', _configure_shadow_check, _run_shadow_check),
+    CliCommand('preview', 'Render automated review previews with camera occlusion overlays and optional POV/headless shots', _configure_preview, _run_preview),
     CliCommand(
         'export-scene',
         'Export a level to GLB via nmo scene export with toggleable diagnostic layers',
         _configure_export_scene,
         _run_export_scene,
     ),
-    CliCommand('pipeline', 'Execute a declarative JSON build/verify pipeline', _configure_pipeline, _run_pipeline),
+    CliCommand('pipeline', 'Execute a declarative JSON plan/build/pack/verify/camera/preview/solve/fuzz pipeline', _configure_pipeline, _run_pipeline),
 ):
     CLI_COMMANDS.register(_cmd.name, _cmd)
 

@@ -333,6 +333,8 @@ def _route_3d_edges(
                 grid_step=float(edge.params.get('grid_step', 5.0)),
                 vert_step=float(edge.params.get('vert_step', 2.5)),
                 clearance_margin=float(edge.params.get('clearance_margin', 0.5)),
+                sightline_penalty=float(edge.params.get('sightline_penalty', 0.0)),
+                forbid_blind_spots=bool(edge.params.get('forbid_blind_spots', False)),
             )
         )
     obstacles = [(obs.obstacle_id, obs.box) for obs in graph.obstacles]

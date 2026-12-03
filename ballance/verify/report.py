@@ -400,14 +400,26 @@ def _fmt_camera_occlusion(check: dict[str, Any]) -> tuple[str, list[str]]:
     )
     detail = (
         f'{check["samples_tested"]} samples, {check["occluded_samples"]} occluded, '
-        f'{check["blind_spots"]} 4-way blind spots'
+        f'{check["blind_spots"]} 4-way blind spots, '
+        f'{check.get("forced_switches", 0)} forced switches, '
+        f'{check.get("lookahead_blocked_samples", 0)} lookahead blocked, '
+        f'{check.get("head_on_only_samples", 0)} head-on only'
         + (f' ({dir_summary})' if dir_summary else '')
     )
     extra = [
         f'  {f["kind"]} at {tuple(f["position"])} ({f["label"]}): '
         f'blocked={f["occluded_directions"]}, clear={f["clear_directions"]}'
-        for f in check.get('findings', [])[:10]
+        for f in check.get('findings', [])[:8]
     ]
+    for fs in check.get('forced_switch_findings', [])[:4]:
+        extra.append(
+            f'  forced_switch [{fs["chain_id"]}] -> {tuple(fs["position"])}: '
+            f'{fs["from_clear_directions"]} -> {fs["to_clear_directions"]} '
+            f'(blocked by {fs["blocking_occluders"]})'
+        )
+    for sug in check.get('suggestions', [])[:3]:
+        if sug.get('recommended_actions'):
+            extra.append(f'  suggestion ({sug["occluder"]}): {sug["recommended_actions"][0]}')
     return detail, extra
 
 

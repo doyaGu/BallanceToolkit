@@ -118,6 +118,8 @@
       "ball_ray_radius_scale": 0.7,
       "self_clearance_radius": 1.65,
       "occluded_ray_fraction": 0.5,
+      "lookahead_distance": 5.0,
+      "max_chain_gap": 6.5,
       "standalone_min_triangle_area": 0.35,
       "drivable_surface_groups": [
         "Shadow",

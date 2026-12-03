@@ -12,13 +12,17 @@ import json
 from pathlib import Path
 from typing import Any, Sequence
 
+from PIL import Image, ImageDraw
+
 from ..core.nmo import Nmo
+from ..game.catalog import CAMERA_DIRECTIONS
+from ..game.measures import BALL_RADIUS
 from .overlays import mechanism_labels, occlusion_overlays, route_overlays
-from .render import Camera, Textures
+from .render import Camera, PerspectiveCamera, Textures, render_perspective
 from .scene import SceneObject, load as load_scene
 from .sheet import Frame, frame as frame_scene, panels, sheet
 
-__all__ = ['auto_scale', 'render_preview_bundle']
+__all__ = ['auto_scale', 'render_camera_pov_sheet', 'render_preview_bundle']
 
 
 def auto_scale(
@@ -144,3 +148,86 @@ def render_preview_bundle(
     manifest_path.write_text(json.dumps(manifest, indent=2, ensure_ascii=False) + '\n', encoding='utf-8')
     manifest['manifest'] = str(manifest_path)
     return manifest
+
+
+def render_camera_pov_sheet(
+    scene: Sequence[SceneObject],
+    target_position: Sequence[float],
+    out_path: Path,
+    *,
+    label: str = '',
+    kind: str = 'hotspot',
+    details: dict[str, dict[str, Any]] | None = None,
+    heading: Sequence[float] | None = None,
+    lookahead_distance: float = 5.0,
+    panel_size: tuple[int, int] = (320, 240),
+    game: Path | None = None,
+) -> Path:
+    """Render a 2x2 retail-FOV (`InGameCam` 58 deg) player-POV diagnostic sheet
+    for `+X`, `+Z`, `-X`, and `-Z` centered on `target_position`.
+    """
+    out_path = Path(out_path).resolve()
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    pw, ph = int(panel_size[0]), int(panel_size[1])
+    banner_h = 28
+    header_h = 22
+    gap = 4
+    canvas_w = pw * 2 + gap
+    canvas_h = banner_h + (ph + header_h) * 2 + gap
+    canvas = Image.new('RGB', (canvas_w, canvas_h), (18, 20, 26))
+    draw = ImageDraw.Draw(canvas)
+
+    tx, ty, tz = float(target_position[0]), float(target_position[1]), float(target_position[2])
+    ball_pos = (tx, ty + BALL_RADIUS, tz)
+    la_pos: tuple[float, float, float] | None = None
+    if heading is not None and len(heading) >= 2:
+        la_pos = (
+            tx + float(heading[0]) * lookahead_distance,
+            ty + BALL_RADIUS,
+            tz + float(heading[1]) * lookahead_distance,
+        )
+
+    textures, _ = _resolve_textures(game)
+    detail_map = details or {}
+    dir_order = tuple(CAMERA_DIRECTIONS.keys())[:4]
+
+    title_col = (255, 95, 95) if kind in ('blind_spot', 'forced_switch') else (255, 200, 80)
+    draw.text(
+        (8, 7),
+        f'{kind.upper()} | {label or "sample"} @ ({tx:.1f}, {ty:.1f}, {tz:.1f}) | InGameCam 58deg (+22/+35)',
+        fill=title_col,
+    )
+
+    scene_list = list(scene)
+    for idx, dname in enumerate(dir_order):
+        off = CAMERA_DIRECTIONS[dname]
+        eye = (ball_pos[0] + off[0], ball_pos[1] + off[1], ball_pos[2] + off[2])
+        cam = PerspectiveCamera(eye, ball_pos, width=pw, height=ph)
+        panel = render_perspective(
+            scene_list,
+            textures,
+            cam,
+            target_marker=ball_pos,
+            lookahead_marker=la_pos,
+        )
+        col_i = idx % 2
+        row_i = idx // 2
+        x0 = col_i * (pw + gap)
+        y0 = banner_h + row_i * (ph + header_h + gap)
+        det = detail_map.get(dname)
+        if det is not None:
+            pct = int(round(float(det.get('occluded_fraction', 1.0)) * 100.0))
+            occ_name = str(det.get('primary_occluder', '?'))
+            bar_col = (110, 28, 28) if pct >= 80 else (120, 80, 20)
+            bar_txt = f'{dname}: BLOCKED {pct}% ({occ_name})'
+            txt_col = (255, 220, 220)
+        else:
+            bar_col = (24, 78, 42)
+            bar_txt = f'{dname}: CLEAR'
+            txt_col = (210, 255, 220)
+        draw.rectangle((x0, y0, x0 + pw - 1, y0 + header_h - 1), fill=bar_col)
+        draw.text((x0 + 6, y0 + 5), bar_txt[:46], fill=txt_col)
+        canvas.paste(panel, (x0, y0 + header_h))
+
+    canvas.save(out_path)
+    return out_path

@@ -19,19 +19,22 @@ from __future__ import annotations
 
 import heapq
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any
 
 from ..core.geometry import at, right_of
 from ..core.path import sample_path
 from ..core.space import Space, Volume
 from ..core.types import Pose3D
-from ..game.measures import CLASH_HEADROOM
+from ..game.catalog import CAMERA_DIRECTIONS
+from ..game.measures import BALL_RADIUS, CLASH_HEADROOM
 from ..kit.floors import NARROW, RISE, WALL
 from ..route import endpoint
 from .archetypes import PLAN_CATALOG, RouterProfile
 from .calibration import surface_limits, validate_grade
 from .graph import PlanFailure
+
+_CAMERA_OFFSET_LIST: tuple[tuple[float, float, float], ...] = tuple(CAMERA_DIRECTIONS.values())
 
 
 @dataclass(frozen=True)
@@ -63,6 +66,9 @@ class CorridorRequest:
     vert_step: float = 2.5
     clearance_margin: float = 0.5
     ignore_owners: tuple[str, ...] = ()
+    sightline_penalty: float = 0.0
+    forbid_blind_spots: bool = False
+    sightline_targets: tuple[tuple[float, float, float], ...] = ()
 
 
 @dataclass
@@ -74,6 +80,7 @@ class RoutedCorridor:
     expansions_used: int
     width: float
     end_pose: PortPose
+    sightline_hits: int = 0
 
 
 # Local 4 cardinal headings in `(forward, right)` frame:
@@ -283,6 +290,108 @@ def _coalesce_path_segments(raw_segments: list[dict[str, Any]]) -> list[dict[str
     return out
 
 
+def _ray_hits_box(
+    origin: tuple[float, float, float],
+    offset: tuple[float, float, float],
+    box: tuple[float, float, float, float, float, float],
+    t_lo: float = 0.05,
+    t_hi: float = 0.95,
+) -> bool:
+    """Slab intersection test for `P(t) = origin + t * offset` over `t in [t_lo, t_hi]`."""
+    bx0, bx1, by0, by1, bz0, bz1 = box
+    lo, hi = t_lo, t_hi
+    for coord, d, b0, b1 in (
+        (origin[0], offset[0], bx0, bx1),
+        (origin[1], offset[1], by0, by1),
+        (origin[2], offset[2], bz0, bz1),
+    ):
+        if abs(d) < 1e-9:
+            if coord < b0 or coord > b1:
+                return False
+        else:
+            inv = 1.0 / d
+            t1 = (b0 - coord) * inv
+            t2 = (b1 - coord) * inv
+            if t1 > t2:
+                t1, t2 = t2, t1
+            if t1 > lo:
+                lo = t1
+            if t2 < hi:
+                hi = t2
+            if lo > hi:
+                return False
+    return lo <= hi
+
+
+def _polyline_deck_boxes(
+    wpts: list[tuple[float, float, float]],
+    width: float,
+) -> list[tuple[float, float, float, float, float, float]]:
+    hw = 0.5 * width + BALL_RADIUS
+    out: list[tuple[float, float, float, float, float, float]] = []
+    for a, b in zip(wpts, wpts[1:]):
+        out.append(
+            (
+                min(a[0], b[0]) - hw,
+                max(a[0], b[0]) + hw,
+                min(a[1], b[1]) - WALL,
+                max(a[1], b[1]) + 0.5,
+                min(a[2], b[2]) - hw,
+                max(a[2], b[2]) + hw,
+            )
+        )
+    return out
+
+
+def _compute_base_sightline_masks(
+    targets: tuple[tuple[float, float, float], ...],
+    space: Space,
+    ignore_owners: tuple[str, ...],
+) -> list[int]:
+    """Precompute bitmask of 4 camera directions already blocked by static/routed `space`."""
+    ignored = set(ignore_owners)
+    boxes = [v.box for v in getattr(space, 'volumes', ()) if v.owner not in ignored]
+    masks: list[int] = []
+    for tx, ty, tz in targets:
+        origin = (tx, ty + BALL_RADIUS, tz)
+        mask = 0
+        for d_i, off in enumerate(_CAMERA_OFFSET_LIST):
+            if any(_ray_hits_box(origin, off, b) for b in boxes):
+                mask |= 1 << d_i
+        masks.append(mask)
+    return masks
+
+
+def _evaluate_polyline_sightlines(
+    wpts: list[tuple[float, float, float]],
+    width: float,
+    targets: tuple[tuple[float, float, float], ...],
+    base_masks: list[int],
+) -> tuple[int, bool]:
+    """Return `(blocked_direction_hits, creates_four_way_blind_spot)` over lower `targets`."""
+    if not targets or len(wpts) < 2:
+        return 0, False
+    seg_boxes = _polyline_deck_boxes(wpts, width)
+    max_y = max(b[3] for b in seg_boxes)
+    min_y = min(b[2] for b in seg_boxes)
+    all_four = (1 << len(_CAMERA_OFFSET_LIST)) - 1
+    hits = 0
+    creates_blind = False
+    for (tx, ty, tz), base_mask in zip(targets, base_masks):
+        # Camera ray spans `y in [ty + 1, ty + 36]`; ignore targets outside vertical cone.
+        if max_y <= ty + 2.0 or min_y >= ty + 37.0:
+            continue
+        origin = (tx, ty + BALL_RADIUS, tz)
+        add_mask = 0
+        for d_i, off in enumerate(_CAMERA_OFFSET_LIST):
+            if any(_ray_hits_box(origin, off, b) for b in seg_boxes):
+                add_mask |= 1 << d_i
+                hits += 1
+        if add_mask and ((base_mask | add_mask) == all_four):
+            creates_blind = True
+    return hits, creates_blind
+
+
 def route_free_segment(
     request: CorridorRequest,
     space: Space,
@@ -339,6 +448,20 @@ def route_free_segment(
     R = math.ceil(R / S) * S
     blocking_counts: dict[str, int] = {}
 
+    sightline_penalty = max(0.0, float(request.sightline_penalty))
+    active_targets = tuple(request.sightline_targets)
+    sightline_active = bool(active_targets and (sightline_penalty > 0.0 or request.forbid_blind_spots))
+    base_sightline_masks = (
+        _compute_base_sightline_masks(active_targets, space, request.ignore_owners)
+        if sightline_active
+        else []
+    )
+
+    def _sightline_eval(wpts: list[tuple[float, float, float]]) -> tuple[int, bool]:
+        if not sightline_active:
+            return 0, False
+        return _evaluate_polyline_sightlines(wpts, width, active_targets, base_sightline_masks)
+
     def _finish_corridor(raw_segs: list[dict[str, Any]], expansions: int) -> RoutedCorridor:
         segs = _coalesce_path_segments(raw_segs)
         samples = sample_path({'segments': segs, 'step': 2.0})
@@ -355,6 +478,12 @@ def route_free_segment(
                     source={'edge_id': request.edge_id},
                 )
             )
+        eval_masks = base_sightline_masks if base_sightline_masks else [0] * len(active_targets)
+        final_hits = (
+            _evaluate_polyline_sightlines(wpts, width, active_targets, eval_masks)[0]
+            if active_targets
+            else 0
+        )
         return RoutedCorridor(
             edge_id=request.edge_id,
             segments=segs,
@@ -363,6 +492,7 @@ def route_free_segment(
             expansions_used=expansions,
             width=width,
             end_pose=request.goal,
+            sightline_hits=final_hits,
         )
 
     # Fast analytical direct cubic check first (exact non-grid / sloped direct join if obstacle-free!)
@@ -387,7 +517,11 @@ def route_free_segment(
                 ignore_owners=request.ignore_owners,
                 blocking_counts=blocking_counts,
             ):
-                return _finish_corridor([{'bezier': direct_bez}], expansions=1)
+                direct_hits, direct_blind = _sightline_eval(wpts)
+                if not (direct_blind and request.forbid_blind_spots) and (
+                    not sightline_active or direct_hits == 0
+                ):
+                    return _finish_corridor([{'bezier': direct_bez}], expansions=1)
 
     # Build initial lattice state(s): if start_slope != 0, emit certified smooth cubic
     # entry transition(s) onto the level lattice (straight OR curved left/right around
@@ -509,6 +643,8 @@ def route_free_segment(
         _fc, gc, sk, _seq, pt, h_idx, slp, path_segs = heapq.heappop(heap)
         if gc > best_g.get(sk, math.inf) + 1e-6:
             continue
+        if sk == ('__GOAL__',):
+            return _finish_corridor(path_segs, expansions)
         expansions += 1
         hvec = _LOCAL_DIRS[h_idx]
 
@@ -548,10 +684,22 @@ def route_free_segment(
                     ignore_owners=request.ignore_owners,
                     blocking_counts=blocking_counts,
                 ):
-                    return _finish_corridor(
-                        path_segs + [{'line': [round(goal_local[0], 6), round(goal_local[1], 6), round(goal_local[2], 6)]}],
-                        expansions,
-                    )
+                    close_hits, close_blind = _sightline_eval([w_a, w_b])
+                    if not (close_blind and request.forbid_blind_spots):
+                        cand_segs = path_segs + [
+                            {'line': [round(goal_local[0], 6), round(goal_local[1], 6), round(goal_local[2], 6)]}
+                        ]
+                        if not sightline_active or close_hits == 0:
+                            return _finish_corridor(cand_segs, expansions)
+                        goal_g = gc + math.hypot(along_proj, du) + close_hits * sightline_penalty
+                        goal_sk = ('__GOAL__',)
+                        if goal_g < best_g.get(goal_sk, math.inf) - 1e-6:
+                            best_g[goal_sk] = goal_g
+                            heapq.heappush(
+                                heap,
+                                (round(goal_g, 6), round(goal_g, 6), goal_sk, seq, goal_local, h_idx, slp, cand_segs),
+                            )
+                            seq += 1
 
             # General certified cubic Bézier closure (handles arbitrary non-2.5u goal & non-zero goal_slope!)
             bez_close = _certify_cubic_segment(
@@ -574,7 +722,21 @@ def route_free_segment(
                     ignore_owners=request.ignore_owners,
                     blocking_counts=blocking_counts,
                 ):
-                    return _finish_corridor(path_segs + [{'bezier': bez_close}], expansions)
+                    close_hits, close_blind = _sightline_eval(wpts_close)
+                    if not (close_blind and request.forbid_blind_spots):
+                        cand_segs = path_segs + [{'bezier': bez_close}]
+                        if not sightline_active or close_hits == 0:
+                            return _finish_corridor(cand_segs, expansions)
+                        arc_dist = math.hypot(horiz_to_goal, vert_to_goal)
+                        goal_g = gc + arc_dist + close_hits * sightline_penalty
+                        goal_sk = ('__GOAL__',)
+                        if goal_g < best_g.get(goal_sk, math.inf) - 1e-6:
+                            best_g[goal_sk] = goal_g
+                            heapq.heappush(
+                                heap,
+                                (round(goal_g, 6), round(goal_g, 6), goal_sk, seq, goal_local, h_idx, slp, cand_segs),
+                            )
+                            seq += 1
 
         # 2. Expand straight lattice steps
         for du in straight_dus:
@@ -586,9 +748,8 @@ def route_free_segment(
             if abs(du) > 1e-6 and abs(goal_local[2] - pt[2]) < 1e-4:
                 continue
             nxt_key = _state_key(nxt, h_idx, 0.0 if abs(du) < 1e-6 else nxt_slp)
-            step_cost = math.hypot(S, du) + (0.25 if abs(du) > 1e-6 else 0.0)
-            cand_g = gc + step_cost
-            if cand_g >= best_g.get(nxt_key, math.inf) - 1e-6:
+            base_step_cost = math.hypot(S, du) + (0.25 if abs(du) > 1e-6 else 0.0)
+            if gc + base_step_cost >= best_g.get(nxt_key, math.inf) - 1e-6:
                 continue
             w_a = _local_to_world(origin, ref_h, pt)
             w_b = _local_to_world(origin, ref_h, nxt)
@@ -600,6 +761,12 @@ def route_free_segment(
                 ignore_owners=request.ignore_owners,
                 blocking_counts=blocking_counts,
             ):
+                continue
+            sl_hits, sl_blind = _sightline_eval([w_a, w_b])
+            if sl_blind and request.forbid_blind_spots:
+                continue
+            cand_g = gc + base_step_cost + sl_hits * sightline_penalty
+            if cand_g >= best_g.get(nxt_key, math.inf) - 1e-6:
                 continue
             best_g[nxt_key] = cand_g
             seg = {'line': [round(nxt[0], 6), round(nxt[1], 6), round(nxt[2], 6)]}
@@ -634,9 +801,8 @@ def route_free_segment(
                     continue
                 nxt_slp = du / arc_len
                 nxt_key = _state_key(nxt, nxt_h_idx, 0.0 if abs(du) < 1e-6 else nxt_slp)
-                step_cost = math.hypot(arc_len, du) + 1.5
-                cand_g = gc + step_cost
-                if cand_g >= best_g.get(nxt_key, math.inf) - 1e-6:
+                base_step_cost = math.hypot(arc_len, du) + 1.5
+                if gc + base_step_cost >= best_g.get(nxt_key, math.inf) - 1e-6:
                     continue
                 # Sample 6 points along the 90-degree arc for conservative Space check
                 s_right = (-hvec[1], hvec[0])
@@ -659,6 +825,12 @@ def route_free_segment(
                     ignore_owners=request.ignore_owners,
                     blocking_counts=blocking_counts,
                 ):
+                    continue
+                sl_hits, sl_blind = _sightline_eval(arc_wpts)
+                if sl_blind and request.forbid_blind_spots:
+                    continue
+                cand_g = gc + base_step_cost + sl_hits * sightline_penalty
+                if cand_g >= best_g.get(nxt_key, math.inf) - 1e-6:
                     continue
                 best_g[nxt_key] = cand_g
                 seg = {'arc': {'radius': R, 'angle': 90.0 * turn_sign, 'rise': round(du, 6)}}
@@ -713,15 +885,22 @@ def plan_corridor_set(
     ) -> tuple[dict[str, RoutedCorridor] | None, CorridorRequest | None, PlanFailure | None, dict[str, int]]:
         sp = _build_static_space()
         routed: dict[str, RoutedCorridor] = {}
+        accumulated_targets: list[tuple[float, float, float]] = []
         for req in seq_reqs:
             bcounts: dict[str, int] = {}
+            eff_req = req
+            if (req.sightline_penalty > 0.0 or req.forbid_blind_spots) and accumulated_targets:
+                merged_targets = tuple(req.sightline_targets) + tuple(accumulated_targets)
+                eff_req = replace(req, sightline_targets=merged_targets)
             try:
-                res = route_free_segment(req, sp, max_expansions=max_expansions, blocking_counts_out=bcounts)
+                res = route_free_segment(eff_req, sp, max_expansions=max_expansions, blocking_counts_out=bcounts)
             except PlanFailure as err:
                 return None, req, err, bcounts
             routed[req.edge_id] = res
             for v in res.volumes:
                 sp.add(v)
+            # Sample every ~2nd point (4u spacing) as lower-deck sightline targets for subsequent upper corridors.
+            accumulated_targets.extend(res.world_points[::2])
         return routed, None, None, {}
 
     routed, failed_req, err, bcounts = _run_sequence(ordered)

@@ -25,6 +25,7 @@ __all__ = [
     'CameraSample',
     'analyze_camera_occlusion',
     'extract_sample_points',
+    'hotspot_points',
 ]
 
 CAMERA_DIRECTION_ORDER: tuple[str, ...] = tuple(CAMERA_DIRECTIONS.keys())
@@ -34,6 +35,8 @@ _DEFAULT_SAMPLE_STEP = float(_OCCLUSION_SPEC['sample_step'])
 _DEFAULT_BALL_RAY_RADIUS_SCALE = float(_OCCLUSION_SPEC['ball_ray_radius_scale'])
 _DEFAULT_SELF_CLEARANCE = float(_OCCLUSION_SPEC['self_clearance_radius'])
 _DEFAULT_OCCLUDED_FRACTION = float(_OCCLUSION_SPEC['occluded_ray_fraction'])
+_DEFAULT_LOOKAHEAD_DIST = float(_OCCLUSION_SPEC.get('lookahead_distance', 5.0))
+_DEFAULT_MAX_CHAIN_GAP = float(_OCCLUSION_SPEC.get('max_chain_gap', 6.5))
 _STANDALONE_MIN_TRI_AREA = float(_OCCLUSION_SPEC.get('standalone_min_triangle_area', 0.35))
 _IGNORED_PREFIXES: tuple[str, ...] = tuple(_OCCLUSION_SPEC['ignored_object_prefixes'])
 _IGNORED_OCCLUDER_GROUPS = frozenset(_OCCLUSION_SPEC.get('ignored_occluder_groups', ()))
@@ -48,6 +51,9 @@ class CameraSample:
 
     position: tuple[float, float, float]
     label: str = ''
+    chain_id: str = ''
+    heading: tuple[float, float] | None = None
+    slope: float = 0.0
 
 
 @dataclass(slots=True)
@@ -112,6 +118,24 @@ class _SceneRayIndex:
 
     def mesh_name(self, idx: int) -> str:
         return self._meshes[idx].name
+
+    def mesh_bounds(self, name: str) -> tuple[float, float, float, float, float, float] | None:
+        lo: np.ndarray | None = None
+        hi: np.ndarray | None = None
+        for mesh in self._meshes:
+            if mesh.name == name:
+                lo = mesh.bmin.copy() if lo is None else np.minimum(lo, mesh.bmin)
+                hi = mesh.bmax.copy() if hi is None else np.maximum(hi, mesh.bmax)
+        if lo is None or hi is None:
+            return None
+        return (
+            float(lo[0]),
+            float(hi[0]),
+            float(lo[1]),
+            float(hi[1]),
+            float(lo[2]),
+            float(hi[2]),
+        )
 
     def cast_batch(
         self,
@@ -227,25 +251,39 @@ def _resample_segment(
     end: Sequence[float],
     step: float,
     label: str,
+    *,
+    chain_id: str = '',
 ) -> list[CameraSample]:
     ax, ay, az = float(start[0]), float(start[1]), float(start[2])
     bx, by, bz = float(end[0]), float(end[1]), float(end[2])
-    dist = math.sqrt((bx - ax) ** 2 + (by - ay) ** 2 + (bz - az) ** 2)
+    dx, dy, dz = bx - ax, by - ay, bz - az
+    horiz = math.hypot(dx, dz)
+    dist = math.sqrt(dx * dx + dy * dy + dz * dz)
+    heading = (dx / horiz, dz / horiz) if horiz > 1e-6 else None
+    slope = (dy / horiz) if horiz > 1e-6 else 0.0
     n = max(1, int(math.ceil(dist / max(step, 0.5))))
     out: list[CameraSample] = []
     for i in range(n + 1):
         t = i / n
-        out.append(CameraSample((ax + (bx - ax) * t, ay + (by - ay) * t, az + (bz - az) * t), label))
+        out.append(
+            CameraSample(
+                (ax + dx * t, ay + dy * t, az + dz * t),
+                label,
+                chain_id=chain_id,
+                heading=heading,
+                slope=slope,
+            )
+        )
     return out
 
 
 def _dedup_samples(samples: Iterable[CameraSample], cell: float = 1.0) -> list[CameraSample]:
-    seen: set[tuple[int, int, int]] = set()
+    seen: set[tuple[str, int, int, int]] = set()
     out: list[CameraSample] = []
     inv = 1.0 / max(cell, 0.25)
     for sample in samples:
         x, y, z = sample.position
-        key = (round(x * inv), round(y * inv), round(z * inv))
+        key = (sample.chain_id, round(x * inv), round(y * inv), round(z * inv))
         if key not in seen:
             seen.add(key)
             out.append(sample)
@@ -266,7 +304,7 @@ def extract_sample_points(
             end = seg.get('end_pos')
             if start and end and len(start) >= 3 and len(end) >= 3:
                 label = str(seg.get('entity_id') or seg.get('what') or 'main')
-                raw.extend(_resample_segment(start, end, sample_step, label))
+                raw.extend(_resample_segment(start, end, sample_step, label, chain_id='main'))
         for br in getattr(layout, 'branch_records', ()):
             bid = str(br.get('branch_id') or 'branch')
             for piece in br.get('pieces', ()):
@@ -274,15 +312,19 @@ def extract_sample_points(
                 end = piece.get('end_pos')
                 if start and end and len(start) >= 3 and len(end) >= 3:
                     label = str(piece.get('entity_id') or f'{bid}:{piece.get("what", "piece")}')
-                    raw.extend(_resample_segment(start, end, sample_step, label))
+                    raw.extend(
+                        _resample_segment(start, end, sample_step, label, chain_id=f'branch:{bid}')
+                    )
         for passage in getattr(layout, 'passages', ()):
+            pid = str(passage.get('id') or passage.get('owner') or 'passage')
             for key in ('start', 'end', 'center'):
                 pt = passage.get(key)
                 if pt and len(pt) >= 3:
                     raw.append(
                         CameraSample(
                             (float(pt[0]), float(pt[1]), float(pt[2])),
-                            str(passage.get('id') or passage.get('owner') or 'passage'),
+                            pid,
+                            chain_id=f'passage:{pid}',
                         )
                     )
         if raw:
@@ -340,6 +382,237 @@ def _bundle_offsets(
     return [zero, right * radius, -right * radius, up * radius, -up * radius]
 
 
+def _heading_camera_roles(
+    heading: tuple[float, float],
+    dir_names: Sequence[str],
+) -> tuple[str | None, str | None]:
+    """Return `(trailing_dir, head_on_dir)` closest to `-heading` and `+heading`."""
+    hx, hz = float(heading[0]), float(heading[1])
+    hlen = math.hypot(hx, hz)
+    if hlen <= 1e-6 or not dir_names:
+        return None, None
+    hx, hz = hx / hlen, hz / hlen
+    best_trail: tuple[float, str] | None = None
+    best_head: tuple[float, str] | None = None
+    for dname in dir_names:
+        dx, _dy, dz = CAMERA_DIRECTIONS[dname]
+        dlen = math.hypot(dx, dz)
+        if dlen <= 1e-6:
+            continue
+        ux, uz = dx / dlen, dz / dlen
+        # Camera sits at `ball + (dx, dy, dz)`: behind ball means `(ux, uz) ≈ (-hx, -hz)`.
+        dot_head = ux * hx + uz * hz
+        if best_head is None or dot_head > best_head[0]:
+            best_head = (dot_head, dname)
+        dot_trail = -dot_head
+        if best_trail is None or dot_trail > best_trail[0]:
+            best_trail = (dot_trail, dname)
+    return (
+        best_trail[1] if best_trail is not None and best_trail[0] > 0.5 else None,
+        best_head[1] if best_head is not None and best_head[0] > 0.5 else None,
+    )
+
+
+def _analyze_chains(
+    samples: Sequence[CameraSample],
+    sample_clear_dirs: Sequence[list[str]],
+    sample_details: Sequence[dict[str, dict[str, Any]]],
+    dir_names: Sequence[str],
+    max_chain_gap: float,
+) -> tuple[list[dict[str, Any]], dict[str, dict[str, Any]]]:
+    """Evaluate path continuity: zero-overlap forced switches and minimum switches per chain."""
+    grouped: dict[str, list[int]] = {}
+    for idx, sample in enumerate(samples):
+        if sample.chain_id:
+            grouped.setdefault(sample.chain_id, []).append(idx)
+
+    forced_findings: list[dict[str, Any]] = []
+    chains_summary: dict[str, dict[str, Any]] = {}
+    for cid, indices in grouped.items():
+        if len(indices) < 2:
+            chains_summary[cid] = {'samples': len(indices), 'forced_switches': 0, 'min_switches': 0}
+            continue
+        chain_forced = 0
+        # Exact DP for minimum camera rotations along non-blind samples in this chain.
+        dp: dict[str, int] | None = None
+        for pos_i, s_idx in enumerate(indices):
+            c_cur = sample_clear_dirs[s_idx]
+            if pos_i > 0:
+                prev_idx = indices[pos_i - 1]
+                p0 = samples[prev_idx].position
+                p1 = samples[s_idx].position
+                step_dist = math.sqrt(
+                    (p1[0] - p0[0]) ** 2 + (p1[1] - p0[1]) ** 2 + (p1[2] - p0[2]) ** 2
+                )
+                c_prev = sample_clear_dirs[prev_idx]
+                if step_dist <= max_chain_gap and c_prev and c_cur and set(c_prev).isdisjoint(c_cur):
+                    chain_forced += 1
+                    blockers = sorted(
+                        {
+                            sample_details[s_idx][d]['primary_occluder']
+                            for d in c_prev
+                            if d in sample_details[s_idx]
+                        }
+                    )
+                    forced_findings.append(
+                        {
+                            'kind': 'forced_switch',
+                            'severity': 'error',
+                            'chain_id': cid,
+                            'from_sample_index': prev_idx,
+                            'to_sample_index': s_idx,
+                            'label': samples[s_idx].label,
+                            'from_position': [round(v, 3) for v in p0],
+                            'position': [round(v, 3) for v in p1],
+                            'from_clear_directions': list(c_prev),
+                            'to_clear_directions': list(c_cur),
+                            'blocking_occluders': blockers,
+                        }
+                    )
+            if not c_cur:
+                dp = None
+                continue
+            if dp is None:
+                dp = {d: 0 for d in c_cur}
+            else:
+                best_prev = min(dp.values())
+                dp = {
+                    d: min(dp.get(d, best_prev + 1), best_prev + 1)
+                    for d in c_cur
+                }
+        chains_summary[cid] = {
+            'samples': len(indices),
+            'forced_switches': chain_forced,
+            'min_switches': min(dp.values()) if dp else 0,
+        }
+    return forced_findings, chains_summary
+
+
+def _build_suggestions(
+    findings: Sequence[dict[str, Any]],
+    index: _SceneRayIndex,
+    limit: int = 8,
+) -> list[dict[str, Any]]:
+    """Aggregate actionable lateral/vertical clearance suggestions per offending occluder."""
+    by_occ: dict[str, dict[str, Any]] = {}
+    cam_h = float(CAMERA_RULES['height_offset'])  # type: ignore[arg-type]
+    cam_d = float(CAMERA_RULES['horizontal_distance'])  # type: ignore[arg-type]
+
+    for f in findings:
+        pos = f['position']
+        is_blind = f['kind'] == 'blind_spot'
+        seen_in_sample: set[str] = set()
+        for dname, det in f.get('details', {}).items():
+            occ = str(det['primary_occluder'])
+            rec = by_occ.setdefault(
+                occ,
+                {
+                    'occluder': occ,
+                    'sample_hits': 0,
+                    'blind_spots_involved': 0,
+                    'directions': Counter(),
+                    'positions': [],
+                },
+            )
+            rec['directions'][dname] += 1
+            if occ not in seen_in_sample:
+                seen_in_sample.add(occ)
+                rec['sample_hits'] += 1
+                if is_blind:
+                    rec['blind_spots_involved'] += 1
+                rec['positions'].append(pos)
+
+    ranked = sorted(
+        by_occ.values(),
+        key=lambda r: (-r['blind_spots_involved'], -r['sample_hits'], r['occluder']),
+    )
+    suggestions: list[dict[str, Any]] = []
+    for rec in ranked[:limit]:
+        occ = rec['occluder']
+        pts = rec['positions']
+        xs = [p[0] for p in pts]
+        ys = [p[1] for p in pts]
+        zs = [p[2] for p in pts]
+        span = math.sqrt((max(xs) - min(xs)) ** 2 + (max(ys) - min(ys)) ** 2 + (max(zs) - min(zs)) ** 2)
+        bounds = index.mesh_bounds(occ)
+        actions: list[str] = []
+        shift_x: float | None = None
+        shift_z: float | None = None
+        raise_y: float | None = None
+        if bounds is not None:
+            bx0, bx1, by0, by1, bz0, bz1 = bounds
+            # Minimum lateral shift needed to pull occluder out of the affected track XZ footprint + margin.
+            shift_pos_x = max(0.0, max(xs) + BALL_RADIUS * 2.0 - bx0)
+            shift_neg_x = max(0.0, bx1 - (min(xs) - BALL_RADIUS * 2.0))
+            shift_x = round(min(shift_pos_x, shift_neg_x), 2)
+            shift_pos_z = max(0.0, max(zs) + BALL_RADIUS * 2.0 - bz0)
+            shift_neg_z = max(0.0, bz1 - (min(zs) - BALL_RADIUS * 2.0))
+            shift_z = round(min(shift_pos_z, shift_neg_z), 2)
+            # Raising occluder above camera eye plane (`max(ys) + cam_h + 2`) clears overhead sightlines.
+            target_y = max(ys) + cam_h + 2.0
+            if by0 < target_y:
+                raise_y = round(target_y - by0, 2)
+            # Smaller lateral shift direction first.
+            if shift_x <= shift_z:
+                actions.append(f'Shift {occ} laterally by ~{shift_x:.1f}u along X (or ~{shift_z:.1f}u along Z)')
+            else:
+                actions.append(f'Shift {occ} laterally by ~{shift_z:.1f}u along Z (or ~{shift_x:.1f}u along X)')
+            if raise_y is not None and raise_y <= cam_h + 10.0:
+                actions.append(f'Or raise {occ} by ~{raise_y:.1f}u (above InGameCam +{cam_h:.0f}u/+ {cam_d:.0f}u sightline)')
+        suggestions.append(
+            {
+                'occluder': occ,
+                'occluded_samples': rec['sample_hits'],
+                'blind_spots_involved': rec['blind_spots_involved'],
+                'affected_span_u': round(span, 2),
+                'blocked_directions': dict(rec['directions']),
+                'occluder_bounds': [round(v, 3) for v in bounds] if bounds is not None else None,
+                'min_lateral_shift_x': shift_x,
+                'min_lateral_shift_z': shift_z,
+                'raise_above_camera_dy': raise_y,
+                'recommended_actions': actions,
+            }
+        )
+    return suggestions
+
+
+def hotspot_points(
+    report: dict[str, Any],
+    *,
+    limit: int = 3,
+    min_separation: float = 18.0,
+) -> list[dict[str, Any]]:
+    """Select the top spatially distinct camera-occlusion hotspots for 2x2 POV inspection."""
+    candidates: list[tuple[int, int, dict[str, Any]]] = []
+    for f in report.get('findings', ()):
+        kind = f.get('kind', '')
+        priority = 0 if kind == 'blind_spot' else 2
+        if f.get('lookahead_blocked') or f.get('head_on_only'):
+            priority = min(priority, 1)
+        occ_count = len(f.get('occluded_directions', ()))
+        candidates.append((priority, -occ_count, f))
+    for fs in report.get('forced_switch_findings', ()):
+        candidates.append((1, -4, fs))
+
+    candidates.sort(key=lambda item: (item[0], item[1]))
+    chosen: list[dict[str, Any]] = []
+    min_sep_sq = min_separation * min_separation
+    for _, _, item in candidates:
+        pos = item['position']
+        if any(
+            (pos[0] - c['position'][0]) ** 2
+            + (pos[1] - c['position'][1]) ** 2
+            + (pos[2] - c['position'][2]) ** 2
+            < min_sep_sq
+            for c in chosen
+        ):
+            continue
+        chosen.append(item)
+        if len(chosen) >= limit:
+            break
+    return chosen
+
+
 def analyze_camera_occlusion(
     scene: Sequence[SceneObject],
     *,
@@ -350,15 +623,18 @@ def analyze_camera_occlusion(
     self_clearance: float = _DEFAULT_SELF_CLEARANCE,
     occluded_ray_fraction: float = _DEFAULT_OCCLUDED_FRACTION,
     ball_ray_radius_scale: float = _DEFAULT_BALL_RAY_RADIUS_SCALE,
+    lookahead_distance: float = _DEFAULT_LOOKAHEAD_DIST,
+    max_chain_gap: float = _DEFAULT_MAX_CHAIN_GAP,
     strict: bool = False,
 ) -> dict[str, Any]:
-    """Evaluate Ballance's 4-way overhead camera visibility independently per direction.
+    """Evaluate Ballance's 4-way overhead camera visibility, continuity, and lookahead.
 
     Each sample point is tested from every direction in `directions` (`+X`, `+Z`,
     `-X`, `-Z`) using a 5-ray bundle aimed at the ball sphere centered at
-    `(x, y + BALL_RADIUS, z)`. Returns a JSON-safe report detailing per-direction
-    occlusion metrics, 4-way blind spots (`severity='error'`), partial occlusions
-    (`severity='warning'`), and offending occluder names.
+    `(x, y + BALL_RADIUS, z)`. When ordered chains or travel headings are present,
+    also detects zero-overlap forced camera switches (`forced_switch`),
+    head-on-only driving stretches (`head_on_only`), and lookahead road occlusion
+    (`lookahead_blocked`), plus actionable lateral/vertical fix suggestions.
     """
     dir_names = tuple(directions)
     for dname in dir_names:
@@ -394,8 +670,6 @@ def analyze_camera_occlusion(
 
     total = len(samples)
     # Cast all 5 bundle rays across all N samples in 20 vectorized batches (4 dirs × 5 rays).
-    # Because `vec = (ball_center + offset) - (ball_center + cam_off) = offset - cam_off`,
-    # every sample shares the exact same ray direction and distance for a given (dir, ray_i).
     ball_centers = (
         np.array(
             [[s.position[0], s.position[1] + BALL_RADIUS, s.position[2]] for s in samples],
@@ -421,11 +695,42 @@ def analyze_camera_occlusion(
                 hit_dist[:, ray_i] = bt
         batch_hits[dname] = (hit_mesh, hit_dist)
 
+    # Heading-grouped vectorized lookahead raycast (camera at `ball + cam_off` -> road ahead `+L`).
+    lookahead_hits: dict[str, np.ndarray] = {
+        d: np.full(total, -1, dtype=np.int32) for d in dir_names
+    }
+    if total and lookahead_distance > 0.5:
+        heading_groups: dict[tuple[float, float, float], list[int]] = {}
+        for s_idx, sample in enumerate(samples):
+            if sample.heading is not None:
+                hx, hz = sample.heading
+                key = (round(float(hx), 3), round(float(sample.slope), 3), round(float(hz), 3))
+                heading_groups.setdefault(key, []).append(s_idx)
+        for (hx, slp, hz), s_indices in heading_groups.items():
+            idx_arr = np.asarray(s_indices, dtype=np.int64)
+            fwd_off = np.array(
+                [hx * lookahead_distance, slp * lookahead_distance, hz * lookahead_distance],
+                dtype=np.float64,
+            )
+            for dname, cam_off, _bundle in dir_specs:
+                origins = ball_centers[idx_arr] + cam_off
+                vec = fwd_off - cam_off
+                dist = float(np.linalg.norm(vec))
+                if dist <= self_clearance + 0.1:
+                    continue
+                _bt, bm = index.cast_batch(origins, vec / dist, 0.05, dist - self_clearance)
+                lookahead_hits[dname][idx_arr] = bm
+
     findings: list[dict[str, Any]] = []
     blind_spots = 0
     occluded_samples = 0
+    trailing_blocked_samples = 0
+    head_on_only_samples = 0
+    lookahead_blocked_samples = 0
     blind_spot_positions: list[list[float]] = []
     partial_positions: list[list[float]] = []
+    sample_clear_dirs: list[list[str]] = []
+    sample_details: list[dict[str, dict[str, Any]]] = []
 
     for s_idx, sample in enumerate(samples):
         px, py, pz = sample.position
@@ -473,26 +778,71 @@ def analyze_camera_occlusion(
             else:
                 clear_dirs.append(dname)
 
-        if occluded_dirs:
-            occluded_samples += 1
+        sample_clear_dirs.append(clear_dirs)
+        sample_details.append(per_dir_hit)
+
+        # Heading-aware driving ergonomics: trailing view, head-on-only, and lookahead road.
+        trailing_blocked = False
+        head_on_only = False
+        lookahead_blocked = False
+        lookahead_occluders: dict[str, str] = {}
+        if sample.heading is not None:
+            trailing_dir, head_on_dir = _heading_camera_roles(sample.heading, dir_names)
+            if trailing_dir is not None:
+                t_la = int(lookahead_hits[trailing_dir][s_idx])
+                if trailing_dir in occluded_dirs or t_la >= 0:
+                    trailing_blocked = True
+                    trailing_blocked_samples += 1
+            if clear_dirs and head_on_dir is not None and all(d == head_on_dir for d in clear_dirs):
+                head_on_only = True
+                head_on_only_samples += 1
+            if clear_dirs:
+                for dname in clear_dirs:
+                    la_idx = int(lookahead_hits[dname][s_idx])
+                    if la_idx >= 0:
+                        lookahead_occluders[dname] = index.mesh_name(la_idx)
+                if len(lookahead_occluders) == len(clear_dirs):
+                    lookahead_blocked = True
+                    lookahead_blocked_samples += 1
+
+        if occluded_dirs or lookahead_blocked:
+            if occluded_dirs:
+                occluded_samples += 1
             is_blind_spot = len(occluded_dirs) == len(dir_names)
             if is_blind_spot:
                 blind_spots += 1
                 blind_spot_positions.append([round(px, 3), round(py, 3), round(pz, 3)])
-            else:
+            elif occluded_dirs or lookahead_blocked:
                 partial_positions.append([round(px, 3), round(py, 3), round(pz, 3)])
-            findings.append(
-                {
-                    'sample_index': s_idx,
-                    'label': sample.label,
-                    'position': [round(px, 3), round(py, 3), round(pz, 3)],
-                    'kind': 'blind_spot' if is_blind_spot else 'partial_occlusion',
-                    'severity': 'error' if is_blind_spot else 'warning',
-                    'occluded_directions': occluded_dirs,
-                    'clear_directions': clear_dirs,
-                    'details': per_dir_hit,
-                }
+            kind = (
+                'blind_spot'
+                if is_blind_spot
+                else ('lookahead_blocked' if lookahead_blocked and not occluded_dirs else 'partial_occlusion')
             )
+            finding: dict[str, Any] = {
+                'sample_index': s_idx,
+                'label': sample.label,
+                'position': [round(px, 3), round(py, 3), round(pz, 3)],
+                'kind': kind,
+                'severity': 'error' if is_blind_spot else 'warning',
+                'occluded_directions': occluded_dirs,
+                'clear_directions': clear_dirs,
+                'details': per_dir_hit,
+            }
+            if sample.heading is not None:
+                finding['heading'] = [round(sample.heading[0], 3), round(sample.heading[1], 3)]
+                finding['trailing_blocked'] = trailing_blocked
+                finding['head_on_only'] = head_on_only
+                finding['lookahead_blocked'] = lookahead_blocked
+                if lookahead_occluders:
+                    finding['lookahead_occluders'] = lookahead_occluders
+            findings.append(finding)
+
+    forced_switch_findings, chains_summary = _analyze_chains(
+        samples, sample_clear_dirs, sample_details, dir_names, max_chain_gap
+    )
+    forced_switches = len(forced_switch_findings)
+    suggestions = _build_suggestions(findings, index)
 
     per_direction: dict[str, dict[str, Any]] = {}
     for dname in dir_names:
@@ -510,9 +860,12 @@ def analyze_camera_occlusion(
             ],
         }
 
-    if blind_spots > 0 or (strict and occluded_samples > 0):
+    has_playability_warnings = (
+        occluded_samples > 0 or head_on_only_samples > 0 or lookahead_blocked_samples > 0
+    )
+    if blind_spots > 0 or forced_switches > 0 or (strict and has_playability_warnings):
         status = 'failed'
-    elif occluded_samples > 0:
+    elif has_playability_warnings:
         status = 'review'
     else:
         status = 'passed'
@@ -524,18 +877,26 @@ def analyze_camera_occlusion(
             'fov_deg': float(CAMERA_RULES['fov_deg']),  # type: ignore[arg-type]
             'horizontal_distance': float(CAMERA_RULES['horizontal_distance']),  # type: ignore[arg-type]
             'height_offset': float(CAMERA_RULES['height_offset']),  # type: ignore[arg-type]
+            'lookahead_distance': lookahead_distance,
         },
         'occluder_objects': index.occluder_count,
         'samples_tested': total,
         'occluded_samples': occluded_samples,
         'blind_spots': blind_spots,
+        'forced_switches': forced_switches,
+        'trailing_blocked_samples': trailing_blocked_samples,
+        'head_on_only_samples': head_on_only_samples,
+        'lookahead_blocked_samples': lookahead_blocked_samples,
         'per_direction': per_direction,
+        'chains': chains_summary,
         'findings': findings,
+        'forced_switch_findings': forced_switch_findings,
+        'suggestions': suggestions,
         'blind_spot_positions': blind_spot_positions,
         'partial_occlusion_positions': partial_positions,
         'scope': (
-            'Independent 4-way (+X/+Z/-X/-Z) retail InGameCam (+22/+35) 5-ray ball-bundle '
-            'visibility checks against visible scene triangles (excludes invisible stoppers, '
-            'death zones, SkyLayer, and markers).'
+            'Independent 4-way (+X/+Z/-X/-Z) retail InGameCam (+22/+35) 5-ray ball-bundle, '
+            'path-continuity forced-switch, heading/lookahead visibility, and actionable clearance '
+            'checks against visible scene triangles.'
         ),
     }

@@ -102,7 +102,7 @@ _state = read_state
 def launch_control(
     nmo: Nmo,
     game: Path,
-    level: int,
+    level: int | Path,
     work: Path,
     sector: int,
     ball: str = 'Wood',
@@ -122,7 +122,11 @@ def launch_control(
                 resource.setrlimit(resource.RLIMIT_NOFILE, (want, hard))
         except (OSError, ValueError):
             pass
-    source = game / '3D Entities' / 'Level' / f'Level_{level:02d}.NMO'
+    source = (
+        Path(level)
+        if isinstance(level, (Path, str))
+        else game / '3D Entities' / 'Level' / f'Level_{level:02d}.NMO'
+    )
     work.mkdir(parents=True, exist_ok=True)
     shutil.copyfile(source, work / 'Level_01.NMO')
     base = harness.ensure(nmo, sector, ball)
