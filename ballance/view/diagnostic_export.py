@@ -449,7 +449,10 @@ def export_diagnostic_glb(
             level_nmo = source
 
         base_glb = stage / 'base.glb'
-        nmo.run('scene', 'export', str(level_nmo), '-o', str(base_glb))
+        if hasattr(nmo, 'export_gltf'):
+            nmo.export_gltf(level_nmo, base_glb)
+        else:
+            nmo.run('scene', 'export', str(level_nmo), '-o', str(base_glb))
 
         scene_objects = load_scene(source, nmo, hidden=True) if resolved_layers else []
         ctx = DiagnosticContext(

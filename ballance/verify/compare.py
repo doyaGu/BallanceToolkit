@@ -23,7 +23,13 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from ..core.nmo import Nmo, field_values, matrix_of, parse_floats as _parse_floats, place
+from ..core.nmo import (
+    NativeMeshView,
+    Nmo,
+    field_values,
+    matrix_of,
+    parse_floats as _parse_floats,
+)
 
 _DUMP_HEADER_ID_RE = re.compile(r'\[#\d+\]')
 _DUMP_NAMED_REF_RE = re.compile(r'#\d+(\s*\([^)]+\))')
@@ -142,98 +148,231 @@ def _parse_rgba(field_value: Any) -> list[float] | None:
     return rgba
 
 
-def _canonical_mesh_signature(
-    mesh: dict[str, Any],
-    world_matrix: list[float],
+_TRI_PACK = struct.Struct('<24d').pack
+
+
+def _bbox(pts: list[tuple[float, float, float]]) -> list[float] | None:
+    if not pts:
+        return None
+    p0 = pts[0]
+    minx = maxx = p0[0]
+    miny = maxy = p0[1]
+    minz = maxz = p0[2]
+    for x, y, z in pts[1:]:
+        if x < minx:
+            minx = x
+        elif x > maxx:
+            maxx = x
+        if y < miny:
+            miny = y
+        elif y > maxy:
+            maxy = y
+        if z < minz:
+            minz = z
+        elif z > maxz:
+            maxz = z
+    return [
+        _q(minx, 4),
+        _q(maxx, 4),
+        _q(miny, 4),
+        _q(maxy, 4),
+        _q(minz, 4),
+        _q(maxz, 4),
+    ]
+
+
+def _world_bbox(
+    local_pos: list[tuple[float, float, float]], world_matrix: list[float]
+) -> list[float] | None:
+    if not local_pos or len(world_matrix) != 16:
+        return None
+    m0, m1, m2, _, m4, m5, m6, _, m8, m9, m10, _, m12, m13, m14, _ = world_matrix
+    px0, py0, pz0 = local_pos[0]
+    minx = maxx = px0 * m0 + py0 * m4 + pz0 * m8 + m12
+    miny = maxy = px0 * m1 + py0 * m5 + pz0 * m9 + m13
+    minz = maxz = px0 * m2 + py0 * m6 + pz0 * m10 + m14
+    for px, py, pz in local_pos[1:]:
+        wx = px * m0 + py * m4 + pz * m8 + m12
+        wy = px * m1 + py * m5 + pz * m9 + m13
+        wz = px * m2 + py * m6 + pz * m10 + m14
+        if wx < minx:
+            minx = wx
+        elif wx > maxx:
+            maxx = wx
+        if wy < miny:
+            miny = wy
+        elif wy > maxy:
+            maxy = wy
+        if wz < minz:
+            minz = wz
+        elif wz > maxz:
+            maxz = wz
+    return [
+        _q(minx, 4),
+        _q(maxx, 4),
+        _q(miny, 4),
+        _q(maxy, 4),
+        _q(minz, 4),
+        _q(maxz, 4),
+    ]
+
+
+def _unpack_mesh_for_signature(
+    mesh: dict[str, Any] | NativeMeshView,
     obj_by_id: dict[int, tuple[str, str]],
-) -> dict[str, Any]:
+) -> tuple[
+    list[tuple[float, float, float]],
+    list[tuple[float, float, float, float, float, float, float, float]],
+    Any,
+    Any,
+    list[str],
+    int,
+]:
+    """Unpack local positions, quantized corners, indices, face materials, slots, and vertex count."""
+    local_pos: list[tuple[float, float, float]] = []
+    corners: list[tuple[float, float, float, float, float, float, float, float]] = []
+    mat_slot_names: list[str] = []
+
+    if isinstance(mesh, NativeMeshView):
+        for mid in mesh.material_ids or ():
+            mat_slot_names.append(
+                '(none)' if mid == 0 else obj_by_id.get(mid, (f'#unknown:{mid}', ''))[0]
+            )
+        for px, py, pz, nx, ny, nz, u, v in mesh.iter_vertices():
+            local_pos.append((px, py, pz))
+            corners.append(
+                (
+                    _q(px, 4),
+                    _q(py, 4),
+                    _q(pz, 4),
+                    _q(nx, 3),
+                    _q(ny, 3),
+                    _q(nz, 3),
+                    _q(u, 4),
+                    _q(v, 4),
+                )
+            )
+        return (
+            local_pos,
+            corners,
+            mesh.unpack_indices(),
+            mesh.face_materials or (),
+            mat_slot_names,
+            mesh.vertex_count,
+        )
+
     fields = {f['name']: f for f in mesh.get('fields', [])}
     verts_raw = fields.get('vertices', {}).get('items') or []
     faces_raw = fields.get('faces', {}).get('items') or []
     indices = fields.get('face_vertex_indices', {}).get('items') or []
     mat_groups_raw = fields.get('material_groups', {}).get('items') or []
 
-    mat_slot_names: list[str] = []
     for mg in mat_groups_raw:
         mfields = {f['name']: f.get('value') for f in mg.get('fields', [])}
         mid = int(mfields.get('material') or 0)
-        if mid == 0:
-            mat_slot_names.append('(none)')
-        else:
-            mat_slot_names.append(obj_by_id.get(mid, (f'#unknown:{mid}', ''))[0])
+        mat_slot_names.append(
+            '(none)' if mid == 0 else obj_by_id.get(mid, (f'#unknown:{mid}', ''))[0]
+        )
 
-    local_pos: list[tuple[float, float, float]] = []
-    world_pos: list[tuple[float, float, float]] = []
-    corners: list[tuple[tuple[float, ...], tuple[float, ...], tuple[float, ...]]] = []
     for v in verts_raw:
         vf = {f['name']: f.get('value', '') for f in v.get('fields', [])}
         pos = _parse_floats(str(vf.get('position', '')), 3) or (0.0, 0.0, 0.0)
         nrm = _parse_floats(str(vf.get('normal', '')), 3) or (0.0, 0.0, 0.0)
         uv = _parse_floats(str(vf.get('uv', '')), 2) or (0.0, 0.0)
         local_pos.append(pos)
-        if len(world_matrix) == 16:
-            world_pos.append(place(world_matrix, pos))
         corners.append(
             (
-                (_q(pos[0], 4), _q(pos[1], 4), _q(pos[2], 4)),
-                (_q(nrm[0], 3), _q(nrm[1], 3), _q(nrm[2], 3)),
-                (_q(uv[0], 4), _q(uv[1], 4)),
+                _q(pos[0], 4),
+                _q(pos[1], 4),
+                _q(pos[2], 4),
+                _q(nrm[0], 3),
+                _q(nrm[1], 3),
+                _q(nrm[2], 3),
+                _q(uv[0], 4),
+                _q(uv[1], 4),
             )
         )
 
-    face_mat_indices: list[int] = []
-    for face in faces_raw:
-        ff = {f['name']: f.get('value') for f in face.get('fields', [])}
-        face_mat_indices.append(int(ff.get('material_group_idx') or 0))
+    face_mat_indices = [
+        int({f['name']: f.get('value') for f in face.get('fields', [])}.get('material_group_idx') or 0)
+        for face in faces_raw
+    ]
+    return local_pos, corners, indices, face_mat_indices, mat_slot_names, len(verts_raw)
+
+
+def _local_mesh_signature(
+    mesh: dict[str, Any] | NativeMeshView,
+    obj_by_id: dict[int, tuple[str, str]],
+) -> tuple[dict[str, Any], list[tuple[float, float, float]]]:
+    (
+        local_pos,
+        corners,
+        indices,
+        face_mat_indices,
+        mat_slot_names,
+        vertex_count,
+    ) = _unpack_mesh_for_signature(mesh, obj_by_id)
 
     tri_count = len(indices) // 3
     used_materials: set[str] = set()
-    canonical_tris: list[tuple[str, Any, Any, Any]] = []
+    canonical_tris: list[tuple[str, tuple[float, ...], tuple[float, ...], tuple[float, ...]]] = []
     n_verts = len(corners)
+    n_face_mats = len(face_mat_indices)
+    n_mat_slots = len(mat_slot_names)
+    default_mat = mat_slot_names[0] if n_mat_slots else '(none)'
     for fi in range(tri_count):
-        ia, ib, ic = indices[3 * fi], indices[3 * fi + 1], indices[3 * fi + 2]
+        base = 3 * fi
+        ia, ib, ic = indices[base], indices[base + 1], indices[base + 2]
         if ia >= n_verts or ib >= n_verts or ic >= n_verts or ia < 0 or ib < 0 or ic < 0:
             continue
-        if fi < len(face_mat_indices):
+        if fi < n_face_mats:
             mg_idx = face_mat_indices[fi]
-            mat_name = mat_slot_names[mg_idx] if 0 <= mg_idx < len(mat_slot_names) else '(none)'
-        elif mat_slot_names:
-            mat_name = mat_slot_names[0]
+            mat_name = mat_slot_names[mg_idx] if 0 <= mg_idx < n_mat_slots else '(none)'
         else:
-            mat_name = '(none)'
+            mat_name = default_mat
         used_materials.add(mat_name)
         ca, cb, cc = corners[ia], corners[ib], corners[ic]
         # Cyclic-only rotation preserves triangle winding order while normalizing vertex order.
-        rot = min((ca, cb, cc), (cb, cc, ca), (cc, ca, cb))
-        canonical_tris.append((mat_name, rot[0], rot[1], rot[2]))
+        if ca <= cb and ca <= cc:
+            canonical_tris.append((mat_name, ca, cb, cc))
+        elif cb <= cc:
+            canonical_tris.append((mat_name, cb, cc, ca))
+        else:
+            canonical_tris.append((mat_name, cc, ca, cb))
 
     canonical_tris.sort()
     hasher = hashlib.sha256()
-    for tri in canonical_tris:
-        hasher.update(json.dumps(tri, separators=(',', ':')).encode('utf-8'))
-        hasher.update(b'\n')
+    mat_bytes_cache: dict[str, bytes] = {}
+    update = hasher.update
+    pack = _TRI_PACK
+    for mat_name, ca, cb, cc in canonical_tris:
+        mb = mat_bytes_cache.get(mat_name)
+        if mb is None:
+            mb = mat_name.encode('utf-8') + b'\x00'
+            mat_bytes_cache[mat_name] = mb
+        update(mb)
+        update(pack(*ca, *cb, *cc))
 
-    def _bbox(pts: list[tuple[float, float, float]]) -> list[float] | None:
-        if not pts:
-            return None
-        return [
-            _q(min(p[0] for p in pts), 4),
-            _q(max(p[0] for p in pts), 4),
-            _q(min(p[1] for p in pts), 4),
-            _q(max(p[1] for p in pts), 4),
-            _q(min(p[2] for p in pts), 4),
-            _q(max(p[2] for p in pts), 4),
-        ]
-
-    return {
-        'vertex_count': len(verts_raw),
+    local_sig = {
+        'vertex_count': vertex_count,
         'triangle_count': len(canonical_tris),
         'materials': sorted(used_materials),
         'material_slots': mat_slot_names,
         'local_bbox': _bbox(local_pos),
-        'world_bbox': _bbox(world_pos),
         'triangle_soup_sha256': hasher.hexdigest(),
     }
+    return local_sig, local_pos
+
+
+def _canonical_mesh_signature(
+    mesh: dict[str, Any] | NativeMeshView,
+    world_matrix: list[float],
+    obj_by_id: dict[int, tuple[str, str]],
+) -> dict[str, Any]:
+    local_sig, local_pos = _local_mesh_signature(mesh, obj_by_id)
+    out = dict(local_sig)
+    out['world_bbox'] = _world_bbox(local_pos, world_matrix)
+    return out
 
 
 def _canonicalize_behavior_dump(dump_text: str) -> dict[str, Any]:
@@ -325,9 +464,14 @@ def snapshot_nmo(path: Path, nmo: Nmo) -> dict[str, Any]:
             'texture': tex_name,
         }
 
-    # Meshes & 3D entities (two calls total)
-    raw_meshes = nmo.objects(path, 'CKMesh')
-    meshes_by_id: dict[int, dict[str, Any]] = {int(m['id']): m for m in raw_meshes}
+    # Meshes & 3D entities (in-process binary mesh views when available)
+    mesh_views_fn = getattr(nmo, 'mesh_views', None)
+    native_meshes = mesh_views_fn(path, include_materials=True) if callable(mesh_views_fn) else None
+    if native_meshes is not None:
+        meshes_by_id: dict[int, dict[str, Any] | NativeMeshView] = dict(native_meshes)
+    else:
+        raw_meshes = nmo.objects(path, 'CKMesh')
+        meshes_by_id = {int(m['id']): m for m in raw_meshes}
     raw_entities = nmo.objects(path, 'CK3dObject')
 
     mesh_users: dict[int, list[tuple[int, str]]] = {}
@@ -342,6 +486,7 @@ def snapshot_nmo(path: Path, nmo: Nmo) -> dict[str, Any]:
         if len(peers) > 1 and any(eid in shadow_member_ids for eid, _ in peers)
     }
 
+    local_mesh_cache: dict[int, tuple[dict[str, Any], list[tuple[float, float, float]]]] = {}
     entities_by_name: dict[str, list[dict[str, Any]]] = {}
     script_attachments: list[list[str]] = []
     for ent in raw_entities:
@@ -354,7 +499,16 @@ def snapshot_nmo(path: Path, nmo: Nmo) -> dict[str, Any]:
         mat = matrix_of(str(ef.get('world_matrix', '')))
         mid = int(ef.get('current_mesh') or 0)
         mesh_obj = meshes_by_id.get(mid) if mid else None
-        mesh_sig = _canonical_mesh_signature(mesh_obj, mat, obj_by_id) if mesh_obj is not None else None
+        if mesh_obj is not None:
+            cached_local = local_mesh_cache.get(mid)
+            if cached_local is None:
+                cached_local = _local_mesh_signature(mesh_obj, obj_by_id)
+                local_mesh_cache[mid] = cached_local
+            local_sig, local_pos = cached_local
+            mesh_sig: dict[str, Any] | None = dict(local_sig)
+            mesh_sig['world_bbox'] = _world_bbox(local_pos, mat)
+        else:
+            mesh_sig = None
         rec = {
             'name': ename,
             'visible': visible,

@@ -642,67 +642,90 @@ def attach_scripts(
         seen_script_names.add(sname)
 
     dispatcher_name = str(scripts_doc.get('dispatcher_name') or 'Script_Dispatcher')
+    mesh_targets: set[str] = set()
+    for entry in entries:
+        if entry.get('kind') == 'physics_elevator':
+            if entry.get('platform'):
+                mesh_targets.add(str(entry['platform']))
+            if entry.get('anchor'):
+                mesh_targets.add(str(entry['anchor']))
+
     with tempfile.TemporaryDirectory(prefix='.nmo-scripts-') as tmp:
         tmp_dir = Path(tmp)
-        step0 = tmp_dir / 'step0_dispatcher.nmo'
-        step1 = tmp_dir / 'step1_has_act.nmo'
         step2 = tmp_dir / 'step2_flags.nmo'
-
-        nmo.run(
-            'object',
-            'create',
-            '--class',
+        native_prep = nmo.create_object_with_fields(
+            nmo_in,
+            step2,
             'CKBeObject',
-            '--name',
             dispatcher_name,
-            str(nmo_in),
-            '-o',
-            str(step0),
+            [
+                ('has_single_activity', 'true'),
+                ('single_activity_flags', str(START_ACTIVATE_RESET)),
+            ],
+            mesh_targets=mesh_targets or None,
         )
-        nmo.run(
-            'object',
-            'set-field',
-            '--name',
-            dispatcher_name,
-            'has_single_activity',
-            'true',
-            str(step0),
-            '-o',
-            str(step1),
-        )
-        nmo.run(
-            'object',
-            'set-field',
-            '--name',
-            dispatcher_name,
-            'single_activity_flags',
-            str(START_ACTIVATE_RESET),
-            str(step1),
-            '-o',
-            str(step2),
-        )
+        if native_prep is not None:
+            dispatcher_id, by_name, meshes_by_object = native_prep
+        else:
+            step0 = tmp_dir / 'step0_dispatcher.nmo'
+            step1 = tmp_dir / 'step1_has_act.nmo'
+            nmo.run(
+                'object',
+                'create',
+                '--class',
+                'CKBeObject',
+                '--name',
+                dispatcher_name,
+                str(nmo_in),
+                '-o',
+                str(step0),
+            )
+            nmo.run(
+                'object',
+                'set-field',
+                '--name',
+                dispatcher_name,
+                'has_single_activity',
+                'true',
+                str(step0),
+                '-o',
+                str(step1),
+            )
+            nmo.run(
+                'object',
+                'set-field',
+                '--name',
+                dispatcher_name,
+                'single_activity_flags',
+                str(START_ACTIVATE_RESET),
+                str(step1),
+                '-o',
+                str(step2),
+            )
 
-        objects = nmo.data('object', 'list', str(step2))['objects']
-        dispatcher_id = next(
-            o['id']
-            for o in objects
-            if o.get('class_name') == 'CKBeObject' and o.get('name') == dispatcher_name
-        )
-        by_name = {
-            o['name']: o['id']
-            for o in objects
-            if o.get('class_name') == 'CK3dObject' and o.get('name')
-        }
-        meshes_by_object: dict[str, int] = {}
-        if any(e.get('kind') == 'physics_elevator' for e in entries):
-            for obj in nmo.data('object', 'export', '--class', 'CK3dObject', str(step2))['objects']:
-                name = obj.get('name')
-                if not name:
-                    continue
-                for field in obj.get('fields', []):
-                    if field.get('name') == 'current_mesh' and field.get('value'):
-                        meshes_by_object[name] = int(field['value'])
-                        break
+            objects = nmo.data('object', 'list', str(step2))['objects']
+            dispatcher_id = next(
+                o['id']
+                for o in objects
+                if o.get('class_name') == 'CKBeObject' and o.get('name') == dispatcher_name
+            )
+            by_name = {
+                o['name']: o['id']
+                for o in objects
+                if o.get('class_name') == 'CK3dObject' and o.get('name')
+            }
+            meshes_by_object = {}
+            if mesh_targets:
+                for obj in nmo.data('object', 'export', '--class', 'CK3dObject', str(step2))[
+                    'objects'
+                ]:
+                    name = obj.get('name')
+                    if not name:
+                        continue
+                    for field in obj.get('fields', []):
+                        if field.get('name') == 'current_mesh' and field.get('value'):
+                            meshes_by_object[name] = int(field['value'])
+                            break
 
         plan = BehaviorPlan()
         for idx, entry in enumerate(entries):
@@ -724,17 +747,13 @@ def attach_scripts(
                 ),
             )
 
-        plan_path = tmp_dir / 'scripts_plan.json'
-        plan_path.write_text(
-            json.dumps(
-                {
-                    'version': 2,
-                    'input': str(step2),
-                    'output': str(nmo_out),
-                    'operations': plan.ops,
-                },
-                indent=1,
-            ),
-            encoding='utf-8',
-        )
-        nmo.run('patch', 'apply', str(plan_path))
+        plan_payload = {
+            'version': 2,
+            'input': str(step2),
+            'output': str(nmo_out),
+            'operations': plan.ops,
+        }
+        if not nmo.apply_edit_plan(step2, nmo_out, plan_payload):
+            plan_path = tmp_dir / 'scripts_plan.json'
+            plan_path.write_text(json.dumps(plan_payload, indent=1), encoding='utf-8')
+            nmo.run('patch', 'apply', str(plan_path))

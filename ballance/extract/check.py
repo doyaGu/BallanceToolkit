@@ -19,10 +19,10 @@ import re
 from collections import defaultdict
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Callable
+from typing import Any, Callable
 
 from ..core.diagnostics import Diagnostic
-from ..core.nmo import Nmo, matrix_of, parse_vec3 as _parse_vec3, place
+from ..core.nmo import NativeMeshView, Nmo, matrix_of, parse_vec3 as _parse_vec3, place
 from ..core.obj import MAX_MESH_VERTICES
 from ..core.registry import Registry
 from ..core.shadow import (
@@ -111,55 +111,117 @@ def _is_identity_matrix(matrix_text: str) -> bool:
     )
 
 
-def _check_meshes(
-    meshes: list[dict],
+def _unpack_mesh_check_data(
+    mesh: dict | NativeMeshView,
     visible_meshes: set[int],
     floor_meshes: set[int],
-    report: Report,
-) -> None:
-    non_unit: list[str] = []
-    welded_hard: list[str] = []
-    for mesh in meshes:
-        mesh_id = mesh['id']
-        if mesh_id not in visible_meshes:
-            continue
-        fields = {f['name']: f for f in mesh['fields']}
-        if 'VXMESH_PRELITMODE' in str(fields.get('flags', {}).get('value', '')):
-            continue
-        verts = fields.get('vertices', {}).get('items') or []
-        if not verts:
-            continue
-        positions: list[tuple[float, float, float]] = []
-        normals: list[tuple[float, float, float]] = []
-        has_bad_unit = False
-        has_zero_normal = False
-        has_nonzero_normal = False
-        for v in verts:
-            vfields = {vf['name']: vf.get('value', '') for vf in v.get('fields', [])}
-            pos = _parse_vec3(vfields.get('position', ''))
-            n = _parse_vec3(vfields.get('normal', ''))
-            positions.append(pos if pos is not None else (0.0, 0.0, 0.0))
-            if n is None:
+) -> tuple[
+    int,
+    str,
+    list[tuple[float, float, float]],
+    list[tuple[float, float, float]],
+    bool,
+    bool,
+    bool,
+    Any,
+] | None:
+    """Extract positions, normals, unit/zero flags, and optional indices from a mesh."""
+    isfinite = math.isfinite
+    sqrt = math.sqrt
+    positions: list[tuple[float, float, float]] = []
+    normals: list[tuple[float, float, float]] = []
+    has_bad_unit = False
+    has_zero_normal = False
+    has_nonzero_normal = False
+
+    if isinstance(mesh, NativeMeshView):
+        mesh_id = mesh.id
+        if mesh_id not in visible_meshes or mesh.prelit or mesh.vertex_count == 0:
+            return None
+        mesh_name = mesh.name
+        for px, py, pz, nx, ny, nz, _u, _v in mesh.iter_vertices():
+            positions.append((px, py, pz) if (isfinite(px) and isfinite(py) and isfinite(pz)) else (0.0, 0.0, 0.0))
+            if not (isfinite(nx) and isfinite(ny) and isfinite(nz)):
                 normals.append((0.0, 0.0, 0.0))
                 has_bad_unit = True
                 continue
-            normals.append(n)
-            length = math.sqrt(n[0] * n[0] + n[1] * n[1] + n[2] * n[2])
+            normals.append((nx, ny, nz))
+            length = sqrt(nx * nx + ny * ny + nz * nz)
             if length <= 1e-6:
                 has_zero_normal = True
             else:
                 has_nonzero_normal = True
                 if abs(length - 1.0) > 0.05:
                     has_bad_unit = True
+        indices: Any = mesh.unpack_indices() if (has_zero_normal and mesh_id in floor_meshes) else ()
+        return mesh_id, mesh_name, positions, normals, has_bad_unit, has_zero_normal, has_nonzero_normal, indices
+
+    mesh_id = mesh['id']
+    if mesh_id not in visible_meshes:
+        return None
+    fields = {f['name']: f for f in mesh['fields']}
+    if 'VXMESH_PRELITMODE' in str(fields.get('flags', {}).get('value', '')):
+        return None
+    verts = fields.get('vertices', {}).get('items') or []
+    if not verts:
+        return None
+    mesh_name = mesh['name']
+    for v in verts:
+        vfields = {vf['name']: vf.get('value', '') for vf in v.get('fields', [])}
+        pos = _parse_vec3(vfields.get('position', ''))
+        n = _parse_vec3(vfields.get('normal', ''))
+        positions.append(pos if pos is not None else (0.0, 0.0, 0.0))
+        if n is None:
+            normals.append((0.0, 0.0, 0.0))
+            has_bad_unit = True
+            continue
+        normals.append(n)
+        length = sqrt(n[0] * n[0] + n[1] * n[1] + n[2] * n[2])
+        if length <= 1e-6:
+            has_zero_normal = True
+        else:
+            has_nonzero_normal = True
+            if abs(length - 1.0) > 0.05:
+                has_bad_unit = True
+    indices = (
+        (fields.get('face_vertex_indices', {}).get('items') or ())
+        if (has_zero_normal and mesh_id in floor_meshes)
+        else ()
+    )
+    return mesh_id, mesh_name, positions, normals, has_bad_unit, has_zero_normal, has_nonzero_normal, indices
+
+
+def _check_meshes(
+    meshes: list[dict] | list[NativeMeshView],
+    visible_meshes: set[int],
+    floor_meshes: set[int],
+    report: Report,
+) -> None:
+    non_unit: list[str] = []
+    welded_hard: list[str] = []
+    sqrt = math.sqrt
+    for mesh in meshes:
+        unpacked = _unpack_mesh_check_data(mesh, visible_meshes, floor_meshes)
+        if unpacked is None:
+            continue
+        (
+            mesh_id,
+            mesh_name,
+            positions,
+            normals,
+            has_bad_unit,
+            has_zero_normal,
+            has_nonzero_normal,
+            indices,
+        ) = unpacked
         # Mixed stored normals with stray (0,0,0) vertices on floor/rail meshes won't
         # trigger BuildNormals() on load and render black in Virtools (retail flame
         # markers PS_FourFlames/PC_TwoFlames intentionally keep (0,0,0) on unlit quads).
         if has_zero_normal and has_nonzero_normal and mesh_id in floor_meshes:
             has_bad_unit = True
         if has_bad_unit:
-            non_unit.append(mesh['name'])
+            non_unit.append(mesh_name)
         if has_zero_normal and mesh_id in floor_meshes:
-            indices = fields.get('face_vertex_indices', {}).get('items') or []
             vfaces: dict[int, list[tuple[float, float, float]]] = defaultdict(list)
             for k in range(0, len(indices) - 2, 3):
                 a, b, c = indices[k], indices[k + 1], indices[k + 2]
@@ -169,7 +231,7 @@ def _check_meshes(
                 ux, uy, uz = pb[0] - pa[0], pb[1] - pa[1], pb[2] - pa[2]
                 vx, vy, vz = pc[0] - pa[0], pc[1] - pa[1], pc[2] - pa[2]
                 nx, ny, nz = uy * vz - uz * vy, uz * vx - ux * vz, ux * vy - uy * vx
-                ln = math.sqrt(nx * nx + ny * ny + nz * nz)
+                ln = sqrt(nx * nx + ny * ny + nz * nz)
                 if ln > 1e-9:
                     fn = (nx / ln, ny / ln, nz / ln)
                     for vi in (a, b, c):
@@ -182,7 +244,7 @@ def _check_meshes(
                         for i, fa in enumerate(fns)
                         for fb in fns[i + 1 :]
                     ):
-                        welded_hard.append(mesh['name'])
+                        welded_hard.append(mesh_name)
                         break
     if non_unit:
         report.add(
@@ -201,9 +263,50 @@ def _check_meshes(
         )
 
 
+def _unpack_shadow_mesh_points(
+    mesh: dict | NativeMeshView,
+    mat: list[float],
+) -> tuple[list[tuple[float, float, float]], list[tuple[float, float, float]], Any, bool, bool] | None:
+    """Return `(local_pts, world_pts, indices, is_native, invalid_vert)` or None if empty."""
+    isfinite = math.isfinite
+    m0, m1, m2, _, m4, m5, m6, _, m8, m9, m10, _, m12, m13, m14, _ = mat
+    local_pts: list[tuple[float, float, float]] = []
+    pts: list[tuple[float, float, float]] = []
+    if isinstance(mesh, NativeMeshView):
+        if mesh.vertex_count == 0 or mesh.face_count == 0:
+            return None
+        indices: Any = mesh.unpack_indices()
+        for px, py, pz, _nx, _ny, _nz, _u, _v in mesh.iter_vertices():
+            if not (isfinite(px) and isfinite(py) and isfinite(pz)):
+                return local_pts, pts, indices, True, True
+            local_pts.append((px, py, pz))
+            pts.append(
+                (
+                    px * m0 + py * m4 + pz * m8 + m12,
+                    px * m1 + py * m5 + pz * m9 + m13,
+                    px * m2 + py * m6 + pz * m10 + m14,
+                )
+            )
+        return local_pts, pts, indices, True, False
+
+    mfields = {f['name']: f for f in mesh['fields']}
+    verts = mfields.get('vertices', {}).get('items') or []
+    indices = mfields.get('face_vertex_indices', {}).get('items') or []
+    if not verts or not indices:
+        return None
+    for v in verts:
+        vfields = {vf['name']: vf.get('value', '') for vf in v.get('fields', [])}
+        p = _parse_vec3(vfields.get('position', ''))
+        if p is None:
+            return local_pts, pts, indices, False, True
+        local_pts.append(p)
+        pts.append(place(mat, p))
+    return local_pts, pts, indices, False, False
+
+
 def _check_shadow_geometry(
     shadow_entities: list[tuple[str, dict]],
-    meshes_by_id: dict[int, dict],
+    meshes_by_id: dict[int, dict] | dict[int, NativeMeshView],
     report: Report,
 ) -> None:
     """Detect intra-mesh vertical floor overlaps and inter-mesh AABB upward shadow
@@ -213,7 +316,7 @@ def _check_shadow_geometry(
     intra_overlaps: list[tuple[str, str, str]] = []
     bad_matrices: list[str] = []
     bad_vertices: list[str] = []
-    # (name, full_bb, tris, grid, oversized_indices, mesh_sha256, world_sha256)
+    # (name, full_bb, tris, grid, oversized_indices, local_pts, pts, mat, indices, is_native)
     entity_data: list[
         tuple[
             str,
@@ -221,10 +324,34 @@ def _check_shadow_geometry(
             list[TriEntry],
             dict[tuple[int, int], list[int]],
             list[int],
-            str,
-            str,
+            list[tuple[float, float, float]],
+            list[tuple[float, float, float]],
+            list[float],
+            Any,
+            bool,
         ]
     ] = []
+
+    digest_cache: dict[int, tuple[str, str]] = {}
+
+    def _entity_digests(idx: int) -> tuple[str, str]:
+        cached = digest_cache.get(idx)
+        if cached is not None:
+            return cached
+        _name, _bb, _tris, _grid, _over, lpts, wpts, mat, idxs, is_native = entity_data[idx]
+        if is_native:
+            # Match `nmo object export` (%.6g float formatting) so stored shadow
+            # exemption SHA-256 hashes stay bit-for-bit identical between CLI and native.
+            q_local = [
+                (float(f'{x:.6g}'), float(f'{y:.6g}'), float(f'{z:.6g}'))
+                for x, y, z in lpts
+            ]
+            q_world = [place(mat, p) for p in q_local]
+            pair = (geometry_digest(q_local, idxs), geometry_digest(q_world, idxs))
+        else:
+            pair = (geometry_digest(lpts, idxs), geometry_digest(wpts, idxs))
+        digest_cache[idx] = pair
+        return pair
 
     for name, fields in shadow_entities:
         mesh_id = fields.get('current_mesh')
@@ -235,22 +362,10 @@ def _check_shadow_geometry(
         if len(mat) != 16:
             bad_matrices.append(name)
             continue
-        mfields = {f['name']: f for f in mesh['fields']}
-        verts = mfields.get('vertices', {}).get('items') or []
-        indices = mfields.get('face_vertex_indices', {}).get('items') or []
-        if not verts or not indices:
+        unpacked = _unpack_shadow_mesh_points(mesh, mat)
+        if unpacked is None:
             continue
-        local_pts: list[tuple[float, float, float]] = []
-        pts: list[tuple[float, float, float]] = []
-        invalid_vert = False
-        for v in verts:
-            vfields = {vf['name']: vf.get('value', '') for vf in v.get('fields', [])}
-            p = _parse_vec3(vfields.get('position', ''))
-            if p is None:
-                invalid_vert = True
-                break
-            local_pts.append(p)
-            pts.append(place(mat, p))
+        local_pts, pts, indices, is_native, invalid_vert = unpacked
         if invalid_vert:
             bad_vertices.append(f'{name} (mesh {mesh_id})')
             continue
@@ -267,11 +382,13 @@ def _check_shadow_geometry(
         up_tris, tri_grid, oversized = index_upward_triangles(raw_tris, cell_size=cell_size)
         if not up_tris:
             continue
-        mesh_sha = geometry_digest(local_pts, indices)
-        world_sha = geometry_digest(pts, indices)
+        ent_idx = len(entity_data)
+        entity_data.append(
+            (name, full_bb, up_tris, tri_grid, oversized, local_pts, pts, mat, indices, is_native)
+        )
         if has_intra_vertical_overlap(up_tris, tri_grid, oversized, cell_size=cell_size, gap=2.5):
+            mesh_sha, world_sha = _entity_digests(ent_idx)
             intra_overlaps.append((name, mesh_sha, world_sha))
-        entity_data.append((name, full_bb, up_tris, tri_grid, oversized, mesh_sha, world_sha))
 
     if bad_matrices:
         report.add(
@@ -307,9 +424,9 @@ def _check_shadow_geometry(
 
     bleed_pairs: list[tuple[str, str, str, str, str, str]] = []
     for i in range(len(entity_data)):
-        na, bba, trisa, grida, overa, msha_a, wsha_a = entity_data[i]
+        na, bba, trisa, grida, overa, _, _, _, _, _ = entity_data[i]
         for j in range(i + 1, len(entity_data)):
-            nb, bbb, trisb, gridb, overb, msha_b, wsha_b = entity_data[j]
+            nb, bbb, trisb, gridb, overb, _, _, _, _, _ = entity_data[j]
             if (
                 min(bba[1], bbb[1]) - max(bba[0], bbb[0]) <= 1e-4
                 or min(bba[5], bbb[5]) - max(bba[4], bbb[4]) <= 1e-4
@@ -386,10 +503,13 @@ def _check_shadow_geometry(
                         if (not can_ab or bleed_ab) and (not can_ba or bleed_ba):
                             break
 
-            if bleed_ab:
-                bleed_pairs.append((na, nb, msha_a, wsha_a, msha_b, wsha_b))
-            if bleed_ba:
-                bleed_pairs.append((nb, na, msha_b, wsha_b, msha_a, wsha_a))
+            if bleed_ab or bleed_ba:
+                msha_a, wsha_a = _entity_digests(i)
+                msha_b, wsha_b = _entity_digests(j)
+                if bleed_ab:
+                    bleed_pairs.append((na, nb, msha_a, wsha_a, msha_b, wsha_b))
+                if bleed_ba:
+                    bleed_pairs.append((nb, na, msha_b, wsha_b, msha_a, wsha_a))
 
     if bleed_pairs:
         sorted_pairs = sorted(bleed_pairs)
@@ -948,10 +1068,16 @@ def _rule_meshes_and_shadow_geometry(ctx: LevelCheckContext) -> None:
         for oid, (_name, fields) in ctx.entities_by_id.items()
         if oid in phys_floor_ids and ctx.fields_visible(fields) and fields.get('current_mesh')
     }
-    exported_meshes = ctx.nmo.data('object', 'export', '--class', 'CKMesh', str(ctx.level))['objects']
-    _check_meshes(exported_meshes, visible_meshes, floor_meshes, ctx.report)
-    if ctx.shadow_ids:
+    mesh_views_fn = getattr(ctx.nmo, 'mesh_views', None)
+    native_meshes = mesh_views_fn(ctx.level) if callable(mesh_views_fn) else None
+    if native_meshes is not None:
+        _check_meshes(list(native_meshes.values()), visible_meshes, floor_meshes, ctx.report)
+        meshes_by_id: dict[int, dict] | dict[int, NativeMeshView] = native_meshes
+    else:
+        exported_meshes = ctx.nmo.data('object', 'export', '--class', 'CKMesh', str(ctx.level))['objects']
+        _check_meshes(exported_meshes, visible_meshes, floor_meshes, ctx.report)
         meshes_by_id = {m['id']: m for m in exported_meshes}
+    if ctx.shadow_ids:
         shadow_entities = [
             (name, fields)
             for oid, (name, fields) in ctx.entities_by_id.items()

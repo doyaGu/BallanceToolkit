@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 import re
 import shutil
@@ -13,7 +14,7 @@ import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 
-from ..core.nmo import Nmo, compose_matrix, field_values, matrix_of, place, turn
+from ..core.nmo import NativeMeshView, Nmo, compose_matrix, field_values, matrix_of, place, turn
 from ..core.obj import Triangle, read_obj
 from ..core.project import mesh_owners, object_mesh
 
@@ -37,10 +38,46 @@ def load(source: Path, nmo: Nmo, hidden: bool = False) -> list[SceneObject]:
     return [obj for obj in scene if obj.name not in LEFT_OUT]
 
 
+def _collect_level_objects(path: Path, nmo: Nmo) -> list[dict]:
+    groups_by_id: dict[int, list[str]] = {}
+    groups_by_name: dict[str, list[str]] = {}
+    has_member_ids = False
+    for group, members in nmo.groups(path).items():
+        for member in members:
+            mid = member.get('id')
+            if mid is not None:
+                has_member_ids = True
+                groups_by_id.setdefault(mid, []).append(group)
+            else:
+                groups_by_name.setdefault(member['name'], []).append(group)
+    objects = []
+    for obj in nmo.objects(path, 'CK3dObject'):
+        fields = field_values(obj)
+        oid = obj.get('id')
+        if oid is not None and has_member_ids:
+            obj_groups = groups_by_id.get(oid, [])
+        else:
+            obj_groups = groups_by_name.get(obj['name'], [])
+        objects.append(
+            {
+                'id': oid,
+                'name': obj['name'],
+                'mesh': fields.get('current_mesh'),
+                'matrix': matrix_of(fields.get('world_matrix') or ''),
+                'visible': 'CK_OBJECT_INTERFACEOBJ'
+                in str(fields.get('visibility_flags', '')),
+                'groups': obj_groups,
+            }
+        )
+    return objects
+
+
 def level_objects(path: Path, nmo: Nmo) -> list[dict]:
     """Every 3D object of a level file, hidden or not, with or without a
     mesh: name, mesh, world matrix, visible and groups (read once, then kept
     in the cache)."""
+    if getattr(nmo, 'native_available', False):
+        return _collect_level_objects(path, nmo)
     return json.loads((_cached(path, nmo) / 'objects.json').read_text(encoding='utf-8'))
 
 
@@ -54,36 +91,7 @@ def cached_level(path: Path, nmo: Nmo) -> Path:
         try:
             (stage / 'meshes').mkdir(parents=True, exist_ok=True)
             nmo.export_meshes(path, stage / 'meshes')
-            groups_by_id: dict[int, list[str]] = {}
-            groups_by_name: dict[str, list[str]] = {}
-            has_member_ids = False
-            for group, members in nmo.groups(path).items():
-                for member in members:
-                    mid = member.get('id')
-                    if mid is not None:
-                        has_member_ids = True
-                        groups_by_id.setdefault(mid, []).append(group)
-                    else:
-                        groups_by_name.setdefault(member['name'], []).append(group)
-            objects = []
-            for obj in nmo.objects(path, 'CK3dObject'):
-                fields = field_values(obj)
-                oid = obj.get('id')
-                if oid is not None and has_member_ids:
-                    obj_groups = groups_by_id.get(oid, [])
-                else:
-                    obj_groups = groups_by_name.get(obj['name'], [])
-                objects.append(
-                    {
-                        'id': oid,
-                        'name': obj['name'],
-                        'mesh': fields.get('current_mesh'),
-                        'matrix': matrix_of(fields.get('world_matrix') or ''),
-                        'visible': 'CK_OBJECT_INTERFACEOBJ'
-                        in str(fields.get('visibility_flags', '')),
-                        'groups': obj_groups,
-                    }
-                )
+            objects = _collect_level_objects(path, nmo)
             (stage / 'objects.json').write_text(json.dumps(objects), encoding='utf-8')
             try:
                 os.replace(stage, cache)
@@ -103,7 +111,182 @@ def cached_level(path: Path, nmo: Nmo) -> Path:
 _cached = cached_level
 
 
+def _mesh_view_indexed(
+    view: NativeMeshView,
+    mat_names_by_id: dict[int, str],
+) -> tuple[
+    list[tuple[float, float, float]],
+    list[tuple[float, float, float]],
+    list[tuple[float, float]],
+    list[tuple[str | None, int, int, int]],
+]:
+    if view.vertex_count == 0 or view.face_count == 0:
+        return [], [], [], []
+    positions: list[tuple[float, float, float]] = []
+    normals: list[tuple[float, float, float]] = []
+    uvs: list[tuple[float, float]] = []
+    all_zero_normals = True
+    for px, py, pz, nx, ny, nz, u, v in view.iter_vertices():
+        positions.append((px, py, pz))
+        normals.append((nx, ny, nz))
+        uvs.append((u, v))
+        if all_zero_normals and (nx != 0.0 or ny != 0.0 or nz != 0.0):
+            all_zero_normals = False
+
+    indices = view.unpack_indices()
+    n_verts = len(positions)
+    tri_count = len(indices) // 3
+
+    # Match `nmo mesh export` (`nmo_mesh_build_vertex_normals`): rebuild smooth
+    # vertex normals from faces when the file omitted them (all zero).
+    if all_zero_normals:
+        acc_x = [0.0] * n_verts
+        acc_y = [0.0] * n_verts
+        acc_z = [0.0] * n_verts
+        sqrt = math.sqrt
+        for fi in range(tri_count):
+            base = 3 * fi
+            ia, ib, ic = indices[base], indices[base + 1], indices[base + 2]
+            if ia >= n_verts or ib >= n_verts or ic >= n_verts:
+                continue
+            pa, pb, pc = positions[ia], positions[ib], positions[ic]
+            ux, uy, uz = pb[0] - pa[0], pb[1] - pa[1], pb[2] - pa[2]
+            vx, vy, vz = pc[0] - pa[0], pc[1] - pa[1], pc[2] - pa[2]
+            nx, ny, nz = uy * vz - uz * vy, uz * vx - ux * vz, ux * vy - uy * vx
+            ln = sqrt(nx * nx + ny * ny + nz * nz)
+            if ln > 1e-12:
+                nx /= ln
+                ny /= ln
+                nz /= ln
+                acc_x[ia] += nx
+                acc_y[ia] += ny
+                acc_z[ia] += nz
+                acc_x[ib] += nx
+                acc_y[ib] += ny
+                acc_z[ib] += nz
+                acc_x[ic] += nx
+                acc_y[ic] += ny
+                acc_z[ic] += nz
+        normals = []
+        for vi in range(n_verts):
+            nx, ny, nz = acc_x[vi], acc_y[vi], acc_z[vi]
+            ln = sqrt(nx * nx + ny * ny + nz * nz)
+            normals.append((nx / ln, ny / ln, nz / ln) if ln > 1e-12 else (0.0, 0.0, 0.0))
+
+    mat_ids = view.material_ids or ()
+    mat_slots: list[str | None] = [
+        (mat_names_by_id.get(mid) or f'material_{gi}') if mid else f'material_{gi}'
+        for gi, mid in enumerate(mat_ids)
+    ]
+    face_mats = view.face_materials or ()
+    n_face_mats = len(face_mats)
+    n_slots = len(mat_slots)
+    default_mat = mat_slots[0] if n_slots else None
+
+    faces: list[tuple[str | None, int, int, int]] = []
+    for fi in range(tri_count):
+        base = 3 * fi
+        ia, ib, ic = indices[base], indices[base + 1], indices[base + 2]
+        if ia >= n_verts or ib >= n_verts or ic >= n_verts:
+            continue
+        if fi < n_face_mats:
+            gi = face_mats[fi]
+            mat = mat_slots[gi] if gi < n_slots else default_mat
+        else:
+            mat = default_mat
+        faces.append((mat, ia, ib, ic))
+    return positions, normals, uvs, faces
+
+
+def _load_level_native(path: Path, nmo: Nmo, hidden: bool = False) -> list[SceneObject] | None:
+    mesh_views_fn = getattr(nmo, 'mesh_views', None)
+    if not callable(mesh_views_fn):
+        return None
+    views = mesh_views_fn(path, include_materials=True)
+    if views is None:
+        return None
+
+    mat_names_by_id = {
+        int(o['id']): str(o.get('name') or '')
+        for o in nmo.data('object', 'list', str(path))['objects']
+        if o.get('class_name') == 'CKMaterial'
+    }
+    local_cache: dict[
+        int,
+        tuple[
+            list[tuple[float, float, float]],
+            list[tuple[float, float, float]],
+            list[tuple[float, float]],
+            list[tuple[str | None, int, int, int]],
+        ],
+    ] = {}
+    sqrt = math.sqrt
+    scene: list[SceneObject] = []
+    for obj in _collect_level_objects(path, nmo):
+        mesh_id, m = obj['mesh'], obj['matrix']
+        if not (obj['visible'] or hidden) or not mesh_id or int(mesh_id) not in views or len(m) < 16:
+            continue
+        mid_int = int(mesh_id)
+        indexed = local_cache.get(mid_int)
+        if indexed is None:
+            indexed = _mesh_view_indexed(views[mid_int], mat_names_by_id)
+            local_cache[mid_int] = indexed
+        positions, normals, uvs, faces = indexed
+        m0, m1, m2, _, m4, m5, m6, _, m8, m9, m10, _, m12, m13, m14, _ = m
+        # Precompute cofactor matrix for normals once per entity instead of per corner.
+        c00 = m5 * m10 - m6 * m9
+        c01 = m6 * m8 - m4 * m10
+        c02 = m4 * m9 - m5 * m8
+        c10 = m9 * m2 - m10 * m1
+        c11 = m10 * m0 - m8 * m2
+        c12 = m8 * m1 - m9 * m0
+        c20 = m1 * m6 - m2 * m5
+        c21 = m2 * m4 - m0 * m6
+        c22 = m0 * m5 - m1 * m4
+        det = m0 * c00 + m1 * c01 + m2 * c02
+        if abs(det) > 1e-12:
+            inv_det = 1.0 / det
+            n00, n01, n02 = c00 * inv_det, c01 * inv_det, c02 * inv_det
+            n10, n11, n12 = c10 * inv_det, c11 * inv_det, c12 * inv_det
+            n20, n21, n22 = c20 * inv_det, c21 * inv_det, c22 * inv_det
+        else:
+            n00, n01, n02 = m0, m1, m2
+            n10, n11, n12 = m4, m5, m6
+            n20, n21, n22 = m8, m9, m10
+
+        world_pos = [
+            (
+                px * m0 + py * m4 + pz * m8 + m12,
+                px * m1 + py * m5 + pz * m9 + m13,
+                px * m2 + py * m6 + pz * m10 + m14,
+            )
+            for px, py, pz in positions
+        ]
+        world_nrm: list[tuple[float, float, float]] = []
+        for nx, ny, nz in normals:
+            rx = nx * n00 + ny * n10 + nz * n20
+            ry = nx * n01 + ny * n11 + nz * n21
+            rz = nx * n02 + ny * n12 + nz * n22
+            ln = sqrt(rx * rx + ry * ry + rz * rz)
+            world_nrm.append((rx / ln, ry / ln, rz / ln) if ln > 1e-12 else (0.0, 0.0, 0.0))
+
+        triangles = [
+            Triangle(
+                mat,
+                [world_pos[ia], world_pos[ib], world_pos[ic]],
+                [uvs[ia], uvs[ib], uvs[ic]],
+                [world_nrm[ia], world_nrm[ib], world_nrm[ic]],
+            )
+            for mat, ia, ib, ic in faces
+        ]
+        scene.append(SceneObject(obj['name'], obj['groups'], triangles, (m12, m13, m14)))
+    return scene
+
+
 def load_level(path: Path, nmo: Nmo, hidden: bool = False) -> list[SceneObject]:
+    native_scene = _load_level_native(path, nmo, hidden)
+    if native_scene is not None:
+        return native_scene
     cache = _cached(path, nmo)
     objects = json.loads((cache / 'objects.json').read_text(encoding='utf-8'))
     meshes = {}

@@ -11,14 +11,40 @@ import re
 import shutil
 import subprocess
 from pathlib import Path
+from typing import Any
+
+from .nmo_native import (
+    NativeMeshView,
+    NativeNmo,
+    NativeNmoError,
+    discover_data_dir,
+    discover_library,
+)
 
 Matrix = list[float]  # 16 values, row by row; rows 0-2 the axes, row 3 the position
 
+_SHARED_NATIVE: dict[tuple[str, str], NativeNmo] = {}
+
+
+def _get_shared_native(library_path: Path, data_dir: Path | None) -> NativeNmo:
+    key = (str(library_path.resolve()), str(data_dir.resolve()) if data_dir else '')
+    inst = _SHARED_NATIVE.get(key)
+    if inst is None:
+        inst = NativeNmo(library_path, data_dir)
+        _SHARED_NATIVE[key] = inst
+    return inst
+
 
 class Nmo:
-    """One nmo executable, run on files."""
+    """One nmo executable, accelerated in-process by libnmo's C API when available."""
 
-    def __init__(self, executable: str | None = None) -> None:
+    def __init__(
+        self,
+        executable: str | None = None,
+        *,
+        use_native: bool | None = None,
+        library_path: str | Path | None = None,
+    ) -> None:
         executable = executable or os.environ.get('NMO', 'nmo')
         # Gameplay changes cwd to the installation directory. Resolve the
         # caller's relative CLI path before that happens.
@@ -28,38 +54,226 @@ class Nmo:
             if found or os.path.dirname(executable)
             else executable
         )
+        self._use_native = use_native
+        self._explicit_library = Path(library_path) if library_path is not None else None
+        self._native_checked = False
+        self._native: NativeNmo | None = None
+
+    def _can_use_native(self) -> bool:
+        if self._use_native is False:
+            return False
+        if type(self).run is not Nmo.run or type(self).data is not Nmo.data:
+            return False
+        if 'run' in self.__dict__ or 'data' in self.__dict__:
+            return False
+        return True
+
+    def _get_native(self) -> NativeNmo | None:
+        if not self._can_use_native():
+            return None
+        if self._native_checked:
+            return self._native
+        self._native_checked = True
+        lib_path = (
+            self._explicit_library
+            if self._explicit_library is not None
+            else discover_library(self.executable)
+        )
+        if lib_path is None or not lib_path.is_file():
+            return None
+        try:
+            self._native = _get_shared_native(lib_path, discover_data_dir())
+        except (OSError, ImportError, RuntimeError):
+            self._native = None
+        return self._native
+
+    @property
+    def native_available(self) -> bool:
+        """Whether in-process libnmo C API acceleration is active for this instance."""
+        return self._get_native() is not None
+
+    def invalidate(self, path: Path | str | None = None) -> None:
+        """Invalidate any cached in-process libnmo document handle for `path`."""
+        native = self._native if self._native_checked else None
+        if native is not None:
+            native.invalidate(path)
 
     def run(self, *args: str) -> str:
         result = subprocess.run([self.executable, *args], capture_output=True, text=True)
         if result.returncode != 0:
             raise RuntimeError(f'nmo {" ".join(args[:2])} failed: {result.stderr.strip()}')
+        if self._native is not None:
+            for idx, arg in enumerate(args[:-1]):
+                if arg in ('-o', '--output'):
+                    self._native.invalidate(args[idx + 1])
         return result.stdout
 
+    def _try_native_data(self, args: tuple[str, ...]) -> dict[str, Any] | None:
+        native = self._get_native()
+        if native is None:
+            return None
+        n = len(args)
+        try:
+            if n == 3 and args[0] == 'convert' and args[1] == 'version':
+                return native.version_info(args[2])
+            if n == 3 and args[0] == 'object' and args[1] == 'list':
+                objs = native.object_list(args[2])
+                return {'count': len(objs), 'objects': objs}
+            if n == 5 and args[0] == 'object' and args[1] == 'export' and args[2] == '--class':
+                objs = native.export_class(args[4], args[3], derived=True)
+                return {'count': len(objs), 'objects': objs}
+            if n == 5 and args[0] == 'object' and args[1] == 'export' and args[2] == '--id':
+                obj = native.export_object(args[4], int(args[3]))
+                return {'count': 1, 'objects': [obj]}
+            if n == 3 and args[0] == 'group' and args[1] == 'list':
+                groups = native.group_list(args[2])
+                return {'count': len(groups), 'groups': groups}
+            if n == 5 and args[0] == 'group' and args[1] == 'show' and args[2] == '--id':
+                return native.group_show(args[4], int(args[3]))
+            if n == 3 and args[0] == 'mesh' and args[1] == 'list':
+                meshes = native.mesh_list(args[2])
+                return {'count': len(meshes), 'meshes': meshes}
+        except (NativeNmoError, ValueError):
+            return None
+        return None
+
     def data(self, *args: str) -> dict:
-        """The "data" of a command run with -f json."""
+        """The "data" of a command run with -f json (accelerated in-process when possible)."""
+        native_result = self._try_native_data(args)
+        if native_result is not None:
+            return native_result
         return json.loads(self.run('-f', 'json', *args))['data']
 
     def objects(self, path: Path, class_name: str) -> list[dict]:
         """object export --class: each object's id, name and fields."""
+        native = self._get_native()
+        if native is not None:
+            try:
+                return native.export_class(path, class_name, derived=True)
+            except NativeNmoError:
+                pass
         return self.data('object', 'export', '--class', class_name, str(path))['objects']
 
     def group_list(self, path: Path) -> list[dict]:
+        native = self._get_native()
+        if native is not None:
+            try:
+                return native.group_list(path)
+            except NativeNmoError:
+                pass
         return self.data('group', 'list', str(path))['groups']
 
     def group_members(self, path: Path, group_id: int) -> list[dict]:
+        native = self._get_native()
+        if native is not None:
+            try:
+                return native.group_show(path, group_id)['members']
+            except NativeNmoError:
+                pass
         return self.data('group', 'show', '--id', str(group_id), str(path))['members']
 
     def groups(self, path: Path) -> dict[str, list[dict]]:
         """Each group's members, by group name."""
+        native = self._get_native()
+        if native is not None:
+            try:
+                return native.groups(path)
+            except NativeNmoError:
+                pass
         return {
             group['name']: self.group_members(path, group['id']) for group in self.group_list(path)
         }
+
+    def mesh_view(
+        self,
+        path: Path,
+        mesh_id: int,
+        *,
+        include_materials: bool = False,
+    ) -> NativeMeshView | None:
+        """Direct binary CKMesh geometry view via libnmo, or None if unavailable."""
+        native = self._get_native()
+        if native is None or not native.has_mesh_view_api:
+            return None
+        try:
+            return native.mesh_view(path, mesh_id, include_materials=include_materials)
+        except NativeNmoError:
+            return None
+
+    def mesh_views(
+        self,
+        path: Path,
+        *,
+        include_materials: bool = False,
+    ) -> dict[int, NativeMeshView] | None:
+        """All CKMesh binary geometry views in `path`, or None if unavailable."""
+        native = self._get_native()
+        if native is None or not native.has_mesh_view_api:
+            return None
+        try:
+            return native.mesh_views(path, include_materials=include_materials)
+        except NativeNmoError:
+            return None
 
     def export_mesh(self, path: Path, mesh_id: int, folder: Path) -> None:
         self.run('mesh', 'export', '--id', str(mesh_id), '-d', str(folder), str(path))
 
     def export_meshes(self, path: Path, folder: Path) -> None:
         self.run('mesh', 'export', '--all', '-d', str(folder), str(path))
+
+    def export_gltf(
+        self,
+        path: Path,
+        output_glb: Path,
+        *,
+        embed_textures: bool = True,
+        color_key: bool = True,
+    ) -> dict[str, int] | None:
+        """Export a `.nmo` file to binary glTF 2.0 (`.glb`), in-process when available."""
+        native = self._get_native()
+        if native is not None:
+            return native.export_gltf(
+                path, output_glb, embed_textures=embed_textures, color_key=color_key
+            )
+        cmd = ['scene', 'export']
+        if not embed_textures:
+            cmd.append('--external-textures')
+        if not color_key:
+            cmd.append('--no-color-key')
+        cmd.extend([str(path), '-o', str(output_glb)])
+        self.run(*cmd)
+        return None
+
+    def create_object_with_fields(
+        self,
+        nmo_in: Path,
+        nmo_out: Path,
+        class_name: str,
+        name: str,
+        fields: list[tuple[str, str]],
+        *,
+        mesh_targets: set[str] | None = None,
+    ) -> tuple[int, dict[str, int], dict[str, int]] | None:
+        """In-process object creation + field writes when libnmo edit API is loaded."""
+        native = self._get_native()
+        if native is None or not native.has_edit_api:
+            return None
+        return native.create_object_with_fields(
+            nmo_in, nmo_out, class_name, name, fields, mesh_targets=mesh_targets
+        )
+
+    def apply_edit_plan(
+        self,
+        input_path: Path,
+        output_path: Path,
+        plan_payload: dict[str, Any],
+    ) -> bool:
+        """Apply a v2 edit plan in-process via libnmo; returns False if CLI fallback is needed."""
+        native = self._get_native()
+        if native is None or not native.has_edit_api:
+            return False
+        native.apply_edit_plan(input_path, output_path, plan_payload)
+        return True
 
 
 def add_nmo_argument(parser: argparse.ArgumentParser) -> None:
