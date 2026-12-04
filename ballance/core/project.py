@@ -65,7 +65,7 @@ def tools_identity() -> dict:
         root / 'data/resource_catalog.json',
         root / 'data/mechanism_parameters.json',
     ]
-    return {str(path.relative_to(root)): digest(path) for path in sorted(set(files)) if path.is_file()}
+    return {path.relative_to(root).as_posix(): digest(path) for path in sorted(set(files)) if path.is_file()}
 
 
 def write_json(path: Path, value: dict) -> None:

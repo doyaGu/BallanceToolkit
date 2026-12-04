@@ -87,17 +87,23 @@ class RuntimeLayerUnitTests(unittest.TestCase):
                 self.assertFalse(supports_checkpoint_pool(nmo))
                 self.assertEqual(run_mock.call_count, 2)
 
-            # 5. `resolve_backend`: explicit `'pool'` NEVER silently downgrades!
+            # 5. Check backend selection with and without fork support.
             with mock.patch.object(runtime_control.subprocess, 'run', return_value=ok_no_pool):
-                self.assertEqual(resolve_backend(nmo, 'auto'), 'fork')
-                self.assertEqual(resolve_backend(nmo, 'fork'), 'fork')
+                with mock.patch.object(runtime_control, 'os', mock.Mock(spec=['mkfifo'])):
+                    self.assertEqual(resolve_backend(nmo, 'auto'), 'fork')
+                    self.assertEqual(resolve_backend(nmo, 'fork'), 'fork')
+                with mock.patch.object(runtime_control, 'os', mock.Mock(spec=[])):
+                    for backend in ('auto', 'fork'):
+                        with self.assertRaisesRegex(RuntimeError, 'requires an nmo with checkpoint pool'):
+                            resolve_backend(nmo, backend)
                 with self.assertRaises(RuntimeError):
                     resolve_backend(nmo, 'pool')
             clear_capability_cache()
             with mock.patch.object(runtime_control.subprocess, 'run', return_value=ok_pool):
                 self.assertEqual(resolve_backend(nmo, 'auto'), 'pool')
                 self.assertEqual(resolve_backend(nmo, 'pool'), 'pool')
-                self.assertEqual(resolve_backend(nmo, 'fork'), 'fork')
+                with mock.patch.object(runtime_control, 'os', mock.Mock(spec=['mkfifo'])):
+                    self.assertEqual(resolve_backend(nmo, 'fork'), 'fork')
             with self.assertRaises(ValueError):
                 resolve_backend(nmo, 'invalid')
 
