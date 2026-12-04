@@ -28,7 +28,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from ..core.nmo import Nmo
-from ..verify.play import steer_from
+from ..runtime import RETAIL_START_BALLS, steer_from
 from ..view import scene as scenes
 from .actions import Action, Actions
 from .explore import Explorer, Link, Patches, find_way, links, patches, point, route
@@ -38,7 +38,7 @@ from .search import nearest
 from .steer import SteerPoint, path_length
 from .terrain import Terrain, terrain
 
-START_BALLS = {13: 'Stone'}  # Levelinit's AllLevel: every other level starts with wood
+START_BALLS = RETAIL_START_BALLS  # Levelinit's AllLevel: every other level starts with wood
 ATTEMPTS = 10
 NEAR_LINK = 15.0  # a failure this near a link's end is that link's
 TAKE_OUT = 3.5  # the ground taken out round a place the ball keeps failing at

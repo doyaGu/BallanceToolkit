@@ -29,7 +29,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import NamedTuple
 
-from ..verify.play import steer_from
+from ..runtime import steer_from
 from .runner import Runner
 from .search import clearance, find_path, nearest, neighbours
 from .steer import SteerPoint, path_length, simplify

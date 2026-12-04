@@ -872,6 +872,11 @@ class Solver:
             self._idle_cache[key] = cached
         return cached
 
+    def prepare_sector_seeker(self, sector: int, sim: Sim, seed_index: int = 0) -> Seeker:
+        """Public sector-seeker factory for search and pool-determinism verification."""
+        self._terrain_search = self._needs_material_change(sector, sim)
+        return self._seeker(sector, self._bodies(sim), sim, seed_index)
+
     def _seeker(
         self, sector: int, there: State, sim: Sim, n: int, *,
         retry: bool = False, guide: Guide | None = None,

@@ -19,7 +19,7 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 
 from ..core.nmo import Nmo, place
-from ..verify.play import steer_from
+from ..runtime import steer_from
 from .explore import Node, point, spawn_moves
 from .modules import NO_GROUND, Placed, template
 from .runner import Runner

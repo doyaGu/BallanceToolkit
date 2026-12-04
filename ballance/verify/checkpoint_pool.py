@@ -7,14 +7,13 @@ import sys
 from time import perf_counter_ns
 
 from ballance.autoplay.pool import PoolConnection
-from ballance.autoplay.sim import launch_control
+from ballance.runtime.control import launch_control, steer_from
 from ballance.verify.checkpoint import observation_digest, read_node_inventory
 from ballance.verify.checkpoint_benchmark import (
     check_inventory_counts,
     distribution,
     windows_peak_working_set,
 )
-from ballance.verify.play import steer_from
 
 
 class Client(PoolConnection):

@@ -16,7 +16,6 @@ Strict verdict semantics:
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass
-import json
 import math
 from pathlib import Path
 import random
@@ -24,23 +23,24 @@ import tempfile
 import time
 from typing import Any, Sequence
 
-from ..autoplay.sim import (
-    DOWN,
-    LEFT,
-    RIGHT,
-    UP,
-    Sim,
-    State,
-    launch_control,
-    read_state,
-)
+from ..autoplay.sim import Sim
 from ..core import project
 from ..core.nmo import Nmo
-from .play import steer_from
+from ..runtime import (
+    DOWN,
+    ResolvedRunInput,
+    State,
+    UP,
+    read_state,
+    replay_control_commands,
+    resolve_run_input,
+    supports_checkpoint_pool,
+    world_dir_to_key,
+)
+from .routes import detect_section_crossings
 from .semantic_solver import (
     ACTION_KEYS,
     open_level_pool,
-    supports_checkpoint_pool,
 )
 
 __all__ = [
@@ -56,12 +56,15 @@ class AntiCheeseInvariant:
     """One forbidden gameplay outcome that the anti-cheese fuzzer tries to violate."""
 
     invariant_id: str
-    kind: str  # 'forbidden_zone' | 'blocked_push' | 'early_finish'
+    kind: str  # 'forbidden_zone' | 'forbidden_section' | 'blocked_push' | 'early_finish'
     description: str = ''
     # For `forbidden_zone`: axis-aligned 3D box (x0, x1, y0, y1, z0, z1).
     box: tuple[float, float, float, float, float, float] | None = None
-    # For `blocked_push`: movable body name + forbidden destination center + radius.
+    # For `forbidden_section`: oriented 3D section dict compatible with `detect_section_crossings`.
+    section: dict[str, Any] | None = None
+    # For `blocked_push`: bound movable body name + forbidden `(from_target -> target)` transition.
     body_name: str | None = None
+    from_target: tuple[float, float, float] | None = None
     target: tuple[float, float, float] | None = None
     radius: float = 2.6
     # For `early_finish`: minimum checkpoints required before level finish is legal.
@@ -73,6 +76,8 @@ class AntiCheeseInvariant:
         d = asdict(self)
         if self.box is not None:
             d['box'] = [round(v, 3) for v in self.box]
+        if self.from_target is not None:
+            d['from_target'] = [round(v, 3) for v in self.from_target]
         if self.target is not None:
             d['target'] = [round(v, 3) for v in self.target]
         if self.attract_point is not None:
@@ -84,13 +89,23 @@ def _box_center(box: tuple[float, float, float, float, float, float]) -> tuple[f
     return (0.5 * (box[0] + box[1]), 0.5 * (box[2] + box[3]), 0.5 * (box[4] + box[5]))
 
 
+def _find_exact_body_pos(state: State, body_name: str) -> tuple[float, float, float] | None:
+    if not state.bodies:
+        return None
+    for _bid, (name, bpos) in state.bodies.items():
+        if name == body_name:
+            return bpos
+    return None
+
+
 def evaluate_invariant_breach(
     invariant: AntiCheeseInvariant,
     state: State,
     *,
+    prev_state: State | None = None,
     grounded_only: bool = False,
 ) -> dict[str, Any] | None:
-    """Return breach metadata if `state` violates `invariant` while alive, else None."""
+    """Return breach metadata if `state` (or `prev_state -> state`) violates `invariant` while alive."""
     if state.deaths > 0:
         return None
     if invariant.kind == 'forbidden_zone' and invariant.box is not None:
@@ -108,24 +123,76 @@ def evaluate_invariant_breach(
             }
         return None
 
-    if invariant.kind == 'blocked_push' and invariant.body_name and invariant.target is not None:
-        if not state.bodies:
+    if invariant.kind == 'forbidden_section' and invariant.section is not None:
+        if prev_state is None or prev_state.deaths > 0:
             return None
-        for _bid, (name, bpos) in state.bodies.items():
-            if name == invariant.body_name or name.startswith(invariant.body_name):
-                dx = bpos[0] - invariant.target[0]
-                dz = bpos[2] - invariant.target[2]
-                dy = abs(bpos[1] - invariant.target[1])
-                if math.hypot(dx, dz) <= invariant.radius and dy <= 3.0:
-                    return {
-                        'invariant_id': invariant.invariant_id,
-                        'kind': invariant.kind,
-                        'frame': state.frame,
-                        'body': name,
-                        'position': [round(bpos[0], 4), round(bpos[1], 4), round(bpos[2], 4)],
-                        'ball': state.ball,
-                    }
-        return None
+        trace = [
+            (prev_state.frame, prev_state.ball, prev_state.at[0], prev_state.at[1], prev_state.at[2]),
+            (state.frame, state.ball, state.at[0], state.at[1], state.at[2]),
+        ]
+        crossings = detect_section_crossings(trace, [invariant.section])
+        if not crossings:
+            return None
+        ev = crossings[0]
+        return {
+            'invariant_id': invariant.invariant_id,
+            'kind': invariant.kind,
+            'frame': int(ev['frame']),
+            'direction': int(ev['direction']),
+            'section_id': str(ev['section_id']),
+            'position': list(ev['pos']),
+            'ball': state.ball,
+        }
+
+    if invariant.kind == 'blocked_push' and invariant.body_name and invariant.target is not None:
+        bpos = _find_exact_body_pos(state, invariant.body_name)
+        if bpos is None:
+            return None
+        dy = abs(bpos[1] - invariant.target[1])
+        if dy > 3.0:
+            return None
+        if invariant.from_target is not None:
+            if prev_state is None or prev_state.deaths > 0:
+                return None
+            prev_bpos = _find_exact_body_pos(prev_state, invariant.body_name)
+            if prev_bpos is None:
+                return None
+            ex = invariant.target[0] - invariant.from_target[0]
+            ez = invariant.target[2] - invariant.from_target[2]
+            elen = math.hypot(ex, ez)
+            if elen <= 1e-6:
+                return None
+            ux, uz = ex / elen, ez / elen
+            px, pz = -uz, ux
+            mx = 0.5 * (invariant.from_target[0] + invariant.target[0])
+            mz = 0.5 * (invariant.from_target[2] + invariant.target[2])
+            prev_along = (prev_bpos[0] - mx) * ux + (prev_bpos[2] - mz) * uz
+            prev_lat = abs((prev_bpos[0] - mx) * px + (prev_bpos[2] - mz) * pz)
+            cur_along = (bpos[0] - mx) * ux + (bpos[2] - mz) * uz
+            cur_lat = abs((bpos[0] - mx) * px + (bpos[2] - mz) * pz)
+            corridor_hw = max(invariant.radius, 2.5)
+            # Require genuine directed crossing across the `(from_tile -> to_tile)` boundary seam
+            # from the `from_tile` half-plane into the `to_tile` side (rejects legal side/opposite entries).
+            if not (
+                -elen <= prev_along <= 0.25
+                and 0.25 < cur_along <= elen
+                and prev_lat <= corridor_hw
+                and cur_lat <= corridor_hw
+            ):
+                return None
+        else:
+            dx = bpos[0] - invariant.target[0]
+            dz = bpos[2] - invariant.target[2]
+            if math.hypot(dx, dz) > invariant.radius:
+                return None
+        return {
+            'invariant_id': invariant.invariant_id,
+            'kind': invariant.kind,
+            'frame': state.frame,
+            'body': invariant.body_name,
+            'position': [round(bpos[0], 4), round(bpos[1], 4), round(bpos[2], 4)],
+            'ball': state.ball,
+        }
 
     if invariant.kind == 'early_finish':
         if state.finished and state.checkpoints < invariant.min_checkpoints:
@@ -165,9 +232,11 @@ def derive_anti_cheese_invariants(
         }
         boxes = list(room.get('boxes', ()))
         for idx, rule in enumerate(room.get('blocked_box_pushes', ()), start=1):
+            from_tile = str(rule.get('from_tile') or '')
             to_tile = str(rule.get('to_tile') or '')
             if to_tile not in tile_centers:
                 continue
+            from_pos = tile_centers.get(from_tile)
             target = tile_centers[to_tile]
             for b in boxes:
                 bname = str(b.get('native_name') or b.get('native_object') or b.get('entity_id') or '')
@@ -177,11 +246,12 @@ def derive_anti_cheese_invariants(
                     AntiCheeseInvariant(
                         invariant_id=f'{rid}/blocked_push/{idx}/{bname}',
                         kind='blocked_push',
-                        description=f'Box {bname} must not bypass stopper into tile {to_tile}',
+                        description=f'Box {bname} must not bypass stopper from {from_tile or "?"} into {to_tile}',
                         body_name=bname,
+                        from_target=from_pos,
                         target=target,
                         radius=2.5,
-                        attract_point=tile_centers.get(str(rule.get('from_tile') or ''), target),
+                        attract_point=from_pos or target,
                     )
                 )
 
@@ -197,53 +267,63 @@ def derive_anti_cheese_invariants(
             )
         )
 
-    # 3. Decoy forbidden sections from `routes_witness.json` (if present).
+    # 3. Decoy forbidden sections from `routes_witness.json` (preserve oriented normal & y bounds).
     wit = witness or {}
     for probe in wit.get('probes', ()):
         role = str(probe.get('role') or '')
         if not role.startswith('decoy_'):
             continue
-        pid = str(probe.get('id') or role)
+        pid = str(probe.get('probe_id') or probe.get('id') or role)
         for f_idx, sec in enumerate(probe.get('forbidden_sections', ()), start=1):
             center = sec.get('center')
             if not center or len(center) < 3:
                 continue
-            half_w = float(sec.get('half_width', 3.0))
-            half_h = float(sec.get('half_height', 2.5))
             cx, cy, cz = float(center[0]), float(center[1]), float(center[2])
-            box = (cx - half_w, cx + half_w, cy - half_h, cy + half_h, cz - half_w, cz + half_w)
-            invariants.append(
-                AntiCheeseInvariant(
-                    invariant_id=f'witness/{pid}/forbidden_{f_idx}',
-                    kind='forbidden_zone',
-                    description=f'Decoy {pid} ({role}) must not breach forbidden section #{f_idx}',
-                    box=box,
-                    attract_point=(cx, cy, cz),
+            normal = sec.get('normal')
+            if normal and len(normal) >= 3:
+                sec_dict = {
+                    'section_id': str(sec.get('section_id') or f'{pid}/forbidden_{f_idx}'),
+                    'center': [cx, cy, cz],
+                    'normal': [float(normal[0]), float(normal[1]), float(normal[2])],
+                    'half_width': float(sec.get('half_width', 3.5)),
+                    'y_min': float(sec.get('y_min', cy - 1.5)),
+                    'y_max': float(sec.get('y_max', cy + 5.5)),
+                }
+                invariants.append(
+                    AntiCheeseInvariant(
+                        invariant_id=f'witness/{pid}/forbidden_{f_idx}',
+                        kind='forbidden_section',
+                        description=f'Decoy {pid} ({role}) must not cross forbidden section #{f_idx}',
+                        section=sec_dict,
+                        attract_point=(cx, cy, cz),
+                    )
                 )
-            )
+            else:
+                half_w = float(sec.get('half_width', 3.0))
+                half_h = float(sec.get('half_height', 2.5))
+                box = (cx - half_w, cx + half_w, cy - half_h, cy + half_h, cz - half_w, cz + half_w)
+                invariants.append(
+                    AntiCheeseInvariant(
+                        invariant_id=f'witness/{pid}/forbidden_{f_idx}',
+                        kind='forbidden_zone',
+                        description=f'Decoy {pid} ({role}) must not breach forbidden zone #{f_idx}',
+                        box=box,
+                        attract_point=(cx, cy, cz),
+                    )
+                )
 
     return invariants
 
 
-def _world_dir_to_key(dx: float, dz: float, camera: tuple[float, float, float, float] | None) -> int:
-    """Convert desired world `(dx, dz)` vector into Ballance key bitmask given camera axes."""
-    if camera is not None and len(camera) == 4:
-        fx, fz, rx, rz = camera
-    else:
-        # Retail default InGameCam at (+22, +35, 0) looks along (-1, 0, 0) with right=(0, 0, +1).
-        fx, fz, rx, rz = -1.0, 0.0, 0.0, 1.0
-    fwd = dx * fx + dz * fz
-    rgt = dx * rx + dz * rz
-    mask = 0
-    if fwd > 0.25:
-        mask |= UP
-    elif fwd < -0.25:
-        mask |= DOWN
-    if rgt > 0.25:
-        mask |= RIGHT
-    elif rgt < -0.25:
-        mask |= LEFT
-    return mask
+def _world_dir_to_key(
+    dx: float,
+    dz: float,
+    camera: tuple[float, float, float, float] | None,
+    *,
+    fallback: tuple[float, float, float, float] | None = None,
+) -> int:
+    """Convert desired world `(dx, dz)` vector into Ballance key bitmask using validated camera axes."""
+    return world_dir_to_key(dx, dz, camera, fallback=fallback)
 
 
 def _generate_adversarial_episode(
@@ -318,58 +398,88 @@ def _confirm_breach_fresh_world(
     *,
     sector: int,
     ball: str,
+    setup_commands: Sequence[str] = (),
+    runtime_files: Sequence[tuple[str, Path]] = (),
+    expected_sha256: str | None = None,
 ) -> dict[str, Any] | None:
-    """Replay `commands` from frame 0 in a brand-new `nmo` process to confirm `invariant` breach."""
-    with tempfile.TemporaryDirectory(prefix='anticheese-replay-') as td:
-        with launch_control(
+    """Replay `setup_commands` then `commands` from frame 0 in a brand-new `nmo` process.
+
+    Invariants are evaluated ONLY during `commands` (after `setup_commands` complete) so
+    setup transitions cannot mask or falsely confirm an episode breach.
+    """
+    level_path = Path(level_nmo).resolve()
+    if expected_sha256 is not None:
+        actual_sha = project.digest(level_path)
+        if actual_sha != expected_sha256:
+            raise ValueError(
+                f'level NMO changed before breach confirmation ({level_path}): '
+                f'expected {expected_sha256[:12]}, got {actual_sha[:12]}'
+            )
+
+    setup_died = False
+    prev_state: list[State | None] = [None]
+    breach_hit: list[dict[str, Any] | None] = [None]
+
+    def _on_opening(_raw: dict[str, Any], st: State) -> bool | None:
+        prev_state[0] = st
+        return None
+
+    def _on_setup(_idx: int, _cmd: str, _raw: dict[str, Any], st: State) -> bool | None:
+        nonlocal setup_died
+        prev_state[0] = st
+        if st.deaths > 0:
+            setup_died = True
+            return False
+        return None
+
+    def _on_step(cmd_idx: int, _cmd: str, _raw: dict[str, Any], st: State) -> bool | None:
+        hit = evaluate_invariant_breach(invariant, st, prev_state=prev_state[0])
+        if hit is not None:
+            breach_hit[0] = {**hit, 'command_index': cmd_idx}
+            return False
+        prev_state[0] = st
+        if st.deaths > 0:
+            return False
+        return None
+
+    try:
+        res = replay_control_commands(
             nmo,
             game,
-            level_nmo,
-            Path(td),
-            sector,
+            level_path,
+            commands,
+            sector=sector,
             ball=ball,
-            region=False,
-            pool=0,
-        ) as proc:
-            assert proc.stdin is not None and proc.stdout is not None
+            setup_commands=setup_commands,
+            enable_bodies=True,
+            runtime_files=runtime_files,
+            on_opening=_on_opening,
+            on_setup_step=_on_setup,
+            on_step=_on_step,
+        )
+    except RuntimeError:
+        return None
+    if setup_died or res.exit_code not in (0, None):
+        return None
+    return breach_hit[0]
 
-            def _send(cmd: str) -> State:
-                proc.stdin.write(cmd + '\n')
-                proc.stdin.flush()
-                line = proc.stdout.readline()
-                if not line:
-                    raise RuntimeError(f'anti-cheese fresh replay exited early on {cmd!r}')
-                return read_state(line)
 
-            breach_hit: dict[str, Any] | None = None
-            try:
-                first_line = proc.stdout.readline()
-                if not first_line:
-                    return None
-                state = read_state(first_line)
-                target_f = steer_from(sector)
-                while state.frame < target_f:
-                    state = _send(f'step {target_f - state.frame} 0')
-                state = _send('bodies 2')
-
-                for cmd in commands:
-                    state = _send(cmd)
-                    hit = evaluate_invariant_breach(invariant, state)
-                    if hit is not None:
-                        breach_hit = hit
-                        break
-                    if state.deaths > 0:
-                        break
-                proc.communicate(timeout=10)
-            finally:
-                if proc.poll() is None:
-                    proc.kill()
-                    proc.wait()
-            return breach_hit
+def _resolve_fuzz_backend(nmo: Nmo, backend: str) -> str:
+    if backend == 'auto':
+        return 'pool' if supports_checkpoint_pool(nmo) else 'fork'
+    if backend == 'pool':
+        if not supports_checkpoint_pool(nmo):
+            raise RuntimeError(
+                f'requested backend="pool", but {nmo.executable!r} does not support native IVP checkpoints'
+            )
+        return 'pool'
+    if backend == 'fork':
+        return 'fork'
+    raise ValueError(f'unsupported backend {backend!r} (expected "auto", "pool", or "fork")')
 
 
 def fuzz_anti_cheese(
-    source: Path,
+    source: Path | int | ResolvedRunInput,
     nmo: Nmo,
     game: Path,
     *,
@@ -380,8 +490,9 @@ def fuzz_anti_cheese(
     steps_per_episode: int = 6,
     step_frames: int = 35,
     workers: int = 1,
+    backend: str = 'auto',
     sector: int = 1,
-    ball: str = 'Wood',
+    ball: str | None = None,
     stop_on_first_breach: bool = True,
 ) -> dict[str, Any]:
     """Run deterministic fixed-seed adversarial fuzzing against anti-cheese invariants.
@@ -389,25 +500,14 @@ def fuzz_anti_cheese(
     Every candidate breach found in the checkpoint pool is confirmed by independent
     fresh-world replay (`--physics ivp`) before reporting `BREACHED`.
     """
-    source = Path(source).resolve()
-    game = Path(game).resolve()
-    semantics: dict[str, Any] | None = None
-    witness: dict[str, Any] | None = None
-
-    if source.is_dir():
-        sem_p = source / 'gameplay_semantics.json'
-        if sem_p.is_file():
-            semantics = json.loads(sem_p.read_text(encoding='utf-8'))
-        wit_p = source / 'routes_witness.json'
-        if wit_p.is_file():
-            witness = json.loads(wit_p.read_text(encoding='utf-8'))
-        level_nmo = project.pack(source, nmo)
-    else:
-        level_nmo = source
-        if (source.parent / 'gameplay_semantics.json').is_file():
-            semantics = json.loads((source.parent / 'gameplay_semantics.json').read_text(encoding='utf-8'))
-        if (source.parent / 'routes_witness.json').is_file():
-            witness = json.loads((source.parent / 'routes_witness.json').read_text(encoding='utf-8'))
+    run_input = (
+        source
+        if isinstance(source, ResolvedRunInput)
+        else resolve_run_input(source, nmo, game, sector=sector, ball=ball)
+    )
+    semantics = run_input.load_semantics()
+    witness = run_input.load_witness()
+    level_nmo = run_input.level_nmo
 
     inv_list = (
         list(invariants)
@@ -419,6 +519,8 @@ def fuzz_anti_cheese(
             'status': 'skipped',
             'verdict': 'NO_INVARIANTS',
             'level': str(level_nmo),
+            'nmo_sha256': run_input.nmo_sha256,
+            'run_input': run_input.to_metadata_dict(),
             'seed': seed,
             'episodes_run': 0,
             'breaches': [],
@@ -427,129 +529,243 @@ def fuzz_anti_cheese(
 
     rng = random.Random(int(seed))
     t0 = time.perf_counter()
-    use_pool = supports_checkpoint_pool(nmo)
+    eff_backend = _resolve_fuzz_backend(nmo, backend)
+    use_pool = eff_backend == 'pool'
     eff_workers = max(1, int(workers)) if use_pool else 1
 
-    candidate_breaches: list[tuple[AntiCheeseInvariant, list[str], dict[str, Any]]] = []
+    episodes_budget = max(1, int(episodes))
+    setup_list = list(setup_commands)
+    confirmed_breaches: list[dict[str, Any]] = []
+    worker_errors: list[str] = []
+    replay_mismatches = 0
     episodes_run = 0
+    episodes_completed = 0
     total_frames = 0
     peak_rss: int | None = None
+
+    def _confirm_candidate(
+        inv: AntiCheeseInvariant,
+        ep_idx: int,
+        ep_cmds: list[str],
+        pool_hit: dict[str, Any],
+    ) -> bool:
+        nonlocal replay_mismatches
+        run_input.verify_pinned_digest()
+        replay_hit = _confirm_breach_fresh_world(
+            nmo,
+            run_input.game,
+            level_nmo,
+            ep_cmds,
+            inv,
+            sector=run_input.sector,
+            ball=run_input.ball,
+            setup_commands=setup_list,
+            runtime_files=run_input.runtime_files,
+            expected_sha256=run_input.nmo_sha256,
+        )
+        if replay_hit is None:
+            replay_mismatches += 1
+            return False
+        confirmed_breaches.append(
+            {
+                **replay_hit,
+                'description': inv.description,
+                'episode': ep_idx,
+                'setup_commands': list(setup_list),
+                'episode_commands': list(ep_cmds),
+                'commands': list(setup_list) + list(ep_cmds),
+                'pool_frame': pool_hit['frame'],
+                'replay_verified': True,
+            }
+        )
+        return True
 
     with tempfile.TemporaryDirectory(prefix='anticheese-fuzz-') as td:
         if use_pool:
             with open_level_pool(
-                nmo, game, level_nmo, Path(td), sector=sector, ball=ball, workers=eff_workers
+                nmo,
+                run_input.game,
+                level_nmo,
+                Path(td),
+                sector=run_input.sector,
+                ball=run_input.ball,
+                workers=eff_workers,
+                runtime_files=run_input.runtime_files,
             ) as (client, root_node, root_state, _opening):
                 base_node = root_node
                 base_state = root_state
                 extra_nodes: list[int] = []
-                if setup_commands:
-                    rep = client.request('advance', node=root_node, commands=list(setup_commands))
+                if setup_list:
+                    rep = client.request('advance', node=root_node, commands=setup_list)
                     base_node = int(rep['node'])
                     extra_nodes.append(base_node)
                     base_state = read_state(rep['state'])
 
                 # Pre-generate all deterministic episode scripts from `seed`.
                 ep_scripts = [
-                    _generate_adversarial_episode(
-                        rng,
-                        base_state,
-                        inv_list,
-                        episode_idx=ep_i,
-                        steps_per_episode=steps_per_episode,
-                        step_frames=step_frames,
+                    (
+                        ep_i,
+                        _generate_adversarial_episode(
+                            rng,
+                            base_state,
+                            inv_list,
+                            episode_idx=ep_i,
+                            steps_per_episode=steps_per_episode,
+                            step_frames=step_frames,
+                        ),
                     )
-                    for ep_i in range(max(1, episodes))
+                    for ep_i in range(episodes_budget)
                 ]
 
-                # Execute in batches of `eff_workers` using speculative `probe` (instant rollback!).
+                # Single-command episodes safely use handle-free `probe` (prev_state == base_state).
+                # Multi-command episodes ALWAYS use step-by-step `advance` (releasing superseded
+                # parent handles immediately) so NO transient mid-episode breach can be missed.
                 batch_sz = max(1, eff_workers)
                 for b_start in range(0, len(ep_scripts), batch_sz):
                     batch = ep_scripts[b_start : b_start + batch_sz]
+                    batch_candidates: list[tuple[AntiCheeseInvariant, int, list[str], dict[str, Any]]] = []
                     if eff_workers <= 1:
-                        for ep_cmds in batch:
+                        for ep_i, ep_cmds in batch:
                             episodes_run += 1
-                            cur_n = base_node
-                            run_cmds: list[str] = []
-                            ep_alloc: list[int] = []
-                            hit_found = False
-                            for cmd in ep_cmds:
-                                run_cmds.append(cmd)
-                                rep = client.request('advance', node=cur_n, commands=[cmd])
-                                child_n = int(rep['node'])
-                                ep_alloc.append(child_n)
+                            if len(ep_cmds) == 1:
+                                rep = client.request('probe', node=base_node, commands=ep_cmds)
                                 st = read_state(rep['state'])
-                                total_frames += max(0, st.frame - base_state.frame) if len(run_cmds) == 1 else step_frames
-                                cur_n = child_n
+                                total_frames += max(0, st.frame - base_state.frame)
                                 for inv in inv_list:
-                                    hit = evaluate_invariant_breach(inv, st)
+                                    hit = evaluate_invariant_breach(inv, st, prev_state=base_state)
                                     if hit is not None:
-                                        candidate_breaches.append((inv, list(setup_commands) + run_cmds, hit))
-                                        hit_found = True
+                                        batch_candidates.append((inv, ep_i, list(ep_cmds), hit))
                                         break
-                                if hit_found or st.deaths > 0:
-                                    break
-                            for n_id in ep_alloc:
-                                client.request('release', node=n_id)
-                            if hit_found and stop_on_first_breach:
+                                episodes_completed += 1
+                            else:
+                                cur_n = base_node
+                                prev_st = base_state
+                                run_cmds: list[str] = []
+                                hit_found = False
+                                for cmd in ep_cmds:
+                                    run_cmds.append(cmd)
+                                    rep = client.request('advance', node=cur_n, commands=[cmd])
+                                    if cur_n != base_node:
+                                        client.request('release', node=cur_n)
+                                    child_n = int(rep['node'])
+                                    st = read_state(rep['state'])
+                                    total_frames += max(0, st.frame - prev_st.frame)
+                                    cur_n = child_n
+                                    for inv in inv_list:
+                                        hit = evaluate_invariant_breach(inv, st, prev_state=prev_st)
+                                        if hit is not None:
+                                            batch_candidates.append((inv, ep_i, list(run_cmds), hit))
+                                            hit_found = True
+                                            break
+                                    prev_st = st
+                                    if hit_found or st.deaths > 0:
+                                        break
+                                if cur_n != base_node:
+                                    client.request('release', node=cur_n)
+                                episodes_completed += 1
+                            for inv, c_ep, c_cmds, c_hit in batch_candidates:
+                                _confirm_candidate(inv, c_ep, c_cmds, c_hit)
+                            batch_candidates.clear()
+                            if confirmed_breaches and stop_on_first_breach:
                                 break
                     else:
-                        # Lockstep concurrent step-by-step advance across pool workers so EVERY
-                        # intermediate step is checked against invariants and dead branches stop early.
+                        # Lockstep concurrent execution across pool workers: single-command
+                        # episodes submit `probe` (no handle capture/release), while multi-command
+                        # episodes advance step-by-step so EVERY intermediate command is checked.
                         active: list[dict[str, Any]] = [
-                            {'node': base_node, 'cmds': ep_cmds, 'idx': 0, 'ran': []}
-                            for ep_cmds in batch
+                            {
+                                'ep_idx': ep_i,
+                                'node': base_node,
+                                'prev_state': base_state,
+                                'cmds': ep_cmds,
+                                'idx': 0,
+                                'ran': [],
+                            }
+                            for ep_i, ep_cmds in batch
                         ]
-                        batch_alloc: list[int] = []
                         episodes_run += len(active)
                         while active:
                             rpc_items: list[dict[str, Any]] = []
-                            item_owners: list[dict[str, Any]] = []
+                            item_owners: list[tuple[dict[str, Any], bool]] = []
                             for ep in active:
                                 cmd = ep['cmds'][ep['idx']]
+                                is_terminal_step = ep['idx'] + 1 == len(ep['cmds'])
+                                action = 'probe' if is_terminal_step else 'advance'
                                 rpc_items.append(
-                                    {'action': 'advance', 'node': ep['node'], 'commands': [cmd]}
+                                    {'action': action, 'node': ep['node'], 'commands': [cmd]}
                                 )
-                                item_owners.append(ep)
+                                item_owners.append((ep, is_terminal_step))
                             job_entries = client.request('submit_batch', items=rpc_items)['jobs']
                             job_map = {
-                                entry['job']: ep for entry, ep in zip(job_entries, item_owners)
+                                entry['job']: (order_i, ep, is_term)
+                                for order_i, (entry, (ep, is_term)) in enumerate(
+                                    zip(job_entries, item_owners)
+                                )
                             }
                             pending = list(job_map.keys())
-                            next_active: list[dict[str, Any]] = []
+                            round_done: list[tuple[int, dict[str, Any], bool, dict[str, Any]]] = []
                             while pending:
                                 done = client.request('wait_any', jobs=pending)['results']
                                 done_ids = {r['job'] for r in done}
                                 pending = [j for j in pending if j not in done_ids]
                                 for r in done:
-                                    ep = job_map[r['job']]
-                                    if not r.get('ok'):
-                                        continue
+                                    order_i, ep, is_term = job_map[r['job']]
+                                    round_done.append((order_i, ep, is_term, r))
+                            round_done.sort(key=lambda row: row[0])
+
+                            to_release: list[int] = []
+                            next_active: list[dict[str, Any]] = []
+                            for _order_i, ep, is_term, r in round_done:
+                                old_node = ep['node']
+                                if old_node != base_node:
+                                    to_release.append(old_node)
+                                if not r.get('ok'):
+                                    worker_errors.append(
+                                        f'episode {ep["ep_idx"]} cmd {ep["idx"]}: {r.get("error", r)}'
+                                    )
+                                    continue
+                                st = read_state(r['state'])
+                                prev_st = ep['prev_state']
+                                cmd_used = ep['cmds'][ep['idx']]
+                                ep['ran'].append(cmd_used)
+                                ep['prev_state'] = st
+                                ep['idx'] += 1
+                                total_frames += max(0, st.frame - prev_st.frame)
+                                hit_found = False
+                                for inv in inv_list:
+                                    hit = evaluate_invariant_breach(inv, st, prev_state=prev_st)
+                                    if hit is not None:
+                                        batch_candidates.append(
+                                            (inv, ep['ep_idx'], list(ep['ran']), hit)
+                                        )
+                                        hit_found = True
+                                        break
+                                if is_term:
+                                    episodes_completed += 1
+                                else:
                                     child_n = int(r['node'])
-                                    batch_alloc.append(child_n)
-                                    st = read_state(r['state'])
-                                    cmd_used = ep['cmds'][ep['idx']]
-                                    ep['ran'].append(cmd_used)
                                     ep['node'] = child_n
-                                    ep['idx'] += 1
-                                    total_frames += step_frames
-                                    hit_found = False
-                                    for inv in inv_list:
-                                        hit = evaluate_invariant_breach(inv, st)
-                                        if hit is not None:
-                                            candidate_breaches.append(
-                                                (inv, list(setup_commands) + list(ep['ran']), hit)
-                                            )
-                                            hit_found = True
-                                            break
                                     if not hit_found and st.deaths == 0 and ep['idx'] < len(ep['cmds']):
                                         next_active.append(ep)
-                            if candidate_breaches and stop_on_first_breach:
+                                    else:
+                                        episodes_completed += 1
+                                        to_release.append(child_n)
+                            if to_release:
+                                client.request('release_batch', nodes=list(dict.fromkeys(to_release)))
+                            if batch_candidates:
+                                for inv, c_ep, c_cmds, c_hit in batch_candidates:
+                                    if _confirm_candidate(inv, c_ep, c_cmds, c_hit) and stop_on_first_breach:
+                                        break
+                                batch_candidates.clear()
+                            if confirmed_breaches and stop_on_first_breach:
+                                rem_nodes = [
+                                    ep['node'] for ep in next_active if ep['node'] != base_node
+                                ]
+                                if rem_nodes:
+                                    client.request('release_batch', nodes=list(dict.fromkeys(rem_nodes)))
                                 break
                             active = next_active
-                        if batch_alloc:
-                            client.request('release_batch', nodes=batch_alloc)
-                    if candidate_breaches and stop_on_first_breach:
+                    if confirmed_breaches and stop_on_first_breach:
                         break
 
                 for n_id in extra_nodes:
@@ -558,13 +774,22 @@ def fuzz_anti_cheese(
             peak_rss = client.peak_rss
         else:
             # Fallback for non-checkpoint `nmo` binaries using POSIX `fork`.
-            sim = Sim.start(nmo, game, level_nmo, Path(td), sector=sector, ball=ball, backend='fork')
+            sim = Sim.start(
+                nmo,
+                run_input.game,
+                level_nmo,
+                Path(td),
+                sector=run_input.sector,
+                ball=run_input.ball,
+                backend='fork',
+                runtime_files=run_input.runtime_files,
+            )
             try:
-                for cmd in setup_commands:
+                for cmd in setup_list:
                     sim.run(cmd)
                 assert sim.state is not None
                 base_state = sim.state
-                for ep_i in range(max(1, episodes)):
+                for ep_i in range(episodes_budget):
                     ep_cmds = _generate_adversarial_episode(
                         rng,
                         base_state,
@@ -575,65 +800,75 @@ def fuzz_anti_cheese(
                     )
                     episodes_run += 1
                     child = sim.fork()
+                    ep_candidates: list[tuple[AntiCheeseInvariant, int, list[str], dict[str, Any]]] = []
                     try:
                         run_cmds = []
+                        prev_st = base_state
                         for cmd in ep_cmds:
                             run_cmds.append(cmd)
                             st = child.run(cmd)
-                            total_frames += step_frames
+                            total_frames += max(0, st.frame - prev_st.frame)
                             hit_found = False
                             for inv in inv_list:
-                                hit = evaluate_invariant_breach(inv, st)
+                                hit = evaluate_invariant_breach(inv, st, prev_state=prev_st)
                                 if hit is not None:
-                                    candidate_breaches.append((inv, list(setup_commands) + run_cmds, hit))
+                                    ep_candidates.append((inv, ep_i, list(run_cmds), hit))
                                     hit_found = True
                                     break
+                            prev_st = st
                             if hit_found or st.deaths > 0:
                                 break
+                        episodes_completed += 1
                     finally:
                         child.close()
-                    if candidate_breaches and stop_on_first_breach:
+                    for inv, c_ep, c_cmds, c_hit in ep_candidates:
+                        if _confirm_candidate(inv, c_ep, c_cmds, c_hit) and stop_on_first_breach:
+                            break
+                    if confirmed_breaches and stop_on_first_breach:
                         break
             finally:
                 sim.close()
 
-    # Mandatory independent fresh-world replay confirmation for every candidate breach!
-    confirmed_breaches: list[dict[str, Any]] = []
-    for inv, full_cmds, pool_hit in candidate_breaches:
-        replay_hit = _confirm_breach_fresh_world(
-            nmo, game, level_nmo, full_cmds, inv, sector=sector, ball=ball
-        )
-        if replay_hit is not None:
-            confirmed_breaches.append(
-                {
-                    **replay_hit,
-                    'description': inv.description,
-                    'commands': full_cmds,
-                    'pool_frame': pool_hit['frame'],
-                    'replay_verified': True,
-                }
-            )
-            if stop_on_first_breach:
-                break
-
     elapsed_s = round(time.perf_counter() - t0, 3)
     breached = bool(confirmed_breaches)
+    if breached:
+        status = 'failed'
+        verdict = 'BREACHED'
+        note = f'Confirmed {len(confirmed_breaches)} breach(es) via independent fresh-world replay.'
+    elif worker_errors:
+        status = 'failed'
+        verdict = 'ERROR'
+        note = f'Fuzzing aborted or dropped {len(worker_errors)} worker job(s): {worker_errors[0]}'
+    elif replay_mismatches > 0 or episodes_completed < episodes_budget:
+        status = 'inconclusive'
+        verdict = 'INCONCLUSIVE (incomplete coverage or replay mismatch)'
+        note = (
+            f'Completed {episodes_completed}/{episodes_budget} episodes with '
+            f'{replay_mismatches} unconfirmed replay mismatch(es); cannot claim CLEAN_UNDER_BUDGET.'
+        )
+    else:
+        status = 'passed'
+        verdict = 'CLEAN_UNDER_BUDGET'
+        note = 'No breach found within fixed-seed fuzz budget (not a mathematical proof).'
+
     return {
-        'status': 'failed' if breached else 'passed',
-        'verdict': 'BREACHED' if breached else 'CLEAN_UNDER_BUDGET',
+        'status': status,
+        'verdict': verdict,
         'level': str(level_nmo),
+        'nmo_sha256': run_input.nmo_sha256,
+        'backend': eff_backend,
+        'run_input': run_input.to_metadata_dict(),
         'seed': int(seed),
         'workers': eff_workers,
-        'episodes_budget': max(1, episodes),
+        'episodes_budget': episodes_budget,
         'episodes_run': episodes_run,
+        'episodes_completed': episodes_completed,
         'total_frames': total_frames,
         'elapsed_seconds': elapsed_s,
         'peak_rss_bytes': peak_rss,
+        'worker_errors': worker_errors,
+        'replay_mismatches': replay_mismatches,
         'invariants': [inv.to_dict() for inv in inv_list],
         'breaches': confirmed_breaches,
-        'note': (
-            f'Confirmed {len(confirmed_breaches)} breach(es) via independent fresh-world replay.'
-            if breached
-            else 'No breach found within fixed-seed fuzz budget (not a mathematical proof).'
-        ),
+        'note': note,
     }

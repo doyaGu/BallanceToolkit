@@ -103,6 +103,12 @@ def rests(
     cells: arrays of cell i, cell j, height, and the upward part of the face
     rested on (0: an edge or a corner; -1, with rail saying which triangles
     are a rail's, the top of a rail alone)."""
+    # Always promote to float64 before geometric normals & FLAT=0.77 comparisons
+    # so packed float32 geometry matches legacy Python float64 cell classification.
+    triangles = np.asarray(triangles, dtype=np.float64)
+    if len(triangles) == 0:
+        empty = (np.zeros(0, np.int64),) * 2 + (np.zeros(0),) * 2
+        return (*empty, np.zeros(0)) if with_spans else empty
     lo, hi = triangles.min(axis=1), triangles.max(axis=1)
     i0 = np.ceil((lo[:, 0] - radius) / cell - 0.5).astype(np.int64)
     i1 = np.floor((hi[:, 0] + radius) / cell - 0.5).astype(np.int64)
@@ -163,26 +169,62 @@ def rests(
     return i[ends_run], j[ends_run], height, on
 
 
+def _object_triangles_f64(obj: SceneObject) -> np.ndarray | None:
+    """Gather an object's triangles as contiguous float64 `(N, 3, 3)` without materializing packed data."""
+    packed = obj.packed
+    if packed is not None:
+        if packed.triangle_count == 0:
+            return None
+        return np.asarray(packed.positions, dtype=np.float64)
+    tris = obj.triangles
+    if not tris:
+        return None
+    return np.asarray([t.points for t in tris], dtype=np.float64)
+
+
+def _object_bbox_f64(obj: SceneObject) -> tuple[list[float], list[float]] | None:
+    """Return `(low, high)` 3D bounds without materializing `PackedGeometry` triangles."""
+    packed = obj.packed
+    if packed is not None:
+        if packed.triangle_count == 0:
+            return None
+        pts = np.asarray(packed.positions, dtype=np.float64)
+        return pts.min(axis=(0, 1)).tolist(), pts.max(axis=(0, 1)).tolist()
+    points = [p for t in obj.triangles for p in t.points]
+    if not points:
+        return None
+    return (
+        [min(p[k] for p in points) for k in range(3)],
+        [max(p[k] for p in points) for k in range(3)],
+    )
+
+
 def ground(
     scene: list[SceneObject], parts: list[SceneObject] = (), radius: float = RADIUS
 ) -> Terrain:
     """The ground of a level: what the ball collides with in scene (its Phys
     groups) and the mechanisms' parts, as the heights that hold a ball."""
-    marks, points, rail = {}, [], []
+    marks: dict[str, tuple[float, float, float]] = {}
+    tri_chunks: list[np.ndarray] = []
+    rail_chunks: list[np.ndarray] = []
     for obj in scene:
         if obj.name.startswith(tuple(MARKERS)) or element_kind(obj.name):
             marks[obj.name] = obj.at
         if any(g.startswith('Phys_') for g in obj.groups):
-            points += [t.points for t in obj.triangles]
-            rail += [RAILS in obj.groups] * len(obj.triangles)
+            arr = _object_triangles_f64(obj)
+            if arr is not None:
+                tri_chunks.append(arr)
+                rail_chunks.append(np.full(len(arr), RAILS in obj.groups, dtype=bool))
     for obj in parts:
-        points += [t.points for t in obj.triangles]
-        rail += [False] * len(obj.triangles)
-    if not points:
+        arr = _object_triangles_f64(obj)
+        if arr is not None:
+            tri_chunks.append(arr)
+            rail_chunks.append(np.zeros(len(arr), dtype=bool))
+    if not tri_chunks:
         return Terrain({}, set(), {}, set(), marks)
-    i, j, height, on, low = rests(
-        np.array(points, dtype=np.float64), radius, rail=np.array(rail), with_spans=True,
-    )
+    triangles = tri_chunks[0] if len(tri_chunks) == 1 else np.concatenate(tri_chunks, axis=0)
+    rail = rail_chunks[0] if len(rail_chunks) == 1 else np.concatenate(rail_chunks, axis=0)
+    i, j, height, on, low = rests(triangles, radius, rail=rail, with_spans=True)
     layers: dict[tuple[int, int], list[float]] = {}
     faces: dict[tuple[int, int], list[float]] = {}
     spans: dict[tuple[int, int], list[tuple[float, float]]] = {}
@@ -209,11 +251,9 @@ def ground_with(
     full = full if full is not None else ground(scene, list(fixed) + list(loose), radius)
     boxes = []
     for obj in loose:
-        points = [p for t in obj.triangles for p in t.points]
-        if points:
-            low = [min(p[k] for p in points) for k in range(3)]
-            high = [max(p[k] for p in points) for k in range(3)]
-            boxes.append((low, high, obj.name))
+        bounds = _object_bbox_f64(obj)
+        if bounds is not None:
+            boxes.append((bounds[0], bounds[1], obj.name))
 
     def part(cell, h) -> str | None:
         x, z, best = (cell[0] + 0.5) * CELL, (cell[1] + 0.5) * CELL, None

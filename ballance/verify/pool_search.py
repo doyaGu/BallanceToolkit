@@ -185,8 +185,7 @@ def search(nmo, game, folder, level, sector, seed, tries, workers, cache, turn=N
         root = PoolWorld(pool, first['node'], first['state'])
         # The native sector solver supplies the terrain guide, candidate generator,
         # settling rules, queue order, cell replacement, and final route selection.
-        solver._terrain_search = solver._needs_material_change(sector, root)
-        seeker = solver._seeker(sector, solver._bodies(root), root, seed - 1)
+        seeker = solver.prepare_sector_seeker(sector, root, seed - 1)
         try:
             journal = SearchJournal(seeker.root)
             pool.barriers.clear()

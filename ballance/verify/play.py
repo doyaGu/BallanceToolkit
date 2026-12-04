@@ -26,13 +26,11 @@ from ..core.nmo import Nmo
 from ..core.project import pack
 from ..core import evidence
 from ..route.motions import template_paths
-from . import harness
-from .ivp import ALL_BALL_ENTITIES, FRAME_MS_STR, GAMEPLAY_EVENT_RE
+from ..runtime import BALLS, FRAME_MS, control as _runtime_control, harness, steer_from
+from .ivp import GAMEPLAY_EVENT_RE
 from .resources import dependency_paths, check as resource_check
 
-STEER_FROM = 360  # past the camera's flight in (the ball takes no keys before about 280)
-FRAME_MS = FRAME_MS_STR  # the time a frame steps, as headless runs step it
-BALLS = ALL_BALL_ENTITIES
+STEER_FROM = _runtime_control.STEER_FROM
 STILL = 0.02  # the ball moves less than this in a frame: it stands still
 STALL = 60  # frames standing still worth telling of
 REACH = 4.0  # the ball takes a reward its middle comes this near
@@ -113,11 +111,6 @@ def sector_start(folder: Path, sector: int) -> str:
     if not 1 <= sector <= len(sectors):
         raise ValueError(f'the level has sectors 1 to {len(sectors)}, not {sector}')
     return sectors[sector - 1]['ball']
-
-
-def steer_from(sector: int) -> int:
-    """The frame the autopilot starts at: past the harness's setup of sector."""
-    return STEER_FROM + math.ceil(harness.setup_ms(sector) / float(FRAME_MS))
 
 
 def base_for(folder: Path, nmo: Nmo, sector: int) -> Path:

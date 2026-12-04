@@ -8,6 +8,7 @@ geometry loading via `view.scene.load`.
 
 from __future__ import annotations
 
+import csv
 import json
 from pathlib import Path
 from typing import Any, Sequence
@@ -17,7 +18,7 @@ from PIL import Image, ImageDraw
 from ..core.nmo import Nmo
 from ..game.catalog import CAMERA_DIRECTIONS
 from ..game.measures import BALL_RADIUS
-from .overlays import mechanism_labels, occlusion_overlays, route_overlays
+from .overlays import mechanism_labels, occlusion_overlays, route_overlays, trace_overlays
 from .render import Camera, PerspectiveCamera, Textures, render_perspective
 from .scene import SceneObject, load as load_scene
 from .sheet import Frame, frame as frame_scene, panels, sheet
@@ -59,6 +60,24 @@ def _load_route_points(source: Path) -> list[list]:
     return []
 
 
+def _load_trace_csv_rows(trace_csv: Path) -> list[dict[str, str]]:
+    path = Path(trace_csv).resolve()
+    if not path.is_file():
+        raise ValueError(f'trace CSV not found: {path}')
+    if path.suffix.lower() == '.json':
+        raise ValueError(
+            f'preview --trace expects a verified per-frame trajectory CSV, not a command route JSON: {path}'
+        )
+    with path.open(encoding='utf-8', newline='') as stream:
+        reader = csv.DictReader(stream)
+        fields = {c.strip().lower() for c in (reader.fieldnames or ()) if c}
+        if not {'frame', 'x', 'y', 'z'}.issubset(fields):
+            raise ValueError(
+                f'trace CSV {path} must contain (frame, x, y, z) columns (got {sorted(fields)})'
+            )
+        return [row for row in reader if row.get('x') and row.get('y') and row.get('z')]
+
+
 def render_preview_bundle(
     source: Path,
     out_dir: Path,
@@ -74,6 +93,7 @@ def render_preview_bundle(
     route_points: Sequence[Sequence[Any]] | None = None,
     partial_occlusion_points: Sequence[Sequence[float]] = (),
     blind_spot_points: Sequence[Sequence[float]] = (),
+    trace_csv: Path | None = None,
     scene: list[SceneObject] | None = None,
 ) -> dict[str, Any]:
     """Render standardized review PNG previews and `preview_manifest.json` into `out_dir`."""
@@ -109,6 +129,11 @@ def render_preview_bundle(
                 list(blind_spot_points),  # type: ignore[arg-type]
             )
         )
+    trace_rows: list[dict[str, str]] = []
+    if trace_csv is not None:
+        trace_rows = _load_trace_csv_rows(trace_csv)
+        if trace_rows:
+            extra_overlays.extend(trace_overlays(trace_rows))
 
     # 2. Annotated overview with mechanism labels, legend, optional route & camera markers
     if include_overview:
@@ -142,6 +167,8 @@ def render_preview_bundle(
             'partial': len(partial_occlusion_points),
             'blind_spots': len(blind_spot_points),
         },
+        'trace_csv': str(Path(trace_csv).resolve()) if trace_csv is not None else None,
+        'trace_frames': len(trace_rows),
         'files': files,
     }
     manifest_path = out_dir / 'preview_manifest.json'

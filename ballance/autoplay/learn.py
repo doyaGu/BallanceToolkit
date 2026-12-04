@@ -28,6 +28,7 @@ from pathlib import Path
 
 import numpy as np
 
+from ..runtime.control import validate_camera_axes
 from .guide import NOWHERE, Guide
 from .sim import DOWN, LEFT, RIGHT, UP, Sim, State
 from .terrain import Terrain
@@ -52,13 +53,9 @@ SIZE = 3 + 3 * len(SEEN) + (2 * AROUND + 1) ** 2 + len(BALLS) + 4 * THINGS
 
 def camera_basis(state: State) -> tuple[float, float, float, float]:
     """Unit horizontal camera basis (fx, fz, rx, rz); falls back to world +Z/+X."""
-    cam = getattr(state, 'camera', None)
-    if cam is not None and len(cam) == 4:
-        fx, fz, rx, rz = (float(v) for v in cam)
-        fl = math.hypot(fx, fz)
-        rl = math.hypot(rx, rz)
-        if fl > 1e-6 and rl > 1e-6:
-            return fx / fl, fz / fl, rx / rl, rz / rl
+    valid = validate_camera_axes(getattr(state, 'camera', None))
+    if valid is not None:
+        return valid
     return 0.0, 1.0, 1.0, 0.0
 
 

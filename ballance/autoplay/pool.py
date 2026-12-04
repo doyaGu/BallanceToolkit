@@ -6,7 +6,8 @@ from collections import deque
 from dataclasses import dataclass
 import json
 
-from .sim import Probe, Sim, read_state as _state
+from ..runtime.control import MOST, Probe, State, read_state as _state
+from .steer import SteerPoint, format_points
 
 
 class PoolConnection:
@@ -385,7 +386,7 @@ class SimPool(PoolConnection):
         return results
 
 
-class PoolSim(Sim):
+class PoolSim:
     """One independently advanceable branch. Send and receive follow the ordinary Sim FIFO."""
 
     def __init__(self, pool, snapshot, handle=None):
@@ -541,6 +542,28 @@ class PoolSim(Sim):
         if self.job is None and self.queued:
             self._submit_next()
         return reply
+
+    def receive(self) -> State:
+        self.receive_snapshot()
+        return self.state
+
+    def send_step(self, frames: int, keys: int = 0) -> None:
+        self.send(f'step {min(frames, MOST)} {keys}')
+
+    def send_steer(self, points: list[SteerPoint], frames: int, passing: bool = False) -> None:
+        self.send(f'steer {min(frames, MOST)} {int(passing)} {format_points(points)}')
+
+    def step(self, frames: int, keys: int = 0) -> State:
+        self.send_step(frames, keys)
+        return self.receive()
+
+    def steer(self, points: list[SteerPoint], frames: int, passing: bool = False) -> State:
+        self.send_steer(points, frames, passing)
+        return self.receive()
+
+    def run(self, command: str) -> State:
+        self.send(command)
+        return self.receive()
 
     def probe(self, hold, after, keys, points):
         if not keys:

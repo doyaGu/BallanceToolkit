@@ -21,8 +21,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from ..core.nmo import Nmo
-from ..verify import harness
-from ..verify.play import BALLS, steer_from
+from ..runtime import BALLS, harness, steer_from
 from .steer import SteerPoint, format_points
 
 SENT = re.compile(r'^\[(\d+)\]\s+Send Message#\d+ sends "([^"]+)" to All_Gameplay')

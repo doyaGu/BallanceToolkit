@@ -254,18 +254,19 @@ class ArchitectureBoundaryTests(unittest.TestCase):
         pkg_edges, _, _, _, _ = _scan_package_imports()
 
         # Allowed package-level dependencies matching ballance/__init__.py:
-        # core < game < kit < (extract, view) < route < (rooms, plan) < (verify, autoplay co-top).
+        # core < game < (kit, runtime) < (extract, view) < route < (rooms, plan) < autoplay < verify.
         allowed_pkg_deps = {
             'core': set(),
             'game': {'core'},
             'kit': {'core'},
+            'runtime': {'core', 'game'},
             'extract': {'core', 'game'},
             'view': {'core', 'game'},
             'route': {'core', 'game', 'kit', 'view'},
             'rooms': {'core', 'game', 'kit', 'route'},
             'plan': {'core', 'game', 'kit', 'route'},
-            'verify': {'core', 'game', 'kit', 'extract', 'view', 'route', 'rooms', 'plan', 'autoplay'},
-            'autoplay': {'core', 'game', 'kit', 'extract', 'view', 'route', 'verify'},
+            'autoplay': {'core', 'game', 'kit', 'runtime', 'extract', 'view', 'route'},
+            'verify': {'core', 'game', 'kit', 'runtime', 'extract', 'view', 'route', 'rooms', 'plan', 'autoplay'},
         }
         # Exactly two intentional post-build validation hooks (documented in ballance/__init__.py).
         exempt_edges = {
@@ -291,17 +292,19 @@ class ArchitectureBoundaryTests(unittest.TestCase):
             f'Upward or forbidden cross-package imports detected: {violations}',
         )
 
-    def test_acyclic_core_game_kit_view_route_rooms_plan_and_verify(self) -> None:
+    def test_acyclic_core_game_kit_runtime_view_route_rooms_plan_autoplay_and_verify(self) -> None:
         _, mod_edges, _, _, _ = _scan_package_imports()
         sccs = _find_sccs(mod_edges)
         forbidden_in_cycles = {
             'core.',
             'game.',
             'kit.',
+            'runtime.',
             'view.',
             'route.',
             'rooms.',
             'plan.',
+            'autoplay.',
             'verify.',
         }
         bad_sccs = [
@@ -431,11 +434,20 @@ class BoundaryFixRegressionTests(unittest.TestCase):
         self.assertNotIn('_adj_dir', semantics_src)
 
     def test_compatibility_reexports_match_canonical_homes(self) -> None:
+        from ballance.autoplay import sim as autoplay_sim
+        from ballance.runtime import control as runtime_control, harness as runtime_harness
+        from ballance.verify import harness as verify_harness, play as verify_play
+
         self.assertIs(verify_timing.evaluate_death_slab_timing, game_timing.evaluate_death_slab_timing)
         self.assertIs(verify_timing.DeathZoneTimingBudget, game_timing.DeathZoneTimingBudget)
         self.assertIs(rooms_slice.lay_room, room_slice.lay_room)
         self.assertIs(rooms_slice.compile_gameplay_semantics, room_slice.compile_gameplay_semantics)
         self.assertIs(rooms_slice.solve_room_semantics, room_slice.solve_room_semantics)
+        self.assertIs(verify_harness.ensure, runtime_harness.ensure)
+        self.assertIs(verify_harness.cache_fingerprint, runtime_harness.cache_fingerprint)
+        self.assertIs(verify_play.steer_from, runtime_control.steer_from)
+        self.assertIs(autoplay_sim.State, runtime_control.State)
+        self.assertIs(autoplay_sim.launch_control, runtime_control.launch_control)
 
 
 if __name__ == '__main__':

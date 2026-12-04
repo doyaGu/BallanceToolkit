@@ -14,10 +14,15 @@ import json
 import os
 import shutil
 import sys
+import tempfile
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable
 
+from .autoplay.refine import Refiner
+from .autoplay.sim import Sim
+from .autoplay.solve import Solver
 from .core import evidence, project
 from .core.nmo import Nmo
 from .core.nmo_native import discover_data_dir, discover_library
@@ -40,6 +45,13 @@ from .route.build import build as build_route
 from .route.gltf_import import ANCHOR_PREFIXES, GLTF_RULES, ROLE_PREFIXES
 from .route.ir.specs import PIECE_CATALOG
 from .route.layout import Layout
+from .runtime import (
+    extract_ball_trace_csv,
+    replay_control_commands,
+    resolve_backend,
+    resolve_run_input,
+    steer_from,
+)
 from .verify.anti_cheese import fuzz_anti_cheese
 from .verify.camera_occlusion import analyze_camera_occlusion, hotspot_points
 from .verify.compare import compare_nmo
@@ -410,6 +422,25 @@ def _configure_pipeline(parser: argparse.ArgumentParser) -> None:
     parser.add_argument('--json', action='store_true')
 
 
+_PIPELINE_SEVERITY = {
+    'passed': 0,
+    'skipped': 0,
+    'review': 1,
+    'inconclusive': 1,
+    'failed': 2,
+}
+
+
+def _merge_pipeline_status(current: str, incoming: str) -> str:
+    """Keep the most severe pipeline status (`failed > review/inconclusive > passed`)."""
+    inc_norm = 'review' if incoming == 'inconclusive' else incoming
+    cur_rank = _PIPELINE_SEVERITY.get(current, 1)
+    inc_rank = _PIPELINE_SEVERITY.get(inc_norm, 1)
+    if inc_rank > cur_rank:
+        return 'failed' if inc_rank >= 2 else 'review'
+    return current
+
+
 def _run_pipeline(args: argparse.Namespace) -> int:
     """Execute a declarative JSON pipeline (`graph` -> `route` -> `build` -> `pack` -> `verify`)."""
     spec = json.loads(args.manifest.read_text(encoding='utf-8'))
@@ -481,8 +512,7 @@ def _run_pipeline(args: argparse.Namespace) -> int:
             strict=bool(vcfg.get('strict', False)),
         )
         stages['verify'] = {'status': report['status']}
-        if report['status'] != 'passed':
-            status = report['status']
+        status = _merge_pipeline_status(status, report['status'])
 
     cam_rep: dict[str, Any] | None = None
     cached_scene = None
@@ -531,10 +561,50 @@ def _run_pipeline(args: argparse.Namespace) -> int:
             'top_suggestions': cam_rep['suggestions'][:3],
             'pov_sheets': pov_files,
         }
-        if cam_rep['status'] == 'failed':
-            status = 'failed'
-        elif cam_rep['status'] == 'review' and status == 'passed':
-            status = 'review'
+        status = _merge_pipeline_status(status, cam_rep['status'])
+
+    solved_trace_csv: Path | None = None
+    if spec.get('solve'):
+        scfg = spec['solve'] if isinstance(spec['solve'], dict) else {}
+        if game is None:
+            raise ValueError('pipeline "solve" stage requires "game" or --game / $BALLANCE')
+        req_trace = (
+            (out_dir / str(scfg['trace_csv'])).resolve()
+            if scfg.get('trace_csv')
+            else (
+                (out_dir / 'solve_verified_trace.csv').resolve()
+                if isinstance(spec.get('preview'), dict) and spec['preview'].get('trace_from_solve')
+                else None
+            )
+        )
+        solve_res = solve_level_hierarchical(
+            build_dir,
+            nmo or _resolve_nmo(nmo_arg),
+            game,
+            workers=int(scfg.get('workers', 1)),
+            backend=str(scfg.get('backend', 'auto')),
+            node_budget=int(scfg.get('node_budget', 240)),
+            max_frames=int(scfg.get('max_frames', 3600)),
+            step_frames=int(scfg.get('step_frames', 20)),
+            sector=int(scfg.get('sector', 1)),
+            ball=str(scfg['ball']) if scfg.get('ball') else None,
+            room_goals=scfg.get('room_goals'),
+            require_finish=bool(scfg.get('require_finish', True)),
+            trace_csv=req_trace,
+        )
+        replay_ok = bool((solve_res.get('replay') or {}).get('replay_verified'))
+        if replay_ok and req_trace is not None and req_trace.is_file():
+            solved_trace_csv = req_trace
+        stages['solve'] = {
+            'status': solve_res['status'],
+            'verdict': solve_res['verdict'],
+            'backend': solve_res.get('backend'),
+            'nodes_expanded': solve_res['nodes_expanded'],
+            'solve_seconds': solve_res['solve_seconds'],
+            'replay_verified': replay_ok,
+            'trace_csv': str(solved_trace_csv) if solved_trace_csv is not None else None,
+        }
+        status = _merge_pipeline_status(status, solve_res['status'])
 
     if spec.get('preview'):
         pcfg = spec['preview'] if isinstance(spec['preview'], dict) else {}
@@ -542,6 +612,11 @@ def _run_pipeline(args: argparse.Namespace) -> int:
         prev_dir = (out_dir / str(pcfg.get('out', 'preview'))).resolve()
         partial_pts = cam_rep['partial_occlusion_positions'] if cam_rep is not None else []
         blind_pts = cam_rep['blind_spot_positions'] if cam_rep is not None else []
+        prev_trace: Path | None = None
+        if pcfg.get('trace'):
+            prev_trace = (base_dir / str(pcfg['trace'])).resolve()
+        elif pcfg.get('trace_from_solve') and solved_trace_csv is not None:
+            prev_trace = solved_trace_csv
         prev_manifest = render_preview_bundle(
             build_dir,
             prev_dir,
@@ -552,39 +627,14 @@ def _run_pipeline(args: argparse.Namespace) -> int:
             include_iso_4way=bool(pcfg.get('iso_4way', False)),
             partial_occlusion_points=partial_pts,
             blind_spot_points=blind_pts,
+            trace_csv=prev_trace,
         )
         stages['preview'] = {
             'dir': str(prev_dir),
             'files': prev_manifest['files'],
             'manifest': prev_manifest['manifest'],
+            'trace_csv': prev_manifest.get('trace_csv'),
         }
-
-    if spec.get('solve'):
-        scfg = spec['solve'] if isinstance(spec['solve'], dict) else {}
-        if game is None:
-            raise ValueError('pipeline "solve" stage requires "game" or --game / $BALLANCE')
-        solve_res = solve_level_hierarchical(
-            build_dir,
-            nmo or _resolve_nmo(nmo_arg),
-            game,
-            workers=int(scfg.get('workers', 1)),
-            node_budget=int(scfg.get('node_budget', 240)),
-            max_frames=int(scfg.get('max_frames', 3600)),
-            step_frames=int(scfg.get('step_frames', 20)),
-            sector=int(scfg.get('sector', 1)),
-            ball=str(scfg.get('ball', 'Wood')),
-            room_goals=scfg.get('room_goals'),
-            require_finish=bool(scfg.get('require_finish', True)),
-        )
-        stages['solve'] = {
-            'status': solve_res['status'],
-            'verdict': solve_res['verdict'],
-            'nodes_expanded': solve_res['nodes_expanded'],
-            'solve_seconds': solve_res['solve_seconds'],
-            'replay_verified': bool((solve_res.get('replay') or {}).get('replay_verified')),
-        }
-        if solve_res['status'] != 'passed':
-            status = 'failed' if solve_res['status'] == 'failed' else 'review'
 
     if spec.get('fuzz'):
         fcfg = spec['fuzz'] if isinstance(spec['fuzz'], dict) else {}
@@ -599,8 +649,9 @@ def _run_pipeline(args: argparse.Namespace) -> int:
             steps_per_episode=int(fcfg.get('steps_per_episode', 6)),
             step_frames=int(fcfg.get('step_frames', 35)),
             workers=int(fcfg.get('workers', 1)),
+            backend=str(fcfg.get('backend', 'auto')),
             sector=int(fcfg.get('sector', 1)),
-            ball=str(fcfg.get('ball', 'Wood')),
+            ball=str(fcfg['ball']) if fcfg.get('ball') else None,
         )
         stages['fuzz'] = {
             'status': fuzz_res['status'],
@@ -609,8 +660,7 @@ def _run_pipeline(args: argparse.Namespace) -> int:
             'episodes_run': fuzz_res['episodes_run'],
             'breaches': len(fuzz_res['breaches']),
         }
-        if fuzz_res['status'] == 'failed':
-            status = 'failed'
+        status = _merge_pipeline_status(status, fuzz_res['status'])
 
     payload = {'status': status, 'stages': stages}
     summary_path = out_dir / 'pipeline_summary.json'
@@ -772,6 +822,7 @@ def _configure_preview(parser: argparse.ArgumentParser) -> None:
         help='Disable camera occlusion analysis and markers',
     )
     parser.add_argument('--pov-top', type=int, default=0, help='Render top-K 2x2 InGameCam POV sheets into preview dir')
+    parser.add_argument('--trace', type=Path, default=None, help='Optional verified ball trajectory CSV to overlay on overview')
     parser.add_argument('--headless-frames', default=None, help='Comma-separated frames to render via --headless --shot (needs --game)')
     parser.add_argument('--json', action='store_true')
 
@@ -821,6 +872,7 @@ def _run_preview(args: argparse.Namespace) -> int:
         include_iso_4way=args.iso_4way,
         partial_occlusion_points=partial_pts,
         blind_spot_points=blind_pts,
+        trace_csv=args.trace,
     )
     if camera_summary is not None:
         manifest['camera_occlusion'] = camera_summary
@@ -1044,41 +1096,117 @@ def _run_init(args: argparse.Namespace) -> int:
     return 0
 
 
+def _write_verified_route_json(
+    out_path: Path,
+    *,
+    strategy: str,
+    run_input: dict[str, Any],
+    commands: list[str],
+    opening: list[str],
+    replay: dict[str, Any],
+) -> None:
+    payload = {
+        'schema_version': 1,
+        'strategy': strategy,
+        'run_input': run_input,
+        'opening': list(opening),
+        'commands': list(commands),
+        'replay_verified': True,
+        'replay': replay,
+    }
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    project.write_json(out_path, payload)
+
+
+def _load_verified_route_input(route_path: Path, opening_len: int) -> tuple[list[str], str | None]:
+    """Load commands from a verified route JSON or a legacy `.ctl` text route file."""
+    path = Path(route_path).resolve()
+    if not path.is_file():
+        raise ValueError(f'route file not found: {path}')
+    if path.suffix.lower() == '.json':
+        doc = json.loads(path.read_text(encoding='utf-8'))
+        if not isinstance(doc, dict) or not isinstance(doc.get('commands'), list):
+            raise ValueError(f'invalid route JSON (expected object with "commands" list): {path}')
+        if doc.get('replay_verified') is not True:
+            raise ValueError(
+                f'refusing to refine unverified route JSON {path} (replay_verified must be true)'
+            )
+        expected_sha = (doc.get('run_input') or {}).get('nmo_sha256')
+        return [str(c) for c in doc['commands']], str(expected_sha) if expected_sha else None
+    lines = [line for line in path.read_text(encoding='utf-8').splitlines() if line.strip()]
+    if len(lines) <= opening_len + 1:
+        raise ValueError(f'legacy .ctl route has no post-opening commands: {path}')
+    return lines[opening_len:-1], None
+
+
 def _configure_solve(parser: argparse.ArgumentParser) -> None:
-    parser.add_argument('source', type=Path, help='Project folder (with gameplay_semantics.json) or .nmo file')
+    parser.add_argument(
+        'source',
+        nargs='?',
+        type=Path,
+        default=None,
+        help='Project folder (with gameplay_semantics.json) or .nmo file (mutually exclusive with --level)',
+    )
+    parser.add_argument(
+        '--level',
+        type=int,
+        default=None,
+        help='Retail Ballance level number 1..13 (uses autoplay Solver; mutually exclusive with SOURCE)',
+    )
     parser.add_argument('--game', type=Path, help='Ballance installation directory (default: $BALLANCE)')
     parser.add_argument('--nmo', help='Path to nmo CLI (default: $NMO)')
+    parser.add_argument(
+        '--backend',
+        choices=('auto', 'pool', 'fork'),
+        default='auto',
+        help='Simulation backend (default: auto; explicit pool fails rather than downgrading)',
+    )
     parser.add_argument('--workers', type=int, default=1, help='Checkpoint pool workers (default: 1)')
-    parser.add_argument('--budget', type=int, default=240, help='Maximum search nodes expanded (default: 240)')
-    parser.add_argument('--max-frames', type=int, default=3600, help='Maximum frame horizon (default: 3600)')
+    parser.add_argument('--budget', type=int, default=240, help='Maximum search nodes expanded for semantic solve (default: 240)')
+    parser.add_argument('--max-frames', type=int, default=3600, help='Maximum frame horizon for semantic solve (default: 3600)')
     parser.add_argument('--step-frames', type=int, default=20, help='Action step frames (default: 20)')
-    parser.add_argument('--sector', type=int, default=1)
-    parser.add_argument('--ball', default='Wood', choices=('Wood', 'Stone', 'Paper'))
+    parser.add_argument('--sector', type=int, default=1, help='Starting sector (default: 1)')
+    parser.add_argument('--last', type=int, default=None, help='Optional ending sector for retail --level solve')
+    parser.add_argument('--tries', type=int, default=20000, help='Max tries per sector for retail --level solve (default: 20000)')
+    parser.add_argument('--seeds', type=int, default=1, help='Parallel sector seeds for retail --level solve (default: 1)')
+    parser.add_argument('--sector-beam', type=int, default=1, help='Sector frontier beam width for retail --level solve (default: 1)')
+    parser.add_argument('--quick', action='store_true', help='Skip shorten/sure/race passes in retail --level solve')
+    parser.add_argument(
+        '--ball',
+        default=None,
+        choices=('Wood', 'Stone', 'Paper'),
+        help='Override starting ball (default: from route_sectors.json or retail AllLevel)',
+    )
+    parser.add_argument('--route-out', type=Path, default=None, help='Write verified command route JSON on PASS')
+    parser.add_argument('--trace-csv', type=Path, default=None, help='Write verified per-frame replay CSV (frame,x,y,z,speed,ball) on PASS')
     parser.add_argument('--benchmark', action='store_true', help='Run single-room checkpoint-pool throughput benchmark instead')
     parser.add_argument('--bench-workers', default='1,4', help='Comma-separated worker counts for --benchmark')
     parser.add_argument('--json', action='store_true')
 
 
 def _run_solve(args: argparse.Namespace) -> int:
+    if (args.source is None) == (args.level is None):
+        raise ValueError('solve requires exactly one of SOURCE or --level N (they are mutually exclusive)')
     game = _resolve_game(str(args.game) if args.game else None)
     if game is None:
         raise ValueError('solve requires --game or $BALLANCE')
     nmo = _resolve_nmo(args.nmo)
-    source = args.source.resolve()
+    source_in: int | Path = int(args.level) if args.level is not None else args.source.resolve()
+    run_input = resolve_run_input(source_in, nmo, game, sector=args.sector, ball=args.ball)
 
     if args.benchmark:
-        level_nmo = source if source.is_file() else project.pack(source, nmo)
         w_list = [int(tok.strip()) for tok in args.bench_workers.split(',') if tok.strip()]
         result = benchmark_room_solver_throughput(
             nmo,
-            game,
-            level_nmo,
+            run_input.game,
+            run_input.level_nmo,
             workers_list=w_list,
             step_frames=args.step_frames,
-            sector=args.sector,
-            ball=args.ball,
+            sector=run_input.sector,
+            ball=run_input.ball,
+            runtime_files=run_input.runtime_files,
         )
-        lines = [f'solver benchmark: {level_nmo.name}']
+        lines = [f'solver benchmark: {run_input.level_nmo.name}']
         for run in result['runs']:
             lines.append(
                 f'  pool={run["workers"]}: {run["frames_per_sec"]} frames/s, '
@@ -1088,23 +1216,367 @@ def _run_solve(args: argparse.Namespace) -> int:
         _emit(result, as_json=args.json, text_lines=lines)
         return 0
 
+    if args.level is not None:
+        eff_backend = resolve_backend(nmo, args.backend)
+        eff_workers = max(1, int(args.workers)) if eff_backend == 'pool' else 1
+        t0 = time.perf_counter()
+        with tempfile.TemporaryDirectory(prefix=f'cli-solve-l{args.level}-') as td:
+            work = Path(td)
+            solver = Solver(
+                nmo,
+                run_input.game,
+                int(args.level),
+                work,
+                log=lambda _msg: None,
+                backend=eff_backend,
+                workers=eff_workers,
+                sector_beam=max(1, int(args.sector_beam)),
+            )
+            solution = solver.solve(
+                tries=int(args.tries),
+                first=run_input.sector,
+                last=args.last,
+                shorten=not args.quick,
+                sure=not args.quick,
+                race=not args.quick,
+                seeds=max(1, int(args.seeds)),
+            )
+            opening = list(solution.opening)
+            commands = solution.commands()[len(solution.opening) :]
+            solve_s = round(time.perf_counter() - t0, 3)
+
+            if not solution.legs or solution.missed:
+                payload = {
+                    'status': 'inconclusive',
+                    'verdict': 'INCONCLUSIVE (retail sector missed)',
+                    'strategy': 'retail_autoplay_solver',
+                    'level': str(run_input.level_nmo),
+                    'level_id': int(args.level),
+                    'nmo_sha256': run_input.nmo_sha256,
+                    'backend': eff_backend,
+                    'workers': eff_workers,
+                    'run_input': run_input.to_metadata_dict(),
+                    'sectors_passed': [leg.sector for leg in solution.legs],
+                    'sectors_missed': list(solution.missed),
+                    'solve_seconds': solve_s,
+                    'commands': commands,
+                    'replay': None,
+                }
+                _emit(
+                    payload,
+                    as_json=args.json,
+                    text_lines=[f'solve (retail_autoplay_solver L{args.level}): INCONCLUSIVE missed={solution.missed}'],
+                )
+                return 1
+
+            # Mandatory independent continuous replay (`--physics ivp`, optional verified CSV trace).
+            run_input.verify_pinned_digest()
+            trace_out = args.trace_csv.resolve() if args.trace_csv is not None else None
+            if trace_out is not None:
+                trace_out.unlink(missing_ok=True)
+            trace_rows = 0
+            raw_phys = work / 'verified_replay_physics.csv' if trace_out is not None else None
+            rep = replay_control_commands(
+                nmo,
+                run_input.game,
+                run_input.level_nmo,
+                commands,
+                sector=run_input.sector,
+                ball=run_input.ball,
+                enable_bodies=True,
+                trace=raw_phys,
+            )
+            matched = (
+                rep.exit_code in (0, None)
+                and solution.matches_replay(rep.final_state)
+                and (bool(rep.final_state.finished) or args.last is not None)
+            )
+            if matched and trace_out is not None and raw_phys is not None and raw_phys.is_file():
+                trace_rows = extract_ball_trace_csv(raw_phys, trace_out, min_frame=steer_from(run_input.sector))
+            replay_dict: dict[str, Any] = {
+                'replay_verified': matched,
+                'nmo_sha256': run_input.nmo_sha256,
+                'final_frame': rep.final_state.frame,
+                'final_position': [round(v, 4) for v in rep.final_state.at],
+                'final_ball': rep.final_state.ball,
+                'checkpoints': rep.final_state.checkpoints,
+                'finished': bool(rep.final_state.finished),
+                'deaths': rep.final_state.deaths,
+                'exit_code': rep.exit_code,
+            }
+            if matched and trace_out is not None and trace_out.is_file():
+                replay_dict['trace_csv'] = str(trace_out)
+                replay_dict['trace_frames'] = trace_rows
+            if matched and args.route_out is not None:
+                _write_verified_route_json(
+                    args.route_out.resolve(),
+                    strategy='retail_autoplay_solver',
+                    run_input=run_input.to_metadata_dict(),
+                    commands=commands,
+                    opening=opening,
+                    replay=replay_dict,
+                )
+            payload = {
+                'status': 'passed' if matched else 'failed',
+                'verdict': 'PASS' if matched else 'REPLAY_MISMATCH',
+                'strategy': 'retail_autoplay_solver',
+                'level': str(run_input.level_nmo),
+                'level_id': int(args.level),
+                'nmo_sha256': run_input.nmo_sha256,
+                'backend': eff_backend,
+                'workers': eff_workers,
+                'run_input': run_input.to_metadata_dict(),
+                'sectors_passed': [leg.sector for leg in solution.legs],
+                'solve_seconds': solve_s,
+                'commands': commands,
+                'replay': replay_dict,
+                'route_file': str(args.route_out.resolve()) if (matched and args.route_out is not None) else None,
+            }
+            lines = [
+                f'solve (retail_autoplay_solver L{args.level}): {payload["verdict"]} '
+                f'(sectors={payload["sectors_passed"]}, frame={rep.final_state.frame}, '
+                f'{solve_s}s, replay_verified={matched})'
+            ]
+            _emit(payload, as_json=args.json, text_lines=lines)
+            return 0 if matched else 1
+
     result = solve_level_hierarchical(
-        source,
+        run_input,
         nmo,
-        game,
+        run_input.game,
         workers=args.workers,
+        backend=args.backend,
         node_budget=args.budget,
         max_frames=args.max_frames,
         step_frames=args.step_frames,
-        sector=args.sector,
-        ball=args.ball,
+        sector=run_input.sector,
+        ball=run_input.ball,
+        trace_csv=args.trace_csv,
     )
+    result['strategy'] = 'semantic_hierarchical'
+    if result['status'] == 'passed' and args.route_out is not None:
+        _write_verified_route_json(
+            args.route_out.resolve(),
+            strategy='semantic_hierarchical',
+            run_input=result['run_input'],
+            commands=result['commands'],
+            opening=[],
+            replay=result['replay'],
+        )
+        result['route_file'] = str(args.route_out.resolve())
     lines = [
-        f'solve: {result["verdict"]} ({result["nodes_expanded"]}/{result["node_budget"]} nodes, '
+        f'solve (semantic_hierarchical): {result["verdict"]} ({result["nodes_expanded"]}/{result["node_budget"]} nodes, '
         f'{result["solve_seconds"]}s, replay_verified={bool((result.get("replay") or {}).get("replay_verified"))})'
     ]
     _emit(result, as_json=args.json, text_lines=lines)
     return 0 if result['status'] == 'passed' else 1
+
+
+def _configure_refine(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        'source',
+        nargs='?',
+        type=Path,
+        default=None,
+        help='Project folder or .nmo file (mutually exclusive with --level)',
+    )
+    parser.add_argument(
+        '--level',
+        type=int,
+        default=None,
+        help='Retail Ballance level number 1..13 (mutually exclusive with SOURCE)',
+    )
+    parser.add_argument(
+        '--route',
+        type=Path,
+        required=True,
+        help='Already-verified route JSON (from `solve --route-out`) or legacy `.ctl` route file',
+    )
+    parser.add_argument('--game', type=Path, help='Ballance installation directory (default: $BALLANCE)')
+    parser.add_argument('--nmo', help='Path to nmo CLI (default: $NMO)')
+    parser.add_argument('--passes', type=int, default=1, help='Frame-by-frame refinement passes (default: 1)')
+    parser.add_argument('--beam', type=int, default=2, help='Refiner beam width (default: 2)')
+    parser.add_argument('--multiscale', action='store_true', help='Use multiscale hold schedule (8->4->2->1f)')
+    parser.add_argument(
+        '--diagonal',
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help='Allow dual-key diagonal arrow masks in Refiner (default: on)',
+    )
+    parser.add_argument(
+        '--backend',
+        choices=('auto', 'pool', 'fork'),
+        default='auto',
+        help='Simulation backend (default: auto; explicit pool fails rather than downgrading)',
+    )
+    parser.add_argument('--workers', type=int, default=1, help='Pool workers (default: 1)')
+    parser.add_argument('--sector', type=int, default=1, help='Starting sector (default: 1)')
+    parser.add_argument('--ball', default=None, choices=('Wood', 'Stone', 'Paper'))
+    parser.add_argument('--route-out', type=Path, default=None, help='Write refined verified command route JSON')
+    parser.add_argument('--trace-csv', type=Path, default=None, help='Write verified per-frame replay CSV')
+    parser.add_argument('--json', action='store_true')
+
+
+def _run_refine(args: argparse.Namespace) -> int:
+    if (args.source is None) == (args.level is None):
+        raise ValueError('refine requires exactly one of SOURCE or --level N (they are mutually exclusive)')
+    if args.passes < 1 or args.beam < 1:
+        raise ValueError('--passes and --beam must be positive')
+    game = _resolve_game(str(args.game) if args.game else None)
+    if game is None:
+        raise ValueError('refine requires --game or $BALLANCE')
+    nmo = _resolve_nmo(args.nmo)
+    source_in: int | Path = int(args.level) if args.level is not None else args.source.resolve()
+    run_input = resolve_run_input(source_in, nmo, game, sector=args.sector, ball=args.ball)
+    eff_backend = resolve_backend(nmo, args.backend)
+    eff_workers = max(1, int(args.workers)) if eff_backend == 'pool' else 1
+
+    with tempfile.TemporaryDirectory(prefix='cli-refine-') as td:
+        work = Path(td)
+        probe = Sim.start(
+            nmo,
+            run_input.game,
+            run_input.level_nmo,
+            work / 'probe',
+            sector=run_input.sector,
+            ball=run_input.ball,
+            backend=eff_backend,
+            workers=1,
+            runtime_files=run_input.runtime_files,
+        )
+        try:
+            opening = list(probe.opening)
+        finally:
+            probe.close()
+
+        commands, expected_sha = _load_verified_route_input(args.route, len(opening))
+        if expected_sha is not None and expected_sha != run_input.nmo_sha256:
+            raise ValueError(
+                f'route JSON digest mismatch ({expected_sha[:12]} != {run_input.nmo_sha256[:12]})'
+            )
+
+        def _start(trace: Path | None = None) -> Sim:
+            return Sim.start(
+                nmo,
+                run_input.game,
+                run_input.level_nmo,
+                work / 'run',
+                sector=run_input.sector,
+                ball=run_input.ball,
+                trace=trace,
+                backend='fork' if trace else eff_backend,
+                workers=1 if trace else eff_workers,
+                runtime_files=run_input.runtime_files,
+            )
+
+        guide_commands = list(commands)
+        saved_guide_spans = None
+        hold_schedule = (8, 4, 2, 1) if args.multiscale else (8, 4)
+        final_frame: int | None = None
+        t0 = time.perf_counter()
+        for idx_pass in range(args.passes):
+            hold = hold_schedule[min(idx_pass, len(hold_schedule) - 1)]
+            refiner = Refiner(
+                _start,
+                commands,
+                work,
+                log=(lambda _msg: None) if args.json else (lambda msg: print(msg, file=sys.stderr)),
+                hold=hold,
+                beam=args.beam,
+                guide_commands=guide_commands if idx_pass > 0 else None,
+                multiscale=args.multiscale,
+                diagonal=args.diagonal,
+                guide_spans=saved_guide_spans if idx_pass > 0 else None,
+            )
+            refined, frame = refiner.run()
+            if saved_guide_spans is None and refiner.steer_guides and refiner.guide_spans:
+                saved_guide_spans = refiner.guide_spans
+            if frame is not None and refined == commands and args.multiscale:
+                polished, p_frame = refiner.polish(commands, frame)
+                if p_frame is not None and p_frame < frame:
+                    refined, frame = polished, p_frame
+            if frame is None:
+                raise ValueError('refinement input route did not reach the level finish')
+            commands = refined
+            final_frame = frame
+        elapsed_s = round(time.perf_counter() - t0, 3)
+
+        # Independent continuous replay verification of the refined route.
+        run_input.verify_pinned_digest()
+        trace_out = args.trace_csv.resolve() if args.trace_csv is not None else None
+        if trace_out is not None:
+            trace_out.unlink(missing_ok=True)
+        raw_phys = work / 'refined_replay_physics.csv' if trace_out is not None else None
+        rep = replay_control_commands(
+            nmo,
+            run_input.game,
+            run_input.level_nmo,
+            commands,
+            sector=run_input.sector,
+            ball=run_input.ball,
+            enable_bodies=True,
+            runtime_files=run_input.runtime_files,
+            trace=raw_phys,
+        )
+        verified = (
+            rep.exit_code in (0, None)
+            and rep.final_state.deaths == 0
+            and bool(rep.final_state.finished)
+            and (final_frame is None or rep.final_state.frame == final_frame)
+        )
+        trace_rows = 0
+        if verified and trace_out is not None and raw_phys is not None and raw_phys.is_file():
+            trace_rows = extract_ball_trace_csv(raw_phys, trace_out, min_frame=steer_from(run_input.sector))
+        replay_dict: dict[str, Any] = {
+            'replay_verified': verified,
+            'nmo_sha256': run_input.nmo_sha256,
+            'final_frame': rep.final_state.frame,
+            'final_position': [round(v, 4) for v in rep.final_state.at],
+            'final_ball': rep.final_state.ball,
+            'checkpoints': rep.final_state.checkpoints,
+            'finished': bool(rep.final_state.finished),
+            'deaths': rep.final_state.deaths,
+            'exit_code': rep.exit_code,
+        }
+        if verified and trace_out is not None and trace_out.is_file():
+            replay_dict['trace_csv'] = str(trace_out)
+            replay_dict['trace_frames'] = trace_rows
+        if verified and args.route_out is not None:
+            _write_verified_route_json(
+                args.route_out.resolve(),
+                strategy='autoplay_refiner',
+                run_input=run_input.to_metadata_dict(),
+                commands=commands,
+                opening=opening,
+                replay=replay_dict,
+            )
+
+    payload = {
+        'status': 'passed' if verified else 'failed',
+        'verdict': 'PASS' if verified else 'REPLAY_MISMATCH',
+        'strategy': 'autoplay_refiner',
+        'level': str(run_input.level_nmo),
+        'nmo_sha256': run_input.nmo_sha256,
+        'backend': eff_backend,
+        'workers': eff_workers,
+        'run_input': run_input.to_metadata_dict(),
+        'passes': args.passes,
+        'beam': args.beam,
+        'final_frame': rep.final_state.frame,
+        'refine_seconds': elapsed_s,
+        'commands': commands,
+        'replay': replay_dict,
+        'route_file': str(args.route_out.resolve()) if (verified and args.route_out is not None) else None,
+    }
+    _emit(
+        payload,
+        as_json=args.json,
+        text_lines=[
+            f'refine: {payload["verdict"]} (frame={payload["final_frame"]}, '
+            f'{elapsed_s}s, replay_verified={verified})'
+        ],
+    )
+    return 0 if verified else 1
 
 
 def _configure_fuzz(parser: argparse.ArgumentParser) -> None:
@@ -1115,9 +1587,15 @@ def _configure_fuzz(parser: argparse.ArgumentParser) -> None:
     parser.add_argument('--episodes', type=int, default=24, help='Adversarial fuzz episodes (default: 24)')
     parser.add_argument('--steps', type=int, default=6, help='Steps per episode (default: 6)')
     parser.add_argument('--step-frames', type=int, default=35, help='Frames per step (default: 35)')
+    parser.add_argument(
+        '--backend',
+        choices=('auto', 'pool', 'fork'),
+        default='auto',
+        help='Simulation backend (default: auto; explicit pool fails rather than downgrading)',
+    )
     parser.add_argument('--workers', type=int, default=1, help='Checkpoint pool workers (default: 1)')
     parser.add_argument('--sector', type=int, default=1)
-    parser.add_argument('--ball', default='Wood', choices=('Wood', 'Stone', 'Paper'))
+    parser.add_argument('--ball', default=None, choices=('Wood', 'Stone', 'Paper'))
     parser.add_argument('--json', action='store_true')
 
 
@@ -1135,6 +1613,7 @@ def _run_fuzz(args: argparse.Namespace) -> int:
         steps_per_episode=args.steps,
         step_frames=args.step_frames,
         workers=args.workers,
+        backend=args.backend,
         sector=args.sector,
         ball=args.ball,
     )
@@ -1162,7 +1641,8 @@ for _cmd in (
     CliCommand('verify', 'Run declarative verification gates on a level', _configure_verify, _run_verify),
     CliCommand('compare', 'Structurally compare two .nmo level files', _configure_compare, _run_compare),
     CliCommand('camera', 'Run 4-way camera occlusion, continuity, lookahead, and 2x2 POV diagnostics', _configure_camera, _run_camera),
-    CliCommand('solve', 'Run semantic hierarchical solver with fresh-world replay or throughput benchmark', _configure_solve, _run_solve),
+    CliCommand('solve', 'Run semantic solver (SOURCE) or retail autoplay Solver (--level N) with fresh-world replay', _configure_solve, _run_solve),
+    CliCommand('refine', 'Frame-by-frame refine an already-verified route JSON or .ctl file with fresh-world replay', _configure_refine, _run_refine),
     CliCommand('fuzz', 'Run fixed-seed anti-cheese fuzzer with fresh-world replay confirmation', _configure_fuzz, _run_fuzz),
     CliCommand('shadow-check', 'Run optional headless positive-control shadow differential regression', _configure_shadow_check, _run_shadow_check),
     CliCommand('preview', 'Render automated review previews with camera occlusion overlays and optional POV/headless shots', _configure_preview, _run_preview),
