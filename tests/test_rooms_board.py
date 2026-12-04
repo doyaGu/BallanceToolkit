@@ -41,8 +41,6 @@ from ballance.rooms.primitives import (
 )
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
-DEFAULT_GAME = Path(os.environ.get('BALLANCE_GAME_DIR') or os.environ.get('BALLANCE_GAME', ''))
-DEFAULT_ELEMENTS = Path(os.environ.get('BALLANCE_ELEMENTS_DIR', ''))
 
 
 def _find_nmo() -> Path | None:
@@ -304,9 +302,11 @@ class RoomBoardLiveCompileAndIvpTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
         cls.nmo = _find_nmo()
-        cls.elements = DEFAULT_ELEMENTS if DEFAULT_ELEMENTS.is_dir() else None
-        cls.game = DEFAULT_GAME if DEFAULT_GAME.is_dir() else None
-        if cls.nmo is None or cls.elements is None:
+        elements = os.environ.get('BALLANCE_ELEMENTS_DIR')
+        game = os.environ.get('BALLANCE_GAME_DIR') or os.environ.get('BALLANCE_GAME')
+        cls.elements = Path(elements) if elements else None
+        cls.game = Path(game) if game and Path(game).is_dir() else None
+        if cls.nmo is None or cls.elements is None or not cls.elements.is_dir():
             raise unittest.SkipTest('requires NMO CLI and BALLANCE_ELEMENTS_DIR')
 
     def test_split_stopper_chunks_bind_each_stopper_to_exact_native_object(self):
