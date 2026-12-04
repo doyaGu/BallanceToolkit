@@ -25,15 +25,38 @@ import time
 from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
+from functools import cached_property
 from pathlib import Path
 
 from ..core.nmo import Nmo
+from ..runtime.control import Point3, steer_from
+from ..runtime.run_input import ResolvedRunInput
 from ..view import scene as scenes
 from ..view.scene import SceneObject
 from .book import Book
 from .guide import BALL_UP, BALLS, DOUBT, EASY, GRADE_LIMITS, MOST_RISE, NOWHERE, Guide, Ways, part_kind
 from .level import START_BALLS
-from .modules import bridge_switches, crate_barriers, fan_fields, ground_parts, pushers, stack_axes
+from .modules import (
+    BridgeSwitch,
+    FanField,
+    Pusher,
+    bridge_switches,
+    crate_barriers,
+    fan_fields,
+    ground_parts,
+    pushers,
+    stack_axes,
+)
+from .objectives import (
+    GoalPlan,
+    SemanticSubgoal,
+    TerrainPlanner,
+    bind_checkpoints,
+    bind_goals,
+    search_goal,
+    subgoal_satisfied,
+)
+from .pool import PoolSim
 from .search import nearest, neighbours
 from .seek import (
     AT_ONCE, EXIT_FRAME_MARGIN, TURN, DropBridge, LowerStack, Node, Objective, PressSwitch,
@@ -42,6 +65,7 @@ from .seek import (
 from .seek import commands, labels
 from .sim import Sim, State
 from .space import ground, ground_with
+from .terrain import Terrain
 
 SWAP = 100  # frames a checkpoint takes to swap the sectors
 STOP = 150  # frames allowed to stop at a checkpoint
@@ -66,6 +90,48 @@ SAME_PART = 3.0  # a body this near a part of its name is that part
 CARRYOVER_GAP = 300.0  # next-sector cost excess that marks an arrival ball soft-locked
 
 
+@dataclass(frozen=True)
+class SectorSearch:
+    tries: int = 20000
+    last: int | None = None
+    seeds: int = 1
+    beam: int = 1
+    quick: bool = False
+
+    def __post_init__(self) -> None:
+        if self.tries < 0 or self.seeds < 1 or self.beam < 1:
+            raise ValueError('tries must be non-negative and seeds and beam must be positive')
+
+
+@dataclass(frozen=True)
+class GoalResult:
+    goal: SemanticSubgoal
+    nodes: int | None
+    frame: int | None
+    commands: int
+    distance_remaining: float | None = None
+    solved: bool = False
+    sector_tries: int | None = None
+
+    def to_dict(self) -> dict[str, str | int | float | None]:
+        return {
+            'subgoal_id': self.goal.subgoal_id,
+            'kind': self.goal.kind,
+            'reached_frame': self.frame,
+            **(
+                {'search': 'sector', 'tries_used': self.sector_tries}
+                if self.nodes is None
+                else {'nodes_used': self.nodes}
+            ),
+            'status': 'solved' if self.solved else 'inconclusive',
+            **(
+                {'commands': self.commands}
+                if self.solved
+                else {'best_distance': self.distance_remaining}
+            ),
+        }
+
+
 @dataclass
 class Leg:
     sector: int
@@ -82,13 +148,15 @@ class Leg:
 
 @dataclass
 class Solution:
-    level: int
+    level: int | Path
     opening: list[str]
     legs: list[Leg] = field(default_factory=list)
     finished: bool = False
     missed: list[int] = field(default_factory=list)  # sectors no way was found through
     frame: int = 0  # the last command's
     final_state: State | None = None
+
+    goal_results: list[GoalResult] = field(default_factory=list)
 
     def commands(self) -> list[str]:
         return self.opening + [c for leg in self.legs for c in leg.commands]
@@ -238,13 +306,24 @@ class _GroundBook(Book):
 
 class Solver:
     def __init__(
-        self, nmo: Nmo, game: Path, level: int, work: Path,
-        log: Callable[[str], None] = print, book: Path | None = None, *,
-        backend: str = 'fork', workers: int = 1,
-        turn: int | None = None, at_once: int | None = None,
-        pipeline: bool | None = None, sector_beam: int = 1,
+        self,
+        nmo: Nmo,
+        game: Path,
+        level: int | Path,
+        work: Path,
+        log: Callable[[str], None] = print,
+        book: Path | None = None,
+        *,
+        backend: str = 'fork',
+        workers: int = 1,
+        turn: int | None = None,
+        at_once: int | None = None,
+        pipeline: bool | None = None,
+        sector_beam: int = 1,
+        run_input: ResolvedRunInput | None = None,
     ) -> None:
         self.nmo, self.game, self.level, self.work, self.log = nmo, game, level, work, log
+        self.run_input = run_input
         self.backend, self.workers = backend, workers
         self.turn = turn if turn is not None else (
             max(TURN, workers // 2) if workers > 8 else TURN
@@ -255,26 +334,87 @@ class Solver:
         self.pipeline = (workers > 8) if pipeline is None else pipeline
         self.sector_beam = max(1, sector_beam)
         self.book = Book(book)
-        path = game / '3D Entities' / 'Level' / f'Level_{level:02d}.NMO'
-        self.scene = scenes.load(path, nmo, hidden=True)
-        self.parts = ground_parts(path, game, nmo, pushables=True)
-        self.fans = fan_fields(path, game, nmo)
-        self.bridge_switches = bridge_switches(path, nmo)
-        self.pushers = pushers(path, nmo)
-        self.stack_axes = stack_axes(path, nmo)
-        self.ground = ground(self.scene, self.parts)  # as it all stands: for its marks
-        marks = self.ground.marks
-        self.trafos = {n: at for n, at in marks.items() if n.startswith('P_Trafo_')}
+        self.path = (
+            run_input.level_nmo
+            if run_input is not None
+            else level
+            if isinstance(level, Path)
+            else game / '3D Entities' / 'Level' / f'Level_{level:02d}.NMO'
+        )
         self._ways: dict[frozenset, Ways] = {}
         self._regular_ways: dict[frozenset, Ways] = {}
         self._idle_cache: dict[tuple, tuple[set[int], dict]] = {}
         self._goal_balls_cache: dict[int, frozenset[str] | None] = {}
         self._static_guides: dict[int, Guide] = {}
         self._terrain_search = True
-        names = sorted(marks)
-        self.goals = [n for n in names if n.startswith('PC_TwoFlames_')] + [
-            n for n in names if n.startswith('PE_Balloon_')
-        ][:1]
+
+    @cached_property
+    def scene(self) -> list[SceneObject]:
+        return scenes.load(self.path, self.nmo, hidden=True)
+
+    @cached_property
+    def parts(self) -> list[SceneObject]:
+        return ground_parts(self.path, self.game, self.nmo, pushables=True)
+
+    @cached_property
+    def fans(self) -> list[FanField]:
+        return fan_fields(self.path, self.game, self.nmo)
+
+    @cached_property
+    def bridge_switches(self) -> dict[str, BridgeSwitch]:
+        return bridge_switches(self.path, self.nmo)
+
+    @cached_property
+    def pushers(self) -> dict[str, Pusher]:
+        return pushers(self.path, self.nmo)
+
+    @cached_property
+    def stack_axes(self) -> dict[str, tuple[float, float]]:
+        return stack_axes(self.path, self.nmo)
+
+    @cached_property
+    def ground(self) -> Terrain:
+        return ground(self.scene, self.parts)
+
+    @cached_property
+    def trafos(self) -> dict[str, Point3]:
+        return {name: at for name, at in self.ground.marks.items() if name.startswith('P_Trafo_')}
+
+    @cached_property
+    def markers(self) -> list[SemanticSubgoal]:
+        try:
+            objects = self.scene
+        except (OSError, RuntimeError, ValueError) as exc:
+            raise ValueError(
+                f'no semantic subgoals derived: cannot read level markers: {exc}'
+            ) from exc
+        checkpoints = sorted(
+            (
+                obj
+                for obj in objects
+                if 'PC_Checkpoints' in obj.groups or obj.name.startswith('PC_TwoFlames_')
+            ),
+            key=lambda obj: obj.name,
+        )
+        ends = [
+            obj
+            for obj in objects
+            if 'PE_Levelende' in obj.groups or obj.name.startswith('PE_Balloon_')
+        ]
+        if len(ends) != 1:
+            raise ValueError(
+                'no semantic subgoals derived: level requires a unique PE_Levelende finish marker'
+            )
+        return [
+            SemanticSubgoal(obj.name, 'checkpoint', obj.at, sector=i, checkpoint_sector=i)
+            for i, obj in enumerate(checkpoints, 1)
+        ] + [SemanticSubgoal(ends[0].name, 'finish', ends[0].at, sector=len(checkpoints) + 1)]
+
+    @cached_property
+    def goals(self) -> list[str]:
+        for goal in self.markers:
+            self.ground.marks[goal.subgoal_id] = goal.target
+        return [goal.subgoal_id for goal in self.markers]
 
     def loose(self, state: State) -> dict[int, SceneObject]:
         """The parts the game holds as bodies that can move, by body: a part
@@ -371,10 +511,18 @@ class Solver:
             for kind in (guide.ways.kinds[index],)
         )
 
-    def _start(self, sector, ball):
+    def _start(self, sector: int, ball: str, *, observe_opening: Callable[[State], bool] | None = None) -> Sim | PoolSim:
         return Sim.start(
-            self.nmo, self.game, self.level, self.work, sector, ball,
-            backend=self.backend, workers=self.workers,
+            self.nmo,
+            self.game,
+            self.level,
+            self.work,
+            sector,
+            ball,
+            backend=self.backend,
+            workers=self.workers,
+            observe_opening=observe_opening,
+            run_input=self.run_input,
         )
 
     def _next_sector_dir(self, sector: int, state: State | None = None) -> tuple[float, float] | None:
@@ -402,6 +550,7 @@ class Solver:
         self, tries: int = 20000, first: int = 1, last: int | None = None, on: bool = False,
         shorten: bool = True, sure: bool = True, race: bool = True, again_times: int = 1,
         seeds: int = 1, sector_beam: int | None = None,
+        *, plan: GoalPlan | None = None, search_marker_sectors: bool = False,
     ) -> Solution:
         """Seeks sectors first to last (the level's end), each with up to
         tries; stops at the first with no way found, or, with on, goes on
@@ -414,47 +563,178 @@ class Solver:
         tries each) and keeps the first to arrive.  With sector_beam > 1, up
         to sector_beam Pareto-diverse checkpoint states (fastest arrival plus
         highest aligned exit velocity / distinct ball) are carried into the
-        next sector to avoid local sector-boundary traps."""
+        next sector to avoid local sector-boundary traps.
+
+        An authored plan adds reach, push and event goals to the same continuous route.
+        Each leg hands its winning world to the next. With search_marker_sectors the
+        mechanism search can take over at a physical checkpoint or the finish.
+        """
+        if search_marker_sectors and (plan is None or plan.max_frames is not None):
+            raise ValueError('use bounded goal search for a frame-limited plan')
+        targets = [replace(g, body_id=None, event_count=None) for g in plan.goals] if plan else []
+        if not plan and tries == 0:
+            return Solution(self.level, [], missed=[first])
+        if plan and plan.max_frames is not None and plan.max_frames < steer_from(first):
+            solution = Solution(self.level, [], missed=[first])
+            solution.goal_results.append(GoalResult(targets[0], 0, None, 0))
+            return solution
         beam_width = max(1, self.sector_beam if sector_beam is None else sector_beam)
-        ball = START_BALLS.get(self.level, 'Wood')
-        sim = self._start(first, ball)
-        solution = Solution(
-            self.level, list(sim.opening), frame=sim.state.frame, final_state=sim.state
+        ball = (
+            self.run_input.ball
+            if getattr(self, 'run_input', None)
+            else START_BALLS.get(self.level, 'Wood')
         )
-        end = last or len(self.goals)
-        if beam_width > 1:
-            return self._solve_sector_beam(
-                solution, sim, ball, first, end, beam_width,
-                on=on, tries=tries, seeds=seeds, again_times=again_times,
-                shorten=shorten, sure=sure, race=race,
+        if any(goal.box_name for goal in targets):
+            sim = self._start(
+                first, ball, observe_opening=lambda st: bind_goals(targets, st, first)
             )
+        else:
+            sim = self._start(first, ball)
+        opening_cp = sim.state.checkpoints
+        solution = Solution(self.level, list(sim.opening), frame=sim.state.frame, final_state=sim.state)
         try:
-            self._terrain_search = True
-            self._terrain_search = first <= end and self._needs_material_change(first, sim)
-            for sector in range(first, end + 1):
-                at_checkpoint = bool(solution.legs and solution.legs[-1].sector == sector - 1)
-                found = self._find_leg(
-                    sector, sim, at_checkpoint, tries=tries, seeds=seeds,
-                    again_times=again_times, shorten=shorten, sure=sure, race=race,
-                )
+            if plan:
+                bind_checkpoints(targets, sim.state, first)
+                end = first + len(targets) - 1
+                remaining = plan.node_budget
+                terrain = TerrainPlanner(lambda: self.scene)
+            else:
+                end = last or len(self.goals)
+                if beam_width > 1:
+                    # The frontier owns the opening world and all subsequent branches.
+                    opening, sim = sim, None
+                    return self._solve_sector_beam(
+                        solution,
+                        opening,
+                        ball,
+                        first,
+                        end,
+                        beam_width,
+                        on=on,
+                        tries=tries,
+                        seeds=seeds,
+                        again_times=again_times,
+                        shorten=shorten,
+                        sure=sure,
+                        race=race,
+                    )
+                self._terrain_search = True
+                self._terrain_search = first <= end and self._needs_material_change(first, sim)
+            for index in range(first, end + 1):
+                target = None
+                stage_sector = index
+                if plan:
+                    stage_sector = first + sim.state.checkpoints - opening_cp
+                    bind_goals(targets, sim.state, stage_sector)
+                    target = targets[index - first]
+                if target is None or (
+                    search_marker_sectors
+                    and self._needs_sector_search(target, sim.state, stage_sector)
+                ):
+                    at_checkpoint = target is None and bool(
+                        solution.legs and solution.legs[-1].sector == index - 1
+                    )
+                    if target is not None:
+                        self._terrain_search = self._needs_material_change(stage_sector, sim)
+                    found = (
+                        None
+                        if tries == 0
+                        else self._find_leg(
+                            stage_sector,
+                            sim,
+                            at_checkpoint,
+                            tries=tries,
+                            seeds=seeds,
+                            again_times=again_times,
+                            shorten=shorten,
+                            sure=sure,
+                            race=race,
+                        )
+                    )
+                    if target is not None:
+                        if found and not subgoal_satisfied(
+                            target, found[1].state, sim.state.checkpoints
+                        ):
+                            if found[1] is not sim:
+                                found[1].close()
+                            found = None
+                        solution.goal_results.append(
+                            GoalResult(
+                                target,
+                                None,
+                                found[1].state.frame if found else None,
+                                len(found[0].commands) if found else 0,
+                                solved=found is not None,
+                                sector_tries=found[0].tries if found else None,
+                            )
+                        )
+                else:
+                    found, report = self._find_goal_leg(target, sim, remaining, plan, terrain)
+                    assert report.nodes is not None
+                    remaining -= report.nodes
+                    solution.goal_results.append(report)
                 if found is None:
-                    solution.missed.append(sector)
-                    if not on or sector == end:
+                    solution.missed.append(index)
+                    if plan or not on or index == end:
                         break
                     held = sim.state.ball or ball
                     sim.close()
-                    sim = self._start(sector + 1, held)
+                    sim = self._start(index + 1, held)
                     continue
                 leg, next_game = found
-                sim.close()
-                sim = next_game
+                if next_game is not sim:
+                    sim.close()
+                    sim = next_game
                 solution.legs.append(leg)
                 solution.finished = sim.state.finished
                 solution.frame = sim.state.frame
                 solution.final_state = sim.state
         finally:
-            sim.close()
+            if sim is not None:
+                sim.close()
         return solution
+
+    def _needs_sector_search(self, goal: SemanticSubgoal, state: State, sector: int) -> bool:
+        if goal.kind not in ('checkpoint', 'finish') or subgoal_satisfied(
+            goal, state, state.checkpoints
+        ):
+            return False
+        target_sector = goal.checkpoint_sector if goal.kind == 'checkpoint' else len(self.goals)
+        return target_sector == sector and 1 <= sector <= len(self.goals)
+
+    def _find_goal_leg(
+        self,
+        target: SemanticSubgoal,
+        sim: Sim | PoolSim,
+        remaining: int,
+        plan: GoalPlan,
+        terrain: TerrainPlanner,
+    ) -> tuple[tuple[Leg, Sim | PoolSim] | None, GoalResult]:
+        began = time.perf_counter()
+        child, state, cmds, used, distance = search_goal(
+            sim,
+            target,
+            workers=self.workers,
+            node_budget=remaining,
+            max_frames=plan.max_frames if plan.max_frames is not None else sim.state.frame + 3600,
+            step_frames=plan.step_frames,
+            terrain_planner=terrain,
+        )
+        report = GoalResult(
+            target, used, state.frame, len(cmds), round(distance, 3), child is not None
+        )
+        if child is None:
+            return None, report
+        leg = Leg(
+            target.sector,
+            sim.state.ball,
+            cmds,
+            [],
+            state.frame - sim.state.frame,
+            used,
+            time.perf_counter() - began,
+        )
+        return (leg, child), report
 
     def _solve_sector_beam(
         self, solution: Solution, sim: Sim, ball: str, first: int, end: int, beam_width: int, *,
@@ -1704,16 +1984,29 @@ class Solver:
     def replay(self, solution: Solution, first: int = 1) -> State:
         """The state a new game comes to, given the solution's commands."""
         return replay_route(
-            self.nmo, self.game, self.level, self.work / 'replay', first,
-            solution.commands()[len(solution.opening):],
+            self.nmo,
+            self.game,
+            self.level,
+            self.work / 'replay',
+            first,
+            solution.commands()[len(solution.opening) :],
+            run_input=self.run_input,
         )
 
 
 def replay_route(
-    nmo: Nmo, game: Path, level: int, work: Path, first: int, commands: list[str],
+    nmo: Nmo,
+    game: Path,
+    level: int | Path,
+    work: Path,
+    first: int,
+    commands: list[str],
+    *,
+    run_input: ResolvedRunInput | None = None,
 ) -> State:
     """Run the selected commands in a fresh continuous game and return its final observation."""
-    sim = Sim.start(nmo, game, level, work, first, START_BALLS.get(level, 'Wood'))
+    ball = run_input.ball if run_input is not None else START_BALLS.get(level, 'Wood')
+    sim = Sim.start(nmo, game, level, work, first, ball, run_input=run_input)
     try:
         for command in commands:
             sim.run(command)

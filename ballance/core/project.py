@@ -346,6 +346,8 @@ def pack_release(
             raise ValueError(f'missing project input: {folder / name}')
     output.parent.mkdir(parents=True, exist_ok=True)
 
+    inspected = inspect(folder) if (folder / BUILD_RECORD).is_file() else {}
+    build_id = inspected.get('build_id') if inspected.get('status') == 'passed' else None
     with tempfile.TemporaryDirectory(prefix='.nmo-pack-', dir=output.parent) as tmp:
         stage_dir = Path(tmp)
         raw = stage_dir / 'raw.nmo'
@@ -390,10 +392,15 @@ def pack_release(
                     f'level check failed ({errors} errors, {warnings} warnings, '
                     f'{len(blocked)} blocked):\n' + '\n'.join(lines)
                 )
+        if build_id is not None and inspect(folder) != inspected:
+            raise ValueError('project changed while packing the release')
+        packed_digest = digest(staged)
         staged.replace(output)
 
     return {
         'output': str(output),
+        'nmo_sha256': packed_digest,
+        'build_id': build_id,
         'size_bytes': output.stat().st_size,
         'compress': compress,
         'checked': check,

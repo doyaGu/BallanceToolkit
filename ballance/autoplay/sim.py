@@ -7,7 +7,7 @@ commands on its workers. Both backends return replies to a branch in send order.
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 import json
 import os
 import threading
@@ -15,6 +15,7 @@ import time
 from pathlib import Path
 
 from ..core.nmo import Nmo
+from ..runtime.run_input import ResolvedRunInput
 from ..runtime.control import (
     BALLS,
     DOWN,
@@ -29,6 +30,7 @@ from ..runtime.control import (
     read_state,
     steer_from,
 )
+from .pool import PoolSim, SimPool
 from .steer import SteerPoint, format_points
 
 _state = read_state
@@ -77,7 +79,8 @@ class Sim:
         backend: str = 'fork',
         workers: int = 1,
         runtime_files: Sequence[tuple[str, Path]] = (),
-    ) -> Sim:
+        run_input: ResolvedRunInput | None = None,
+    ) -> Sim | PoolSim:
         """Open the control session at frame zero, before the harness starts the level."""
         if (
             backend not in ('fork', 'pool')
@@ -89,16 +92,22 @@ class Sim:
         if workers != 1 and backend != 'pool':
             raise ValueError('multiple workers require the pool backend')
         if backend == 'pool':
-            from .pool import PoolSim, SimPool
-
             if trace or steer_log:
                 raise ValueError('record a continuous control replay to produce a trace')
             process = launch_control(
-                nmo, game, level, work, sector, ball, pool=workers, runtime_files=runtime_files
+                nmo,
+                game,
+                level,
+                work,
+                sector,
+                ball,
+                pool=workers,
+                runtime_files=runtime_files,
+                run_input=run_input,
             )
             pool = SimPool(process, workers)
             try:
-                return PoolSim(pool, pool.request('setup')['state'])  # type: ignore[return-value]
+                return PoolSim(pool, pool.request('setup')['state'])
             except BaseException:
                 if process.poll() is None:
                     process.kill()
@@ -115,6 +124,7 @@ class Sim:
             steer_log,
             region=region,
             runtime_files=runtime_files,
+            run_input=run_input,
         )
         try:
             return cls(process.stdin, process.stdout, work.resolve(), process)
@@ -140,7 +150,9 @@ class Sim:
         backend: str = 'fork',
         workers: int = 1,
         runtime_files: Sequence[tuple[str, Path]] = (),
-    ) -> Sim:
+        run_input: ResolvedRunInput | None = None,
+        observe_opening: Callable[[State], bool] | None = None,
+    ) -> Sim | PoolSim:
         """The level's sector begun with ball, at the first frame the ball takes keys."""
         sim = cls.open(
             nmo,
@@ -155,12 +167,23 @@ class Sim:
             backend=backend,
             workers=workers,
             runtime_files=runtime_files,
+            run_input=run_input,
         )
         try:
             sim.opening = ['bodies 2']
+            sampling = False
+            if observe_opening is not None:
+                sampling = observe_opening(sim.run('bodies 2'))
             while sim.state.frame < steer_from(sector):  # the harness's own checkpoints end a step
-                sim.opening.append(f'step {steer_from(sector) - sim.state.frame} 0')
-                sim.run(sim.opening[-1])
+                sim.opening.append(
+                    f'step {1 if sampling else steer_from(sector) - sim.state.frame} 0'
+                )
+                before = sim.state.frame
+                state = sim.run(sim.opening[-1])
+                if state.frame <= before:
+                    raise RuntimeError('opening made no frame progress')
+                if sampling and observe_opening is not None:
+                    sampling = observe_opening(state)
             sim.run(sim.opening[0])
         except BaseException:
             sim.close()

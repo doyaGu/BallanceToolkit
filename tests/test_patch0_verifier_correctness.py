@@ -36,7 +36,7 @@ if str(APP_ROOT) not in sys.path:
 from ballance import cli  # noqa: E402
 from ballance.autoplay.sim import State  # noqa: E402
 from ballance.core.nmo import Nmo  # noqa: E402
-from ballance.verify import anti_cheese, semantic_solver  # noqa: E402
+from ballance.verify import anti_cheese  # noqa: E402
 from ballance.verify.anti_cheese import (  # noqa: E402
     AntiCheeseInvariant,
     derive_anti_cheese_invariants,
@@ -287,6 +287,14 @@ class Patch0OfflineUnitTests(unittest.TestCase):
                 prev_state=_state(390, bodies={1: ('P_Box_1', (0.0, 0.5, 0.0))}),
             )
         )
+        # Both positions are already on the destination side of the seam at x=3.75.
+        self.assertIsNone(
+            evaluate_invariant_breach(
+                inv,
+                _state(391, bodies={1: ('P_Box_1', (4.05, 0.5, 0.0))}),
+                prev_state=_state(390, bodies={1: ('P_Box_1', (3.85, 0.5, 0.0))}),
+            )
+        )
         # 6. Genuine forbidden push `(0.0, 0.5, 0.0)` -> `(7.5, 0.5, 0.0)` -> BREACH!
         hit = evaluate_invariant_breach(
             inv,
@@ -362,8 +370,13 @@ class Patch0OfflineUnitTests(unittest.TestCase):
                 yield _FakeClient(fail_worker=True), 1, root_state, []
 
             with (
-                mock.patch.object(anti_cheese, 'supports_checkpoint_pool', return_value=True),
+                mock.patch('ballance.runtime.control.supports_checkpoint_pool', return_value=True),
                 mock.patch.object(anti_cheese, 'open_level_pool', side_effect=_open_err),
+                mock.patch.object(
+                    anti_cheese,
+                    '_scan_episode',
+                    return_value=(_state(395, at=(1.0, 0.5, 0.0)), None),
+                ),
             ):
                 res_err = fuzz_anti_cheese(
                     fake_lvl,
@@ -386,8 +399,16 @@ class Patch0OfflineUnitTests(unittest.TestCase):
                 yield _FakeClient(hit_pos=True), 1, root_state, []
 
             with (
-                mock.patch.object(anti_cheese, 'supports_checkpoint_pool', return_value=True),
+                mock.patch('ballance.runtime.control.supports_checkpoint_pool', return_value=True),
                 mock.patch.object(anti_cheese, 'open_level_pool', side_effect=_open_mismatch),
+                mock.patch.object(
+                    anti_cheese,
+                    '_scan_episode',
+                    return_value=(
+                        _state(395, at=(15.0, 0.5, 0.0)),
+                        {'invariant_id': 'fz', 'command_index': 0},
+                    ),
+                ),
                 mock.patch.object(anti_cheese, '_confirm_breach_fresh_world', return_value=None),
             ):
                 res_inc = fuzz_anti_cheese(
@@ -537,11 +558,24 @@ class Patch0LiveLevel1CounterexampleTests(unittest.TestCase):
         )
         self.assertEqual(res_zero['status'], 'passed', res_zero)
         self.assertEqual(res_zero['commands'], [])
-        self.assertTrue(res_zero['sector_completed'])
+        self.assertFalse(res_zero['sector_completed'])
+        self.assertTrue(res_zero['subgoals_completed'])
         self.assertFalse(res_zero['level_finished'])
         self.assertTrue(res_zero['replay']['replay_verified'])
         self.assertEqual(res_zero['replay']['completed_subgoals'], ['fixture/start'])
 
+        for horizon, verdict in [(359, 'INCONCLUSIVE (budget exhausted)'), (360, 'PASS')]:
+            with self.subTest(horizon=horizon):
+                result = solve_level_hierarchical(
+                    lvl1,
+                    nmo,
+                    game,
+                    subgoals=[already_at_start],
+                    require_finish=False,
+                    max_frames=horizon,
+                    node_budget=0,
+                )
+                self.assertEqual(result['verdict'], verdict)
         # 3. GPT P0-3 counterexample: tiny forbidden zone around frame-390 position `p1`,
         #    which the ball enters on 1st `step 30 1` and has ALREADY EXITED by 2nd `step 30 1` (`p2`).
         #    Step-by-step `fuzz_anti_cheese` MUST catch and confirm this transient breach!
@@ -599,6 +633,88 @@ class Patch0LiveLevel1CounterexampleTests(unittest.TestCase):
             setup_commands=['step 30 1'],
         )
         self.assertIsNone(setup_hit, f'Setup-phase hit leaked into episode confirmation: {setup_hit}')
+
+    def test_one_steer_transient_and_chord_and_dead_setup(self) -> None:
+        nmo, game = Nmo(NMO_BIN), Path(GAME_DIR)
+        zone = AntiCheeseInvariant(
+            'zone',
+            'forbidden_zone',
+            box=(57.9515, 58.1515, 16.3127, 16.5127, -152.894, -152.694),
+            attract_point=(90.0, 16.0, -152.8),
+        )
+        chord = AntiCheeseInvariant(
+            'chord',
+            'forbidden_section',
+            section={
+                'section_id': 'chord',
+                'center': [58.0515, 15.80577, -152.93139],
+                'normal': [1, 0, 0],
+                'half_width': 0.15,
+                'y_min': 15.79077,
+                'y_max': 15.82077,
+            },
+            attract_point=zone.attract_point,
+        )
+        for rule, expected in [(zone, 'BREACHED'), (chord, 'CLEAN_UNDER_BUDGET')]:
+            result = fuzz_anti_cheese(
+                1,
+                nmo,
+                game,
+                invariants=[rule],
+                seed=1,
+                episodes=1,
+                steps_per_episode=2,
+                step_frames=30,
+            )
+            self.assertEqual(result['verdict'], expected, result)
+            if rule is zone:
+                self.assertEqual(result['breaches'][0]['frame'], 390)
+                self.assertEqual(len(result['breaches'][0]['episode_commands']), 1)
+        dead = fuzz_anti_cheese(
+            1, nmo, game, invariants=[zone], episodes=2, setup_commands=['steer 600 0 40,-100']
+        )
+        self.assertEqual(dead['episodes_completed'], 0)
+        self.assertIn('INCONCLUSIVE', dead['verdict'])
+
+    def test_semantic_worker_width_preserves_candidate_order(self) -> None:
+        nmo, game = Nmo(NMO_BIN), Path(GAME_DIR)
+        if not supports_checkpoint_pool(nmo):
+            self.skipTest('requires checkpoint workers')
+        from ballance.autoplay import objectives
+
+        expand = objectives.expand_batch
+        runs = []
+        for workers in (1, 4):
+            rounds = []
+
+            def record(items, width):
+                rounds.append([(tuple(path), action) for _, action, path in items])
+                return expand(items, width)
+
+            with mock.patch.object(objectives, 'expand_batch', record):
+                result = solve_level_hierarchical(
+                    1,
+                    nmo,
+                    game,
+                    subgoals=[SemanticSubgoal('reach', 'reach', (37.6, 16, -138.2), 3.2)],
+                    max_frames=529,
+                    node_budget=80,
+                    step_frames=16,
+                    workers=workers,
+                    require_finish=False,
+                    backend='pool',
+                )
+            self.assertEqual(result['verdict'], 'PASS', result)
+            self.assertTrue(rounds)
+            runs.append(
+                (
+                    rounds,
+                    result['nodes_expanded'],
+                    result['commands'],
+                    result['replay']['final_frame'],
+                )
+            )
+        self.assertEqual(runs[0], runs[1])
 
 
 if __name__ == '__main__':

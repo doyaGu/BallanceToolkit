@@ -21,6 +21,7 @@ if str(APP_ROOT) not in sys.path:
     sys.path.insert(0, str(APP_ROOT))
 
 from ballance import cli  # noqa: E402
+from ballance.core import project
 from ballance.core.nmo import Nmo  # noqa: E402
 from ballance.route import build as route_build  # noqa: E402
 from ballance.runtime import extract_ball_trace_csv, supports_checkpoint_pool  # noqa: E402
@@ -222,6 +223,50 @@ class Stage4LiveCliTests(unittest.TestCase):
             pts = load_trace_points(trace_csv)
             self.assertGreater(len(pts), 5)
 
+            saved_doc = json.loads(route_json.read_text(encoding='utf-8'))
+            self.assertTrue(saved_doc['objective']['require_finish'])
+            self.assertEqual(saved_doc['objective']['subgoals'], sout['subgoals'])
+            # A failed check must leave a previously verified CSV and the input bytes intact.
+            input_path = pdir / 'Level_01.NMO'
+            # A previous compressed release may already occupy the standard project output name.
+            project.pack_release(pdir, input_path, nmo, compress=9)
+            before = input_path.read_bytes()
+            rejected = io.StringIO()
+            with redirect_stdout(rejected):
+                rc = cli.main(
+                    [
+                        'solve',
+                        str(pdir),
+                        '--nmo',
+                        NMO_BIN,
+                        '--game',
+                        GAME_DIR,
+                        '--route-out',
+                        str(input_path),
+                        '--json',
+                    ]
+                )
+            self.assertNotEqual(rc, 0)
+            self.assertEqual(input_path.read_bytes(), before)
+            from ballance.verify.semantic_solver import SemanticSubgoal, replay_commands_fresh_world
+
+            with self.assertRaisesRegex(ValueError, 'conflicts'):
+                replay_commands_fresh_world(
+                    nmo, Path(GAME_DIR), input_path, [], trace_csv=input_path
+                )
+            self.assertEqual(input_path.read_bytes(), before)
+            prior_trace = trace_csv.read_bytes()
+            missed = replay_commands_fresh_world(
+                nmo,
+                Path(GAME_DIR),
+                input_path,
+                [],
+                subgoals=[SemanticSubgoal('unreachable', 'reach', (99999, 0, 0))],
+                trace_csv=trace_csv,
+            )
+            self.assertFalse(missed['replay_verified'])
+            self.assertEqual(trace_csv.read_bytes(), prior_trace)
+
             # Feed that verified CSV trace cleanly into `preview --trace`!
             pbuf = io.StringIO()
             with redirect_stdout(pbuf):
@@ -315,6 +360,27 @@ class Stage4LiveCliTests(unittest.TestCase):
             self.assertTrue(l1_json.is_file())
             self.assertTrue(l1_csv.is_file())
             self.assertGreater(len(load_trace_points(l1_csv)), 50)
+
+            rbuf = io.StringIO()
+            with redirect_stdout(rbuf):
+                rc = cli.main(
+                    [
+                        'refine',
+                        '--level',
+                        '1',
+                        '--route',
+                        str(l1_json),
+                        '--nmo',
+                        NMO_BIN,
+                        '--game',
+                        GAME_DIR,
+                        '--json',
+                    ]
+                )
+            partial = json.loads(rbuf.getvalue())
+            self.assertEqual(rc, 0, partial)
+            self.assertTrue(partial['replay']['sector_completed'])
+            self.assertFalse(partial['replay']['level_finished'])
 
 
 if __name__ == '__main__':

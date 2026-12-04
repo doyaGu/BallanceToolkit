@@ -28,6 +28,7 @@ from ..core.nmo import Nmo
 from ..core.types import BALL_ENTITY_NAMES
 from ..game.death_zone_timing import DEFAULT_FRAME_MS
 from . import harness
+from .run_input import ResolvedRunInput
 
 Point3 = tuple[float, float, float]
 UP, DOWN, LEFT, RIGHT = 1, 2, 4, 8  # step's keys
@@ -136,6 +137,7 @@ def launch_control(
     pool: int = 0,
     pool_cache: int | None = None,
     runtime_files: Sequence[tuple[str, Path]] = (),
+    run_input: ResolvedRunInput | None = None,
 ) -> subprocess.Popen:
     """Stage the level, optional custom PH/Levelinit runtime files, and harness for control."""
     if resource is not None:
@@ -152,10 +154,19 @@ def launch_control(
         else game / '3D Entities' / 'Level' / f'Level_{level:02d}.NMO'
     )
     work.mkdir(parents=True, exist_ok=True)
-    shutil.copyfile(source, work / 'Level_01.NMO')
-    if runtime_files:
+    if run_input is not None:
+        if (source.resolve(), game.resolve(), sector, ball) != (
+            run_input.level_nmo,
+            run_input.game,
+            run_input.sector,
+            run_input.ball,
+        ):
+            raise ValueError('control launch differs from pinned run input')
+        base = run_input.stage(work.resolve())
+    else:
+        shutil.copyfile(source, work / 'Level_01.NMO')
         stage_runtime_files(work, runtime_files)
-    base = harness.ensure(nmo, sector, ball)
+        base = harness.ensure(nmo, sector, ball)
     env = dict(os.environ)
     env.setdefault('NMO_DATA_DIR', str(harness.DATA_DIR))
     return subprocess.Popen(
@@ -217,8 +228,10 @@ def replay_control_commands(
     enable_bodies: bool = True,
     extra_opening: Sequence[str] = (),
     runtime_files: Sequence[tuple[str, Path]] = (),
+    run_input: ResolvedRunInput | None = None,
     trace: Path | None = None,
     steer_log: Path | None = None,
+    observe_opening: Callable[[State], bool] | None = None,
     on_opening: Callable[[dict[str, Any], State], bool | None] | None = None,
     on_setup_step: Callable[[int, str, dict[str, Any], State], bool | None] | None = None,
     on_step: Callable[[int, str, dict[str, Any], State], bool | None] | None = None,
@@ -243,6 +256,7 @@ def replay_control_commands(
             region=False,
             pool=0,
             runtime_files=runtime_files,
+            run_input=run_input,
         ) as proc:
             assert proc.stdin is not None and proc.stdout is not None
 
@@ -265,11 +279,17 @@ def replay_control_commands(
                 raw = json.loads(first_line)
                 state = read_state(raw)
                 target = steer_from(sector)
+                if observe_opening is not None:
+                    executed_opening.append('bodies 2')
+                    raw, state = _send('bodies 2')
+                sampling = observe_opening is not None and observe_opening(state)
                 while state.frame < target:
                     prev_frame = state.frame
-                    step_cmd = f'step {target - state.frame} 0'
+                    step_cmd = f'step {1 if sampling else target - state.frame} 0'
                     executed_opening.append(step_cmd)
                     raw, state = _send(step_cmd)
+                    if sampling and observe_opening is not None:
+                        sampling = observe_opening(state)
                     if state.frame <= prev_frame:
                         raise RuntimeError(
                             f'control replay opening stalled at frame {state.frame} (< {target})'
@@ -341,57 +361,66 @@ def _executable_cache_key(executable: str) -> tuple[str, int, int] | None:
 
 
 def supports_checkpoint_pool(nmo: Nmo, *, timeout: float = 5.0) -> bool:
-    """Detect whether the `nmo` CLI binary supports native IVP checkpoint pools.
-
-    Keyed by `(resolved_path, mtime_ns, size)`. Only definitive probe answers
-    (`Cannot load` after passing `--pool`/`--physics ivp-region` parsing, or explicit
-    `requires native IVP checkpoints`) are cached; timeouts, OS errors, and transient
-    launch failures return `False` without poisoning the cache.
-    """
+    """Cache only a frame-zero setup reply or the CLI's explicit disabled-build result."""
     cache_key = _executable_cache_key(nmo.executable)
     if cache_key is not None and cache_key in _POOL_CAPABILITY_CACHE:
         return _POOL_CAPABILITY_CACHE[cache_key]
     try:
-        proc = subprocess.run(
-            [
-                nmo.executable,
-                'behavior',
-                'run',
-                '--control',
-                '--pool',
-                '1',
-                '--physics',
-                'ivp-region',
-                '--observe',
-                'Ball_Wood',
-                '__ballance_pool_probe_nonexistent__.nmo',
-            ],
-            capture_output=True,
-            text=True,
-            encoding='utf-8',
-            errors='replace',
-            timeout=timeout,
-            check=False,
-        )
-    except (OSError, subprocess.SubprocessError):
+        scene = harness.ensure(nmo)
+        with tempfile.TemporaryDirectory(prefix='pool-capability-') as td:
+            proc = subprocess.run(
+                [
+                    nmo.executable,
+                    'behavior',
+                    'run',
+                    '--control',
+                    '--pool',
+                    '1',
+                    '--physics',
+                    'ivp-region',
+                    '--observe',
+                    'Ball_Wood',
+                    str(scene),
+                ],
+                input='{"id":1,"op":"setup"}\n{"id":2,"op":"close"}\n',
+                cwd=td,
+                capture_output=True,
+                text=True,
+                timeout=timeout,
+                check=False,
+            )
+        if (
+            proc.returncode
+            and 'Error: --pool requires native IVP checkpoints' in proc.stderr.splitlines()
+        ):
+            supported = False
+        else:
+            if proc.returncode != 0:
+                return False
+            first, last = (json.loads(line) for line in proc.stdout.splitlines())
+            if not (
+                first['id'] == 1
+                and first['ok'] is True
+                and first['state']['frame'] == 0
+                and first['state']['probe_backend'] == 'checkpoint'
+                and last['id'] == 2
+                and last['ok'] is True
+            ):
+                return False
+            supported = True
+    except (OSError, RuntimeError, subprocess.SubprocessError, KeyError, TypeError, ValueError):
         return False
-    combined = proc.stdout + proc.stderr
-    if 'requires native IVP checkpoints' in combined:
-        if cache_key is not None:
-            _POOL_CAPABILITY_CACHE[cache_key] = False
-        return False
-    if 'Cannot load' in combined:
-        if cache_key is not None:
-            _POOL_CAPABILITY_CACHE[cache_key] = True
-        return True
-    # Unrecognized/transient CLI error (e.g. broken executable, signal, missing dyld): do not cache.
-    return False
+    if cache_key is not None:
+        _POOL_CAPABILITY_CACHE[cache_key] = supported
+    return supported
 
 
 def resolve_backend(nmo: Nmo, backend: str = 'auto') -> str:
     """Resolve `'auto' | 'pool' | 'fork'` into a concrete backend without silent pool downgrade."""
     if backend == 'auto':
-        return 'pool' if supports_checkpoint_pool(nmo) else 'fork'
+        if supports_checkpoint_pool(nmo):
+            return 'pool'
+        backend = 'fork'
     if backend == 'pool':
         if not supports_checkpoint_pool(nmo):
             raise RuntimeError(
@@ -399,6 +428,8 @@ def resolve_backend(nmo: Nmo, backend: str = 'auto') -> str:
             )
         return 'pool'
     if backend == 'fork':
+        if not hasattr(os, 'mkfifo'):
+            raise RuntimeError('this platform requires an nmo with checkpoint pool support')
         return 'fork'
     raise ValueError(f'unsupported backend {backend!r} (expected "auto", "pool", or "fork")')
 
@@ -499,15 +530,20 @@ def extract_ball_trace_csv(
     out_path = Path(out_csv)
     out_path.parent.mkdir(parents=True, exist_ok=True)
     ordered_frames = sorted(by_frame)
-    with out_path.open('w', encoding='utf-8', newline='') as stream:
-        writer = csv.writer(stream)
-        writer.writerow(['frame', 'x', 'y', 'z', 'speed', 'ball'])
-        prev: tuple[float, float, float] | None = None
-        for frame in ordered_frames:
-            x, y, z, ball = by_frame[frame]
-            speed = 0.0 if prev is None else math.hypot(x - prev[0], z - prev[2])
-            writer.writerow([frame, f'{x:.4f}', f'{y:.4f}', f'{z:.4f}', f'{speed:.4f}', ball])
-            prev = (x, y, z)
+    if not ordered_frames:
+        raise ValueError('replay physics log contains no ball frames')
+    with tempfile.TemporaryDirectory(dir=out_path.parent) as td:
+        staged = Path(td) / 'trace.csv'
+        with staged.open('w', encoding='utf-8', newline='') as stream:
+            writer = csv.writer(stream)
+            writer.writerow(['frame', 'x', 'y', 'z', 'speed', 'ball'])
+            prev: tuple[float, float, float] | None = None
+            for frame in ordered_frames:
+                x, y, z, ball = by_frame[frame]
+                speed = 0.0 if prev is None else math.hypot(x - prev[0], z - prev[2])
+                writer.writerow([frame, f'{x:.4f}', f'{y:.4f}', f'{z:.4f}', f'{speed:.4f}', ball])
+                prev = (x, y, z)
+        staged.replace(out_path)
     return len(ordered_frames)
 
 

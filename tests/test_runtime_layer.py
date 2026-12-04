@@ -15,6 +15,7 @@ APP_ROOT = Path(__file__).resolve().parents[1]
 if str(APP_ROOT) not in sys.path:
     sys.path.insert(0, str(APP_ROOT))
 
+from ballance.core import project
 from ballance.core.nmo import Nmo  # noqa: E402
 from ballance.runtime import (  # noqa: E402
     DOWN,
@@ -45,6 +46,9 @@ class RuntimeLayerUnitTests(unittest.TestCase):
             exe.write_text('#!/bin/sh\n', encoding='utf-8')
             nmo = Nmo(str(exe))
 
+            harness_mock = mock.patch.object(runtime_control.harness, 'ensure', return_value=exe)
+            harness_mock.start()
+            self.addCleanup(harness_mock.stop)
             # 1. Transient timeout returns False and MUST NOT poison cache!
             with mock.patch.object(
                 runtime_control.subprocess,
@@ -54,9 +58,11 @@ class RuntimeLayerUnitTests(unittest.TestCase):
                 self.assertFalse(supports_checkpoint_pool(nmo))
                 self.assertEqual(run_mock.call_count, 1)
 
-            # 2. Subsequent definitive pool-enabled probe (`Cannot load` after option check) IS cached!
             ok_pool = subprocess.CompletedProcess(
-                ['fake_nmo'], 1, stdout='', stderr="Error: Cannot load '__ballance_pool_probe_nonexistent__.nmo'"
+                ['fake_nmo'],
+                0,
+                stderr='',
+                stdout='{"id":1,"ok":true,"state":{"frame":0,"probe_backend":"checkpoint"}}\n{"id":2,"ok":true}\n',
             )
             with mock.patch.object(runtime_control.subprocess, 'run', return_value=ok_pool) as run_mock:
                 self.assertTrue(supports_checkpoint_pool(nmo))
@@ -113,6 +119,14 @@ class RuntimeLayerUnitTests(unittest.TestCase):
             self.assertEqual(r13.ball, 'Stone')
             self.assertFalse(r1.sidecar_trusted)
             r1.verify_pinned_digest()
+            from ballance.runtime.run_input import check_output_paths
+
+            asset = game / '3D Entities' / 'Balls.nmo'
+            asset.write_bytes(b'game asset')
+            alias = root / 'trace.csv'
+            alias.hardlink_to(asset)
+            with self.assertRaisesRegex(ValueError, 'conflicts'):
+                check_output_paths([r1.level_nmo], alias, game=game)
 
             with self.assertRaises(ValueError):
                 resolve_run_input(0, nmo, game)
@@ -144,7 +158,15 @@ class RuntimeLayerUnitTests(unittest.TestCase):
             )
             (proj / 'gameplay_semantics.json').write_text(json.dumps({'rooms': []}), encoding='utf-8')
 
-            rp = resolve_run_input(proj, nmo, game, sector=2, pack_project=False)
+            (proj / 'manifest.json').write_text('{"scenes":[]}', encoding='utf-8')
+            project.record(proj, {}, [], False)
+            rp = resolve_run_input(
+                proj,
+                nmo,
+                game,
+                sector=2,
+                packed=(lvl_file, project.digest(lvl_file), project.inspect(proj)['build_id']),
+            )
             self.assertEqual(rp.source_kind, 'project')
             self.assertEqual(rp.ball, 'Stone')
             self.assertTrue(rp.sidecar_trusted)
@@ -169,6 +191,20 @@ class RuntimeLayerUnitTests(unittest.TestCase):
             self.assertEqual(bare.ball, 'Wood')
             self.assertTrue(bare.notes)
 
+            rel, dependency = rp.runtime_files[-1]
+            dependency.write_bytes(b'CHANGED')
+            with self.assertRaisesRegex(ValueError, 'changed'):
+                rp.verify_pinned_digest()
+            with mock.patch.object(runtime_control.harness, 'ensure', return_value=lvl_file):
+                with self.assertRaisesRegex(ValueError, 'changed'):
+                    rp.stage(root / 'replay')
+            dependency.write_bytes(b'CUSTOM_BRIDGE')
+            sem_path = proj / 'gameplay_semantics.json'
+            sem_path.write_text('{"rooms":["stale"]}', encoding='utf-8')
+            with self.assertRaisesRegex(ValueError, 'changed'):
+                rp.load_semantics()
+            with self.assertRaisesRegex(ValueError, 'build record'):
+                resolve_run_input(proj, nmo, game)
             # 4. Mutating `.nmo` after resolution MUST fail `verify_pinned_digest()`!
             lvl_file.write_bytes(b'TAMPERED_NMO')
             with self.assertRaises(ValueError):

@@ -1,43 +1,38 @@
-"""Hierarchical semantic solver, throughput benchmark, and fresh-world replay verifier.
+"""Compile level objectives for autoplay.Solver, verify routes and benchmark checkpoint workers.
 
-Consumes `gameplay_semantics.json` (plus optional `route_points.json`) via a
-digest-pinned `ResolvedRunInput`, decomposes a level into ordered subgoals
-(room tile navigation, box pushes, checkpoints, finish balloon), solves each
-subgoal over `autoplay`'s unified `Sim` / `PoolSim` control layer (augmenting
-discrete search with terrain-guided steering and observation-bound box-push
-macro-actions), and strictly verifies every winning command sequence by
-replaying from frame 0 in a brand-new independent `--physics ivp` process.
-
-Honest budget contract:
-  - Exhausting `node_budget` or `max_frames` ALWAYS returns
-    `status='inconclusive'` / `verdict='INCONCLUSIVE (budget exhausted)'`.
-  - A route is marked `PASS` ONLY after fresh-world independent replay confirms
-    zero deaths, clean process exit, pinned NMO digest, and exact completion of
-    all subgoals / finish conditions.
+Both sector and authored routes are replayed from frame zero in an independent ordinary
+IVP process before publication. The historical solve_level_hierarchical entry is retained.
 """
 
 from __future__ import annotations
 
 from collections import deque
 from contextlib import contextmanager
-from dataclasses import asdict, dataclass
-import heapq
+from dataclasses import replace
 import math
 from pathlib import Path
 import tempfile
 import time
 from typing import Any, Iterator, Sequence
 
-from ..autoplay import search as autoplay_search, space as autoplay_space, steer as autoplay_steer
-from ..autoplay.pool import PoolSim
-from ..autoplay.sim import Sim
+from ..autoplay.objectives import (
+    ACTION_KEYS,
+    GoalPlan,
+    SemanticSubgoal,
+    bind_checkpoints,
+    bind_goals,
+    expand_batch,
+    push_box_macro_commands,
+    subgoal_satisfied,
+    subgoal_state_bucket,
+)
+from ..autoplay.solve import SectorSearch, Solver
 from ..core import project
 from ..core.nmo import Nmo
 from ..route.room_slice import solve_room_semantics
 from ..runtime import (
     DOWN,
     LEFT,
-    MOST,
     RIGHT,
     ResolvedRunInput,
     State,
@@ -51,7 +46,7 @@ from ..runtime import (
     steer_from,
     supports_checkpoint_pool,
 )
-from ..view import scene as view_scene
+from ..runtime.run_input import check_output_paths
 from .checkpoint_pool import Client
 
 __all__ = [
@@ -61,106 +56,15 @@ __all__ = [
     'derive_semantic_subgoals',
     'open_level_pool',
     'replay_commands_fresh_world',
+    'solve_level',
     'solve_level_hierarchical',
     'supports_checkpoint_pool',
 ]
 
-# 9 discrete player key masks: coast, 4 cardinals, 4 diagonals.
-ACTION_KEYS: tuple[int, ...] = (
-    0,
-    UP,
-    DOWN,
-    LEFT,
-    RIGHT,
-    UP | LEFT,
-    UP | RIGHT,
-    DOWN | LEFT,
-    DOWN | RIGHT,
-)
-
-
-@dataclass(frozen=True, slots=True)
-class SemanticSubgoal:
-    """One ordered subgoal derived from `gameplay_semantics.json` / route metadata."""
-
-    subgoal_id: str
-    kind: str  # 'reach' | 'push_box' | 'checkpoint' | 'finish'
-    target: tuple[float, float, float]
-    radius: float = 2.6
-    box_name: str | None = None
-    stand_target: tuple[float, float, float] | None = None
-    required_ball: str | None = None
-    sector: int = 1
-    label: str = ''
-
-    def to_dict(self) -> dict[str, Any]:
-        d = asdict(self)
-        d['target'] = [round(v, 3) for v in self.target]
-        if self.stand_target is not None:
-            d['stand_target'] = [round(v, 3) for v in self.stand_target]
-        return d
-
-
-def _dist3(a: Sequence[float], b: Sequence[float]) -> float:
-    return math.sqrt(
-        (float(a[0]) - float(b[0])) ** 2
-        + (float(a[1]) - float(b[1])) ** 2
-        + (float(a[2]) - float(b[2])) ** 2
-    )
-
-
-def _dist_xz(a: Sequence[float], b: Sequence[float]) -> float:
-    return math.hypot(float(a[0]) - float(b[0]), float(a[2]) - float(b[2]))
-
-
-def _find_body_pos(state: State, body_name: str) -> tuple[float, float, float] | None:
-    if not state.bodies:
-        return None
-    for _bid, (name, pos) in state.bodies.items():
-        if name == body_name:
-            return pos
-    return None
-
-
-def _subgoal_satisfied(subgoal: SemanticSubgoal, state: State, base_checkpoints: int) -> bool:
-    if state.deaths > 0:
-        return False
-    if subgoal.required_ball and state.ball != subgoal.required_ball:
-        return False
-    if subgoal.kind == 'finish':
-        return bool(state.finished)
-    if subgoal.kind == 'checkpoint':
-        # Proximity is used ONLY for search ranking; acceptance requires a real checkpoint event.
-        return state.checkpoints >= base_checkpoints + 1
-    if subgoal.kind == 'push_box':
-        if not subgoal.box_name:
-            return False
-        bpos = _find_body_pos(state, subgoal.box_name)
-        if bpos is None:
-            return False
-        return _dist_xz(bpos, subgoal.target) <= subgoal.radius and abs(bpos[1] - subgoal.target[1]) <= 3.0
-    return _dist_xz(state.at, subgoal.target) <= subgoal.radius and abs(state.at[1] - subgoal.target[1]) <= 3.5
-
-
-def _subgoal_state_bucket(subgoal: SemanticSubgoal, st: State) -> tuple[int, int, int, int, int]:
-    bx, bz = 0, 0
-    if subgoal.kind == 'push_box' and subgoal.box_name:
-        bp = _find_body_pos(st, subgoal.box_name)
-        if bp is not None:
-            bx, bz = round(bp[0] / 1.5), round(bp[2] / 1.5)
-    return (round(st.at[0] / 1.5), round(st.at[1] / 2.0), round(st.at[2] / 1.5), bx, bz)
-
-
-def _subgoal_heuristic(subgoal: SemanticSubgoal, state: State) -> float:
-    if subgoal.kind == 'push_box' and subgoal.box_name:
-        bpos = _find_body_pos(state, subgoal.box_name)
-        if bpos is None:
-            return 1e6
-        box_dist = _dist3(bpos, subgoal.target)
-        ref = subgoal.stand_target if subgoal.stand_target is not None else bpos
-        ball_dist = _dist3(state.at, ref)
-        return box_dist * 3.0 + ball_dist * 0.5
-    return _dist3(state.at, subgoal.target)
+_expand_batch = expand_batch
+_push_box_macro_commands = push_box_macro_commands
+_subgoal_state_bucket = subgoal_state_bucket
+_subgoal_satisfied = subgoal_satisfied
 
 
 def _bfs_room_tiles(room: dict[str, Any], start_tile: str, goal_tile: str) -> list[str]:
@@ -189,6 +93,7 @@ def derive_semantic_subgoals(
     route_points: Sequence[Sequence[Any]] | None = None,
     room_goals: Sequence[dict[str, str]] | None = None,
     include_finish: bool = True,
+    start_sector: int = 1,
 ) -> list[SemanticSubgoal]:
     """Build ordered world-space subgoals from `gameplay_semantics.json` and route metadata."""
     subgoals: list[SemanticSubgoal] = []
@@ -199,6 +104,8 @@ def derive_semantic_subgoals(
 
     # 1. Room-level symbolic plans (never reverse-engineered from triangles).
     for room in sem.get('rooms', ()):
+        if int(room.get('sector', 1)) < start_sector:
+            continue
         rid = str(room['entity_id'])
         tile_centers: dict[str, tuple[float, float, float]] = {
             str(t.get('local_id') or t['id']): (
@@ -212,6 +119,11 @@ def derive_semantic_subgoals(
         box_native: dict[str, str] = {
             str(b['entity_id']): str(b.get('native_name') or b.get('native_object') or b['entity_id'])
             for b in room.get('boxes', ())
+        }
+        box_spawns = {
+            str(b['entity_id']): tuple(b['spawn_position'])
+            for b in room.get('boxes', ())
+            if b.get('spawn_position')
         }
         r_sector = int(room.get('sector', 1))
         if rid in goal_by_room:
@@ -264,6 +176,7 @@ def derive_semantic_subgoals(
                                 target=tile_centers[to_t],
                                 radius=2.4,
                                 box_name=box_native.get(bid, bid),
+                                box_spawn=box_spawns.get(bid),
                                 stand_target=tile_centers.get(stand_t),
                                 sector=r_sector,
                                 label=f'{rid}:push:{bid}->{to_t}',
@@ -289,6 +202,8 @@ def derive_semantic_subgoals(
     # 2. Checkpoints from gameplay_semantics.json
     cp_subgoals: list[SemanticSubgoal] = []
     for cp in sem.get('checkpoints', ()):
+        if int(cp.get('sector_before', 1)) < start_sector:
+            continue
         pos = cp.get('position')
         if pos and len(pos) >= 3:
             cp_subgoals.append(
@@ -298,6 +213,7 @@ def derive_semantic_subgoals(
                     target=(float(pos[0]), float(pos[1]), float(pos[2])),
                     radius=5.0,
                     sector=int(cp.get('sector_before', 1)),
+                    checkpoint_sector=int(cp.get('sector_before', 1)),
                     label=str(cp.get('native_name') or 'checkpoint'),
                 )
             )
@@ -316,7 +232,7 @@ def derive_semantic_subgoals(
     # 3. Route waypoints / final finish balloon from `route_points.json`
     pts = list(route_points or ())
     if pts:
-        if not subgoals and len(pts) > 2:
+        if start_sector == 1 and not subgoals and len(pts) > 2:
             stride = max(1, len(pts) // 4)
             for idx in range(stride, len(pts) - 1, stride):
                 p = pts[idx]
@@ -362,6 +278,7 @@ def open_level_pool(
     workers: int = 1,
     cache: int | None = None,
     runtime_files: Sequence[tuple[str, Path]] = (),
+    run_input: ResolvedRunInput | None = None,
 ) -> Iterator[tuple[Client, int, State, list[str]]]:
     """Launch `nmo behavior run --control --pool <workers> --physics ivp-region` for `level_nmo`."""
     level_nmo = Path(level_nmo).resolve()
@@ -377,6 +294,7 @@ def open_level_pool(
         pool=max(1, int(workers)),
         pool_cache=cache,
         runtime_files=runtime_files,
+        run_input=run_input,
     ) as process:
         client = Client(process)
         try:
@@ -422,6 +340,7 @@ def benchmark_room_solver_throughput(
     sector: int = 1,
     ball: str = 'Wood',
     runtime_files: Sequence[tuple[str, Path]] = (),
+    run_input: ResolvedRunInput | None = None,
 ) -> dict[str, Any]:
     """Measure single-room/level solver throughput on `libnmo` checkpoint pool."""
     level_nmo = Path(level_nmo).resolve()
@@ -445,6 +364,7 @@ def benchmark_room_solver_throughput(
                 ball=ball,
                 workers=w_count,
                 runtime_files=runtime_files,
+                run_input=run_input,
             ) as (client, root_node, _root_state, _opening):
                 frontier = [root_node]
                 all_nodes = [root_node]
@@ -548,8 +468,12 @@ def replay_commands_fresh_world(
     subgoals: Sequence[SemanticSubgoal] = (),
     require_finish: bool = False,
     expected_final_position: Sequence[float] | None = None,
+    expected_state: State | None = None,
     position_tolerance: float = 0.25,
+    max_frames: int | None = None,
+    min_checkpoints: int = 0,
     runtime_files: Sequence[tuple[str, Path]] = (),
+    run_input: ResolvedRunInput | None = None,
     expected_sha256: str | None = None,
     trace_csv: Path | None = None,
 ) -> dict[str, Any]:
@@ -564,23 +488,30 @@ def replay_commands_fresh_world(
         )
     trace_path = Path(trace_csv).resolve() if trace_csv is not None else None
     if trace_path is not None:
-        trace_path.parent.mkdir(parents=True, exist_ok=True)
-        trace_path.unlink(missing_ok=True)
-
+        protected = (
+            run_input.protected_paths()
+            if run_input
+            else [level_path, *(p for _, p in runtime_files)]
+        )
+        check_output_paths(protected, trace_path, game=game_path)
+    subgoals = [replace(goal, body_id=None, event_count=None) for goal in subgoals]
+    opening_cp = 0
     sg_idx = 0
     sg_base_cp = 0
     completed_ids: list[str] = []
 
     def _consume_satisfied(st: State) -> None:
         nonlocal sg_idx, sg_base_cp
+        bind_goals(subgoals, st, sector + st.checkpoints - opening_cp)
         while sg_idx < len(subgoals) and _subgoal_satisfied(subgoals[sg_idx], st, sg_base_cp):
             completed_ids.append(subgoals[sg_idx].subgoal_id)
             sg_idx += 1
             sg_base_cp = st.checkpoints
 
     def _on_opening(_raw: dict[str, Any], st: State) -> bool | None:
-        nonlocal sg_base_cp
-        sg_base_cp = st.checkpoints
+        nonlocal sg_base_cp, opening_cp
+        opening_cp = sg_base_cp = st.checkpoints
+        bind_checkpoints(subgoals, st, sector)
         _consume_satisfied(st)
         return None
 
@@ -602,7 +533,11 @@ def replay_commands_fresh_world(
             ball=ball,
             enable_bodies=True,
             runtime_files=runtime_files,
+            run_input=run_input,
             trace=raw_phys_log,
+            observe_opening=(lambda st: bind_goals(subgoals, st, sector))
+            if any(g.box_name for g in subgoals)
+            else None,
             on_opening=_on_opening,
             on_step=_on_step,
         )
@@ -619,20 +554,26 @@ def replay_commands_fresh_world(
                 f'replay completed {sg_idx}/{len(subgoals)} subgoals '
                 f'(missed {subgoals[sg_idx].subgoal_id!r})'
             )
+        if max_frames is not None and state.frame > max_frames:
+            reasons.append('replay exceeded frame horizon')
+        if state.checkpoints - opening_cp < min_checkpoints:
+            reasons.append('replay did not cross the required checkpoints')
         if require_finish and not state.finished:
             reasons.append(f'replay did not finish level by frame {state.frame}')
+        if expected_state is not None and state != expected_state:
+            reasons.append('final state differs from the search world')
         if expected_final_position is not None:
-            drift = _dist3(state.at, expected_final_position)
+            drift = math.dist(state.at, expected_final_position)
             if drift > position_tolerance:
                 reasons.append(
                     f'replay final position drifted by {drift:.3f}u > {position_tolerance:.3f}u'
                 )
 
         verified = not reasons
-        if trace_path is not None and verified and raw_phys_log is not None and raw_phys_log.is_file():
+        if trace_path is not None and verified and raw_phys_log is not None:
             trace_rows = extract_ball_trace_csv(raw_phys_log, trace_path, min_frame=steer_from(sector))
 
-    sector_completed = sg_idx == len(subgoals) and state.deaths == 0 and exit_code in (0, None)
+    sector_completed = verified and (state.checkpoints > opening_cp or state.finished)
     level_finished = bool(state.finished) and state.deaths == 0 and exit_code in (0, None)
     out: dict[str, Any] = {
         'replay_verified': verified,
@@ -642,366 +583,78 @@ def replay_commands_fresh_world(
         'final_position': [round(v, 4) for v in state.at],
         'final_ball': state.ball,
         'checkpoints': state.checkpoints,
+        'opening_checkpoints': opening_cp,
         'finished': bool(state.finished),
         'sector_completed': sector_completed,
         'level_finished': level_finished,
         'deaths': state.deaths,
         'exit_code': exit_code,
         'completed_subgoals': completed_ids,
+        'subgoals_completed': sg_idx == len(subgoals),
     }
-    if trace_path is not None and verified and trace_path.is_file():
+    if trace_rows:
         out['trace_csv'] = str(trace_path)
         out['trace_frames'] = trace_rows
     return out
 
 
-class _LazyTerrainPlanner:
-    """Lazily builds `autoplay.space.ground` + clearance map once per solve if needed."""
-
-    def __init__(self, level_nmo: Path, nmo: Nmo) -> None:
-        self._level_nmo = level_nmo
-        self._nmo = nmo
-        self._loaded = False
-        self._terrain: Any = None
-        self._clearance: dict[tuple[int, int, int], float] | None = None
-
-    def plan_steer_command(
-        self,
-        start_pos: tuple[float, float, float],
-        target_pos: tuple[float, float, float],
-        max_step_frames: int,
-    ) -> str | None:
-        if max_step_frames < 30:
-            return None
-        if not self._loaded:
-            self._loaded = True
-            try:
-                scene_objs = view_scene.load(self._level_nmo, self._nmo, hidden=True)
-                self._terrain = autoplay_space.ground(scene_objs)
-                if self._terrain.layers:
-                    self._clearance = autoplay_search.clearance(self._terrain)
-            except Exception:
-                self._terrain = None
-                self._clearance = None
-        if self._terrain is None or self._clearance is None or not self._terrain.layers:
-            return None
-        s_node = autoplay_search.nearest(self._terrain, start_pos, reach=6)
-        g_node = autoplay_search.nearest(self._terrain, target_pos, reach=6)
-        if s_node is None or g_node is None or s_node == g_node:
-            return None
-        raw_path = autoplay_search.find_path(self._terrain, self._clearance, s_node, g_node)
-        if not raw_path or len(raw_path) < 2:
-            return None
-        pts = autoplay_steer.simplify(raw_path)
-        if not pts:
-            return None
-        # Ensure the final waypoint targets the exact requested XZ coordinate.
-        pts[-1] = autoplay_steer.SteerPoint(target_pos[0], target_pos[2])
-        plen = autoplay_steer.path_length(pts)
-        frames = min(MOST, max_step_frames, max(240, int(plen * 20)))
-        if frames < 30:
-            return None
-        return f'steer {frames} 0 {autoplay_steer.format_points(pts)}'
-
-
-def _close_branches(sims: Sequence[Sim | PoolSim]) -> None:
-    if not sims:
-        return
-    pool_groups: dict[int, list[PoolSim]] = {}
-    others: list[Sim] = []
-    for sim in sims:
-        if isinstance(sim, PoolSim):
-            pool_groups.setdefault(id(sim.pool), []).append(sim)
-        else:
-            others.append(sim)
-    for group in pool_groups.values():
-        group[0].pool.close_many(group)
-    for sim in others:
-        sim.close()
-
-
-def _expand_batch(
-    work_items: Sequence[tuple[Sim | PoolSim, str, list[str]]],
-    workers: int,
-) -> list[tuple[Sim | PoolSim, State, list[str]]]:
-    """Fork and execute `(parent_sim, cmd, parent_cmds)` items in deterministic submission order."""
-    if not work_items:
-        return []
-    first_parent = work_items[0][0]
-    if isinstance(first_parent, PoolSim) and workers > 1:
-        pool = first_parent.pool
-        children: list[PoolSim] = []
-        cmd_lists: list[list[str]] = []
-        pairs: list[tuple[PoolSim, str]] = []
-        try:
-            for parent, cmd, parent_cmds in work_items:
-                child = parent.fork()
-                children.append(child)
-                cmd_lists.append(parent_cmds + [cmd])
-                pairs.append((child, cmd))
-            pool.submit_sims(pairs)
-            pending: list[PoolSim] = [c for c in children if c.job is not None]
-            first_error: Exception | None = None
-            while pending:
-                done = pool.wait_sims(pending)
-                done_ids = {id(sim) for sim, _ in done}
-                pending = [c for c in pending if id(c) not in done_ids]
-                for _sim, err in done:
-                    if err is not None and first_error is None:
-                        first_error = err
-            if first_error is not None:
-                raise RuntimeError(f'checkpoint pool worker failed: {first_error}') from first_error
-            # Consume replies in exact submission order (deterministic regardless of worker arrival).
-            out: list[tuple[Sim | PoolSim, State, list[str]]] = []
-            for child, cmds in zip(children, cmd_lists):
-                st = child.receive()
-                out.append((child, st, cmds))
-            return out
-        except BaseException:
-            pool.close_many(children)
-            raise
-
-    out_seq: list[tuple[Sim | PoolSim, State, list[str]]] = []
-    for parent, cmd, parent_cmds in work_items:
-        child = parent.fork()
-        try:
-            st = child.run(cmd)
-        except BaseException:
-            child.close()
-            raise
-        out_seq.append((child, st, parent_cmds + [cmd]))
-    return out_seq
-
-
-def _push_box_macro_commands(
-    subgoal: SemanticSubgoal,
-    start_state: State,
-    max_step_frames: int,
-) -> list[str] | None:
-    """Build an observation-bound two-step push macro using the exact live box coordinates."""
-    if subgoal.kind != 'push_box' or not subgoal.box_name or max_step_frames < 90:
-        return None
-    bpos = _find_body_pos(start_state, subgoal.box_name)
-    if bpos is None:
-        return None
-    dx = subgoal.target[0] - bpos[0]
-    dz = subgoal.target[2] - bpos[2]
-    dist = math.hypot(dx, dz)
-    if dist < 0.25:
-        return None
-    ux, uz = dx / dist, dz / dist
-    stand = (bpos[0] - ux * 3.8, bpos[1], bpos[2] - uz * 3.8)
-    if subgoal.stand_target is not None:
-        # Use declared stand tile if it is genuinely behind the box along the push axis.
-        sdx = bpos[0] - subgoal.stand_target[0]
-        sdz = bpos[2] - subgoal.stand_target[2]
-        if sdx * ux + sdz * uz > 1.5:
-            stand = subgoal.stand_target
-    align_frames = min(MOST, max_step_frames // 2, max(120, int(_dist_xz(start_state.at, stand) * 20)))
-    push_frames = min(MOST, max_step_frames - align_frames, max(90, int((dist + 4.5) * 24)))
-    if align_frames < 30 or push_frames < 40:
-        return None
-    through_x = subgoal.target[0] + ux * 1.0
-    through_z = subgoal.target[2] + uz * 1.0
-    push_pt = autoplay_steer.SteerPoint(through_x, through_z, push=min(90, push_frames))
-    return [
-        f'steer {align_frames} 0 {stand[0]:.3f},{stand[2]:.3f}',
-        f'steer {push_frames} 0 {push_pt}',
-    ]
-
-
-def _solve_one_subgoal_sim(
-    start_sim: Sim | PoolSim,
-    subgoal: SemanticSubgoal,
+def _level_goals(
+    source: ResolvedRunInput,
+    solver: Solver,
+    room_goals: Sequence[dict[str, str]] | None,
     *,
-    workers: int,
-    node_budget: int,
-    max_frames: int,
-    step_frames: int,
-    terrain_planner: _LazyTerrainPlanner | None = None,
-    beam_width: int = 8,
-) -> tuple[Sim | PoolSim | None, State, list[str], int, float]:
-    """Solve one `SemanticSubgoal` from `start_sim` on either `PoolSim` or fork `Sim`.
+    require_finish: bool,
+) -> list[SemanticSubgoal]:
+    markers = solver.markers
+    if not source.sidecar_trusted:
+        if room_goals:
+            raise ValueError('room objectives require verified project semantics')
+        return [
+            g
+            for g in markers
+            if g.sector >= source.sector and (require_finish or g.kind != 'finish')
+        ]
 
-    Releases pruned/dead handles promptly and returns `(win_sim_or_None, best_state,
-    win_commands, nodes_used, best_dist)`. Never closes `start_sim` on failure.
-    """
-    assert start_sim.state is not None
-    start_state = start_sim.state
-    base_cp = start_state.checkpoints
-    if _subgoal_satisfied(subgoal, start_state, base_cp):
-        return start_sim, start_state, [], 0, 0.0
-
-    start_sim.rebase()
-    best_dist = _subgoal_heuristic(subgoal, start_state)
-    best_state = start_state
-    nodes_used = 0
-    owned: list[Sim | PoolSim] = []
-
-    def _cleanup(keep: Sim | PoolSim | None) -> None:
-        to_close = [s for s in owned if s is not keep and s is not start_sim]
-        owned.clear()
-        _close_branches(to_close)
-
-    def _try_macro_seq(cmds: Sequence[str]) -> tuple[Sim | PoolSim | None, State | None, float]:
-        nonlocal nodes_used, best_dist, best_state
-        if not cmds or nodes_used >= node_budget:
-            return None, None, best_dist
-        child = start_sim.fork()
-        st = start_state
-        try:
-            for c in cmds:
-                st = child.run(c)
-                if st.deaths > 0:
-                    break
-        except BaseException:
-            child.close()
-            raise
-        nodes_used += 1
-        d = _subgoal_heuristic(subgoal, st)
-        if st.deaths > 0:
-            child.close()
-            return None, st, d
-        if d < best_dist:
-            best_dist = d
-            best_state = st
-        owned.append(child)
-        return child, st, d
-
-    try:
-        heap: list[tuple[float, int, Sim | PoolSim, State, list[str]]] = []
-        seq = 1
-        heapq.heappush(heap, (round(best_dist, 4), 0, start_sim, start_state, []))
-        rem_frames = max(0, max_frames - start_state.frame)
-
-        # 1. Macro-actions: direct steer -> lazy terrain-guided steer (or observation-bound push_box).
-        if subgoal.kind in ('reach', 'checkpoint', 'finish') and rem_frames >= 30:
-            steer_frames = min(MOST, rem_frames, max(240, int(_dist3(start_state.at, subgoal.target) * 18)))
-            if steer_frames >= 30 and nodes_used < node_budget:
-                tx, _ty, tz = subgoal.target
-                steer_cmd = f'steer {steer_frames} 0 {tx:.3f},{tz:.3f}'
-                child, st, d = _try_macro_seq([steer_cmd])
-                if child is not None and st is not None:
-                    if _subgoal_satisfied(subgoal, st, base_cp):
-                        _cleanup(child)
-                        return child, st, [steer_cmd], nodes_used, 0.0
-                    if d < _subgoal_heuristic(subgoal, start_state) - 1.0:
-                        heapq.heappush(heap, (round(d, 4), seq, child, st, [steer_cmd]))
-                        seq += 1
-
-            # If direct steer didn't satisfy the subgoal, try terrain-guided multi-waypoint steer.
-            if terrain_planner is not None and nodes_used < node_budget:
-                t_cmd = terrain_planner.plan_steer_command(start_state.at, subgoal.target, rem_frames)
-                if t_cmd is not None:
-                    child, st, d = _try_macro_seq([t_cmd])
-                    if child is not None and st is not None:
-                        if _subgoal_satisfied(subgoal, st, base_cp):
-                            _cleanup(child)
-                            return child, st, [t_cmd], nodes_used, 0.0
-                        if d < _subgoal_heuristic(subgoal, start_state) - 1.0:
-                            heapq.heappush(heap, (round(d, 4), seq, child, st, [t_cmd]))
-                            seq += 1
-
-        elif subgoal.kind == 'push_box' and rem_frames >= 90 and nodes_used < node_budget:
-            push_cmds = _push_box_macro_commands(subgoal, start_state, rem_frames)
-            if push_cmds is not None:
-                child, st, d = _try_macro_seq(push_cmds)
-                if child is not None and st is not None:
-                    if _subgoal_satisfied(subgoal, st, base_cp):
-                        _cleanup(child)
-                        return child, st, list(push_cmds), nodes_used, 0.0
-                    if d < _subgoal_heuristic(subgoal, start_state) - 0.5:
-                        heapq.heappush(heap, (round(d, 4), seq, child, st, list(push_cmds)))
-                        seq += 1
-
-        # 2. Best-first beam search over discrete player key bursts (promptly closing dead branches).
-        visited: set[tuple[int, int, int, int, int]] = set()
-        while heap and nodes_used < node_budget:
-            parents: list[tuple[Sim | PoolSim, State, list[str]]] = []
-            pop_limit = max(1, min(beam_width, max(1, workers)))
-            while heap and len(parents) < pop_limit:
-                _sc, _sid, p_sim, st, cmds = heapq.heappop(heap)
-                if st.frame + step_frames > max_frames:
-                    if p_sim is not start_sim and p_sim in owned:
-                        owned.remove(p_sim)
-                        p_sim.close()
-                    continue
-                bkt = _subgoal_state_bucket(subgoal, st)
-                if bkt in visited:
-                    if p_sim is not start_sim and p_sim in owned:
-                        owned.remove(p_sim)
-                        p_sim.close()
-                    continue
-                visited.add(bkt)
-                parents.append((p_sim, st, cmds))
-            if not parents:
-                break
-
-            work_items: list[tuple[Sim | PoolSim, str, list[str]]] = []
-            for p_sim, _st, p_cmds in parents:
-                for k in ACTION_KEYS:
-                    if nodes_used + len(work_items) >= node_budget:
-                        break
-                    work_items.append((p_sim, f'step {min(step_frames, MOST)} {k}', p_cmds))
-                if nodes_used + len(work_items) >= node_budget:
-                    break
-            if not work_items:
-                break
-
-            results = _expand_batch(work_items, workers)
-            nodes_used += len(results)
-
-            # Release expanded parent handles immediately once their children are published.
-            expanded_parents = [p_sim for p_sim, _st, _cmds in parents if p_sim is not start_sim]
-            for p_sim in expanded_parents:
-                if p_sim in owned:
-                    owned.remove(p_sim)
-            _close_branches(expanded_parents)
-
-            dead_children: list[Sim | PoolSim] = []
-            for idx_r, (child, st, cmds) in enumerate(results):
-                if st.deaths > 0:
-                    dead_children.append(child)
-                    continue
-                d = _subgoal_heuristic(subgoal, st)
-                if d < best_dist:
-                    best_dist = d
-                    best_state = st
-                if _subgoal_satisfied(subgoal, st, base_cp):
-                    # Close all other children from this batch plus any remaining owned frontier.
-                    other_batch = [
-                        c for j, (c, _s, _m) in enumerate(results) if j != idx_r and c not in dead_children
-                    ]
-                    _close_branches(dead_children + other_batch)
-                    _cleanup(child)
-                    return child, st, cmds, nodes_used, 0.0
-                owned.append(child)
-                score = d + 0.002 * st.frame
-                heapq.heappush(heap, (round(score, 4), seq, child, st, cmds))
-                seq += 1
-            if dead_children:
-                _close_branches(dead_children)
-
-        _cleanup(None)
-        return None, best_state, [], nodes_used, best_dist
-    except BaseException:
-        _cleanup(None)
-        raise
+    semantics = dict(source.load_semantics() or {})
+    if not semantics.get('checkpoints'):
+        semantics['checkpoints'] = [
+            {'native_name': g.subgoal_id, 'position': g.target, 'sector_before': g.sector}
+            for g in markers
+            if g.kind == 'checkpoint'
+        ]
+    if room_goals:
+        rooms = {room['entity_id'] for room in semantics.get('rooms', ())}
+        if any(g.get('room_id') not in rooms for g in room_goals):
+            raise ValueError('room objective references a room absent from this project')
+    goals = derive_semantic_subgoals(
+        semantics,
+        route_points=source.load_route_points(),
+        room_goals=room_goals,
+        include_finish=require_finish,
+        start_sector=source.sector,
+    )
+    if require_finish:
+        if goals and goals[-1].kind == 'finish':
+            goals[-1] = replace(goals[-1], sector=markers[-1].sector)
+        else:
+            goals.append(markers[-1])
+    return goals
 
 
-def solve_level_hierarchical(
+def solve_level(
     source: Path | int | ResolvedRunInput,
     nmo: Nmo,
     game: Path,
     *,
     workers: int = 1,
     backend: str = 'auto',
-    node_budget: int = 240,
-    max_frames: int = 3600,
-    step_frames: int = 20,
+    node_budget: int | None = None,
+    max_frames: int | None = None,
+    step_frames: int | None = None,
     sector: int = 1,
     ball: str | None = None,
     room_goals: Sequence[dict[str, str]] | None = None,
+    sector_search: SectorSearch | None = None,
     subgoals: Sequence[SemanticSubgoal] | None = None,
     require_finish: bool = True,
     trace_csv: Path | None = None,
@@ -1010,154 +663,166 @@ def solve_level_hierarchical(
     run_input = (
         source
         if isinstance(source, ResolvedRunInput)
-        else resolve_run_input(source, nmo, game, sector=sector, ball=ball)
+        else resolve_run_input(source, nmo, game, sector=sector, ball=ball, outputs=(trace_csv,))
     )
-    semantics = run_input.load_semantics()
-    route_points = run_input.load_route_points()
-
-    goal_list = (
-        list(subgoals)
-        if subgoals is not None
-        else derive_semantic_subgoals(
-            semantics,
-            route_points=route_points,
-            room_goals=room_goals,
-            include_finish=require_finish,
-        )
-    )
-    if not goal_list:
-        raise ValueError(
-            'no semantic subgoals derived (provide a project dir with gameplay_semantics.json/'
-            'route_points.json or explicit subgoals)'
-        )
-
+    bounded = any(value is not None for value in (node_budget, max_frames, step_frames))
+    if (
+        sector_search is not None
+        and bounded
+        and (sector_search.tries != 20000 or sector_search.seeds != 1 or sector_search.beam != 1)
+    ):
+        raise ValueError('choose a per-sector trial budget or a global node/frame budget')
+    last_sector = sector_search.last if sector_search else None
+    if bounded:
+        sector_search = None
+    if (
+        sector_search is None
+        and not bounded
+        and run_input.level_id is not None
+        and subgoals is None
+        and room_goals is None
+    ):
+        sector_search = SectorSearch()
+    node_budget = 240 if node_budget is None else node_budget
+    max_frames = None if sector_search else (3600 if max_frames is None else max_frames)
+    step_frames = 20 if step_frames is None else step_frames
     eff_backend = resolve_backend(nmo, backend)
     eff_workers = max(1, int(workers)) if eff_backend == 'pool' else 1
-
-    t0 = time.perf_counter()
-    total_nodes = 0
-    solved_commands: list[str] = []
-    subgoal_reports: list[dict[str, Any]] = []
-    all_solved = True
-    final_state: State | None = None
-    terrain_planner = _LazyTerrainPlanner(run_input.level_nmo, nmo)
-
-    with tempfile.TemporaryDirectory(prefix='semantic-solver-') as td:
-        sim = Sim.start(
+    start = time.perf_counter()
+    with tempfile.TemporaryDirectory(prefix='ballance-solve-') as td:
+        solver = Solver(
             nmo,
             run_input.game,
-            run_input.level_nmo,
+            run_input.level_id or run_input.level_nmo,
             Path(td),
-            sector=run_input.sector,
-            ball=run_input.ball,
+            log=lambda _: None,
             backend=eff_backend,
             workers=eff_workers,
-            runtime_files=run_input.runtime_files,
+            run_input=run_input,
         )
-        cur_sim: Sim | PoolSim = sim
-        try:
-            for sg in goal_list:
-                remaining_budget = max(0, node_budget - total_nodes)
-                win_sim, best_st, sg_cmds, used, best_dist = _solve_one_subgoal_sim(
-                    cur_sim,
-                    sg,
-                    workers=eff_workers,
-                    node_budget=remaining_budget,
-                    max_frames=max_frames,
-                    step_frames=step_frames,
-                    terrain_planner=terrain_planner,
+        if subgoals is not None:
+            goals = list(subgoals)
+            if not goals:
+                raise ValueError('explicit goal plan is empty')
+        elif sector_search is None or run_input.sidecar_trusted or room_goals:
+            goals = _level_goals(run_input, solver, room_goals, require_finish=require_finish)
+            if not goals:
+                raise ValueError(
+                    'no semantic subgoals derived from the supplied objectives or project'
                 )
-                total_nodes += used
-                if win_sim is None:
-                    all_solved = False
-                    subgoal_reports.append(
-                        {
-                            'subgoal_id': sg.subgoal_id,
-                            'kind': sg.kind,
-                            'status': 'inconclusive',
-                            'nodes_used': used,
-                            'best_distance': round(best_dist, 3),
-                            'reached_frame': best_st.frame,
-                        }
-                    )
-                    final_state = best_st
-                    break
-                if win_sim is not cur_sim:
-                    cur_sim.close()
-                cur_sim = win_sim
-                solved_commands.extend(sg_cmds)
-                final_state = best_st
-                subgoal_reports.append(
-                    {
-                        'subgoal_id': sg.subgoal_id,
-                        'kind': sg.kind,
-                        'status': 'solved',
-                        'nodes_used': used,
-                        'commands': len(sg_cmds),
-                        'reached_frame': best_st.frame,
-                    }
-                )
-        finally:
-            cur_sim.close()
-
-    solve_s = round(time.perf_counter() - t0, 3)
-
-    if not all_solved:
-        return {
-            'status': 'inconclusive',
-            'verdict': 'INCONCLUSIVE (budget exhausted)',
-            'level': str(run_input.level_nmo),
-            'nmo_sha256': run_input.nmo_sha256,
-            'backend': eff_backend,
-            'workers': eff_workers,
-            'run_input': run_input.to_metadata_dict(),
-            'node_budget': node_budget,
-            'nodes_expanded': total_nodes,
-            'max_frames': max_frames,
-            'solve_seconds': solve_s,
-            'peak_rss_bytes': None,
-            'sector_completed': False,
-            'level_finished': False,
-            'subgoals': [sg.to_dict() for sg in goal_list],
-            'subgoal_results': subgoal_reports,
-            'commands': solved_commands,
-            'replay': None,
-        }
-
-    # Verify the `.nmo` file on disk has not changed since resolution, then run fresh replay!
-    run_input.verify_pinned_digest()
-    replay = replay_commands_fresh_world(
-        nmo,
-        run_input.game,
-        run_input.level_nmo,
-        solved_commands,
-        sector=run_input.sector,
-        ball=run_input.ball,
-        subgoals=goal_list,
-        require_finish=require_finish,
-        expected_final_position=final_state.at if final_state is not None else None,
-        runtime_files=run_input.runtime_files,
-        expected_sha256=run_input.nmo_sha256,
-        trace_csv=trace_csv,
-    )
-    verified = bool(replay['replay_verified'])
-    return {
-        'status': 'passed' if verified else 'failed',
-        'verdict': 'PASS' if verified else 'REPLAY_MISMATCH',
+        else:
+            goals = []
+        opts = sector_search or SectorSearch()
+        if last_sector is not None:
+            if not run_input.sector <= last_sector <= len(solver.markers):
+                raise ValueError('last sector is outside the requested level')
+            if last_sector < len(solver.markers):
+                if subgoals is not None and any(
+                    g.sector > last_sector or g.kind == 'finish' for g in goals
+                ):
+                    raise ValueError('explicit goal falls beyond the requested last sector')
+                if subgoals is None:
+                    goals = [g for g in goals if g.sector <= last_sector and g.kind != 'finish']
+                require_finish = False
+        if subgoals is not None and require_finish and not any(g.kind == 'finish' for g in goals):
+            goals.append(solver.markers[-1])
+        if not goals and sector_search is None:
+            raise ValueError('the requested sector range contains no goals')
+        plan = GoalPlan(tuple(goals), node_budget, max_frames, step_frames) if goals else None
+        if plan and sector_search and opts.beam > 1:
+            raise ValueError('carrying multiple sector exits requires a checkpoint-only route')
+        solution = solver.solve(
+            first=run_input.sector,
+            plan=plan,
+            search_marker_sectors=bool(sector_search and plan),
+            last=opts.last,
+            tries=opts.tries,
+            seeds=opts.seeds,
+            sector_beam=opts.beam,
+            shorten=not opts.quick,
+            sure=not opts.quick,
+            race=not opts.quick,
+        )
+        if sector_search and not plan:
+            require_finish = last_sector is None or last_sector == len(solver.goals)
+    commands = [cmd for leg in solution.legs for cmd in leg.commands]
+    if sector_search and goals:
+        strategy = 'sector_and_authored_goals'
+    elif sector_search:
+        strategy = 'retail_autoplay_solver' if run_input.level_id is not None else 'sector_search'
+    else:
+        strategy = 'semantic_hierarchical'
+    result: dict[str, Any] = {
+        'strategy': strategy,
         'level': str(run_input.level_nmo),
         'nmo_sha256': run_input.nmo_sha256,
         'backend': eff_backend,
         'workers': eff_workers,
         'run_input': run_input.to_metadata_dict(),
-        'node_budget': node_budget,
-        'nodes_expanded': total_nodes,
-        'max_frames': max_frames,
-        'solve_seconds': solve_s,
-        'peak_rss_bytes': None,
-        'sector_completed': bool(replay['sector_completed']),
-        'level_finished': bool(replay['level_finished']),
-        'subgoals': [sg.to_dict() for sg in goal_list],
-        'subgoal_results': subgoal_reports,
-        'commands': solved_commands,
-        'replay': replay,
+        'solve_seconds': round(time.perf_counter() - start, 3),
+        'commands': commands,
+        'opening': solution.opening if sector_search else [],
+        'subgoals': [goal.to_dict() for goal in goals],
+        'sector_completed': False,
+        'subgoals_completed': False,
+        'level_finished': False,
+        'replay': None,
     }
+    if sector_search and not goals:
+        result.update(
+            level_id=run_input.level_id,
+            sectors_passed=[leg.sector for leg in solution.legs],
+            sectors_missed=solution.missed,
+        )
+    else:
+        goal_nodes = sum(r.nodes for r in solution.goal_results if r.nodes is not None)
+        result.update(
+            peak_rss_bytes=None, subgoal_results=[r.to_dict() for r in solution.goal_results]
+        )
+        if sector_search:
+            result.update(goal_node_budget=node_budget, goal_nodes_expanded=goal_nodes)
+        else:
+            result.update(node_budget=node_budget, nodes_expanded=goal_nodes, max_frames=max_frames)
+    if sector_search:
+        result['tries_per_sector'] = sector_search.tries
+    if solution.missed or not solution.legs:
+        return {**result, 'status': 'inconclusive', 'verdict': 'INCONCLUSIVE (budget exhausted)'}
+
+    run_input.verify_pinned_digest()
+    state = solution.final_state
+    assert state is not None
+    min_cp = max(0, len(solution.legs) - int(solution.finished)) if sector_search and not goals else 0
+    replay = replay_commands_fresh_world(
+        nmo,
+        run_input.game,
+        run_input.level_nmo,
+        commands,
+        sector=run_input.sector,
+        ball=run_input.ball,
+        subgoals=goals,
+        require_finish=require_finish,
+        min_checkpoints=min_cp,
+        expected_state=state if sector_search else None,
+        expected_final_position=state.at,
+        expected_sha256=run_input.nmo_sha256,
+        run_input=run_input,
+        max_frames=plan.max_frames if plan else None,
+        trace_csv=trace_csv,
+    )
+    verified = replay['replay_verified']
+    result.update(
+        status='passed' if verified else 'failed',
+        verdict='PASS' if verified else 'REPLAY_MISMATCH',
+        replay=replay,
+        sector_completed=replay['sector_completed'],
+        level_finished=replay['level_finished'],
+        subgoals_completed=replay['subgoals_completed'],
+        objective=dict(
+            subgoals=result['subgoals'], require_finish=require_finish, min_checkpoints=min_cp
+        ),
+    )
+    return result
+
+
+# Historical entry point used by integrations and existing route verification scripts.
+solve_level_hierarchical = solve_level

@@ -42,6 +42,7 @@ from ballance.verify.camera_occlusion import (  # noqa: E402
 from ballance.verify.semantic_solver import (  # noqa: E402
     benchmark_room_solver_throughput,
     derive_semantic_subgoals,
+    SemanticSubgoal,
     replay_commands_fresh_world,
     solve_level_hierarchical,
     supports_checkpoint_pool,
@@ -106,6 +107,44 @@ def _scene_box(
         at=((x0 + x1) * 0.5, (y0 + y1) * 0.5, (z0 + z1) * 0.5),
         visible=visible,
     )
+
+
+def _room_route():
+    return {
+        'schema_version': 1,
+        'name': 'Phase6RoomUnit',
+        'start': {'x': 0.0, 'z': 0.0, 'heading': '+x'},
+        'sectors': [
+            [
+                {'road': 10},
+                {
+                    'id': 'r1',
+                    'room': {
+                        'tile_size': 7.5,
+                        'entry_tile': 't0',
+                        'exit_tile': 't2',
+                        'tiles': [
+                            {'id': 't0', 'gx': 0, 'gz': 0},
+                            {'id': 't1', 'gx': 1, 'gz': 0},
+                            {'id': 't2', 'gx': 2, 'gz': 0},
+                            {'id': 't3', 'gx': 1, 'gz': 1},
+                            {'id': 't4', 'gx': 1, 'gz': -1},
+                        ],
+                        'links': [
+                            {'u': 't0', 'v': 't1', 'dir': '+x', 'kind': 'open'},
+                            {'u': 't1', 'v': 't2', 'dir': '+x', 'kind': 'open'},
+                            {'u': 't4', 'v': 't1', 'dir': '+z', 'kind': 'open'},
+                            {'u': 't1', 'v': 't3', 'dir': '+z', 'kind': 'push_opening'},
+                        ],
+                        'stoppers': [{'id': 'stop_n', 'tile': 't1', 'side': '+z'}],
+                        'boxes': [{'id': 'b1', 'tile': 't1'}],
+                    },
+                },
+                {'road': 10},
+            ],
+            [{'road': 10}],
+        ],
+    }
 
 
 class Phase6UnitTests(unittest.TestCase):
@@ -239,41 +278,7 @@ class Phase6UnitTests(unittest.TestCase):
         self.assertGreater(max_abs_z, 4.0)
 
     def test_m62_and_m63_semantic_subgoals_and_invariants_derivation(self) -> None:
-        route = {
-            'schema_version': 1,
-            'name': 'Phase6RoomUnit',
-            'start': {'x': 0.0, 'z': 0.0, 'heading': '+x'},
-            'sectors': [
-                [
-                    {'road': 10},
-                    {
-                        'id': 'r1',
-                        'room': {
-                            'tile_size': 7.5,
-                            'entry_tile': 't0',
-                            'exit_tile': 't2',
-                            'tiles': [
-                                {'id': 't0', 'gx': 0, 'gz': 0},
-                                {'id': 't1', 'gx': 1, 'gz': 0},
-                                {'id': 't2', 'gx': 2, 'gz': 0},
-                                {'id': 't3', 'gx': 1, 'gz': 1},
-                                {'id': 't4', 'gx': 1, 'gz': -1},
-                            ],
-                            'links': [
-                                {'u': 't0', 'v': 't1', 'dir': '+x', 'kind': 'open'},
-                                {'u': 't1', 'v': 't2', 'dir': '+x', 'kind': 'open'},
-                                {'u': 't4', 'v': 't1', 'dir': '+z', 'kind': 'open'},
-                                {'u': 't1', 'v': 't3', 'dir': '+z', 'kind': 'push_opening'},
-                            ],
-                            'stoppers': [{'id': 'stop_n', 'tile': 't1', 'side': '+z'}],
-                            'boxes': [{'id': 'b1', 'tile': 't1'}],
-                        },
-                    },
-                    {'road': 10},
-                ],
-                [{'road': 10}],
-            ],
-        }
+        route = _room_route()
         with tempfile.TemporaryDirectory(prefix='m62-sem-') as td:
             pdir = Path(td) / 'proj'
             self.assertEqual(route_build.build(route, pdir, None, 'Phase6RoomUnit'), 0)
@@ -365,6 +370,52 @@ class Phase6UnitTests(unittest.TestCase):
     'Set NMO_TEST_CLI, BALLANCE_GAME_DIR, and BALLANCE_ELEMENTS_DIR for live Phase 6 tests',
 )
 class Phase6LiveTests(unittest.TestCase):
+    def test_room_body_binding_and_starting_in_second_sector(self) -> None:
+        from ballance.runtime import resolve_run_input
+        from ballance.verify.bodies import bind_box
+        from ballance.runtime.control import replay_control_commands
+
+        nmo, game = Nmo(NMO_BIN), Path(GAME_DIR)
+        with tempfile.TemporaryDirectory() as td:
+            folder = Path(td) / 'room'
+            route = _room_route()
+            route['sectors'][0][1]['room']['boxes'].append({'id': 'b2', 'tile': 't3'})
+            route_build.build(route, folder, Path(ELEMENTS_DIR), 'TwoBoxes')
+            world = resolve_run_input(folder, nmo, game)
+            boxes = world.load_semantics()['rooms'][0]['boxes']
+            initial = replay_control_commands(
+                nmo, game, world.level_nmo, [], run_input=world
+            ).opening_state
+            ids = [bind_box(initial, b['native_name'], tuple(b['spawn_position'])) for b in boxes]
+            self.assertNotIn(None, ids)
+            self.assertEqual(len(set(ids)), 2)
+            rules = derive_anti_cheese_invariants(world.load_semantics())
+            blocked = [rule for rule in rules if rule.kind == 'blocked_push']
+            self.assertEqual(
+                {r.body_spawn for r in blocked}, {tuple(b['spawn_position']) for b in boxes}
+            )
+            self.assertEqual(
+                derive_anti_cheese_invariants(world.load_semantics(), start_sector=2), []
+            )
+            coverage = fuzz_anti_cheese(
+                world, nmo, game, invariants=blocked, episodes=1, steps_per_episode=1, step_frames=2
+            )
+            self.assertEqual(coverage['verdict'], 'CLEAN_UNDER_BUDGET', coverage)
+            goal = SemanticSubgoal(
+                'observed-box',
+                'push_box',
+                tuple(boxes[0]['spawn_position']),
+                box_name=boxes[0]['native_name'],
+                box_spawn=tuple(boxes[0]['spawn_position']),
+            )
+            solved = solve_level_hierarchical(
+                world, nmo, game, subgoals=[goal], node_budget=0, require_finish=False
+            )
+            self.assertTrue(solved['replay']['replay_verified'])
+            remaining = solve_level_hierarchical(folder, nmo, game, sector=2, node_budget=60)
+            self.assertEqual(remaining['verdict'], 'PASS', remaining)
+            self.assertEqual([sg['kind'] for sg in remaining['subgoals']], ['finish'])
+
     def test_m62_live_benchmark_hierarchical_solve_replay_and_budget_exhausted(self) -> None:
         assert NMO_BIN is not None and GAME_DIR is not None and ELEMENTS_DIR is not None
         os.environ.setdefault('NMO_DATA_DIR', str(REPO_ROOT / 'data'))
@@ -563,6 +614,46 @@ class Phase6LiveTests(unittest.TestCase):
             sout = json.loads(sbuf.getvalue())
             self.assertEqual(sout['verdict'], 'PASS')
             self.assertTrue(sout['replay']['replay_verified'])
+            root = Path(td)
+            (root / 'route.json').write_text(json.dumps(route), encoding='utf-8')
+            spec = root / 'pipeline.json'
+            spec.write_text(
+                json.dumps(
+                    {
+                        'route': 'route.json',
+                        'out': 'release',
+                        'elements': ELEMENTS_DIR,
+                        'pack': {'compress': 9},
+                        'solve': {'node_budget': 120},
+                        'fuzz': {'episodes': 1},
+                    }
+                ),
+                encoding='utf-8',
+            )
+            packed = io.StringIO()
+            with redirect_stdout(packed):
+                cli.main(['pipeline', str(spec), '--nmo', NMO_BIN, '--game', GAME_DIR, '--json'])
+            stages = json.loads(packed.getvalue())['stages']
+            self.assertTrue(stages['solve']['replay_verified'], stages)
+            for stage in ('solve', 'fuzz'):
+                self.assertEqual(stages[stage]['nmo_sha256'], stages['pack']['nmo_sha256'])
+            raw = io.StringIO()
+            with redirect_stdout(raw):
+                code = cli.main(
+                    [
+                        'solve',
+                        str(root / 'release' / 'Level_01.NMO'),
+                        '--nmo',
+                        NMO_BIN,
+                        '--game',
+                        GAME_DIR,
+                        '--budget',
+                        '120',
+                        '--json',
+                    ]
+                )
+            self.assertEqual(code, 0, raw.getvalue())
+            self.assertTrue(json.loads(raw.getvalue())['replay']['replay_verified'])
 
 
 if __name__ == '__main__':
