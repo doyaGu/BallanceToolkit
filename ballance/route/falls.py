@@ -14,6 +14,7 @@ from ..core.obj import Box, read_obj, subtract_box as subtract, write_box
 from ..core.geometry import number
 from ..core.project import mesh_owners, object_mesh
 from ..game.measures import FALL_BOTTOM, FALL_MARGIN, FALL_STEP, FALL_TILE, FALL_TOP
+from .departure import ball_keepout_boxes
 
 Point3 = tuple[float, float, float]
 
@@ -166,6 +167,13 @@ def surface_cells(objects, out, tile):
     return [((i + 0.5) * tile, y, (j + 0.5) * tile) for (i, j), y in lows.items()]
 
 
+def _subtract_boxes(boxes: list[Box], keepouts: list[Box]) -> list[Box]:
+    out = list(boxes)
+    for keep in keepouts:
+        out = [part for box in out for part in subtract(box, keep)]
+    return out
+
+
 def _apply_keepouts(boxes: list[Box], keepouts: list[dict]) -> list[Box]:
     """Validate authored recovery keepout volumes and subtract them from fall boxes."""
     out = list(boxes)
@@ -197,6 +205,7 @@ def write_fall_zones(
     Phase 2B layered support + timing-budgeted inter-layer anti-skip zones.
     The audit lists exact invisible boxes in [x0,x1,y0,y1,z0,z1] order.
     """
+    balloon_keepouts = ball_keepout_boxes(getattr(layout, 'balloon', None))
     use_layered = (
         isinstance(policy, dict)
         and (policy.get('mode') == 'layered' or bool(policy.get('layered')))
@@ -252,6 +261,7 @@ def write_fall_zones(
             margin,
         )
         under_boxes = _apply_keepouts(under_boxes, cfg.get('keepouts', []))
+        under_boxes = _subtract_boxes(under_boxes, balloon_keepouts)
 
         report = plan_layered_death_zones(
             objects,
@@ -276,6 +286,7 @@ def write_fall_zones(
     if policy is None:
         cells = surface_cells(objects, out, FALL_TILE)
         boxes = fall_boxes(cells if cells else floor_points(objects, out))
+        boxes = _subtract_boxes(boxes, balloon_keepouts)
     else:
         if not isinstance(policy, dict) or set(policy) - {
             'tile',
@@ -305,6 +316,7 @@ def write_fall_zones(
             opts['margin'],
         )
         boxes = _apply_keepouts(boxes, policy.get('keepouts', []))
+        boxes = _subtract_boxes(boxes, balloon_keepouts)
     if extra_boxes:
         boxes = list(boxes) + list(extra_boxes)
     meshes = []

@@ -43,6 +43,7 @@ from ..game.death_zone_timing import (
     evaluate_death_slab_timing,
 )
 from ..game.measures import BALL_RADIUS
+from .departure import ball_keepout_boxes
 from .ir.specs import PIECE_CATALOG
 
 # Worst-case rotated radius-2 ball half-AABB: 2 * sqrt(3) = 3.464u -> 4.0u conservative pad.
@@ -324,6 +325,16 @@ def collect_legal_corridors(
                             ),
                         }
                     )
+
+        for idx, bx in enumerate(ball_keepout_boxes(getattr(layout, 'balloon', None))):
+            corridors.append(
+                {
+                    'id': f'balloon_departure:{idx}',
+                    'kind': 'balloon_departure',
+                    'owner': 'PE_Balloon_01',
+                    'box': bx,
+                }
+            )
 
     if isinstance(policy, dict):
         for idx, entry in enumerate(policy.get('keepouts', ())):

@@ -184,6 +184,27 @@ class DeathZoneTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'reason'):
                 write_fall_zones(objects, folder, {'keepouts': [{'box': [0, 1, 0, 1, 0, 1]}]})
 
+    def test_finish_balloon_departure_corridor_is_carved_out_of_upper_death_zones(self):
+        from types import SimpleNamespace
+
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            # Upper deck ahead of the finish balloon generates a death box at Y=[-75, -55].
+            write_box(folder / 'upper.obj', (-20, 20, -37, -36, -100, -75))
+            objects = [level_object('Upper_Floor', 'upper.obj', [0, 0, 0], ['Phys_Floors'])]
+            layout = SimpleNamespace(balloon=((0.0, -80.4, -67.08), (0.0, -1.0)))
+            policy = {'tile': 25, 'clearance': 18, 'quantum': 5, 'depth': 20, 'margin': 80}
+            write_fall_zones(objects, folder, policy, layout=layout)
+            boxes = json.loads((folder / 'death_zones.json').read_text())['boxes']
+            # Balloon carries the ball forward in -Z around (0, -78..-72, -87); must stay clear.
+            self.assertFalse(
+                any(
+                    b[0] < 0 < b[1] and b[2] < -74.0 < b[3] and b[4] < -87.0 < b[5]
+                    for b in boxes
+                ),
+                f'balloon departure corridor still obstructed: {boxes}',
+            )
+
 
 if __name__ == '__main__':
     unittest.main()

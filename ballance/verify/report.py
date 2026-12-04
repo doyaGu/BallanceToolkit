@@ -78,6 +78,7 @@ def _play_report(result: Play, folder: Path, sector: int) -> dict:
     passed = (
         finish is not None
         and not result.falls
+        and not result.departure_falls
         and (expected is None or len(checkpoints) == expected)
     )
     return {
@@ -89,6 +90,7 @@ def _play_report(result: Play, folder: Path, sector: int) -> dict:
         if finish is not None
         else None,
         'falls_before_finish': result.falls,
+        'falls_during_departure': result.departure_falls,
         'checkpoints': checkpoints,
         'setup_checkpoints': [
             frame
@@ -315,9 +317,11 @@ def _gate_play(ctx: VerifyContext) -> dict:
 def _fmt_play(check: dict[str, Any]) -> tuple[str, list[str]]:
     if 'finished_frame' not in check:
         return default_summary_formatter(check)
+    departure_falls = check.get('falls_during_departure') or []
+    extra = f', {len(departure_falls)} departure falls' if departure_falls else ''
     return (
         f'finish {check["finished_frame"]}, {len(check["checkpoints"])} checkpoints, '
-        f'{len(check["falls_before_finish"])} falls, '
+        f'{len(check["falls_before_finish"])} falls{extra}, '
         f'{check["missed_rewards"]} rewards not reached',
         [],
     )

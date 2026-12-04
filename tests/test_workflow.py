@@ -279,6 +279,12 @@ class WorkflowTests(unittest.TestCase):
             result = read_run(folder, 1000)
             self.assertEqual(result.finished, 500)
             self.assertEqual(result.falls, [])
+            self.assertEqual(result.departure_falls, [600])
+            from ballance.verify.report import _play_report
+
+            summary = _play_report(result, folder, 1)
+            self.assertEqual(summary['status'], 'failed')
+            self.assertEqual(summary['falls_during_departure'], [600])
             self.assertEqual(len(result.trace), 2)
             self.assertEqual([r['reached'] for r in result.rewards], [True, False])
             self.assertEqual(result.missed[0][2], 90)

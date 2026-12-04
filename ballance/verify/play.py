@@ -33,6 +33,7 @@ from .resources import dependency_paths, check as resource_check
 STEER_FROM = _runtime_control.STEER_FROM
 STILL = 0.02  # the ball moves less than this in a frame: it stands still
 STALL = 60  # frames standing still worth telling of
+FINISH_DEPARTURE_FRAMES = 600  # ~10s native PE_Balloon flight before End Level
 REACH = 4.0  # the ball takes a reward its middle comes this near
 REWARDS = ('P_Extra_Point', 'P_Extra_Life')
 EVENTS = ('Checkpoint reached', 'Level_Finish', 'Ball Off')
@@ -78,6 +79,18 @@ class Play:
             frame
             for frame, what in self.events
             if what == 'Ball Off' and (finish is None or frame < finish)
+        ]
+
+    @property
+    def departure_falls(self) -> list[int]:
+        finish = self.finished
+        if finish is None:
+            return []
+        end = finish + FINISH_DEPARTURE_FRAMES
+        return [
+            frame
+            for frame, what in self.events
+            if what == 'Ball Off' and finish <= frame <= end
         ]
 
 
