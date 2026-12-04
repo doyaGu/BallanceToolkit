@@ -71,6 +71,7 @@ class GoalPlan:
     node_budget: int = 240
     max_frames: int | None = 3600
     step_frames: int = 20
+    beam_width: int = 1
 
     def __post_init__(self) -> None:
         if not self.goals:
@@ -79,8 +80,11 @@ class GoalPlan:
             self.node_budget < 0
             or (self.max_frames is not None and self.max_frames < 0)
             or not 1 <= self.step_frames <= MOST
+            or self.beam_width < 1
         ):
-            raise ValueError('budgets must be non-negative and step_frames must be in 1..10000')
+            raise ValueError(
+                'budgets must be non-negative, step_frames in 1..10000, and beam_width >= 1'
+            )
 
 
 def _dist3(a: Sequence[float], b: Sequence[float]) -> float:
@@ -167,8 +171,14 @@ def _subgoal_heuristic(subgoal: SemanticSubgoal, state: State) -> float:
 class TerrainPlanner:
     """Lazily builds `autoplay.space.ground` + clearance map once per solve if needed."""
 
-    def __init__(self, load_scene: Callable[[], list[SceneObject]]) -> None:
+    def __init__(
+        self,
+        load_scene: Callable[[], list[SceneObject]],
+        *,
+        load_terrain: Callable[[], Terrain] | None = None,
+    ) -> None:
         self._load_scene = load_scene
+        self._load_terrain = load_terrain
         self._loaded = False
         self._terrain: Terrain | None = None
         self._clearance: dict[tuple[int, int, int], float] | None = None
@@ -184,8 +194,11 @@ class TerrainPlanner:
         if not self._loaded:
             self._loaded = True
             try:
-                scene_objs = self._load_scene()
-                self._terrain = autoplay_space.ground(scene_objs)
+                if self._load_terrain is not None:
+                    self._terrain = self._load_terrain()
+                else:
+                    scene_objs = self._load_scene()
+                    self._terrain = autoplay_space.ground(scene_objs)
                 if self._terrain.layers:
                     self._clearance = autoplay_search.clearance(self._terrain)
             except Exception:
@@ -489,6 +502,12 @@ def search_goal(
                 if subgoal_satisfied(subgoal, st, base_cp):
                     _cleanup(child)
                     return child, st, cmds, nodes_used, 0.0
+                if (
+                    st.frame + step_frames > max_frames
+                    or subgoal_state_bucket(subgoal, st) in visited
+                ):
+                    dead_children.append(child)
+                    continue
                 score = d + 0.002 * st.frame
                 heapq.heappush(heap, (round(score, 4), seq, child, st, cmds))
                 seq += 1

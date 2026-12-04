@@ -15,10 +15,10 @@ Strict verdict semantics:
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, closing
 import csv
 from dataclasses import asdict, dataclass, replace
-from itertools import groupby
 import math
 from pathlib import Path
 import random
@@ -405,19 +405,56 @@ class UnobservedEpisode(ValueError):
     """A required observation could not be identified in the recorded frames."""
 
 
-def _body_frames(path: Path) -> Iterator[tuple[int, dict[int, tuple[str, Point3]]]]:
+_BALL_ENTITY_NAME_SET = frozenset(BALL_ENTITY_NAMES.values())
+
+
+def _body_frames(
+    path: Path,
+    *,
+    wanted_names: frozenset[str] | None = None,
+    match_generic_boxes: bool = False,
+    min_frame: int = 0,
+) -> Iterator[tuple[int, dict[int, tuple[str, Point3]]]]:
+    """Stream per-frame body positions from `--physics-log` CSV using indexed row reads.
+
+    When `wanted_names` is supplied, rows for unrelated entities (and frames strictly
+    below `min_frame`) are skipped before `float()` conversion while preserving exact
+    frame boundaries.
+    """
     with path.open(encoding='utf-8', newline='') as stream:
-        for frame, samples in groupby(csv.DictReader(stream), key=lambda row: int(row['frame'])):
-            yield (
-                frame,
-                {
-                    int(row['id']): (
-                        row['name'],
-                        (float(row['m12']), float(row['m13']), float(row['m14'])),
-                    )
-                    for row in samples
-                },
+        reader = csv.reader(stream)
+        header = next(reader, None)
+        if not header:
+            return
+        idx_frame = header.index('frame')
+        idx_id = header.index('id')
+        idx_name = header.index('name')
+        idx_m12 = header.index('m12')
+        idx_m13 = header.index('m13')
+        idx_m14 = header.index('m14')
+
+        cur_frame: int | None = None
+        cur_bodies: dict[int, tuple[str, Point3]] = {}
+        for row in reader:
+            frame = int(row[idx_frame])
+            if frame < min_frame:
+                continue
+            if cur_frame is None:
+                cur_frame = frame
+            elif frame != cur_frame:
+                yield cur_frame, cur_bodies
+                cur_frame = frame
+                cur_bodies = {}
+            name = row[idx_name]
+            if wanted_names is not None and name not in wanted_names:
+                if not (match_generic_boxes and name.startswith('P_Box_MF')):
+                    continue
+            cur_bodies[int(row[idx_id])] = (
+                name,
+                (float(row[idx_m12]), float(row[idx_m13]), float(row[idx_m14])),
             )
+        if cur_frame is not None:
+            yield cur_frame, cur_bodies
 
 
 def _scan_episode(
@@ -460,11 +497,22 @@ def _scan_episode(
         if prev.deaths or prev.finished:
             raise UnobservedEpisode('setup ended in a terminal state')
         # The IVP log uses the same entity IDs as bodies 2 and logs after each frame.
-        frames = _body_frames(trace)
+        has_body_rules = any(r.body_name for r in rules)
+        wanted_names = _BALL_ENTITY_NAME_SET | frozenset(r.body_name for r in rules if r.body_name)
+        watch_generic_boxes = any(
+            r.body_name and r.body_spawn is not None and r.body_name.startswith('P_Box_')
+            for r in rules
+        )
+        frames = _body_frames(
+            trace,
+            wanted_names=wanted_names,
+            match_generic_boxes=watch_generic_boxes,
+            min_frame=0 if has_body_rules else prev.frame + 1,
+        )
         with closing(frames):
             sample = next(frames, None)
             while sample is not None and sample[0] <= prev.frame:
-                if any(r.body_name for r in rules):
+                if has_body_rules:
                     bind(replace(prev, bodies=sample[1]))
                 sample = next(frames, None)
             occupied = {
@@ -484,7 +532,7 @@ def _scan_episode(
                     balls = [
                         (name, pos)
                         for name, pos in bodies.values()
-                        if name in BALL_ENTITY_NAMES.values()
+                        if name in _BALL_ENTITY_NAME_SET
                     ]
                     if len(balls) != 1 and any(
                         r.kind in ('forbidden_zone', 'forbidden_section') for r in rules
@@ -659,6 +707,11 @@ def fuzz_anti_cheese(
                 base = sim.state
             if base.deaths or base.finished:
                 raise UnobservedEpisode('setup ended in a terminal state')
+            scan_pool = (
+                stack.enter_context(ThreadPoolExecutor(max_workers=eff_workers))
+                if eff_workers > 1
+                else None
+            )
             for start in range(0, episodes_budget, eff_workers):
                 batch = [
                     _generate_adversarial_episode(
@@ -698,51 +751,73 @@ def fuzz_anti_cheese(
                         outcomes[0] = child.state
                     finally:
                         child.close()
-                for i, last in sorted(outcomes.items()):
-                    total_frames += last.frame - base.frame
-                    cmds = batch[i]
-                    observed, hit = _scan_episode(run_input, nmo, cmds, setup_list, inv_list)
-                    if (last.frame, last.deaths, last.finished, last.checkpoints, last.ball) != (
-                        observed.frame,
-                        observed.deaths,
-                        observed.finished,
-                        observed.checkpoints,
-                        observed.ball,
-                    ) or math.dist(last.at, observed.at) > 0.001:
-                        replay_mismatches += 1
-                        continue
-                    episodes_completed += 1
-                    if hit is None:
-                        continue
-                    rule = next(r for r in inv_list if r.invariant_id == hit['invariant_id'])
-                    prefix = cmds[: hit['command_index'] + 1]
-                    confirmed = _confirm_breach_fresh_world(
-                        nmo,
-                        run_input.game,
-                        level_nmo,
-                        prefix,
-                        rule,
-                        sector=run_input.sector,
-                        ball=run_input.ball,
-                        setup_commands=setup_list,
-                        run_input=run_input,
-                    )
-                    if confirmed != hit:
-                        replay_mismatches += 1
-                        continue
-                    confirmed_breaches.append(
-                        {
-                            **confirmed,
-                            'episode': start + i,
-                            'description': rule.description,
-                            'setup_commands': list(setup_list),
-                            'episode_commands': list(prefix),
-                            'commands': setup_list + list(prefix),
-                            'replay_verified': True,
-                        }
-                    )
-                    if stop_on_first_breach:
-                        break
+                ordered_indices = sorted(outcomes)
+                scan_futures = (
+                    {
+                        i: scan_pool.submit(
+                            _scan_episode, run_input, nmo, batch[i], setup_list, inv_list
+                        )
+                        for i in ordered_indices
+                    }
+                    if scan_pool is not None and len(ordered_indices) > 1
+                    else None
+                )
+                try:
+                    for i in ordered_indices:
+                        last = outcomes[i]
+                        total_frames += max(0, last.frame - base.frame)
+                        cmds = batch[i]
+                        if scan_futures is not None:
+                            observed, hit = scan_futures[i].result()
+                        else:
+                            observed, hit = _scan_episode(
+                                run_input, nmo, cmds, setup_list, inv_list
+                            )
+                        if (last.frame, last.deaths, last.finished, last.checkpoints, last.ball) != (
+                            observed.frame,
+                            observed.deaths,
+                            observed.finished,
+                            observed.checkpoints,
+                            observed.ball,
+                        ) or math.dist(last.at, observed.at) > 0.001:
+                            replay_mismatches += 1
+                            continue
+                        episodes_completed += 1
+                        if hit is None:
+                            continue
+                        rule = next(r for r in inv_list if r.invariant_id == hit['invariant_id'])
+                        prefix = cmds[: hit['command_index'] + 1]
+                        confirmed = _confirm_breach_fresh_world(
+                            nmo,
+                            run_input.game,
+                            level_nmo,
+                            prefix,
+                            rule,
+                            sector=run_input.sector,
+                            ball=run_input.ball,
+                            setup_commands=setup_list,
+                            run_input=run_input,
+                        )
+                        if confirmed != hit:
+                            replay_mismatches += 1
+                            continue
+                        confirmed_breaches.append(
+                            {
+                                **confirmed,
+                                'episode': start + i,
+                                'description': rule.description,
+                                'setup_commands': list(setup_list),
+                                'episode_commands': list(prefix),
+                                'commands': setup_list + list(prefix),
+                                'replay_verified': True,
+                            }
+                        )
+                        if stop_on_first_breach:
+                            break
+                finally:
+                    if scan_futures is not None:
+                        for fut in scan_futures.values():
+                            fut.cancel()
                 if confirmed_breaches and stop_on_first_breach:
                     break
         run_input.verify_pinned_digest()

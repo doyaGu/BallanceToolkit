@@ -50,49 +50,93 @@ RAILS = 'Phys_FloorRails'
 WALL = 4.0  # a rest beside this much higher, or less, stands as a wall by one
 
 
-def _rest(tri: np.ndarray, x: np.ndarray, z: np.ndarray, r: float):
-    """The height a ball of radius r, its middle over (x, z), rests at on
-    each triangle (-inf where it passes it by), and the upward part of the
-    face it rests on (0 on an edge or a corner)."""
+def _rest_span(tri: np.ndarray, x: np.ndarray, z: np.ndarray, r: float):
+    """Heights a ball of radius `r` over `(x, z)` rests at on each triangle:
+    `(top, under, facing)`, where `top`/`under` are `-inf`/`+inf` on miss and
+    `facing` is the upward normal component on a face contact (0 on edge/vertex).
+
+    IEEE-754 equivalent to evaluating upper rest on `tri` and negated upper rest
+    on `tri * [1, -1, 1]`, sharing triangle and edge geometry across both passes."""
     a, b, c = tri[:, 0], tri[:, 1], tri[:, 2]
-    best = np.full(len(tri), -np.inf)
+    top = np.full(len(tri), -np.inf)
+    under = np.full(len(tri), np.inf)
     facing = np.zeros(len(tri))
     with np.errstate(divide='ignore', invalid='ignore'):
-        n = np.cross(b - a, c - a)
+        ab = b - a
+        ac = c - a
+        n = np.cross(ab, ac)
         length = np.linalg.norm(n, axis=1)
         n = n / length[:, None]
         n = np.where((n[:, 1] < 0)[:, None], -n, n)
-        qx, qz = x - r * n[:, 0], z - r * n[:, 2]
-        d = (b[:, 0] - a[:, 0]) * (c[:, 2] - a[:, 2]) - (c[:, 0] - a[:, 0]) * (b[:, 2] - a[:, 2])
-        u = ((qx - a[:, 0]) * (c[:, 2] - a[:, 2]) - (c[:, 0] - a[:, 0]) * (qz - a[:, 2])) / d
-        v = ((b[:, 0] - a[:, 0]) * (qz - a[:, 2]) - (qx - a[:, 0]) * (b[:, 2] - a[:, 2])) / d
-        on = (length > 1e-9) & (n[:, 1] > 1e-3) & (u >= -1e-6) & (v >= -1e-6) & (u + v <= 1 + 1e-6)
-        y = a[:, 1] + u * (b[:, 1] - a[:, 1]) + v * (c[:, 1] - a[:, 1]) + r * n[:, 1]
-        best = np.where(on, y, best)
+        valid_face = (length > 1e-9) & (n[:, 1] > 1e-3)
+        abx, abz = ab[:, 0], ab[:, 2]
+        acx, acz = ac[:, 0], ac[:, 2]
+        aby, acy = ab[:, 1], ac[:, 1]
+        d = abx * acz - acx * abz
+        rnx, rny, rnz = r * n[:, 0], r * n[:, 1], r * n[:, 2]
+
+        # Upper face contact (n = (+nx, +ny, +nz))
+        qx, qz = x - rnx, z - rnz
+        u = ((qx - a[:, 0]) * acz - acx * (qz - a[:, 2])) / d
+        v = (abx * (qz - a[:, 2]) - (qx - a[:, 0]) * abz) / d
+        on = valid_face & (u >= -1e-6) & (v >= -1e-6) & (u + v <= 1 + 1e-6)
+        y = a[:, 1] + u * aby + v * acy + rny
+        top = np.where(on, y, top)
         facing = np.where(on, n[:, 1], facing)
+
+        # Lower face contact (mirrored normal (-nx, +ny, -nz))
+        qx_u, qz_u = x + rnx, z + rnz
+        u_u = ((qx_u - a[:, 0]) * acz - acx * (qz_u - a[:, 2])) / d
+        v_u = (abx * (qz_u - a[:, 2]) - (qx_u - a[:, 0]) * abz) / d
+        on_u = valid_face & (u_u >= -1e-6) & (v_u >= -1e-6) & (u_u + v_u <= 1 + 1e-6)
+        y_u = a[:, 1] + u_u * aby + v_u * acy - rny
+        under = np.where(on_u, y_u, under)
+
+        # Edges (shared l2, along, k2, k1, k0, root, sqrt_root)
+        r2 = r * r
         for p, q in ((a, b), (b, c), (c, a)):
             e = q - p
             l2 = (e * e).sum(axis=1)
             wx, wz = x - p[:, 0], z - p[:, 2]
             along = wx * e[:, 0] + wz * e[:, 2]
-            k2 = 1.0 - e[:, 1] ** 2 / l2
-            k1 = -2.0 * along * e[:, 1] / l2
-            k0 = wx * wx + wz * wz - along * along / l2 - r * r
+            ey = e[:, 1]
+            k2 = 1.0 - ey * ey / l2
+            k1 = -2.0 * along * ey / l2
+            k0 = wx * wx + wz * wz - along * along / l2 - r2
             root = k1 * k1 - 4.0 * k2 * k0
-            up = (-k1 + np.sqrt(root)) / (2.0 * k2)
-            t = (along + up * e[:, 1]) / l2
-            on = (l2 > 1e-12) & (k2 > 1e-9) & (root >= 0) & (t >= 0) & (t <= 1)
-            y = p[:, 1] + up
-            higher = on & (y > best)
-            best = np.where(higher, y, best)
+            sq = np.sqrt(root)
+            inv2k2 = 2.0 * k2
+            valid_e = (l2 > 1e-12) & (k2 > 1e-9) & (root >= 0)
+
+            up = (-k1 + sq) / inv2k2
+            t = (along + up * ey) / l2
+            on_t = valid_e & (t >= 0) & (t <= 1)
+            y_t = p[:, 1] + up
+            higher = on_t & (y_t > top)
+            top = np.where(higher, y_t, top)
             facing = np.where(higher, 0.0, facing)
+
+            up_m = (k1 + sq) / inv2k2
+            t_u = (along - up_m * ey) / l2
+            on_u_e = valid_e & (t_u >= 0) & (t_u <= 1)
+            y_u_e = p[:, 1] - up_m
+            lower = on_u_e & (y_u_e < under)
+            under = np.where(lower, y_u_e, under)
+
+        # Vertices (shared d2 and sqrt(r^2 - d2))
         for p in (a, b, c):
             d2 = (x - p[:, 0]) ** 2 + (z - p[:, 2]) ** 2
-            y = p[:, 1] + np.sqrt(r * r - d2)
-            higher = (d2 <= r * r) & (y > best)
-            best = np.where(higher, y, best)
+            s = np.sqrt(r2 - d2)
+            inside = d2 <= r2
+            y_t = p[:, 1] + s
+            higher = inside & (y_t > top)
+            top = np.where(higher, y_t, top)
             facing = np.where(higher, 0.0, facing)
-    return best, facing
+
+            y_u_v = p[:, 1] - s
+            lower = inside & (y_u_v < under)
+            under = np.where(lower, y_u_v, under)
+    return top, under, facing
 
 
 def rests(
@@ -117,7 +161,6 @@ def rests(
     ni, nj = np.maximum(i1 - i0 + 1, 0), np.maximum(j1 - j0 + 1, 0)
     counts = ni * nj
     ends = np.cumsum(counts)
-    mirror = np.array([1.0, -1.0, 1.0])
     found = []
     first = 0
     while first < len(triangles):
@@ -130,8 +173,7 @@ def rests(
         j = j0[which] + within % nj[which]
         x, z = (i + 0.5) * cell, (j + 0.5) * cell
         tri = triangles[which]
-        top, facing = _rest(tri, x, z, radius)
-        under = -_rest(tri * mirror, x, z, radius)[0]
+        top, under, facing = _rest_span(tri, x, z, radius)
         touched = np.isfinite(top) & np.isfinite(under)
         railed = rail[which] if rail is not None else np.zeros(len(which), bool)
         found.append(
@@ -142,14 +184,33 @@ def rests(
     if not found:
         empty = (np.zeros(0, np.int64),) * 2 + (np.zeros(0),) * 2
         return (*empty, np.zeros(0)) if with_spans else empty
-    i, j, under, top, facing, railed = (np.concatenate(part) for part in zip(*found))
-    # the spans of each column joined where they overlap: the top of each run is a rest
-    _, column = np.unique(np.stack([i, j]), axis=1, return_inverse=True)
-    column = column.reshape(-1)
-    order = np.lexsort((under, column))
-    i, j, under, top, facing, railed, column = (
-        v[order] for v in (i, j, under, top, facing, railed, column)
-    )
+    if len(found) == 1:
+        i, j, under, top, facing, railed = found[0]
+    else:
+        i, j, under, top, facing, railed = (np.concatenate(part) for part in zip(*found))
+    if len(i) == 0:
+        empty = (np.zeros(0, np.int64),) * 2 + (np.zeros(0),) * 2
+        return (*empty, np.zeros(0)) if with_spans else empty
+    # Group spans by (i, j) column and sort by `under` in a single pass.
+    i_min, i_max = int(i.min()), int(i.max())
+    j_min, j_max = int(j.min()), int(j.max())
+    if (i_max - i_min) < (1 << 31) and (j_max - j_min) < (1 << 31):
+        col_key = ((i - i_min) << 32) | (j - j_min)
+        order = np.lexsort((under, col_key))
+        i, j, under, top, facing, railed, sorted_key = (
+            v[order] for v in (i, j, under, top, facing, railed, col_key)
+        )
+        new_col = np.empty(len(sorted_key), dtype=bool)
+        new_col[0] = True
+        new_col[1:] = sorted_key[1:] != sorted_key[:-1]
+        column = np.cumsum(new_col) - 1
+    else:
+        _, column = np.unique(np.stack([i, j]), axis=1, return_inverse=True)
+        column = column.reshape(-1)
+        order = np.lexsort((under, column))
+        i, j, under, top, facing, railed, column = (
+            v[order] for v in (i, j, under, top, facing, railed, column)
+        )
     lift = column * APART
     reach = np.maximum.accumulate(top + lift)
     begins = np.ones(len(top), bool)
@@ -228,12 +289,33 @@ def ground(
     layers: dict[tuple[int, int], list[float]] = {}
     faces: dict[tuple[int, int], list[float]] = {}
     spans: dict[tuple[int, int], list[tuple[float, float]]] = {}
-    for n in np.lexsort((height, j, i)):
-        cell = (int(i[n]), int(j[n]))
-        top_h = float(height[n]) - radius
-        layers.setdefault(cell, []).append(top_h)
-        faces.setdefault(cell, []).append(float(on[n]))
-        spans.setdefault(cell, []).append((float(low[n]) - radius, top_h))
+    prev_cell: tuple[int, int] | None = None
+    cur_layers: list[float] | None = None
+    cur_faces: list[float] | None = None
+    cur_spans: list[tuple[float, float]] | None = None
+    for ci, cj, ch, co, cl in zip(
+        i.tolist(), j.tolist(), height.tolist(), on.tolist(), low.tolist()
+    ):
+        cell = (ci, cj)
+        top_h = ch - radius
+        low_h = cl - radius
+        if cell != prev_cell:
+            prev_cell = cell
+            cur_layers = layers.get(cell)
+            if cur_layers is None:
+                cur_layers = []
+                cur_faces = []
+                cur_spans = []
+                layers[cell] = cur_layers
+                faces[cell] = cur_faces
+                spans[cell] = cur_spans
+            else:
+                cur_faces = faces[cell]
+                cur_spans = spans[cell]
+        assert cur_layers is not None and cur_faces is not None and cur_spans is not None
+        cur_layers.append(top_h)
+        cur_faces.append(co)
+        cur_spans.append((low_h, top_h))
     beams: set = set()
     return Terrain(_holding(layers, faces, beams, spans), beams, {}, set(), marks, spans)
 
@@ -308,13 +390,15 @@ def room(
     """What a part by itself takes up, by cell: the highest the ball's middle
     can be under it and the lowest it can rest on it (each less the radius,
     as heights of ground are)."""
+    triangles = np.asarray(triangles, dtype=np.float64)
+    if len(triangles) == 0:
+        return {}
     lo, hi = triangles.min(axis=1), triangles.max(axis=1)
     taken: dict[tuple[int, int], tuple[float, float]] = {}
     i0 = np.ceil((lo[:, 0] - radius) / CELL - 0.5).astype(np.int64)
     i1 = np.floor((hi[:, 0] + radius) / CELL - 0.5).astype(np.int64)
     j0 = np.ceil((lo[:, 2] - radius) / CELL - 0.5).astype(np.int64)
     j1 = np.floor((hi[:, 2] + radius) / CELL - 0.5).astype(np.int64)
-    mirror = np.array([1.0, -1.0, 1.0])
     for i in range(int(i0.min()), int(i1.max()) + 1):
         for j in range(int(j0.min()), int(j1.max()) + 1):
             near = (i0 <= i) & (i <= i1) & (j0 <= j) & (j <= j1)
@@ -322,8 +406,7 @@ def room(
                 continue
             tri = triangles[near]
             x, z = np.full(len(tri), (i + 0.5) * CELL), np.full(len(tri), (j + 0.5) * CELL)
-            top = _rest(tri, x, z, radius)[0]
-            under = -_rest(tri * mirror, x, z, radius)[0]
+            top, under, _ = _rest_span(tri, x, z, radius)
             ok = np.isfinite(top) & np.isfinite(under)
             if ok.any():
                 taken[(i, j)] = (float(under[ok].min()) - radius, float(top[ok].max()) - radius)
@@ -338,93 +421,155 @@ def _holding(
     itself, a wall's top), which hold a ball only as long as it keeps on the
     line: those are kept too, and put in beams as (i, j, height)."""
     spans = spans or {}
+    layers_get = layers.get
+    spans_get = spans.get
+    near_lo, near_hi = NEAR
+    wall_h = WALL
+    steps_list = STEPS
+    across_list = ACROSS
+    flat_th = FLAT
+    side_th = SIDE
+    cradle_th = CRADLE
+    along_th = ALONG
+    slide_th = SLIDE
 
-    def beside(cell, h):
-        """The rests round one, each direction's nearest in height; where
-        there is none near, a wall if a solid span stands beside and rises
-        above h (no rest, but no void either), else None."""
-        for di, dj in STEPS:
-            other = (cell[0] + di, cell[1] + dj)
-            heights = layers.get(other, [])
-            near = [
-                (abs(hh - h), k, hh)
-                for k, hh in enumerate(heights) if NEAR[0] <= hh - h <= NEAR[1]
-            ]
-            if near:
-                yield (other, *min(near)[1:])
+    def beside(cell: tuple[int, int], h: float) -> list:
+        cx, cz = cell
+        out: list = [None] * 8
+        for idx, (di, dj) in enumerate(steps_list):
+            other = (cx + di, cz + dj)
+            heights = layers_get(other)
+            if heights:
+                best_d = 1e30
+                best_k = -1
+                best_hh = 0.0
+                has_wall_h = False
+                for k, hh in enumerate(heights):
+                    dh = hh - h
+                    if near_lo <= dh <= near_hi:
+                        ad = -dh if dh < 0.0 else dh
+                        if ad < best_d:
+                            best_d = ad
+                            best_k = k
+                            best_hh = hh
+                    elif near_hi < dh <= wall_h:
+                        has_wall_h = True
+                if best_k >= 0:
+                    out[idx] = (other, best_k, best_hh)
+                    continue
+                tall_max = -1e30
+                other_spans = spans_get(other)
+                if other_spans:
+                    for u, t in other_spans:
+                        if u <= h and t > h + wall_h and t > tall_max:
+                            tall_max = t
+                if tall_max > -1e29:
+                    out[idx] = (other, None, tall_max)
+                elif has_wall_h:
+                    out[idx] = (other, None, h + wall_h)
             else:
-                tall = [t for u, t in spans.get(other, ()) if u <= h and t > h + WALL]
-                if tall:
-                    yield (other, None, max(tall))
-                elif any(NEAR[1] < hh - h <= WALL for hh in heights):
-                    yield (other, None, h + WALL)
-                else:
-                    yield None
+                other_spans = spans_get(other)
+                if other_spans:
+                    tall_max = -1e30
+                    for u, t in other_spans:
+                        if u <= h and t > h + wall_h and t > tall_max:
+                            tall_max = t
+                    if tall_max > -1e29:
+                        out[idx] = (other, None, tall_max)
+        return out
 
     holds: dict[tuple, bool] = {}
 
-    def settle(node) -> bool:
-        trail = []
+    def settle(node: tuple[int, int, int]) -> bool:
+        trail: list[tuple[int, int, int]] = []
         for _ in range(FLOW):
             if node in holds:
                 break
-            cell, k = node[:2], node[2]
+            cell = (node[0], node[1])
+            k = node[2]
+            face_val = faces[cell][k]
+            if face_val >= flat_th:
+                holds[node] = True
+                break
             h = layers[cell][k]
-            if faces[cell][k] >= FLAT:
+            round_it = beside(cell, h)
+            on_rail = face_val < 0.0
+            # cradled: across some line through it, one side stands higher and the other no lower
+            cradled = False
+            h_plus_side = h + side_th
+            h_minus_cradle = h - cradle_th
+            for idx in range(8):
+                a = round_it[idx]
+                if a is not None and a[2] > h_plus_side:
+                    b = round_it[7 - idx]
+                    if b is not None and b[2] >= h_minus_cradle:
+                        cradled = True
+                        break
+            if cradled:
                 holds[node] = True
                 break
-            round_it = list(beside(cell, h))
-            on_rail = faces[cell][k] < 0  # a rail holds a ball between two, or along its top
-            # cradled: across some line through it, one side stands higher and the other no
-            # lower (a rail's trough, banked or climbing as it may be; not a floor's skirt,
-            # which is level along the edge and falls away across it)
-            if any(
-                a is not None and b is not None and a[2] > h + SIDE and b[2] >= h - CRADLE
-                for a, b in zip(round_it, round_it[::-1])
-            ):
-                holds[node] = True
-                break
-            # a ridge: level along a line through it, and falling away on both sides across;
-            # reject the outer flank of a tall solid wall (> WALL higher) facing empty abyss
-            if any(
-                a is not None and b is not None and abs(a[2] - h) <= ALONG
-                and abs(b[2] - h) <= ALONG
-                and all(
-                    c is None or c[1] is None or c[2] < h - SLIDE
-                    for c in (round_it[x], round_it[7 - x])
-                )
-                and not (
-                    (round_it[x] is None and round_it[7 - x] is not None
-                     and round_it[7 - x][1] is None and round_it[7 - x][2] > h + WALL)
-                    or (round_it[7 - x] is None and round_it[x] is not None
-                        and round_it[x][1] is None and round_it[x][2] > h + WALL)
-                )
-                for a, b, x in zip(round_it[:4], round_it[::-1][:4], ACROSS)
-            ):
+            # a ridge: level along a line through it, and falling away on both sides across
+            is_ridge = False
+            h_minus_slide = h - slide_th
+            h_plus_wall = h + wall_h
+            for idx in range(4):
+                a = round_it[idx]
+                b = round_it[7 - idx]
+                if (
+                    a is not None
+                    and b is not None
+                    and abs(a[2] - h) <= along_th
+                    and abs(b[2] - h) <= along_th
+                ):
+                    x = across_list[idx]
+                    c1 = round_it[x]
+                    c2 = round_it[7 - x]
+                    if (c1 is None or c1[1] is None or c1[2] < h_minus_slide) and (
+                        c2 is None or c2[1] is None or c2[2] < h_minus_slide
+                    ):
+                        if not (
+                            (c1 is None and c2 is not None and c2[1] is None and c2[2] > h_plus_wall)
+                            or (c2 is None and c1 is not None and c1[1] is None and c1[2] > h_plus_wall)
+                        ):
+                            is_ridge = True
+                            break
+            if is_ridge:
                 holds[node] = True
                 if beams is not None:
-                    beams.add((*cell, h))
+                    beams.add((node[0], node[1], h))
                 break
             if on_rail:
-                holds[node] = False  # on a rail's flank, not between two: it rolls off
+                holds[node] = False
                 break
-            lower = [b for b in round_it if b is not None and b[2] < h - SLIDE]
-            if not lower:
-                # nowhere lower to roll to: with ground all round it stays (a slot between two
-                # plates, a seam); with none on a side it is the end of a floor's skirt
-                holds[node] = None not in round_it
+            lowest = None
+            has_none = False
+            for b in round_it:
+                if b is None:
+                    has_none = True
+                elif b[2] < h_minus_slide:
+                    if lowest is None or b[2] < lowest[2]:
+                        lowest = b
+            if lowest is None:
+                holds[node] = not has_none
                 break
             trail.append(node)
-            other, k2, _ = min(lower, key=lambda b: b[2])
-            node = (*other, k2)
-        held = holds.get(node, True)  # still running down after FLOW cells: a slope
+            node = (lowest[0][0], lowest[0][1], lowest[1])
+        held = holds.get(node, True)
         for passed in trail:
             holds[passed] = held
         return held
 
     kept = {}
     for cell, heights in layers.items():
-        keep = [h for k, h in enumerate(heights) if settle((*cell, k))]
+        cell_faces = faces[cell]
+        cx, cz = cell
+        keep = []
+        for k, h in enumerate(heights):
+            if cell_faces[k] >= flat_th:
+                holds[(cx, cz, k)] = True
+                keep.append(h)
+            elif settle((cx, cz, k)):
+                keep.append(h)
         if keep:
             kept[cell] = keep
     return kept

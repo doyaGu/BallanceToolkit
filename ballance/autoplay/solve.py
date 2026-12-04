@@ -597,7 +597,12 @@ class Solver:
                 bind_checkpoints(targets, sim.state, first)
                 end = first + len(targets) - 1
                 remaining = plan.node_budget
-                terrain = TerrainPlanner(lambda: self.scene)
+                terrain = TerrainPlanner(
+                    lambda: self.scene,
+                    load_terrain=lambda: self.__dict__['ground']
+                    if 'ground' in self.__dict__
+                    else ground(self.scene),
+                )
             else:
                 end = last or len(self.goals)
                 if beam_width > 1:
@@ -620,9 +625,12 @@ class Solver:
                     )
                 self._terrain_search = True
                 self._terrain_search = first <= end and self._needs_material_change(first, sim)
+            crossed_checkpoint = False
             for index in range(first, end + 1):
                 target = None
                 stage_sector = index
+                prev_cp = sim.state.checkpoints
+                prev_frame = sim.state.frame
                 if plan:
                     stage_sector = first + sim.state.checkpoints - opening_cp
                     bind_goals(targets, sim.state, stage_sector)
@@ -631,8 +639,10 @@ class Solver:
                     search_marker_sectors
                     and self._needs_sector_search(target, sim.state, stage_sector)
                 ):
-                    at_checkpoint = target is None and bool(
-                        solution.legs and solution.legs[-1].sector == index - 1
+                    at_checkpoint = (
+                        bool(solution.legs and solution.legs[-1].sector == index - 1)
+                        if target is None
+                        else crossed_checkpoint
                     )
                     if target is not None:
                         self._terrain_search = self._needs_material_change(stage_sector, sim)
@@ -682,6 +692,10 @@ class Solver:
                     sim = self._start(index + 1, held)
                     continue
                 leg, next_game = found
+                if next_game.state.checkpoints > prev_cp:
+                    crossed_checkpoint = True
+                elif leg.commands or next_game.state.frame > prev_frame:
+                    crossed_checkpoint = False
                 if next_game is not sim:
                     sim.close()
                     sim = next_game
@@ -719,6 +733,7 @@ class Solver:
             max_frames=plan.max_frames if plan.max_frames is not None else sim.state.frame + 3600,
             step_frames=plan.step_frames,
             terrain_planner=terrain,
+            beam_width=plan.beam_width,
         )
         report = GoalResult(
             target, used, state.frame, len(cmds), round(distance, 3), child is not None
