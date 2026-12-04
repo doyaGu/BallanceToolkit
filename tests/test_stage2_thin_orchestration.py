@@ -87,8 +87,9 @@ class Stage2UnitTests(unittest.TestCase):
                 encoding='utf-8',
             )
             nmo = Nmo(sys.executable)
-            with self.assertRaisesRegex(ValueError, 'no semantic subgoals derived'):
-                solve_level_hierarchical(lvl, nmo, root, backend='fork')
+            with mock.patch('ballance.runtime.control.supports_checkpoint_pool', return_value=True):
+                with self.assertRaisesRegex(ValueError, 'no semantic subgoals derived'):
+                    solve_level_hierarchical(lvl, nmo, root, backend='pool')
 
     def test_future_sector_box_binds_only_after_the_checkpoint(self) -> None:
         from dataclasses import replace
