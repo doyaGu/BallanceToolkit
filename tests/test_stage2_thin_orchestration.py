@@ -30,7 +30,7 @@ from ballance.verify import semantic_solver  # noqa: E402
 from ballance.verify.anti_cheese import AntiCheeseInvariant, fuzz_anti_cheese  # noqa: E402
 from ballance.verify.semantic_solver import (  # noqa: E402
     SemanticSubgoal,
-    solve_level_hierarchical,
+    solve_level,
 )
 
 NMO_BIN = os.environ.get('NMO_TEST_CLI')
@@ -68,7 +68,7 @@ class Stage2UnitTests(unittest.TestCase):
 
             with mock.patch('ballance.runtime.control.supports_checkpoint_pool', return_value=False):
                 with self.assertRaises(RuntimeError):
-                    solve_level_hierarchical(lvl, nmo, root, backend='pool', subgoals=[sg])
+                    solve_level(lvl, nmo, root, backend='pool', subgoals=[sg])
             with mock.patch(
                 'ballance.runtime.control.supports_checkpoint_pool', return_value=False
             ):
@@ -88,7 +88,7 @@ class Stage2UnitTests(unittest.TestCase):
             nmo = Nmo(sys.executable)
             with mock.patch('ballance.runtime.control.supports_checkpoint_pool', return_value=True):
                 with self.assertRaisesRegex(ValueError, 'no semantic subgoals derived'):
-                    solve_level_hierarchical(lvl, nmo, root, backend='pool')
+                    solve_level(lvl, nmo, root, backend='pool')
 
     def test_future_sector_box_binds_only_after_the_checkpoint(self) -> None:
         from dataclasses import replace
@@ -234,7 +234,7 @@ class Stage2LiveTests(unittest.TestCase):
             self.assertTrue(probe_r['replay_verified'], probe_r)
             tgt = tuple(float(v) for v in probe_r['final_position'])
             l1_trace = root / 'l1_verified_trace.csv'
-            res_l1 = solve_level_hierarchical(
+            res_l1 = solve_level(
                 run_l1,
                 nmo,
                 game,
@@ -270,7 +270,7 @@ class Stage2LiveTests(unittest.TestCase):
                 resolve_run_input(pdir, nmo, game)
             project.record(pdir, route_custom, [], True)
 
-            res_proj = solve_level_hierarchical(
+            res_proj = solve_level(
                 pdir,
                 nmo,
                 game,

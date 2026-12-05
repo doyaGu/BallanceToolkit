@@ -48,7 +48,7 @@ from ballance.verify.semantic_solver import (  # noqa: E402
     _bfs_room_tiles,
     derive_semantic_subgoals,
     replay_commands_fresh_world,
-    solve_level_hierarchical,
+    solve_level,
     supports_checkpoint_pool,
 )
 
@@ -482,7 +482,7 @@ class Patch0OfflineUnitTests(unittest.TestCase):
             with (
                 mock.patch.object(cli, 'load_scene', return_value=[]),
                 mock.patch.object(cli, 'analyze_camera_occlusion', return_value=fake_cam),
-                mock.patch.object(cli, 'solve_level_hierarchical', return_value=fake_solve),
+                mock.patch.object(cli, 'solve_level', return_value=fake_solve),
                 mock.patch.object(cli, '_resolve_nmo', return_value=Nmo(sys.executable)),
                 mock.patch.object(cli, '_resolve_game', return_value=root),
                 redirect_stdout(buf),
@@ -543,7 +543,7 @@ class Patch0LiveLevel1CounterexampleTests(unittest.TestCase):
         # 2. P0-1 zero-command already-satisfied subgoal at opening position:
         #    Search AND fresh replay MUST agree and both verify with `commands == []`!
         already_at_start = SemanticSubgoal('fixture/start', 'reach', p0, radius=1.5)
-        res_zero = solve_level_hierarchical(
+        res_zero = solve_level(
             lvl1,
             nmo,
             game,
@@ -563,7 +563,7 @@ class Patch0LiveLevel1CounterexampleTests(unittest.TestCase):
 
         for horizon, verdict in [(359, 'INCONCLUSIVE (budget exhausted)'), (360, 'PASS')]:
             with self.subTest(horizon=horizon):
-                result = solve_level_hierarchical(
+                result = solve_level(
                     lvl1,
                     nmo,
                     game,
@@ -689,7 +689,7 @@ class Patch0LiveLevel1CounterexampleTests(unittest.TestCase):
                 return expand(items, width)
 
             with mock.patch.object(objectives, 'expand_batch', record):
-                result = solve_level_hierarchical(
+                result = solve_level(
                     1,
                     nmo,
                     game,

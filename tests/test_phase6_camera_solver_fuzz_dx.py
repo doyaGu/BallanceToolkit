@@ -43,7 +43,7 @@ from ballance.verify.semantic_solver import (  # noqa: E402
     derive_semantic_subgoals,
     SemanticSubgoal,
     replay_commands_fresh_world,
-    solve_level_hierarchical,
+    solve_level,
     supports_checkpoint_pool,
 )
 from ballance.view.preview import render_camera_pov_sheet  # noqa: E402
@@ -407,11 +407,11 @@ class Phase6LiveTests(unittest.TestCase):
                 box_name=boxes[0]['native_name'],
                 box_spawn=tuple(boxes[0]['spawn_position']),
             )
-            solved = solve_level_hierarchical(
+            solved = solve_level(
                 world, nmo, game, subgoals=[goal], node_budget=0, require_finish=False
             )
             self.assertTrue(solved['replay']['replay_verified'])
-            remaining = solve_level_hierarchical(folder, nmo, game, sector=2, node_budget=60)
+            remaining = solve_level(folder, nmo, game, sector=2, node_budget=60)
             self.assertEqual(remaining['verdict'], 'PASS', remaining)
             self.assertEqual([sg['kind'] for sg in remaining['subgoals']], ['finish'])
 
@@ -433,7 +433,7 @@ class Phase6LiveTests(unittest.TestCase):
                 'sectors': [[{'road': 15}]],
             }
             self.assertEqual(route_build.build(route_ok, pdir, elem, 'M62Solvable'), 0)
-            res = solve_level_hierarchical(
+            res = solve_level(
                 pdir, nmo, game, workers=2 if has_pool else 1, node_budget=120, max_frames=2000
             )
             self.assertEqual(res['status'], 'passed', json.dumps(res, indent=2))
@@ -475,7 +475,7 @@ class Phase6LiveTests(unittest.TestCase):
             self.assertEqual(route_build.build(route_blocked, pdir_blocked, elem, 'M62Blocked'), 0)
             from ballance.verify.semantic_solver import SemanticSubgoal
 
-            res_inc = solve_level_hierarchical(
+            res_inc = solve_level(
                 pdir_blocked,
                 nmo,
                 game,

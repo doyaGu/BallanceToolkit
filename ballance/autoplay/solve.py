@@ -30,12 +30,11 @@ from pathlib import Path
 
 from ..core.nmo import Nmo
 from ..runtime.control import Point3, steer_from
-from ..runtime.run_input import ResolvedRunInput
+from ..runtime.run_input import ResolvedRunInput, resolve_run_input, retail_start_ball
 from ..extract import scene as scenes
 from ..extract.scene import SceneObject
 from .book import Book
 from .guide import BALL_UP, BALLS, DOUBT, EASY, GRADE_LIMITS, MOST_RISE, NOWHERE, Guide, Ways, part_kind
-from .level import START_BALLS
 from .modules import (
     BridgeSwitch,
     FanField,
@@ -305,6 +304,10 @@ class _GroundBook(Book):
         return cost
 
 
+def _is_number(level: object) -> bool:
+    return isinstance(level, int) and not isinstance(level, bool)
+
+
 class Solver:
     def __init__(
         self,
@@ -324,7 +327,7 @@ class Solver:
         run_input: ResolvedRunInput | None = None,
     ) -> None:
         self.nmo, self.game, self.level, self.work, self.log = nmo, game, level, work, log
-        self.run_input = run_input
+        self._run_input = run_input
         self.backend, self.workers = backend, workers
         self.turn = turn if turn is not None else (
             max(TURN, workers // 2) if workers > 8 else TURN
@@ -335,19 +338,47 @@ class Solver:
         self.pipeline = (workers > 8) if pipeline is None else pipeline
         self.sector_beam = max(1, sector_beam)
         self.book = Book(book)
-        self.path = (
-            run_input.level_nmo
-            if run_input is not None
-            else level
-            if isinstance(level, Path)
-            else game / '3D Entities' / 'Level' / f'Level_{level:02d}.NMO'
-        )
         self._ways: dict[frozenset, Ways] = {}
         self._regular_ways: dict[frozenset, Ways] = {}
         self._idle_cache: dict[tuple, tuple[set[int], dict]] = {}
         self._goal_balls_cache: dict[int, frozenset[str] | None] = {}
         self._static_guides: dict[int, Guide] = {}
         self._terrain_search = True
+
+    @property
+    def run_input(self) -> ResolvedRunInput:
+        """The level being solved: an original's number, a level file or a built
+        project, resolved once (a project is packed) and pinned."""
+        resolved = self.__dict__.get('_run_input')
+        if resolved is None:
+            resolved = resolve_run_input(self.level, self.nmo, self.game)
+            self._run_input = resolved
+        return resolved
+
+    @run_input.setter
+    def run_input(self, value: ResolvedRunInput | None) -> None:
+        self._run_input = value
+
+    def _original(self) -> int | None:
+        """The original level's number when nothing pins the input, else None.
+        An original then starts straight from the game's own file, as it always
+        has, with nothing packed, copied for checking or hashed."""
+        if self.__dict__.get('_run_input') is None and _is_number(self.level):
+            return self.level
+        return None
+
+    @property
+    def path(self) -> Path:
+        """The level file the guides read."""
+        number = self._original()
+        if number is not None:
+            return self.game / '3D Entities' / 'Level' / f'Level_{number:02d}.NMO'
+        return self.run_input.level_nmo
+
+    def _start_ball(self) -> str:
+        """The level's starting ball: an original's from the game's table."""
+        number = self._original()
+        return retail_start_ball(number) if number is not None else self.run_input.ball
 
     @cached_property
     def scene(self) -> list[SceneObject]:
@@ -513,17 +544,19 @@ class Solver:
         )
 
     def _start(self, sector: int, ball: str, *, observe_opening: Callable[[State], bool] | None = None) -> Sim | PoolSim:
+        number = self._original()
+        run_input = None if number is not None else self.run_input
         return Sim.start(
             self.nmo,
             self.game,
-            self.level,
+            number if run_input is None else run_input.level_nmo,
             self.work,
             sector,
             ball,
             backend=self.backend,
             workers=self.workers,
             observe_opening=observe_opening,
-            run_input=self.run_input,
+            run_input=run_input,
         )
 
     def _next_sector_dir(self, sector: int, state: State | None = None) -> tuple[float, float] | None:
@@ -538,7 +571,7 @@ class Solver:
             checkpoint = (cp[0], cp[1] + BALL_UP, cp[2])
         next_goal = self.ground.marks[goals[sector]]
         next_guide = self._static_guide(sector)
-        ball = (state.ball if state is not None and state.ball else START_BALLS.get(self.level, 'Wood'))
+        ball = state.ball if state is not None and state.ball else self._start_ball()
         way = next_guide.ahead(checkpoint, ball, 14.0)
         if len(way) < 2:
             dx, dz = next_goal[0] - checkpoint[0], next_goal[2] - checkpoint[2]
@@ -580,11 +613,7 @@ class Solver:
             solution.goal_results.append(GoalResult(targets[0], 0, None, 0))
             return solution
         beam_width = max(1, self.sector_beam if sector_beam is None else sector_beam)
-        ball = (
-            self.run_input.ball
-            if getattr(self, 'run_input', None)
-            else START_BALLS.get(self.level, 'Wood')
-        )
+        ball = self._start_ball()
         if any(goal.box_name for goal in targets):
             sim = self._start(
                 first, ball, observe_opening=lambda st: bind_goals(targets, st, first)
@@ -2021,8 +2050,18 @@ def replay_route(
     run_input: ResolvedRunInput | None = None,
 ) -> State:
     """Run the selected commands in a fresh continuous game and return its final observation."""
-    ball = run_input.ball if run_input is not None else START_BALLS.get(level, 'Wood')
-    sim = Sim.start(nmo, game, level, work, first, ball, run_input=run_input)
+    if run_input is not None:
+        sim = Sim.start(
+            nmo, game, run_input.level_nmo, work, first, run_input.ball, run_input=run_input
+        )
+    elif _is_number(level):
+        sim = Sim.start(nmo, game, level, work, first, retail_start_ball(level))
+    else:
+        # Any other level file or project is resolved: its own ball and runtime files.
+        resolved = resolve_run_input(level, nmo, game)
+        sim = Sim.start(
+            nmo, game, resolved.level_nmo, work, first, resolved.ball, run_input=resolved
+        )
     try:
         for command in commands:
             sim.run(command)

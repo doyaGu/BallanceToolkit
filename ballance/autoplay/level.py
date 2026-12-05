@@ -1,4 +1,4 @@
-"""Playing an original level through with nothing told: sector by sector,
+"""Playing a level through with nothing told: sector by sector,
 a way found by trying links (explore), the whole sector then played from its
 start, and a failure repaired before the next try.
 
@@ -28,7 +28,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from ..core.nmo import Nmo
-from ..runtime import RETAIL_START_BALLS, steer_from
+from ..runtime import steer_from
+from ..runtime.run_input import ResolvedRunInput, resolve_run_input
 from ..extract import scene as scenes
 from .actions import Action, Actions
 from .explore import Explorer, Link, Patches, find_way, links, patches, point, route
@@ -38,7 +39,6 @@ from .search import nearest
 from .steer import SteerPoint, path_length
 from .terrain import Terrain, terrain
 
-START_BALLS = RETAIL_START_BALLS  # Levelinit's AllLevel: every other level starts with wood
 ATTEMPTS = 10
 NEAR_LINK = 15.0  # a failure this near a link's end is that link's
 TAKE_OUT = 3.5  # the ground taken out round a place the ball keeps failing at
@@ -122,12 +122,14 @@ class SectorResult:
 
 class LevelExplorer:
     def __init__(
-        self, nmo: Nmo, game: Path, level: int, work: Path, log: Callable[[str], None] = print,
-        workers: int = 12,
+        self, nmo: Nmo, game: Path, level: int | Path, work: Path,
+        log: Callable[[str], None] = print, workers: int = 12,
+        run_input: ResolvedRunInput | None = None,
     ) -> None:
         self.nmo, self.game, self.level, self.log = nmo, game, level, log
         self.work, self.workers = work, workers
-        path = game / '3D Entities' / 'Level' / f'Level_{level:02d}.NMO'
+        self.run_input = run_input or resolve_run_input(level, nmo, game)
+        path = self.run_input.level_nmo
         self.path = path
         self.base = scenes.load(path, nmo, hidden=True)
         self.placed = placed(path, nmo)
@@ -139,7 +141,7 @@ class LevelExplorer:
             self.scene, seams=True, headroom=HEADROOM, solids=self.solid,
             fine=self.parts_placed,
         )
-        self.runner = Runner(nmo, game, level, work)
+        self.runner = Runner(nmo, game, level, work, self.run_input)
         self.parts: Patches = patches(self.ground)
         self.links: list[Link] = links(self.ground, self.parts, self.lifts)
         self.explorer = Explorer(
@@ -302,7 +304,7 @@ class LevelExplorer:
         return False
 
     def play(self, sectors: list[int] | None = None) -> list[SectorResult]:
-        ball = START_BALLS.get(self.level, 'Wood')
+        ball = self.run_input.ball
         results = []
         for k in range(1, min(len(self.resets), len(self.goals)) + 1):
             if sectors and k not in sectors:

@@ -56,6 +56,18 @@ class ResolvedRunInput:
     file_hashes: tuple[tuple[str, str], ...] = ()
     executable: str = 'nmo'
 
+    def at(self, sector: int, ball: str) -> ResolvedRunInput:
+        """The same level begun at another sector with another ball.
+
+        The level, its runtime files and its sidecars stay pinned; only the
+        harness the run starts from changes.
+        """
+        if isinstance(sector, bool) or int(sector) < 1:
+            raise ValueError(f'sector must be >= 1, got {sector!r}')
+        if (int(sector), str(ball)) == (self.sector, self.ball):
+            return self
+        return replace(self, sector=int(sector), ball=str(ball))
+
     @cached_property
     def harness_input(self) -> tuple[Path, str]:
         path = harness.ensure(Nmo(self.executable), self.sector, self.ball)
@@ -235,6 +247,14 @@ def _project_input(
     return result
 
 
+def level_source(text: str) -> int | Path:
+    """A LEVEL command-line argument: an original level's number, else a path.
+
+    The path may be any `.nmo` level or a level project folder.
+    """
+    return int(text) if text.isdigit() else Path(text)
+
+
 def resolve_run_input(
     source: int | Path | str,
     nmo: Nmo,
@@ -330,6 +350,7 @@ def resolve_run_input(
 __all__ = [
     'RETAIL_START_BALLS',
     'ResolvedRunInput',
+    'level_source',
     'project_sector_ball',
     'resolve_run_input',
     'retail_start_ball',

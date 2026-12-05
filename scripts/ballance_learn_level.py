@@ -30,11 +30,11 @@ from ballance.autoplay.learn import (  # noqa: E402
     HOLD, KEYS, LONGEST, SIZE, STUCK, Course, Farm, bodies_met,
     collect_demonstrations, evaluate_policy,
 )
-from ballance.autoplay.level import START_BALLS  # noqa: E402
 from ballance.autoplay.guide import Guide  # noqa: E402
 from ballance.autoplay.sim import Sim  # noqa: E402
 from ballance.autoplay.solve import Solver  # noqa: E402
 from ballance.core.nmo import Nmo, add_nmo_argument  # noqa: E402
+from ballance.runtime.run_input import level_source, resolve_run_input  # noqa: E402
 
 GAMMA, LAMBDA, CLIP, EPOCHS, BATCH, RATE, ENTROPY = 0.995, 0.95, 0.2, 4, 2048, 3e-4, 0.01
 STEPS = 128  # choices of each game between two lessons
@@ -122,7 +122,10 @@ def play(course: Course, player: Player, limit: int):
 
 def main() -> int:
     parser = argparse.ArgumentParser(description='Learn to play a level along a route.')
-    parser.add_argument('level', type=int)
+    parser.add_argument(
+        'level', type=level_source,
+        help='An original level number (1..13), a .nmo file or a level project folder',
+    )
     parser.add_argument('--game', type=Path, required=True)
     parser.add_argument('--route', type=Path, required=True, help='route.ctl of the level')
     parser.add_argument('--work', type=Path, required=True)
@@ -142,12 +145,13 @@ def main() -> int:
     args = parser.parse_args()
     nmo = Nmo(args.nmo)
     args.work.mkdir(parents=True, exist_ok=True)
-    ball = START_BALLS.get(args.level, 'Wood')
+    run_input = resolve_run_input(args.level, nmo, args.game)
+    ball = run_input.ball
 
     def start(trace=None, steer_log=None):
         return Sim.start(
-            nmo, args.game, args.level, args.work / 'game', 1, ball,
-            trace=trace, steer_log=steer_log,
+            nmo, args.game, run_input.level_nmo, args.work / 'game', 1, ball,
+            trace=trace, steer_log=steer_log, run_input=run_input,
         )
 
     first = start()
@@ -155,7 +159,10 @@ def main() -> int:
     first.close()
     commands = [c for c in args.route.read_text(encoding='utf-8').split('\n') if c]
     commands = commands[len(opening):-1]
-    solver = Solver(nmo, args.game, args.level, args.work / 'ground', log=lambda *_: None)
+    solver = Solver(
+        nmo, args.game, args.level, args.work / 'ground', log=lambda *_: None,
+        run_input=run_input,
+    )
     # the ways of the level with every part that moves taken as such (not as ground), and a
     # guide to each sector's goal, joined to the sector's start where no way is known
     ways = solver.ways(SimpleNamespace(bodies=bodies_met(start, commands)))
@@ -173,7 +180,8 @@ def main() -> int:
     def make(number: int) -> Course:
         def begin(trace=None):
             return Sim.start(
-                nmo, args.game, args.level, args.work / f'game{number}', 1, ball, trace=trace
+                nmo, args.game, run_input.level_nmo, args.work / f'game{number}', 1, ball,
+                trace=trace, run_input=run_input,
             )
 
         return Course(begin, commands, ground, guides)

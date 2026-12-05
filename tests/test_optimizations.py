@@ -316,7 +316,7 @@ class SolverAndObjectivesOptimizationUnitTests(unittest.TestCase):
 
         def _run_case(mid_commands: list[str], mid_frame_delta: int) -> list[tuple[int, bool]]:
             recorded: list[tuple[int, bool]] = []
-            solver = Solver(1, Nmo(sys.executable), Path('.'), Path('.'))
+            solver = Solver(Nmo(sys.executable), Path('.'), 1, Path('.'))
             solver.__dict__['goals'] = ['PC_CheckPoints_01', 'PE_Balloon']
             solver.__dict__['ground'] = Terrain({}, set(), {}, set(), {})
 

@@ -17,6 +17,7 @@ from ballance.autoplay.pool import MeasuredConnection
 from ballance.autoplay.sim import Sim
 from ballance.runtime.control import MOST, read_state as _state
 from ballance.runtime.control import launch_control, steer_from
+from ballance.runtime.run_input import ResolvedRunInput
 
 HEADER = struct.Struct('<7I')
 BODY = struct.Struct('<4I13d')
@@ -56,14 +57,16 @@ def observation_digest(snapshot):
 
 
 @contextmanager
-def sector_worker(nmo, game, folder, level, sector, workers=1, cache=None):
+def sector_worker(nmo, game, folder, run_input: ResolvedRunInput, sector, workers=1, cache=None):
     with launch_control(
         nmo,
         game,
-        level,
+        run_input.level_nmo,
         folder,
         sector,
+        run_input.ball,
         region=True,
+        run_input=run_input,
         pool=workers,
         pool_cache=cache,
     ) as process:
@@ -239,17 +242,22 @@ class SearchJournal:
         self.frontier = frontier
 
 
-def search(nmo, game, folder, level, sector, seed, tries, workers, cache, turn=None):
-    # The retail sector solver uses NumPy. Protocol tests can run without it.
+def search(
+    nmo, game, folder, run_input: ResolvedRunInput, sector, seed, tries, workers, cache, turn=None
+):
+    # The sector solver uses NumPy. Protocol tests can run without it.
     from ballance.autoplay.seek import commands, labels
     from ballance.autoplay.solve import Solver
 
-    solver = Solver(nmo, game, level, folder, log=lambda _: None, turn=turn)
+    solver = Solver(
+        nmo, game, run_input.level_nmo, folder, log=lambda _: None, turn=turn,
+        run_input=run_input,
+    )
     with sector_worker(
         nmo,
         game,
         folder / 'game',
-        level,
+        run_input,
         sector,
         workers,
         cache if workers > 1 else None,
@@ -268,7 +276,10 @@ def search(nmo, game, folder, level, sector, seed, tries, workers, cache, turn=N
             before = client.request('stats') if workers > 1 else {}
             goal = seeker.seek(tries, on_round=journal.merged)
             if goal is None:
-                raise ValueError(f'L{level} S{sector} did not reach its goal within {tries} tries')
+                raise ValueError(
+                    f'{run_input.level_nmo.name} S{sector} did not reach its goal'
+                    f' within {tries} tries'
+                )
             route = commands(goal)
             path = []
             node = goal
@@ -310,11 +321,15 @@ def search(nmo, game, folder, level, sector, seed, tries, workers, cache, turn=N
     )
 
 
-def replay(nmo, game, folder, level, sector, outcome):
+def replay(nmo, game, folder, run_input: ResolvedRunInput, sector, outcome):
     candidates = {c['id']: c for rd in outcome['rounds'] for c in rd['candidates']}
     expected_parent = 0
     route = []
-    with closing(Sim.start(nmo, game, level, folder, sector)) as game_sim:
+    with closing(
+        Sim.start(
+            nmo, game, run_input.level_nmo, folder, sector, run_input.ball, run_input=run_input
+        )
+    ) as game_sim:
         game_sim.send('ivp-state 1')
         state = game_sim.receive_snapshot()
         if observation_digest(state) != outcome['root_digest']:

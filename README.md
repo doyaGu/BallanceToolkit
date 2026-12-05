@@ -63,6 +63,12 @@ harness its engine tests use.
 
 ### Solve levels by themselves
 
+The solvers take any level: an original level's number (1..13), any `.nmo`
+level file, or a level project folder, which is packed first. A project's
+`route_sectors.json` gives each sector's starting ball, and an original's
+comes from the game's level table. Any other level starts with the wooden
+ball; `ballance_seek_level.py` and `solve` take `--ball` to change it.
+
 - **Planned paths** (`ballance_autoplay.py`): searches a path over the level's
   ground and writes autopilot points for `nmo behavior run --steer`.
 - **Search in the game** (`ballance_seek_level.py`, `solve`, `refine`):

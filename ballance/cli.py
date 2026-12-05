@@ -61,7 +61,7 @@ from .verify.semantic_solver import (
     derive_semantic_subgoals,
     benchmark_room_solver_throughput,
     replay_commands_fresh_world,
-    solve_level_hierarchical,
+    solve_level,
     supports_checkpoint_pool,
 )
 from .verify.shadow_render import (
@@ -600,7 +600,7 @@ def _run_pipeline(args: argparse.Namespace) -> int:
                 beam=int(scfg.get('sector_beam', 1)),
                 quick=bool(scfg.get('quick')),
             )
-        solve_res = solve_level_hierarchical(
+        solve_res = solve_level(
             solve_source,
             nmo or _resolve_nmo(nmo_arg),
             game,
@@ -1190,13 +1190,13 @@ def _configure_solve(parser: argparse.ArgumentParser) -> None:
         nargs='?',
         type=Path,
         default=None,
-        help='Project folder (with gameplay_semantics.json) or .nmo file (mutually exclusive with --level)',
+        help='Level to solve: a project folder or any .nmo file (not with --level)',
     )
     parser.add_argument(
         '--level',
         type=int,
         default=None,
-        help='Retail Ballance level number 1..13 (uses autoplay Solver; mutually exclusive with SOURCE)',
+        help='An original level by number, 1..13 (mutually exclusive with SOURCE)',
     )
     parser.add_argument('--game', type=Path, help='Ballance installation directory (default: $BALLANCE)')
     parser.add_argument('--nmo', help='Path to nmo CLI (default: $NMO)')
@@ -1225,14 +1225,18 @@ def _configure_solve(parser: argparse.ArgumentParser) -> None:
         '--last', type=int, default=None, help='Optional ending sector for sector search'
     )
     parser.add_argument('--tries', type=int, default=None, help='Max tries per sector for mechanism search (default: 20000)')
-    parser.add_argument('--seeds', type=int, default=1, help='Parallel sector seeds for retail --level solve (default: 1)')
-    parser.add_argument('--sector-beam', type=int, default=1, help='Sector frontier beam width for retail --level solve (default: 1)')
-    parser.add_argument('--quick', action='store_true', help='Skip shorten/sure/race passes in retail --level solve')
+    parser.add_argument(
+        '--seeds', type=int, default=1, help='Parallel seeds per sector (default: 1)'
+    )
+    parser.add_argument(
+        '--sector-beam', type=int, default=1, help='Sector frontier beam width (default: 1)'
+    )
+    parser.add_argument('--quick', action='store_true', help='Skip shorten/sure/race passes')
     parser.add_argument(
         '--ball',
         default=None,
         choices=('Wood', 'Stone', 'Paper'),
-        help='Override starting ball (default: from route_sectors.json or retail AllLevel)',
+        help='Starting ball (default: route_sectors.json, an original\'s AllLevel, else Wood)',
     )
     parser.add_argument('--route-out', type=Path, default=None, help='Write verified command route JSON on PASS')
     parser.add_argument('--trace-csv', type=Path, default=None, help='Write verified per-frame replay CSV (frame,x,y,z,speed,ball) on PASS')
@@ -1298,7 +1302,7 @@ def _run_solve(args: argparse.Namespace) -> int:
             beam=max(1, args.sector_beam),
             quick=args.quick,
         )
-    result = solve_level_hierarchical(
+    result = solve_level(
         run_input,
         nmo,
         run_input.game,
@@ -1354,7 +1358,7 @@ def _configure_refine(parser: argparse.ArgumentParser) -> None:
         '--level',
         type=int,
         default=None,
-        help='Retail Ballance level number 1..13 (mutually exclusive with SOURCE)',
+        help='An original level by number, 1..13 (mutually exclusive with SOURCE)',
     )
     parser.add_argument(
         '--route',

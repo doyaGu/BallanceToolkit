@@ -23,11 +23,11 @@ from ballance.autoplay.book import Book
 from ballance.autoplay.guide import (
     NOWHERE, SETTLE_TRIES, Flight, Guide, Lift, Ways, _flight_allowed, part_kind,
 )
-from ballance.autoplay.level import START_BALLS
 from ballance.autoplay.modules import BridgeSwitch, FanField, Pusher
 from ballance.autoplay.seek import DropBridge, LowerStack, PressSwitch, ReachFloor, Seeker, SlidePusher, Try
 from ballance.autoplay.sim import Sim
 from ballance.runtime.control import State, read_state as _state
+from ballance.runtime.run_input import retail_start_ball
 from ballance.autoplay.solve import Solver
 from ballance.autoplay.space import _holding
 from ballance.autoplay.steer import format_points, parse
@@ -1028,7 +1028,7 @@ class MechanismPhysicsTests(unittest.TestCase):
         with TemporaryDirectory() as folder:
             work = Path(folder)
             solver = Solver(nmo, game, level, work, log=lambda _: None)
-            with closing(Sim.start(nmo, game, level, work, ball=START_BALLS.get(level, 'Wood'))) as sim:
+            with closing(Sim.start(nmo, game, level, work, ball=retail_start_ball(level))) as sim:
                 solver._terrain_search = solver._needs_material_change(sector, sim)
                 there = solver._bodies(sim)
                 attempt = solver._try_mechanisms(sector, there, sim, tries=4000, at_checkpoint=False)

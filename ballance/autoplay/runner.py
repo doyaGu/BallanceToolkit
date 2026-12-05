@@ -1,9 +1,11 @@
 """A run of the autopilot in the game, headless, and what came of it.
 
-An original level is played in the harness (ballance.runtime.harness), which
-loads "Level_01.NMO" by name: each run gets a folder of its own (nmo's
---write folder, where the resolver looks first) holding the level under that
-name, so any level can be played, from any of its sectors.  The run's log and
+A level (an original's number, a level file or a built project) is played
+in the harness (ballance.runtime.harness), which loads "Level_01.NMO" by
+name: each run gets a folder of its own (nmo's --write folder, where the
+resolver looks first) holding the level under that name, with the runtime
+files a built project brings, so any level can be played, from any of its
+sectors.  The run's log and
 trace are read back into an Outcome: the checkpoints reached and the balls
 lost, with their frames; how far along the points the ball got and when it
 reached each; where it stood still; and the ball it ended as.
@@ -21,6 +23,8 @@ from pathlib import Path
 
 from ..core.nmo import Nmo
 from ..runtime import BALLS, harness, steer_from
+from ..runtime.control import stage_runtime_files
+from ..runtime.run_input import ResolvedRunInput, resolve_run_input
 from .steer import SteerPoint, format_points
 
 SENT = re.compile(r'^\[(\d+)\]\s+Send Message#\d+ sends "([^"]+)" to All_Gameplay')
@@ -86,13 +90,19 @@ class Outcome:
 
 
 class Runner:
-    """Runs of one original level, each in a folder of its own under work."""
+    """Runs of one level, each in a folder of its own under work."""
 
-    def __init__(self, nmo: Nmo, game: Path, level: int, work: Path) -> None:
+    def __init__(
+        self,
+        nmo: Nmo,
+        game: Path,
+        level: int | Path,
+        work: Path,
+        run_input: ResolvedRunInput | None = None,
+    ) -> None:
         self.nmo, self.game, self.level, self.work = nmo, game, level, work
-        self.source = game / '3D Entities' / 'Level' / f'Level_{level:02d}.NMO'
-        if not self.source.is_file():
-            raise FileNotFoundError(self.source)
+        self.run_input = run_input or resolve_run_input(level, nmo, game)
+        self.source = self.run_input.level_nmo
         self.count = 0
 
     def folder(self, name: str | None = None, moves: list | tuple = ()) -> Path:
@@ -106,6 +116,7 @@ class Runner:
         folder.mkdir(parents=True)
         level = folder / 'Level_01.NMO'
         shutil.copyfile(self.source, level)
+        stage_runtime_files(folder, self.run_input.runtime_files)
         env = harness.run_env(self.nmo)
         for name_, x, y, z in moves:
             moved = folder / 'moved.nmo'

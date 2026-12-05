@@ -1,7 +1,11 @@
 #!/usr/bin/env python3
-"""Play an original level through by seeking its way in the game itself.
+"""Play a level through by seeking its way in the game itself.
 
     ballance_seek_level.py 1 --game ~/Ballance --work /tmp/seek1 --nmo build/cli/nmo
+    ballance_seek_level.py maps/my-level --game ~/Ballance --work /tmp/seek-mine
+
+LEVEL is an original level's number (1..13), any `.nmo` level or a level
+project folder (packed first; its route_sectors.json gives the balls).
 
 Each sector's way is sought from the state the last ended in (autoplay.seek).
 The commands found are written to WORK/route.ctl and played once more in a
@@ -23,18 +27,22 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from ballance.autoplay.level import START_BALLS  # noqa: E402
 from ballance.autoplay.refine import Refiner  # noqa: E402
 from ballance.autoplay.sim import Sim  # noqa: E402
 from ballance.autoplay.solve import Solver, replay_route  # noqa: E402
 from ballance.core.nmo import Nmo, add_nmo_argument  # noqa: E402
 from ballance.runtime import harness  # noqa: E402
+from ballance.runtime.run_input import level_source, resolve_run_input  # noqa: E402
 from ballance.verify.play import BALLS  # noqa: E402
 
 
 def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description='Seek a level through in the game.')
-    parser.add_argument('level', type=int)
+    parser.add_argument(
+        'level', type=level_source,
+        help='An original level number (1..13), a .nmo file or a level project folder',
+    )
+    parser.add_argument('--ball', help='The starting ball (default: the level\'s own, else Wood)')
     parser.add_argument('--game', type=Path, required=True, help='The Ballance folder')
     parser.add_argument('--work', type=Path, required=True, help='Where the game writes')
     parser.add_argument('--tries', type=int, default=20000, help='Most tries per sector search')
@@ -143,22 +151,25 @@ def main() -> int:
 
     def arrived(frame: int) -> None:
         """Notes the frame the route in WORK arrives at: one to beat."""
-        best.write_text(json.dumps({'level': args.level, 'frame': frame}), encoding='utf-8')
+        best.write_text(json.dumps({'level': level_key, 'frame': frame}), encoding='utf-8')
 
-    ball = START_BALLS.get(args.level, 'Wood')
+    run_input = resolve_run_input(args.level, nmo, args.game, sector=args.first, ball=args.ball)
+    level_key = str(run_input.level_nmo) if run_input.level_id is None else run_input.level_id
+    ball = run_input.ball
 
     def start(trace=None):
         # The refiner records its input trajectory in one continuous world.
         # Branching candidates must keep file effects private.
         return Sim.start(
-            nmo, args.game, args.level, args.work / 'refine', args.first, ball, trace=trace,
-            backend='fork' if trace else args.backend, workers=1 if trace else args.workers,
+            nmo, args.game, run_input.level_nmo, args.work / 'refine', args.first, ball,
+            trace=trace, backend='fork' if trace else args.backend,
+            workers=1 if trace else args.workers, run_input=run_input,
         )
 
     if args.route:
         probe = Sim.start(
-            nmo, args.game, args.level, args.work / 'refine', args.first, ball,
-            backend=args.backend, workers=1,
+            nmo, args.game, run_input.level_nmo, args.work / 'refine', args.first, ball,
+            backend=args.backend, workers=1, run_input=run_input,
         )
         try:
             opening = list(probe.opening)
@@ -170,7 +181,7 @@ def main() -> int:
             nmo, args.game, args.level, args.work, book=args.book,
             backend=args.backend, workers=args.workers,
             turn=args.turn, at_once=args.at_once,
-            pipeline=args.pipeline, sector_beam=args.sector_beam,
+            pipeline=args.pipeline, sector_beam=args.sector_beam, run_input=run_input,
         )
         solution = solver.solve(
             tries=args.tries, first=args.first, last=args.last, on=args.on,
@@ -180,7 +191,7 @@ def main() -> int:
         opening, commands = solution.opening, solution.commands()[len(solution.opening):]
         passed = [leg.sector for leg in solution.legs]
         print(
-            f'level {args.level}: sectors {passed} of {len(solver.goals)}, '
+            f'level {level_key}: sectors {passed} of {len(solver.goals)}, '
             f'{"finished" if solution.finished else "not finished"} at frame {solution.frame}, '
             f'{time.time() - began:.0f} s'
         )
@@ -197,7 +208,7 @@ def main() -> int:
         # the route WORK has is kept if it is a whole one that arrives no later
         kept = json.loads(best.read_text(encoding='utf-8')) if best.is_file() else {}
         whole = solution.finished and args.first == 1
-        if whole and kept.get('level') == args.level and kept.get('frame', 1 << 30) <= state.frame:
+        if whole and kept.get('level') == level_key and kept.get('frame', 1 << 30) <= state.frame:
             print(f'kept the route already here: it arrives at frame {kept["frame"]}')
             commands = _read_route_commands(route, opening)
         else:
@@ -229,7 +240,8 @@ def main() -> int:
             print('refinement input did not reach the finish', file=sys.stderr)
             return 1
         replay = replay_route(
-            nmo, args.game, args.level, args.work / 'refined-replay', args.first, refined
+            nmo, args.game, args.level, args.work / 'refined-replay', args.first, refined,
+            run_input=run_input,
         )
         if not replay.finished or replay.frame != frame or replay.deaths:
             print(
@@ -250,12 +262,14 @@ def main() -> int:
             f'refined {n + 1} (hold={hold}, beam={args.beam}): '
             f'arrives at frame {frame}, {time.time() - began:.0f} s'
         )
-    base = harness.ensure(nmo, args.first)
+    # The watched game reads the level and its own runtime files from its write folder.
+    watch = args.work / 'watch'
+    base = run_input.at(args.first, ball).stage(watch.resolve())
     tables = harness.tables_dir(nmo)
     print(
         f'watch: cd {args.game} && NMO_DATA_DIR={tables} {nmo.executable} behavior run '
-        f'--control --window --delta 16.666666 --physics ivp --write {args.work} '
-        f'--path {args.game} --observe Ball_Wood --steer-object {BALLS} {base} '
+        f'--control --window --delta 16.666666 --physics ivp --write {watch.resolve()} '
+        f'--path {args.game} --observe Ball_{ball} --steer-object {BALLS} {base} '
         f'< {route} > /dev/null'
     )
     return 0

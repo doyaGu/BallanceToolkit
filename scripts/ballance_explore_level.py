@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
-"""Play an original Ballance level through with no plan, finding the way by
-trying it in the game (ballance/autoplay/level.py).
+"""Play a Ballance level through with no plan, finding the way by trying it
+in the game (ballance/autoplay/level.py).
 
     ballance_explore_level.py LEVEL --game DIR --work DIR [--sectors 1,3]
 
-LEVEL is the level's number.  Each sector is searched and played headless in
+LEVEL is an original level's number (1..13), any `.nmo` level or a level
+project folder.  Each sector is searched and played headless in
 the harness, its links tried as needed; what was tried is kept in
 WORK/trials.json and reused by later runs.  Each run of the game gets a
 folder under WORK.  The sectors passed and failed are printed at the end.
@@ -21,11 +22,15 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from ballance.autoplay.level import LevelExplorer  # noqa: E402
 from ballance.core.nmo import Nmo, add_nmo_argument  # noqa: E402
+from ballance.runtime.run_input import level_source  # noqa: E402
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description='Play a level through by trying it.')
-    parser.add_argument('level', type=int)
+    parser.add_argument(
+        'level', type=level_source,
+        help='An original level number (1..13), a .nmo file or a level project folder',
+    )
     parser.add_argument('--game', type=Path, required=True, help='The Ballance folder')
     parser.add_argument('--work', type=Path, required=True, help='Where runs and trials go')
     parser.add_argument('--sectors', help='Only these sectors, e.g. 1,3')

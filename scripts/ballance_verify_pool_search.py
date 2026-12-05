@@ -1,5 +1,9 @@
 #!/usr/bin/env python3
-"""Compare the native sector search at 1, 4 and 8 pool workers and replay its route."""
+"""Compare the native sector search at 1, 4 and 8 pool workers and replay its route.
+
+--level is an original level's number (1..13), any `.nmo` level or a level
+project folder.
+"""
 
 import argparse
 import hashlib
@@ -11,6 +15,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from ballance.core.nmo import Nmo, add_nmo_argument
+from ballance.runtime.run_input import level_source, resolve_run_input
 from ballance.verify.pool_search import (
     compare_searches,
     completion_reversal,
@@ -22,13 +27,15 @@ from ballance.verify.pool_search import (
 def verify(args, work, report):
     nmo, game = Nmo(args.nmo), args.game.resolve()
     executable = Path(nmo.executable)
-    level = game / '3D Entities' / 'Level' / f'Level_{args.level:02d}.NMO'
+    run_input = resolve_run_input(args.level, nmo, game, sector=args.sector)
     digest = hashlib.sha256(executable.read_bytes()).hexdigest()
     report['inputs'].update(
         executable=str(executable),
         executable_sha256=digest,
         platform=platform.platform(),
-        level_sha256=hashlib.sha256(level.read_bytes()).hexdigest(),
+        level_nmo=str(run_input.level_nmo),
+        level_sha256=run_input.nmo_sha256,
+        ball=run_input.ball,
     )
     widths = list(args.workers)
     for width in widths:
@@ -36,7 +43,7 @@ def verify(args, work, report):
             nmo,
             game,
             work / f'search-{width}',
-            args.level,
+            run_input,
             args.sector,
             args.seed,
             args.tries,
@@ -51,7 +58,7 @@ def verify(args, work, report):
             nmo,
             game,
             work / f'replay-{width}',
-            args.level,
+            run_input,
             args.sector,
             outcome,
         )
@@ -77,7 +84,10 @@ def main():
     add_nmo_argument(parser)
     parser.add_argument('--game', type=Path, required=True)
     parser.add_argument('--output', type=Path, required=True, help='full search and job trace JSON')
-    parser.add_argument('--level', type=int, default=1)
+    parser.add_argument(
+        '--level', type=level_source, default=1,
+        help='An original level number (1..13), a .nmo file or a level project folder',
+    )
     parser.add_argument('--sector', type=int, default=1)
     parser.add_argument('--seed', type=int, default=1)
     parser.add_argument('--tries', type=int, default=3000)
@@ -93,15 +103,15 @@ def main():
         '--turn', type=int, help='fixed states expanded per round across all widths'
     )
     args = parser.parse_args()
-    if min(args.level, args.sector, args.seed, args.tries, args.cache) < 1:
-        parser.error('level, sector, seed, tries and cache must be positive')
+    if min(args.sector, args.seed, args.tries, args.cache) < 1:
+        parser.error('sector, seed, tries and cache must be positive')
     if args.turn is not None and args.turn < 1:
         parser.error('--turn must be positive')
     if not args.workers or any(not (1 <= w <= 32) for w in args.workers):
         parser.error('--workers entries must be between 1 and 32')
     report = dict(
         inputs=dict(
-            level=args.level,
+            level=args.level if isinstance(args.level, int) else str(args.level),
             sector=args.sector,
             search_seed=args.seed,
             simulation_seed=1,

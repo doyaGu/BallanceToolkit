@@ -155,14 +155,9 @@ def launch_control(
     )
     work.mkdir(parents=True, exist_ok=True)
     if run_input is not None:
-        if (source.resolve(), game.resolve(), sector, ball) != (
-            run_input.level_nmo,
-            run_input.game,
-            run_input.sector,
-            run_input.ball,
-        ):
+        if (source.resolve(), game.resolve()) != (run_input.level_nmo, run_input.game):
             raise ValueError('control launch differs from pinned run input')
-        base = run_input.stage(work.resolve())
+        base = run_input.at(sector, ball).stage(work.resolve())
     else:
         shutil.copyfile(source, work / 'Level_01.NMO')
         stage_runtime_files(work, runtime_files)

@@ -1,7 +1,7 @@
 """Compile level objectives for autoplay.Solver, verify routes and benchmark checkpoint workers.
 
 Both sector and authored routes are replayed from frame zero in an independent ordinary
-IVP process before publication. The historical solve_level_hierarchical entry is retained.
+IVP process before publication.
 """
 
 from __future__ import annotations
@@ -54,7 +54,6 @@ __all__ = [
     'open_level_pool',
     'replay_commands_fresh_world',
     'solve_level',
-    'solve_level_hierarchical',
     'supports_checkpoint_pool',
 ]
 
@@ -816,6 +815,3 @@ def solve_level(
     )
     return result
 
-
-# Historical entry point used by integrations and existing route verification scripts.
-solve_level_hierarchical = solve_level
