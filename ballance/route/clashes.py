@@ -65,10 +65,6 @@ def placed_box(path: Path, position: list[float], turn: float) -> Box | None:
     return _bounds(points)
 
 
-# Compatibility alias for callers using the legacy private name.
-_placed = placed_box
-
-
 def _room(box: Box, top: float | None = None) -> Box:
     """The room above a floor whose top is at top (the box's, unless given)."""
     x0, x1, y0, y1, z0, z1 = box
@@ -132,7 +128,7 @@ def part_boxes(part: Part, assets: Assets) -> tuple[list[Box], list[Box]]:
         for floor in MODULE_FLOORS[kind]:
             if floor.support:
                 continue  # independently placed and checked by scenery.fit
-            box = _placed(assets.out / assets.mesh(floor.name), position, turn)
+            box = placed_box(assets.out / assets.mesh(floor.name), position, turn)
             if box:
                 solid.append(box)
                 room.append(_room(box))
@@ -142,14 +138,14 @@ def part_boxes(part: Part, assets: Assets) -> tuple[list[Box], list[Box]]:
         if pose:
             position, turn = pose['position'], [pose['yaw']]
         if not kind.startswith(PASSED):
-            box = _placed(assets.out / assets.mesh(kind), position, turn[0] if turn else 0.0)
+            box = placed_box(assets.out / assets.mesh(kind), position, turn[0] if turn else 0.0)
             if box:
                 # what moves needs its room too: a drawbridge's plank stands
                 # 9.6 up before it falls
                 solid.append(box)
                 room.append(box)
     for kind, position, turn in part.marks:
-        box = _placed(assets.out / assets.mesh(kind), position, turn)
+        box = placed_box(assets.out / assets.mesh(kind), position, turn)
         if box:
             solid.append(box)
             room.append(_room(box))

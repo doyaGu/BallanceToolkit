@@ -30,7 +30,8 @@ import numpy as np
 
 from ..runtime.control import validate_camera_axes
 from .guide import NOWHERE, Guide
-from .sim import DOWN, LEFT, RIGHT, UP, Sim, State
+from .sim import Sim
+from ..runtime.control import DOWN, LEFT, RIGHT, UP, State
 from .terrain import Terrain
 
 HOLD = 4  # frames keys are held for between choices

@@ -52,7 +52,7 @@ from ballance.verify.shadow_render import (
     project_world_point,
     verify_shadow_render,
 )
-from ballance.view.scene import SceneObject
+from ballance.extract.scene import SceneObject
 
 NMO_BIN = os.environ.get('NMO_TEST_CLI') or os.environ.get('NMO')
 GAME_DIR = os.environ.get('BALLANCE_GAME_DIR') or os.environ.get('BALLANCE')

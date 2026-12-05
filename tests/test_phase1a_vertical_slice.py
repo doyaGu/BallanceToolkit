@@ -4,7 +4,7 @@ Verifies:
 1. Flipping ONLY a stopper's side under identical stable logical entity IDs flips
    BOTH the symbolic solver's legal push transitions (gameplay_semantics.json) AND
    real IVP physical box crossing (nmo behavior run --physics ivp).
-2. Entry and exit seams use ballance.route.ports.Port with zero gap and continuous UVs.
+2. Entry and exit seams use ballance.route.ir.ports.Port with zero gap and continuous UVs.
 3. Cold vs incremental rebuilds invalidate Sector 1 on stopper flip and match cold bytes,
    and reuse cached stoppers1.obj on unchanged rebuilds.
 4. Rejected release candidates fail pack_release without altering existing .nmo SHA-256.
@@ -23,8 +23,9 @@ import unittest
 from unittest import mock
 
 from ballance.core import project
+from ballance.extract import release
 from ballance.core.nmo import Nmo
-from ballance.rooms import solve_room_semantics
+from ballance.route.room_slice import solve_room_semantics
 from ballance.route import build as route_build
 from ballance.route.assets import Assets
 from ballance.route.clashes import clashes
@@ -105,7 +106,7 @@ def _run_ivp_push_probe(
     game_dir: Path,
 ) -> dict:
     """Run level_nmo headless in libnmo + libivp and return ball + P_Box trajectories."""
-    from ballance.verify import harness
+    from ballance.runtime import harness
 
     tool = Nmo(str(nmo_bin))
     base = harness.ensure(tool)
@@ -275,13 +276,13 @@ class Phase1AVerticalSliceTests(unittest.TestCase):
 
             nmo_px = root / 'Slice_PX.nmo'
             nmo_nx = root / 'Slice_NX.nmo'
-            rep_px = project.pack_release(
+            rep_px = release.pack_release(
                 out_px,
                 nmo_px,
                 nmo,
                 block_codes=('shadow_vertical_overlap', 'shadow_aabb_bleed', 'no_checkpoints'),
             )
-            rep_nx = project.pack_release(
+            rep_nx = release.pack_release(
                 out_nx,
                 nmo_nx,
                 nmo,
@@ -372,7 +373,7 @@ class Phase1AVerticalSliceTests(unittest.TestCase):
             out_dir = root / 'traverse'
             level_nmo = root / 'Traverse.nmo'
             self.assertEqual(route_build.build(route, out_dir, elements, 'Traverse'), 0)
-            project.pack_release(
+            release.pack_release(
                 out_dir,
                 level_nmo,
                 nmo,
@@ -487,7 +488,7 @@ class Phase1AVerticalSliceTests(unittest.TestCase):
                 route_build.build(_hybrid_slice_route('-x', with_checkpoint=True), good_dir, None, 'GoodSlice'),
                 0,
             )
-            project.pack_release(good_dir, release_nmo, nmo, block_codes=('no_checkpoints',))
+            release.pack_release(good_dir, release_nmo, nmo, block_codes=('no_checkpoints',))
             orig_sha = project.digest(release_nmo)
 
             # Candidate with 0 checkpoints MUST be rejected without overwriting release_nmo.
@@ -496,7 +497,7 @@ class Phase1AVerticalSliceTests(unittest.TestCase):
                 0,
             )
             with self.assertRaisesRegex(ValueError, 'level check failed'):
-                project.pack_release(bad_dir, release_nmo, nmo, block_codes=('no_checkpoints',))
+                release.pack_release(bad_dir, release_nmo, nmo, block_codes=('no_checkpoints',))
 
             self.assertEqual(project.digest(release_nmo), orig_sha)
 

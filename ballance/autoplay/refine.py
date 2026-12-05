@@ -26,7 +26,8 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 
 from .pool import PoolSim
-from .sim import DOWN, LEFT, RIGHT, UP, Probe, Sim
+from .sim import Sim
+from ..runtime.control import DOWN, LEFT, RIGHT, UP, Probe
 from .steer import SteerPoint, format_points, parse as parse_points, simplify
 
 Point3 = tuple[float, float, float]

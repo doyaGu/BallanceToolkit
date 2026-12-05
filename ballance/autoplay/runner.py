@@ -1,6 +1,6 @@
 """A run of the autopilot in the game, headless, and what came of it.
 
-An original level is played in the harness (ballance.verify.harness), which
+An original level is played in the harness (ballance.runtime.harness), which
 loads "Level_01.NMO" by name: each run gets a folder of its own (nmo's
 --write folder, where the resolver looks first) holding the level under that
 name, so any level can be played, from any of its sectors.  The run's log and

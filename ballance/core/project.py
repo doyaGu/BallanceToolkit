@@ -14,6 +14,7 @@ from pathlib import Path
 import shutil
 import tempfile
 import uuid
+from typing import Any, Callable
 
 from .nmo import Nmo
 from .scripts import attach_scripts
@@ -328,17 +329,22 @@ def pack_release(
     nmo: Nmo,
     *,
     compress: int = 9,
-    check: bool = True,
+    checker: Callable[[Path, Nmo], Any] | None = None,
     strict: bool = False,
     block_codes: tuple[str, ...] | set[str] | list[str] = (),
 ) -> dict:
     """Pack a built level folder into a validated, optionally compressed .nmo.
 
     Writes atomically via a sibling staging directory so an existing release
-    file is never overwritten when validation or level checks fail.
+    file is never overwritten when validation or the level checks fail.  The
+    checks are the caller's: `checker(level, nmo)` returns a report with
+    `count(severity)` and `items`; `ballance.extract.release` passes the
+    toolchain's level checks.
     """
     if not isinstance(compress, int) or not 0 <= compress <= 9:
         raise ValueError(f'compress must be an integer between 0 and 9, got {compress!r}')
+    if checker is None and (strict or block_codes):
+        raise ValueError('strict and block_codes need a level checker')
     folder = folder.resolve()
     output = output.resolve()
     for name in inputs(folder):
@@ -374,10 +380,8 @@ def pack_release(
         warnings = 0
         notes = 0
         findings: list[dict] = []
-        if check:
-            from ..extract.check import check as check_level
-
-            report = check_level(staged, nmo)
+        if checker is not None:
+            report = checker(staged, nmo)
             errors = report.count('error')
             warnings = report.count('warning')
             notes = report.count('info')
@@ -403,7 +407,7 @@ def pack_release(
         'build_id': build_id,
         'size_bytes': output.stat().st_size,
         'compress': compress,
-        'checked': check,
+        'checked': checker is not None,
         'errors': errors,
         'warnings': warnings,
         'notes': notes,

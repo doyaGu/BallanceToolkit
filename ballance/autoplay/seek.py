@@ -50,7 +50,8 @@ import numpy as np
 from .guide import BALL_UP, EASY, Flight, Guide, Lift, part_kind
 from .modules import BridgeSwitch, Pusher
 from .pool import PoolSim
-from .sim import DOWN, LEFT, RIGHT, UP, Sim, State, read_state as _state
+from .sim import Sim
+from ..runtime.control import DOWN, LEFT, RIGHT, UP, State, read_state as _state
 from .steer import SteerPoint, format_points, simplify
 
 Point3 = tuple[float, float, float]

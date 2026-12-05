@@ -17,7 +17,8 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from ballance.core import project as core_project
+from ballance.extract import release
+from ballance.route import shadow_split
 from ballance.core.nmo import Nmo, compose_matrix, place
 from ballance.core.obj import Mesh, read_obj, write_box
 from ballance.core.shadow import (
@@ -237,7 +238,7 @@ def _check_manifest_shadows(out_dir: Path) -> list[str]:
         ni, bi, ei = indexed[i]
         for j in range(i + 1, len(indexed)):
             nj, bj, ej = indexed[j]
-            if not route_build._aabb_shadow_hazard(bi, bj) and not route_build._aabb_shadow_hazard(bj, bi):
+            if not shadow_split.aabb_shadow_hazard(bi, bj) and not shadow_split.aabb_shadow_hazard(bj, bi):
                 continue
             for (upper_n, upper_bb, upper_e), (lower_n, lower_bb, lower_e) in (
                 ((ni, bi, ei), (nj, bj, ej)),
@@ -677,7 +678,7 @@ class Phase2BLiveIvpTests(unittest.TestCase):
     def _compile_and_pack(self, route: dict, work_dir: Path, name: str) -> tuple[Path, dict]:
         self.assertEqual(route_build.build(route, work_dir, self.elements, name), 0)
         nmo_out = work_dir / f'{name}.nmo'
-        core_project.pack_release(
+        release.pack_release(
             work_dir,
             nmo_out,
             Nmo(str(self.nmo)),

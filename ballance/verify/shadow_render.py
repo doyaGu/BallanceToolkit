@@ -27,8 +27,8 @@ from ..core import evidence
 from ..core.nmo import Nmo
 from ..game.catalog import CAMERA_RULES, SHADOW_REGRESSION_RULES
 from ..game.measures import BALL_RADIUS
-from ..view.scene import load_level
-from . import harness
+from ..extract.scene import load_level
+from ..runtime import harness
 from .play import BALLS, steer_from, steer_text
 
 __all__ = [

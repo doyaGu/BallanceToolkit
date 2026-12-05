@@ -683,7 +683,7 @@ def lay(layout, index, part, piece, track):
         if len(paths) > 1 and piece.get('elements'):
             raise ValueError('place elements on a separate floor after a rail-to-floor connector')
         # Keep the authored connector's source identity in every adapter port.
-        from .identity import Piece
+        from .ir.identity import Piece
 
         for key, path in paths:
             generated = piece.copy()

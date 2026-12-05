@@ -7,7 +7,7 @@ from ..core.path import number
 from ..kit.floors import RISE
 from ..kit.rails import Ring
 from ..kit.shapes import V_SECTION, FLAT_SECTION, section, sweep
-from .ports import profile_height
+from .ir.ports import profile_height
 
 
 def compile_paths(spec, before, layout):
@@ -17,7 +17,7 @@ def compile_paths(spec, before, layout):
     lets native funnels and polygon mouths consume their normal floor port.
     """
     from .endpoint import resolve
-    from .ports import Section
+    from .ir.ports import Section
 
     target = spec.get('to') if isinstance(spec, dict) else None
     docking = (

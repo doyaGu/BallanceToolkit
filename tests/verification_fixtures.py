@@ -9,7 +9,7 @@ from unittest.mock import patch
 
 from ballance.core.nmo import Nmo
 from ballance.route.build import build
-from ballance.verify import harness
+from ballance.runtime import harness
 
 
 def write_ball_trace(folder, rows):

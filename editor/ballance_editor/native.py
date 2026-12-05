@@ -140,7 +140,7 @@ class NativePreview:
                 if contract.get('type') == 'hinge':
                     joint = {k: contract[k] for k in ('pivot', 'axis')} | {'angles': [-180, 180]}
                 if joint and recipe.get('type') == 'hinge':
-                    from ballance.route.dynamics import joint_angles
+                    from ballance.route.mechanisms.params import joint_angles
 
                     joint = dict(joint, angles=joint_angles(instance, recipe))
                 objects.append(

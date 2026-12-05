@@ -31,8 +31,8 @@ from pathlib import Path
 from ..core.nmo import Nmo
 from ..runtime.control import Point3, steer_from
 from ..runtime.run_input import ResolvedRunInput
-from ..view import scene as scenes
-from ..view.scene import SceneObject
+from ..extract import scene as scenes
+from ..extract.scene import SceneObject
 from .book import Book
 from .guide import BALL_UP, BALLS, DOUBT, EASY, GRADE_LIMITS, MOST_RISE, NOWHERE, Guide, Ways, part_kind
 from .level import START_BALLS
@@ -63,7 +63,8 @@ from .seek import (
     ReachFloor, Seeker, SlidePusher,
 )
 from .seek import commands, labels
-from .sim import Sim, State
+from .sim import Sim
+from ..runtime.control import State
 from .space import ground, ground_with
 from .terrain import Terrain
 

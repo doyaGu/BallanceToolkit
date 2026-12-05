@@ -8,6 +8,7 @@ from ..core.nmo import field_values, matrix_of
 from ..core.project import write_json
 from ..core.space import bounds
 from ..game.resources import catalog, identity, digest, files, INDEX
+from . import elements
 from .elements import resource_cut, copy_mesh
 
 
@@ -92,4 +93,32 @@ def export_resources(levels, out, names=None):
             'runtime_bodies': bodies,
         }
     write_json(existing, records)
+    return found
+
+
+def export_elements(levels: elements.Levels, out: Path) -> dict[str, str]:
+    """Writes every kind and cut to out; returns what each was taken from."""
+    out.mkdir(parents=True, exist_ok=True)
+    found: dict[str, str] = {}
+    if hasattr(levels, 'game'):
+        found.update(export_resources(levels, out))
+    else:
+        centers: dict[str, tuple] = {}
+        for cut in elements.CUTS:
+            path = levels.by_name.get(cut.level.lower())
+            if path is not None:
+                source = cut.take(levels, path, out, centers)
+                if source is not None:
+                    for name in cut.output_names:
+                        found[name] = source
+    for path in levels.files:
+        for name, fields in levels.objects(path).items():
+            kind = elements.kind_of(name)
+            mesh = fields.get('current_mesh')
+            if kind is None or kind in found or not mesh:
+                continue
+            elements.copy_mesh(levels.nmo, path, mesh, kind, out)
+            found[kind] = f'{path.name}:{name}'
+        if all(kind in found for kind in elements.KINDS):
+            break
     return found

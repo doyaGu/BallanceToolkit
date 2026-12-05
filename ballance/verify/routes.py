@@ -26,7 +26,7 @@ from ..core.nmo import Nmo
 from ..core.project import digest as _sha256_file
 from ..core.types import normalize_ball_kind
 from ..game.measures import BALL_RADIUS
-from . import harness
+from ..runtime import harness
 from .ivp import GAMEPLAY_OR_SOUND_EVENT_RE
 
 VERDICT_PASS = 'PASS'

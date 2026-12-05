@@ -11,9 +11,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from ballance.core.obj import read_obj
 from ballance.route.build import build
-from ballance.route.identity import Origin
+from ballance.route.ir.identity import Origin
 from ballance.route.layout import Layout
-from ballance.route.ports import Port, Section, ConnectionError, connect
+from ballance.route.ir.ports import Port, Section, ConnectionError, connect
 from ballance.kit.shapes import V_SECTION, FLAT_SECTION, inside
 
 

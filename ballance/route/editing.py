@@ -71,7 +71,7 @@ def kind(piece):
     return PIECE_CATALOG.piece_kind(piece)
 
 
-# Explicit public alias used across route/layout and route/pieces.
+# Explicit public alias used across route/layout and route/adapters.
 piece_kind = kind
 
 

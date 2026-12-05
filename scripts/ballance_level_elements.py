@@ -22,7 +22,8 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from ballance.core.nmo import Nmo, add_nmo_argument  # noqa: E402
-from ballance.extract.elements import Levels, every_kind, export_elements  # noqa: E402
+from ballance.extract.elements import Levels, every_kind  # noqa: E402
+from ballance.extract.resources import export_elements, export_resources  # noqa: E402
 from ballance.game.resources import catalog  # noqa: E402
 
 
@@ -46,8 +47,6 @@ def main() -> int:
         print(f'no Level_*.NMO under {args.game}', file=sys.stderr)
         return 2
     if args.resources:
-        from ballance.extract.resources import export_resources
-
         found = export_resources(levels, Path(args.output), args.resources)
         every = list(found)
     else:

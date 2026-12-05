@@ -21,10 +21,7 @@ from ..autoplay.objectives import (
     SemanticSubgoal,
     bind_checkpoints,
     bind_goals,
-    expand_batch,
-    push_box_macro_commands,
     subgoal_satisfied,
-    subgoal_state_bucket,
 )
 from ..autoplay.pool import MeasuredConnection
 from ..autoplay.solve import SectorSearch, Solver
@@ -61,10 +58,6 @@ __all__ = [
     'supports_checkpoint_pool',
 ]
 
-_expand_batch = expand_batch
-_push_box_macro_commands = push_box_macro_commands
-_subgoal_state_bucket = subgoal_state_bucket
-_subgoal_satisfied = subgoal_satisfied
 
 
 def _bfs_room_tiles(room: dict[str, Any], start_tile: str, goal_tile: str) -> list[str]:
@@ -503,7 +496,7 @@ def replay_commands_fresh_world(
     def _consume_satisfied(st: State) -> None:
         nonlocal sg_idx, sg_base_cp
         bind_goals(subgoals, st, sector + st.checkpoints - opening_cp)
-        while sg_idx < len(subgoals) and _subgoal_satisfied(subgoals[sg_idx], st, sg_base_cp):
+        while sg_idx < len(subgoals) and subgoal_satisfied(subgoals[sg_idx], st, sg_base_cp):
             completed_ids.append(subgoals[sg_idx].subgoal_id)
             sg_idx += 1
             sg_base_cp = st.checkpoints

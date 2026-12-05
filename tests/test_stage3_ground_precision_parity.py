@@ -29,8 +29,8 @@ from ballance.autoplay import modules as autoplay_modules, space  # noqa: E402
 from ballance.core.nmo import Nmo  # noqa: E402
 from ballance.core.nmo_native import discover_library  # noqa: E402
 from ballance.core.obj import Triangle  # noqa: E402
-from ballance.view import scene as view_scene  # noqa: E402
-from ballance.view.scene import PackedGeometry, SceneObject  # noqa: E402
+from ballance.extract import scene as view_scene  # noqa: E402
+from ballance.extract.scene import PackedGeometry, SceneObject  # noqa: E402
 
 NMO_BIN = os.environ.get('NMO_TEST_CLI')
 GAME_DIR = os.environ.get('BALLANCE_GAME_DIR')

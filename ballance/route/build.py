@@ -8,12 +8,13 @@ import sys
 from pathlib import Path
 
 from ..core import project
-from ..core.obj import MAX_MESH_VERTICES, Box, Mesh, extract_faces, mesh_bbox
+from ..core.obj import MAX_MESH_VERTICES, Box, Mesh
+from ..extract.scene import load_project
 from ..game.materials import load_presets
 from ..game.resources import resource
 from ..kit.pieces import block as _block_extra
 from ..kit.railings import railing
-from . import attachments, motions, scenery
+from . import attachments, motions, scenery, scenery_check
 from .assets import Assets, MissingMesh
 from .clashes import clashes
 from .dynamics import generate as generate_dynamics
@@ -28,14 +29,7 @@ from .resources import describe as describe_resources
 from .room_slice import compile_gameplay_semantics
 from .scripts import prepare_scripts
 from .shadow_split import (
-    SHADOW_BALL_HEIGHT,
-    SHADOW_HEIGHT_BAND,
-    SHADOW_PAD,
-    SHADOW_VERTICAL_GAP,
-    aabb_shadow_hazard,
-    face_upward_tris,
     level_shadow_receivers,
-    mesh_has_vertical_overlap,
     sector_raw_fragments,
     split_sector_floors as _split_sector_floors_impl,
     write_chunked as _write_chunked_impl,
@@ -43,16 +37,6 @@ from .shadow_split import (
 )
 from .spaces import SCENERY_MARGIN, route_space
 from .witness import compile_routes_witness
-
-# Compatibility aliases preserved for existing callers and tests.
-_aabb_shadow_hazard = aabb_shadow_hazard
-_extract_mesh_faces = extract_faces
-_face_upward_tris = face_upward_tris
-_level_shadow_receivers = level_shadow_receivers
-_mesh_bbox = mesh_bbox
-_mesh_has_vertical_overlap = mesh_has_vertical_overlap
-_sector_raw_fragments = sector_raw_fragments
-
 
 def split_sector_floors(
     sector: Sector,
@@ -376,10 +360,9 @@ def _build(
             compile_routes_witness(route, layout, fail_on_hazard=True),
         )
     if assets.game:
-        from ..view.scene import load_project
-        from ..verify.scenery import check
-
-        findings = check(load_project(out, hidden=True), layout, layout.scenery_bindings)
+        findings = scenery_check.check(
+            load_project(out, hidden=True), layout, layout.scenery_bindings
+        )
         if findings:
             first = findings[0]
             raise ValueError(
@@ -391,13 +374,4 @@ def _build(
     return 0
 
 
-__all__ = [
-    'MAX_MESH_VERTICES',
-    'SHADOW_BALL_HEIGHT',
-    'SHADOW_HEIGHT_BAND',
-    'SHADOW_PAD',
-    'SHADOW_VERTICAL_GAP',
-    'build',
-    'split_sector_floors',
-    'write_sector',
-]
+__all__ = ['build', 'split_sector_floors', 'write_sector']

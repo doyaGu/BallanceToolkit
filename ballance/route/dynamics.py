@@ -1,7 +1,7 @@
 """Per-instance native PH variants. No changes to the installed game's files.
 
 Pure parameter validation and joint-angle policies live in
-`ballance.route.mechanisms.params` (re-exported here); this module owns only
+`ballance.route.mechanisms.params`; this module owns only
 the downstream build-time PH template patching and loader registration.
 """
 
@@ -13,21 +13,11 @@ import tempfile
 
 from ..core import project
 from . import motions
-from .mechanisms.params import CATALOG, joint_angles, parameters, profiles, variant
+from .mechanisms.params import profiles
 
 LOADER = '3D Entities/Levelinit.nmo'
 
-__all__ = [
-    'CATALOG',
-    'LOADER',
-    'copy_runtime',
-    'dependencies',
-    'generate',
-    'joint_angles',
-    'parameters',
-    'profiles',
-    'variant',
-]
+__all__ = ['LOADER', 'copy_runtime', 'dependencies', 'generate']
 
 
 def generate(layout, out, game, nmo):

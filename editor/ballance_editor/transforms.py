@@ -4,7 +4,7 @@ from copy import deepcopy
 from dataclasses import replace
 import math
 from ballance.core.path import vector, number
-from ballance.route.ports import Port, Section, connect, ConnectionError, cardinal
+from ballance.route.ir.ports import Port, Section, connect, ConnectionError, cardinal
 from .model import locate, model
 
 

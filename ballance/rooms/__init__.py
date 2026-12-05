@@ -45,20 +45,12 @@ from .semantics import (
     derive_board_semantics,
     stopper_entity_id,
 )
-from .slice import (
-    DEFAULT_TILE_SIZE,
-    compile_gameplay_semantics,
-    lay_room,
-    room_box,
-    solve_room_semantics,
-)
 
 __all__ = [
     'BOX_SIZE',
     'ChuteSpec',
     'ChuteTypeSpec',
     'DECK_H',
-    'DEFAULT_TILE_SIZE',
     'DIR_VEC',
     'FLOOR_D',
     'FreeBallSpec',
@@ -93,13 +85,9 @@ __all__ = [
     'check_board_runways',
     'check_mesh_overlaps',
     'compile_board',
-    'compile_gameplay_semantics',
     'derive_board_semantics',
     'dir_name_of',
-    'lay_room',
     'right_of',
-    'room_box',
-    'solve_room_semantics',
     'stopper_entity_id',
     'turn_deg',
 ]

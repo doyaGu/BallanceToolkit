@@ -604,36 +604,6 @@ def copy_mesh(nmo: Nmo, path: Path, mesh_id: int, kind: str, out: Path) -> None:
         (out / f'{kind}.obj').write_text(text, encoding='utf-8')
 
 
-def export_elements(levels: Levels, out: Path) -> dict[str, str]:
-    """Writes every kind and cut to out; returns what each was taken from."""
-    out.mkdir(parents=True, exist_ok=True)
-    found: dict[str, str] = {}
-    if hasattr(levels, 'game'):
-        from .resources import export_resources
-
-        found.update(export_resources(levels, out))
-    else:
-        centers: dict[str, tuple] = {}
-        for cut in CUTS:
-            path = levels.by_name.get(cut.level.lower())
-            if path is not None:
-                source = cut.take(levels, path, out, centers)
-                if source is not None:
-                    for name in cut.output_names:
-                        found[name] = source
-    for path in levels.files:
-        for name, fields in levels.objects(path).items():
-            kind = kind_of(name)
-            mesh = fields.get('current_mesh')
-            if kind is None or kind in found or not mesh:
-                continue
-            copy_mesh(levels.nmo, path, mesh, kind, out)
-            found[kind] = f'{path.name}:{name}'
-        if all(kind in found for kind in KINDS):
-            break
-    return found
-
-
 def every_kind() -> list[str]:
-    """The names export_elements() writes, in the order it reports them."""
+    """The names `extract.resources.export_elements` writes, in the order it reports them."""
     return KINDS + [name for cut in CUTS for name in cut.output_names]

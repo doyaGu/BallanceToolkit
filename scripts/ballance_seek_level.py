@@ -28,7 +28,7 @@ from ballance.autoplay.refine import Refiner  # noqa: E402
 from ballance.autoplay.sim import Sim  # noqa: E402
 from ballance.autoplay.solve import Solver, replay_route  # noqa: E402
 from ballance.core.nmo import Nmo, add_nmo_argument  # noqa: E402
-from ballance.verify import harness  # noqa: E402
+from ballance.runtime import harness  # noqa: E402
 from ballance.verify.play import BALLS  # noqa: E402
 
 

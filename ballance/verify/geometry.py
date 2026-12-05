@@ -17,7 +17,7 @@ import re
 from collections import defaultdict
 from dataclasses import dataclass
 
-from ..view.scene import SceneObject
+from ..extract.scene import SceneObject
 
 UPRIGHT = 0.3  # a face is a wall when its normal leans no more up than this
 EDGE_RISE = 1.0  # an upright edge rises at least this

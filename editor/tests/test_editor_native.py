@@ -14,7 +14,7 @@ from ballance_editor.local_play import FRAME_MS, LocalPlay
 from ballance_editor.native import NativePreview, frame, multiply, IDENTITY
 from ballance.core.nmo import Nmo, place
 from ballance.game.resources import catalog
-from ballance.verify import harness
+from ballance.runtime import harness
 
 
 class NativePreviewTests(unittest.TestCase):

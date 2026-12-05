@@ -18,7 +18,8 @@ from ..core.path import number
 from ..route.dynamics import copy_runtime
 from ..route.layout import Layout
 from ..route.motions import template_paths
-from . import gameplay, harness, landings
+from . import gameplay, landings
+from ..runtime import harness
 from .actions import ActionTrace
 from .play import BALLS, FRAME_MS, base_for, read_run, steer_from, steer_text
 from .resources import check as resource_check, dependency_paths

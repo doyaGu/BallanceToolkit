@@ -55,7 +55,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from ballance.core.nmo import Nmo, add_nmo_argument  # noqa: E402
 from ballance.core import evidence  # noqa: E402
-from ballance.view import scene as scenes  # noqa: E402
+from ballance.extract import scene as scenes  # noqa: E402
 from ballance.view.overlays import mechanism_labels, route_overlays, trace_overlays  # noqa: E402
 from ballance.view.render import Textures  # noqa: E402
 from ballance.view.sheet import around, frame, panels, sheet  # noqa: E402

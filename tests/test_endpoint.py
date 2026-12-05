@@ -143,7 +143,7 @@ class EndpointTests(unittest.TestCase):
     def test_dock_closes_exposed_walls_but_keeps_internal_seams_open(self):
         from ballance.core.obj import read_obj
         from ballance.verify.geometry import check
-        from ballance.view.scene import load_project
+        from ballance.extract.scene import load_project
 
         route = course(connector(to={'kind': 'floor'}))
         layout = Layout(route)

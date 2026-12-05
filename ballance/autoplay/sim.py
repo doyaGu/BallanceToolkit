@@ -17,15 +17,9 @@ from pathlib import Path
 from ..core.nmo import Nmo
 from ..runtime.run_input import ResolvedRunInput
 from ..runtime.control import (
-    BALLS,
-    DOWN,
-    LEFT,
     MOST,
-    Point3,
     Probe,
-    RIGHT,
     State,
-    UP,
     launch_control,
     read_state,
     steer_from,
@@ -33,24 +27,8 @@ from ..runtime.control import (
 from .pool import PoolSim, SimPool
 from .steer import SteerPoint, format_points
 
-_state = read_state
 
-__all__ = [
-    'BALLS',
-    'DOWN',
-    'LEFT',
-    'MOST',
-    'Point3',
-    'Probe',
-    'RIGHT',
-    'Sim',
-    'State',
-    'UP',
-    '_state',
-    'launch_control',
-    'read_state',
-    'steer_from',
-]
+__all__ = ['Sim']
 
 
 class Sim:
@@ -210,7 +188,7 @@ class Sim:
             raise RuntimeError('the game ended')
         self.waiting -= 1
         doc = json.loads(line)
-        self.state = _state(doc)
+        self.state = read_state(doc)
         return doc
 
     def receive(self) -> State:
@@ -252,7 +230,7 @@ class Sim:
                 raise RuntimeError('the game ended')
             doc = json.loads(line)
             if 'probe' not in doc:
-                self.state = _state(line)
+                self.state = read_state(line)
                 missing = [i for i, result in enumerate(found) if result is None]
                 if missing:
                     raise RuntimeError(

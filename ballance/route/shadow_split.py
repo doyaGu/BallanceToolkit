@@ -96,7 +96,6 @@ def face_upward_tris(pts: list[tuple[float, float, float]]) -> list[shadow_geom.
     return up
 
 
-_face_upward_tris = face_upward_tris
 
 
 def mesh_has_vertical_overlap(mesh: Mesh) -> bool:
@@ -133,7 +132,7 @@ def split_overlapping_faces(faces: list[FaceRecord]) -> list[Mesh]:
         layers_faces: list[list[FaceRecord]] = []
         layers_up_tris: list[list[shadow_geom.Tri3]] = []
         for face in group:
-            f_up = _face_upward_tris(face[2])
+            f_up = face_upward_tris(face[2])
             placed = False
             for lf, lu in zip(layers_faces, layers_up_tris):
                 if not f_up or not any(
@@ -280,7 +279,7 @@ def clip_mesh_by_plane(mesh: Mesh, axis: int, cut: float) -> list[Mesh]:
 def _upward_y_range(mesh: Mesh) -> tuple[float, float] | None:
     ys: list[float] = []
     for _mat, _keys, pts in extract_faces(mesh):
-        for tri in _face_upward_tris(pts):
+        for tri in face_upward_tris(pts):
             for p in tri:
                 ys.append(p[1])
     return (min(ys), max(ys)) if ys else None
@@ -384,7 +383,6 @@ def sector_raw_fragments(sector: Sector) -> list[tuple[tuple, Mesh, Box, int]]:
     return fragments
 
 
-_sector_raw_fragments = sector_raw_fragments
 
 
 def _canon_float_hex(v: float) -> str:
@@ -398,7 +396,7 @@ def level_shadow_receivers(
     """Compute per-sector external Shadow receiver boxes (other sectors + Shadow
     module floors/markers) and lossless canonical cache-key context."""
     sector_bbs: list[list[Box]] = [
-        [bb for _, _, bb, _ in _sector_raw_fragments(sec)] for sec in layout.sectors
+        [bb for _, _, bb, _ in sector_raw_fragments(sec)] for sec in layout.sectors
     ]
     module_bbs: list[Box] = []
     if assets is not None and assets.game:
@@ -617,7 +615,7 @@ def split_sector_floors(
 ) -> list[Mesh]:
     """Partition a sector's floors into shadow-safe, vertex-bounded chunks."""
     ext_boxes = list(external_receivers) if external_receivers else []
-    raw_fragments = _sector_raw_fragments(sector)
+    raw_fragments = sector_raw_fragments(sector)
     if not raw_fragments:
         return [Mesh()]
 

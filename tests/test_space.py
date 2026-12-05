@@ -14,8 +14,8 @@ from ballance.route import scenery, attachments
 from ballance.route.build import write_sector
 from ballance.route.manifest import build_manifest
 from ballance.kit.rails import Ring
-from ballance.verify.scenery import check
-from ballance.view.scene import load_project
+from ballance.route.scenery_check import check
+from ballance.extract.scene import load_project
 from test_scenery import scenery_assets, returning_rail
 
 

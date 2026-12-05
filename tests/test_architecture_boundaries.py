@@ -12,12 +12,26 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from ballance.core import project
-from ballance.game import death_zone_timing as game_timing
-from ballance.rooms import slice as rooms_slice
-from ballance.route import editing, freeform, layout, pieces, placement, room_slice, vertical
-from ballance.verify import death_zone_timing as verify_timing
+from ballance.route import editing, freeform, layout, placement, vertical
+from ballance.route.adapters.primitives import PIECES
 
 PKG_ROOT = Path(__file__).resolve().parents[1] / 'ballance'
+
+# Which packages each package may import (README "Layers"):
+# core < game < (kit, runtime, extract) < (view, route) < (rooms, plan) < autoplay < verify.
+LAYER_DEPENDENCIES = {
+    'core': set(),
+    'game': {'core'},
+    'kit': {'core'},
+    'runtime': {'core', 'game'},
+    'extract': {'core', 'game'},
+    'view': {'core', 'game', 'extract'},
+    'route': {'core', 'game', 'kit', 'extract'},
+    'rooms': {'core', 'game', 'kit', 'extract', 'route'},
+    'plan': {'core', 'game', 'kit', 'route'},
+    'autoplay': {'core', 'game', 'kit', 'runtime', 'extract'},
+    'verify': {'core', 'game', 'runtime', 'extract', 'route', 'autoplay'},
+}
 
 
 def _discover_modules() -> dict[str, Path]:
@@ -252,47 +266,88 @@ class ArchitectureBoundaryTests(unittest.TestCase):
 
     def test_strict_layer_dependencies(self) -> None:
         pkg_edges, _, _, _, _ = _scan_package_imports()
+        violations = [
+            (src_mod, dst_pkg, dst_mod)
+            for src_pkg, edges in sorted(pkg_edges.items())
+            if src_pkg != '__root__'
+            for src_mod, dst_pkg, dst_mod in sorted(edges)
+            if dst_pkg not in LAYER_DEPENDENCIES[src_pkg]
+        ]
+        self.assertEqual(violations, [], f'Upward or forbidden cross-package imports: {violations}')
 
-        # Allowed package-level dependencies matching ballance/__init__.py:
-        # core < game < (kit, runtime) < (extract, view) < route < (rooms, plan) < autoplay < verify.
-        allowed_pkg_deps = {
-            'core': set(),
-            'game': {'core'},
-            'kit': {'core'},
-            'runtime': {'core', 'game'},
-            'extract': {'core', 'game'},
-            'view': {'core', 'game'},
-            'route': {'core', 'game', 'kit', 'view'},
-            'rooms': {'core', 'game', 'kit', 'route'},
-            'plan': {'core', 'game', 'kit', 'route'},
-            'autoplay': {'core', 'game', 'kit', 'runtime', 'extract', 'view', 'route'},
-            'verify': {'core', 'game', 'kit', 'runtime', 'extract', 'view', 'route', 'rooms', 'plan', 'autoplay'},
+    def test_layer_table_matches_the_imports(self) -> None:
+        # The table is the documented boundary (README "Layers"): an allowance no
+        # module uses is a boundary the code no longer needs, so it is removed.
+        pkg_edges, _, _, _, _ = _scan_package_imports()
+        used = {src: {dst for _, dst, _ in edges} for src, edges in pkg_edges.items()}
+        unused = {
+            src: sorted(allowed - used.get(src, set()))
+            for src, allowed in LAYER_DEPENDENCIES.items()
+            if allowed - used.get(src, set())
         }
-        # Exactly two intentional post-build validation hooks (documented in ballance/__init__.py).
-        exempt_edges = {
-            ('core.project', 'extract', 'extract.check'),
-            ('route.build', 'verify', 'verify.scenery'),
-        }
+        self.assertEqual(unused, {}, f'Layer allowances no module uses: {unused}')
+        packages = {path.name for path in PKG_ROOT.iterdir() if (path / '__init__.py').is_file()}
+        self.assertEqual(packages - {'specs'}, set(LAYER_DEPENDENCIES))
 
-        violations: list[tuple[str, str, str]] = []
-        for src_pkg, edges in sorted(pkg_edges.items()):
-            if src_pkg == '__root__':
+    def test_no_forwarding_modules(self) -> None:
+        # A module that only imports names from elsewhere is a second address
+        # for them; callers import from the module that defines them.
+        forwarding = []
+        for path in sorted(PKG_ROOT.rglob('*.py')):
+            if path.name in ('__init__.py', '__main__.py'):
                 continue
-            allowed = allowed_pkg_deps[src_pkg]
-            for src_mod, dst_pkg, dst_mod in sorted(edges):
-                if dst_pkg in allowed:
-                    continue
-                if (src_mod, dst_pkg, dst_mod) in exempt_edges:
-                    continue
-                violations.append((src_mod, dst_pkg, dst_mod))
+            tree = ast.parse(path.read_text(encoding='utf-8'))
+            body = [
+                node
+                for node in tree.body
+                if not (isinstance(node, ast.Expr) and isinstance(node.value, ast.Constant))
+                and not (isinstance(node, ast.ImportFrom) and node.module == '__future__')
+            ]
+            imports = [node for node in body if isinstance(node, (ast.Import, ast.ImportFrom))]
+            rest = [
+                node
+                for node in body
+                if node not in imports
+                and not (
+                    isinstance(node, ast.Assign)
+                    and any(isinstance(t, ast.Name) and t.id == '__all__' for t in node.targets)
+                )
+            ]
+            if imports and not rest:
+                forwarding.append(str(path.relative_to(PKG_ROOT)))
+        self.assertEqual(forwarding, [], f'Modules that only re-export other modules: {forwarding}')
 
-        self.assertEqual(
-            violations,
-            [],
-            f'Upward or forbidden cross-package imports detected: {violations}',
-        )
+    def test_no_aliases_of_imported_toolchain_names(self) -> None:
+        # `X = module.X` or `_X = X` for a name imported from the package is a
+        # second spelling of it; use the name where it is defined.
+        aliases = []
+        for path in sorted(PKG_ROOT.rglob('*.py')):
+            tree = ast.parse(path.read_text(encoding='utf-8'))
+            local = set()
+            for node in tree.body:
+                if isinstance(node, ast.ImportFrom) and (node.level or (node.module or '').startswith('ballance')):
+                    local.update(alias.asname or alias.name for alias in node.names)
+            for node in tree.body:
+                if not (isinstance(node, ast.Assign) and len(node.targets) == 1):
+                    continue
+                target, value = node.targets[0], node.value
+                if not isinstance(target, ast.Name):
+                    continue
+                if (
+                    isinstance(value, ast.Attribute)
+                    and isinstance(value.value, ast.Name)
+                    and value.value.id in local
+                    and value.attr == target.id
+                ) or (
+                    isinstance(value, ast.Name)
+                    and value.id in local
+                    and target.id != value.id
+                    and target.id.lstrip('_') == value.id.lstrip('_')
+                ):
+                    aliases.append(f'{path.relative_to(PKG_ROOT)}:{node.lineno} {target.id}')
+        self.assertEqual(aliases, [], f'Aliases of imported toolchain names: {aliases}')
 
-    def test_acyclic_core_game_kit_runtime_view_route_rooms_plan_autoplay_and_verify(self) -> None:
+    def test_acyclic_modules(self) -> None:
         _, mod_edges, _, _, _ = _scan_package_imports()
         sccs = _find_sccs(mod_edges)
         forbidden_in_cycles = {
@@ -300,6 +355,7 @@ class ArchitectureBoundaryTests(unittest.TestCase):
             'game.',
             'kit.',
             'runtime.',
+            'extract.',
             'view.',
             'route.',
             'rooms.',
@@ -330,7 +386,7 @@ class BoundaryFixRegressionTests(unittest.TestCase):
         from ballance.route.adapters.dispatch import PIECE_REGISTRY
         from ballance.route.ir.specs import PIECE_CATALOG
 
-        all_piece_keys = set(pieces.PIECES) | set(freeform.KINDS) | set(vertical.KINDS) | {'room'}
+        all_piece_keys = set(PIECES) | set(freeform.KINDS) | set(vertical.KINDS) | {'room'}
         self.assertEqual(set(PIECE_CATALOG.all_kinds()), all_piece_keys)
         self.assertEqual(set(PIECE_REGISTRY.names()), all_piece_keys)
         self.assertEqual(set(editing.EDIT_FIELDS), all_piece_keys)
@@ -432,22 +488,6 @@ class BoundaryFixRegressionTests(unittest.TestCase):
     def test_rooms_semantics_avoids_private_board_adj_dir(self) -> None:
         semantics_src = (PKG_ROOT / 'rooms' / 'semantics.py').read_text(encoding='utf-8')
         self.assertNotIn('_adj_dir', semantics_src)
-
-    def test_compatibility_reexports_match_canonical_homes(self) -> None:
-        from ballance.autoplay import sim as autoplay_sim
-        from ballance.runtime import control as runtime_control, harness as runtime_harness
-        from ballance.verify import harness as verify_harness, play as verify_play
-
-        self.assertIs(verify_timing.evaluate_death_slab_timing, game_timing.evaluate_death_slab_timing)
-        self.assertIs(verify_timing.DeathZoneTimingBudget, game_timing.DeathZoneTimingBudget)
-        self.assertIs(rooms_slice.lay_room, room_slice.lay_room)
-        self.assertIs(rooms_slice.compile_gameplay_semantics, room_slice.compile_gameplay_semantics)
-        self.assertIs(rooms_slice.solve_room_semantics, room_slice.solve_room_semantics)
-        self.assertIs(verify_harness.ensure, runtime_harness.ensure)
-        self.assertIs(verify_harness.cache_fingerprint, runtime_harness.cache_fingerprint)
-        self.assertIs(verify_play.steer_from, runtime_control.steer_from)
-        self.assertIs(autoplay_sim.State, runtime_control.State)
-        self.assertIs(autoplay_sim.launch_control, runtime_control.launch_control)
 
 
 if __name__ == '__main__':

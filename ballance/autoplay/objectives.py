@@ -10,7 +10,7 @@ from typing import Any
 
 from ..runtime.bodies import bind_box, box_position
 from ..runtime.control import DOWN, LEFT, MOST, RIGHT, UP, State
-from ..view.scene import SceneObject
+from ..extract.scene import SceneObject
 from . import search as autoplay_search, space as autoplay_space, steer as autoplay_steer
 from .pool import PoolSim
 from .sim import Sim

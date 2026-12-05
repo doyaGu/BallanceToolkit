@@ -5,9 +5,9 @@ came of it read back: when the checkpoints were reached, the level
 finished or the ball fell off, where the ball stood still, and the rewards
 (extra points and lives) it never came near enough to take.
 
-The level is played in the harness (ballance.verify.harness) rather than
+The level is played in the harness (ballance.runtime.harness) rather than
 the game's base.cmo: it goes straight into the level, with no tutorial, and
-the ball can be steered by frame STEER_FROM.  A level can also be watched
+the ball can be steered by frame runtime.control.STEER_FROM.  A level can also be watched
 in a window (watch), the autopilot playing it or a player.
 """
 
@@ -26,11 +26,10 @@ from ..core.nmo import Nmo
 from ..core.project import pack
 from ..core import evidence
 from ..route.motions import template_paths
-from ..runtime import BALLS, FRAME_MS, control as _runtime_control, harness, steer_from
+from ..runtime import BALLS, FRAME_MS, harness, steer_from
 from .ivp import GAMEPLAY_EVENT_RE
 from .resources import dependency_paths, check as resource_check
 
-STEER_FROM = _runtime_control.STEER_FROM
 STILL = 0.02  # the ball moves less than this in a frame: it stands still
 STALL = 60  # frames standing still worth telling of
 FINISH_DEPARTURE_FRAMES = 600  # ~10s native PE_Balloon flight before End Level

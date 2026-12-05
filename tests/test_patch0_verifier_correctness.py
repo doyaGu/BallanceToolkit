@@ -33,7 +33,7 @@ if str(APP_ROOT) not in sys.path:
     sys.path.insert(0, str(APP_ROOT))
 
 from ballance import cli  # noqa: E402
-from ballance.autoplay.sim import State  # noqa: E402
+from ballance.runtime.control import State  # noqa: E402
 from ballance.core.nmo import Nmo  # noqa: E402
 from ballance.verify import anti_cheese  # noqa: E402
 from ballance.verify.anti_cheese import (  # noqa: E402
@@ -42,11 +42,10 @@ from ballance.verify.anti_cheese import (  # noqa: E402
     evaluate_invariant_breach,
     fuzz_anti_cheese,
 )
+from ballance.autoplay.objectives import subgoal_satisfied, subgoal_state_bucket  # noqa: E402
 from ballance.verify.semantic_solver import (  # noqa: E402
     SemanticSubgoal,
     _bfs_room_tiles,
-    _subgoal_satisfied,
-    _subgoal_state_bucket,
     derive_semantic_subgoals,
     replay_commands_fresh_world,
     solve_level_hierarchical,
@@ -100,19 +99,19 @@ class Patch0OfflineUnitTests(unittest.TestCase):
         sg = SemanticSubgoal('fixture/phantom', 'checkpoint', (10.0, 0.5, 0.0), radius=5.0)
         # Ball stands directly on the target coordinate, but checkpoints did NOT increment!
         st = _state(390, checkpoints=0, at=(10.0, 0.5, 0.0))
-        self.assertFalse(_subgoal_satisfied(sg, st, base_checkpoints=0))
+        self.assertFalse(subgoal_satisfied(sg, st, base_checkpoints=0))
         # Real checkpoint event increments counter -> accepted.
         st_real = _state(395, checkpoints=1, at=(10.0, 0.5, 0.0))
-        self.assertTrue(_subgoal_satisfied(sg, st_real, base_checkpoints=0))
+        self.assertTrue(subgoal_satisfied(sg, st_real, base_checkpoints=0))
 
     def test_p0_1_required_ball_rejects_empty_ball_name(self) -> None:
         sg = SemanticSubgoal('reach/stone', 'reach', (5.0, 0.5, 0.0), radius=2.5, required_ball='Stone')
         st_empty = _state(400, ball='', at=(5.0, 0.5, 0.0))
         st_wrong = _state(400, ball='Wood', at=(5.0, 0.5, 0.0))
         st_right = _state(400, ball='Stone', at=(5.0, 0.5, 0.0))
-        self.assertFalse(_subgoal_satisfied(sg, st_empty, base_checkpoints=0))
-        self.assertFalse(_subgoal_satisfied(sg, st_wrong, base_checkpoints=0))
-        self.assertTrue(_subgoal_satisfied(sg, st_right, base_checkpoints=0))
+        self.assertFalse(subgoal_satisfied(sg, st_empty, base_checkpoints=0))
+        self.assertFalse(subgoal_satisfied(sg, st_wrong, base_checkpoints=0))
+        self.assertTrue(subgoal_satisfied(sg, st_right, base_checkpoints=0))
 
     def test_p0_1_push_box_exact_body_name_binding_and_bucket(self) -> None:
         sg = SemanticSubgoal(
@@ -131,7 +130,7 @@ class Patch0OfflineUnitTests(unittest.TestCase):
                 1: ('P_Box_1', (0.0, 0.5, 0.0)),
             },
         )
-        self.assertFalse(_subgoal_satisfied(sg, st_wrong_box, base_checkpoints=0))
+        self.assertFalse(subgoal_satisfied(sg, st_wrong_box, base_checkpoints=0))
         st_right_box = _state(
             450,
             at=(12.0, 0.5, 0.0),
@@ -140,11 +139,11 @@ class Patch0OfflineUnitTests(unittest.TestCase):
                 1: ('P_Box_1', (15.0, 0.5, 0.0)),
             },
         )
-        self.assertTrue(_subgoal_satisfied(sg, st_right_box, base_checkpoints=0))
+        self.assertTrue(subgoal_satisfied(sg, st_right_box, base_checkpoints=0))
         # Bucket differentiates box position even when ball pose is identical (pool + fork parity).
         self.assertNotEqual(
-            _subgoal_state_bucket(sg, st_wrong_box),
-            _subgoal_state_bucket(sg, st_right_box),
+            subgoal_state_bucket(sg, st_wrong_box),
+            subgoal_state_bucket(sg, st_right_box),
         )
 
     def test_p0_1_disconnected_room_raises_and_sector_interleaving(self) -> None:

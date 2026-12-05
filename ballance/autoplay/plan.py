@@ -27,7 +27,7 @@ import json
 import sys
 from collections.abc import Callable
 
-from ..view.scene import SceneObject
+from ..extract.scene import SceneObject
 from .search import clearance, find_path, nearest
 from .steer import SteerPoint, fix, parse, simplify
 from .terrain import Point3, Terrain, terrain

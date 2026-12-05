@@ -77,7 +77,7 @@ def view(route, previous=None):
         try:
             resolved = [(p, i) for i, sec in enumerate(expand(route), 1) for p in leaves([sec])]
         except (ValueError, KeyError, TypeError, IndexError):
-            from ballance.route.identity import Piece, Origin
+            from ballance.route.ir.identity import Piece, Origin
 
             resolved = [
                 (

@@ -8,7 +8,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from ballance.core.nmo import Nmo
-from ballance.verify import harness
+from ballance.runtime import harness
 
 
 class HarnessStartupTests(unittest.TestCase):

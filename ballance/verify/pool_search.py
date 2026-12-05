@@ -14,7 +14,8 @@ import struct
 import time
 
 from ballance.autoplay.pool import MeasuredConnection
-from ballance.autoplay.sim import MOST, Sim, read_state as _state
+from ballance.autoplay.sim import Sim
+from ballance.runtime.control import MOST, read_state as _state
 from ballance.runtime.control import launch_control, steer_from
 
 HEADER = struct.Struct('<7I')

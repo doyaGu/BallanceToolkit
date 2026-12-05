@@ -13,7 +13,7 @@ from ballance.core.space import Volume
 from ballance.core.surface import Surfaces, segment_triangle
 from ballance.route.passages import compile_passages
 from ballance.verify.clearance import check
-from ballance.view.scene import SceneObject
+from ballance.extract.scene import SceneObject
 
 
 def floor(name, x0=-10, x1=10, z0=-10, z1=10, y=0):

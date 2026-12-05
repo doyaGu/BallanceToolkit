@@ -26,7 +26,8 @@ from ballance.autoplay.guide import (
 from ballance.autoplay.level import START_BALLS
 from ballance.autoplay.modules import BridgeSwitch, FanField, Pusher
 from ballance.autoplay.seek import DropBridge, LowerStack, PressSwitch, ReachFloor, Seeker, SlidePusher, Try
-from ballance.autoplay.sim import Sim, State, _state
+from ballance.autoplay.sim import Sim
+from ballance.runtime.control import State, read_state as _state
 from ballance.autoplay.solve import Solver
 from ballance.autoplay.space import _holding
 from ballance.autoplay.steer import format_points, parse
@@ -1109,7 +1110,7 @@ class PartTests(unittest.TestCase):
 class RefineAndLearnTests(unittest.TestCase):
     def test_state_parses_camera_and_keys(self):
         import json
-        from ballance.autoplay.sim import _state
+        from ballance.runtime.control import read_state as _state
 
         raw = json.dumps({
             'frame': 42,
@@ -1149,7 +1150,7 @@ class RefineAndLearnTests(unittest.TestCase):
 
     def test_refiner_terminal_score_penalizes_exit_pose_and_velocity_mismatch(self):
         from ballance.autoplay.refine import Refiner
-        from ballance.autoplay.sim import Probe
+        from ballance.runtime.control import Probe
 
         refiner = Refiner(lambda **_: None, [], Path('.'), log=lambda *_: None)
         refiner.road = [(float(i * 2), 2.0, 0.0) for i in range(40)]
@@ -1203,7 +1204,7 @@ class RefineAndLearnTests(unittest.TestCase):
 
     def test_refiner_seam_bridge_reconnects_when_direct_handoff_fails(self):
         from ballance.autoplay.refine import Refiner
-        from ballance.autoplay.sim import Probe, UP
+        from ballance.runtime.control import Probe, UP
 
         class SeamSim:
             def rebase(self):
@@ -1295,7 +1296,7 @@ class RefineAndLearnTests(unittest.TestCase):
 
     def test_refiner_rollback_recovers_from_dead_end_mid_stretch(self):
         from ballance.autoplay.refine import Refiner
-        from ballance.autoplay.sim import Probe, RIGHT, UP
+        from ballance.runtime.control import Probe, RIGHT, UP
 
         class DeadEndSim:
             def rebase(self):
@@ -1395,7 +1396,7 @@ class RefineAndLearnTests(unittest.TestCase):
 
     def test_refiner_seam_score_does_not_penalize_fast_probe_passing_exit(self):
         from ballance.autoplay.refine import Refiner
-        from ballance.autoplay.sim import Probe
+        from ballance.runtime.control import Probe
 
         refiner = Refiner(lambda **_: None, [], Path('.'), log=lambda *_: None)
         refiner.road = [(float(i * 2), 2.0, 0.0) for i in range(40)]
@@ -1409,7 +1410,7 @@ class RefineAndLearnTests(unittest.TestCase):
 
     def test_refiner_beam_search_discovers_multistep_corner_setup(self):
         from ballance.autoplay.refine import Refiner
-        from ballance.autoplay.sim import LEFT, Probe, UP
+        from ballance.runtime.control import LEFT, Probe, UP
 
         class SetupSim:
             def __init__(self, frame=0, x=0.0, setup=False, deaths=0, finished=False,
@@ -1650,7 +1651,7 @@ class RefineAndLearnTests(unittest.TestCase):
         from ballance.autoplay.learn import (
             KEY_TO_INDEX, Course, collect_demonstrations, evaluate_policy, normalize_key_mask,
         )
-        from ballance.autoplay.sim import DOWN, LEFT, RIGHT, UP
+        from ballance.runtime.control import DOWN, LEFT, RIGHT, UP
 
         self.assertEqual(normalize_key_mask(UP | DOWN | RIGHT), RIGHT)
         self.assertEqual(normalize_key_mask(LEFT | RIGHT | UP), UP)
@@ -1752,7 +1753,7 @@ class RefineAndLearnTests(unittest.TestCase):
 
     def test_refiner_drive_beats_baseline_continuously_and_falls_back_when_slower(self):
         from ballance.autoplay.refine import Refiner
-        from ballance.autoplay.sim import Probe, UP
+        from ballance.runtime.control import Probe, UP
 
         class DriveSim:
             def rebase(self):
@@ -1850,7 +1851,7 @@ class RefineAndLearnTests(unittest.TestCase):
 
     def test_refiner_drive_sectors_chains_best_beam_per_sector(self):
         from ballance.autoplay.refine import Refiner
-        from ballance.autoplay.sim import Probe, UP
+        from ballance.runtime.control import Probe, UP
 
         class TwoSectorSim:
             def rebase(self):
@@ -2114,7 +2115,7 @@ class RefineAndLearnTests(unittest.TestCase):
 
     def test_drop_bridge_detects_orientation_material_and_push_actions(self):
         from ballance.core.obj import Triangle
-        from ballance.view.scene import SceneObject
+        from ballance.extract.scene import SceneObject
 
         bridge = DropBridge('P_Modul_25_02:P_Modul_25_Bridge', 7, (20.0, 0.0, 2.0), (1.0, 0.0), 'Stone')
         self.assertAlmostEqual(bridge.approach[0], 14.5)
@@ -2655,7 +2656,7 @@ class RouteOptimizationTests(unittest.TestCase):
         from ballance.autoplay.refine import (
             CARDINAL_KEYS, DIAGONAL_KEYS, Refiner, _boundary_candidates, coalesce_steps,
         )
-        from ballance.autoplay.sim import LEFT, UP
+        from ballance.runtime.control import LEFT, UP
 
         self.assertEqual(
             coalesce_steps([f'step 4 {UP}', f'step 4 {UP}', f'step 4 {LEFT}', 'steer 20 0 1,1', f'step 4 {LEFT}']),
@@ -3199,7 +3200,7 @@ class RouteOptimizationTests(unittest.TestCase):
 
     def test_refiner_score_probe_prefers_fast_checkpoint_and_aligned_exit(self):
         from ballance.autoplay.refine import Refiner
-        from ballance.autoplay.sim import Probe
+        from ballance.runtime.control import Probe
 
         with TemporaryDirectory() as tmp:
             ref = Refiner(lambda: None, [], Path(tmp), log=lambda _: None)
@@ -3255,7 +3256,7 @@ class RouteOptimizationTests(unittest.TestCase):
 
     def test_refiner_pick_beam_candidates_preserves_parallel_parents_and_dedups_endpoints(self):
         from ballance.autoplay.refine import Refiner
-        from ballance.autoplay.sim import DOWN, LEFT, Probe, RIGHT, UP
+        from ballance.runtime.control import DOWN, LEFT, Probe, RIGHT, UP
 
         with TemporaryDirectory() as tmp:
             ref = Refiner(lambda: None, [], Path(tmp), log=lambda _: None, beam=3)
@@ -3286,7 +3287,7 @@ class RouteOptimizationTests(unittest.TestCase):
 
     def test_refiner_drive_sectors_preserves_push_sector_and_falls_back_to_incumbent(self):
         from ballance.autoplay.refine import Refiner
-        from ballance.autoplay.sim import DOWN, Probe, UP
+        from ballance.runtime.control import DOWN, Probe, UP
 
         class TwoSectorSim:
             def __init__(self, frame=0, x=0.0, cp=0, deaths=0, finished=False, *, stall_s2=False):
@@ -3487,7 +3488,7 @@ class RouteOptimizationTests(unittest.TestCase):
         from unittest.mock import Mock
         from ballance.autoplay.pool import PoolSim, SimPool, _Handle
         from ballance.autoplay.refine import Refiner
-        from ballance.autoplay.sim import DOWN, LEFT, RIGHT, UP
+        from ballance.runtime.control import DOWN, LEFT, RIGHT, UP
 
         # Deterministic step physics: finishing requires reaching x >= 24.0 while keeping |z| <= 2.0.
         # UP advances x by +1.0/f; LEFT shifts z by +0.2/f (and RIGHT by -0.2/f).
@@ -3775,7 +3776,7 @@ class RouteOptimizationTests(unittest.TestCase):
 
     def test_drive_sectors_falls_back_to_coarser_hold_and_bridged_incumbent_on_stall(self):
         from ballance.autoplay.refine import Refiner
-        from ballance.autoplay.sim import Probe, UP
+        from ballance.runtime.control import Probe, UP
 
         class FallbackSectorSim:
             def __init__(

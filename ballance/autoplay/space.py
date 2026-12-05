@@ -27,7 +27,7 @@ import math
 import numpy as np
 
 from ..game.catalog import MARKERS, element_kind
-from ..view.scene import SceneObject
+from ..extract.scene import SceneObject
 from .terrain import CELL, Terrain
 
 RADIUS = 1.98  # the ball's (it rests 1.976 over a floor in the game)

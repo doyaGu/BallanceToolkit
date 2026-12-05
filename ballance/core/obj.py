@@ -33,10 +33,6 @@ def unit(vector: Vec3, fallback: Vec3 = (0.0, 1.0, 0.0)) -> Vec3:
     return (0.0, 1.0, 0.0)
 
 
-# Compatibility alias for callers using the legacy private name.
-_unit = unit
-
-
 class Triangle(NamedTuple):
     material: str | None
     points: list[Vec3]
@@ -124,7 +120,7 @@ class Mesh:
         if sum(normal[i] * facing[i] for i in range(3)) < 0:
             corners = (corners[0], corners[2], corners[1])
             normal = (-normal[0], -normal[1], -normal[2])
-        face_normal = tuple(round(v, 6) for v in _unit(normal, facing))
+        face_normal = tuple(round(v, 6) for v in unit(normal, facing))
         if material != self.material:
             self.lines.append(f'usemtl {material}')
             self.material = material

@@ -4,7 +4,7 @@ from copy import deepcopy
 
 from ballance.core.path import sample_path
 from ballance.route.editing import FIELDS, fields_for, kind, leaves, validate_edit
-from ballance.route.identity import pointer
+from ballance.route.ir.identity import pointer
 from ballance.route.layout import Layout
 from ballance.route.templates import expand
 

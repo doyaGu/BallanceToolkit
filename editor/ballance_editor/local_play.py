@@ -19,7 +19,7 @@ import uuid
 from ballance.core import project
 from ballance.core.path import vector
 from ballance.route.dynamics import copy_runtime
-from ballance.verify import harness
+from ballance.runtime import harness
 from ballance.verify.resources import check as resource_check
 
 FRAME_MS = 1000 / 60
@@ -45,7 +45,7 @@ class LocalPlay:
         events and not an authored death zone or gameplay-verification result.
         """
         if self.bounds_revision != self.session.revision():
-            from ballance.view.scene import load_project
+            from ballance.extract.scene import load_project
 
             folder = self.session.current
             heights = [

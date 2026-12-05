@@ -11,7 +11,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from ballance.core.nmo import turn
 from ballance.core.obj import read_obj
-from ballance.extract import elements
+from ballance.extract import elements, resources
 
 
 class BallanceTests(unittest.TestCase):
@@ -35,7 +35,7 @@ class BallanceTests(unittest.TestCase):
             patch.object(elements, 'CUTS', [cut]),
             patch.object(elements, 'KINDS', []),
         ):
-            found = elements.export_elements(Levels(), Path(folder))
+            found = resources.export_elements(Levels(), Path(folder))
             self.assertEqual(set(found), set(elements.every_kind()))
             self.assertTrue(all((Path(folder) / f'{name}.obj').is_file() for name in found))
             self.assertEqual(found['Log_1'], 'Level_01.NMO:floor')
@@ -44,7 +44,7 @@ class BallanceTests(unittest.TestCase):
                 def objects(self, path):
                     return {}
 
-            self.assertEqual(elements.export_elements(MissingFloor(), Path(folder)), {})
+            self.assertEqual(resources.export_elements(MissingFloor(), Path(folder)), {})
 
     def test_turn_uses_inverse_transpose_and_normalizes_for_non_uniform_scale(self):
         # Diagonal non-uniform scale like Level_04's A04_Towers.

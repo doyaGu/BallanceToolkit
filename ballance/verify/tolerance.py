@@ -19,7 +19,7 @@ from ..core.path import number
 from ..core.motion import place
 from ..route.layout import Layout
 from ..route.motions import template_paths, catalog
-from . import harness
+from ..runtime import harness
 from .actions import ActionTrace, hinge_degrees
 from .play import BALLS, FRAME_MS
 from .replay import read_inputs, shift_inputs, death_frames

@@ -3,7 +3,7 @@
 A single author ``room`` specification inside ``route.json`` simultaneously emits:
 1. Playable retail-compatible geometry (floor slabs with Shadow isolation, masonry
    walls in STONE_BLOCK_GROUPS, invisible Phys_FloorStopper slabs in STOPPER_GROUPS,
-   native P_Box elements, and entry/exit funnels connected through route.ports.Port).
+   native P_Box elements, and entry/exit funnels connected through route.ir.ports.Port).
 2. A build/verify-only ``gameplay_semantics.json`` artifact binding stable logical
    entity IDs (room, tiles, links, stoppers, boxes, checkpoints) to exact native
    manifest object names and compiled push-rule transitions.
@@ -169,7 +169,7 @@ def _shortest_tile_path(
 
 
 def lay_room(layout, sector_index: int, part, piece: dict, track) -> None:
-    """Lay a Phase 1A hybrid grid room connected via route.ports.Port."""
+    """Lay a Phase 1A hybrid grid room connected via route.ir.ports.Port."""
     spec = piece.get('room')
     if not isinstance(spec, dict):
         raise ValueError('room must be a JSON object')
@@ -204,7 +204,7 @@ def lay_room(layout, sector_index: int, part, piece: dict, track) -> None:
     origin = getattr(piece, 'origin', None)
     room_id = origin.entity_id if origin is not None else f'sector/{sector_index}/room/{len(layout.rooms) + 1}'
 
-    # --- 1. Validate and connect incoming Port (reuse route/ports.py contract) ---
+    # --- 1. Validate and connect incoming Port (reuse the route/ir/ports.py contract) ---
     d_in = cardinal(track.d)
     if d_in is None:
         raise ValueError('room requires a cardinal incoming heading (+x, -x, +z, -z)')

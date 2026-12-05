@@ -36,7 +36,8 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from ballance import cli
-from ballance.core import libnmo, project
+from ballance.core import libnmo
+from ballance.extract import release
 from ballance.core.nmo import Nmo
 from ballance.core.obj import write_box
 from ballance.core.scripts import (
@@ -64,7 +65,7 @@ from ballance.route.assets import Assets
 from ballance.route.clashes import clashes
 from ballance.route.layout import Layout
 from ballance.route.scripts import prepare_scripts
-from ballance.verify import harness as verify_harness
+from ballance.runtime import harness as verify_harness
 from ballance.verify.ivp import ALL_BALL_ENTITIES, FRAME_MS_STR, GAMEPLAY_EVENT_RE
 from ballance.verify.scripts import (
     read_physics_entity_trace,
@@ -884,7 +885,7 @@ class Phase4LiveIvpTests(unittest.TestCase):
             out_nmo = root / 'Visual.nmo'
             rc = route_build.build(route, proj, Path(ELEMENTS_DIR), 'VisualShowcase')
             self.assertEqual(rc, 0)
-            packed = project.pack_release(proj, out_nmo, nmo, compress=0, check=True, strict=True)
+            packed = release.pack_release(proj, out_nmo, nmo, compress=0, check=True, strict=True)
             self.assertEqual(packed['errors'], 0)
             self.assertEqual(packed['warnings'], 0)
 
@@ -958,7 +959,7 @@ class Phase4LiveIvpTests(unittest.TestCase):
             rc = route_build.build(route, proj, Path(ELEMENTS_DIR), 'ElevSingle')
             self.assertEqual(rc, 0)
             # Single-sector warning is expected (no_checkpoints); zero errors and zero BB/mesh warnings!
-            packed = project.pack_release(proj, level_nmo, nmo, compress=0, check=True, strict=False)
+            packed = release.pack_release(proj, level_nmo, nmo, compress=0, check=True, strict=False)
             self.assertEqual(packed['errors'], 0)
             non_cp_warnings = [
                 f for f in packed['findings'] if f['severity'] == 'warning' and f['code'] != 'no_checkpoints'
@@ -1060,7 +1061,7 @@ class Phase4LiveIvpTests(unittest.TestCase):
             level_nmo = root / 'ElevReset.nmo'
             rc = route_build.build(route, proj, Path(ELEMENTS_DIR), 'ElevReset')
             self.assertEqual(rc, 0)
-            project.pack_release(proj, level_nmo, nmo, compress=0, check=True, strict=False)
+            release.pack_release(proj, level_nmo, nmo, compress=0, check=True, strict=False)
 
             # Also live-verify disallowed_parameter_operation on a real .nmo containing CKParameterOperation!
             ops = nmo.data('object', 'export', '--class', 'CKParameterOperation', str(level_nmo))[
@@ -1202,7 +1203,7 @@ class Phase4LiveIvpTests(unittest.TestCase):
             level_nmo = root / 'ElevDualSector.nmo'
             rc = route_build.build(route, proj, Path(ELEMENTS_DIR), 'ElevDualSector')
             self.assertEqual(rc, 0)
-            packed = project.pack_release(proj, level_nmo, nmo, compress=0, check=True, strict=True)
+            packed = release.pack_release(proj, level_nmo, nmo, compress=0, check=True, strict=True)
             self.assertEqual(packed['errors'], 0)
             self.assertEqual(packed['warnings'], 0)
 

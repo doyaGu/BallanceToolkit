@@ -23,7 +23,7 @@ from ballance.core.nmo_native import (
 from ballance.core.obj import Triangle
 from ballance.verify.camera_occlusion import CameraSample, analyze_camera_occlusion
 from ballance.view.render import Camera, PerspectiveCamera, Textures, render, render_perspective
-from ballance.view.scene import SceneObject, load_level
+from ballance.extract.scene import SceneObject, load_level
 
 
 def _quad_tris(

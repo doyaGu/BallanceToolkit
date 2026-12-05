@@ -20,7 +20,7 @@ from ..route.actions import compile_action
 from ..route.dynamics import copy_runtime
 from ..route.layout import Layout
 from ..route.motions import instances, template_paths
-from . import harness
+from ..runtime import harness
 from .actions import ActionTrace, rotation_degrees
 from .play import FRAME_MS, BALLS, steer_text
 from .resources import check as resource_check, dependency_paths

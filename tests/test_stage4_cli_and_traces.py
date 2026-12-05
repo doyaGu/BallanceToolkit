@@ -20,13 +20,13 @@ if str(APP_ROOT) not in sys.path:
     sys.path.insert(0, str(APP_ROOT))
 
 from ballance import cli  # noqa: E402
-from ballance.core import project
+from ballance.extract import release
 from ballance.core.nmo import Nmo  # noqa: E402
 from ballance.route import build as route_build  # noqa: E402
 from ballance.runtime import extract_ball_trace_csv, supports_checkpoint_pool  # noqa: E402
 from ballance.view.diagnostic_export import load_trace_points  # noqa: E402
 from ballance.view.preview import render_preview_bundle  # noqa: E402
-from ballance.view.scene import SceneObject, Triangle  # noqa: E402
+from ballance.extract.scene import SceneObject, Triangle  # noqa: E402
 
 NMO_BIN = os.environ.get('NMO_TEST_CLI')
 GAME_DIR = os.environ.get('BALLANCE_GAME_DIR')
@@ -227,7 +227,7 @@ class Stage4LiveCliTests(unittest.TestCase):
             # A failed check must leave a previously verified CSV and the input bytes intact.
             input_path = pdir / 'Level_01.NMO'
             # A previous compressed release may already occupy the standard project output name.
-            project.pack_release(pdir, input_path, nmo, compress=9)
+            release.pack_release(pdir, input_path, nmo, compress=9)
             before = input_path.read_bytes()
             rejected = io.StringIO()
             with redirect_stdout(rejected):

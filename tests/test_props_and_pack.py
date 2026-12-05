@@ -20,7 +20,7 @@ from ballance.extract import check as level_check
 from ballance.kit.sculpt import SculptMesh, beveled_rect, build_from_spec
 from ballance.route import build
 from ballance.verify import geometry as verify_geometry
-from ballance.view import scene as view_scene
+from ballance.extract import scene as view_scene
 
 SCRIPTS_DIR = Path(__file__).resolve().parents[1] / 'scripts'
 

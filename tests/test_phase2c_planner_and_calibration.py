@@ -27,7 +27,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from ballance.core import project as core_project
+from ballance.extract import release
 from ballance.core.nmo import Nmo
 from ballance.core.space import Space, Volume, overlap
 from ballance.plan import (
@@ -469,7 +469,7 @@ class Phase2CLiveIvpTests(unittest.TestCase):
     def _build_and_pack(self, route: dict, work_dir: Path, name: str) -> Path:
         self.assertEqual(route_build.build(route, work_dir, self.elements, name), 0)
         nmo_out = work_dir / f'{name}.nmo'
-        core_project.pack_release(
+        release.pack_release(
             work_dir,
             nmo_out,
             Nmo(str(self.nmo)),

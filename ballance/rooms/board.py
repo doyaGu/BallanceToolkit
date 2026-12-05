@@ -7,7 +7,7 @@ and stoppers) compiles from ONE input into:
      rules, pit entries, stopper blockers, and stable entity IDs consumed by
      solvers and verifiers.
   2. `compile_board()` -> standalone Virtools 2.1 (v8) `.nmo` packed through
-     `ballance.core.project.pack_release` plus `gameplay_semantics.json` bound
+     `ballance.extract.release.pack_release` plus `gameplay_semantics.json` bound
      to exact native manifest objects (including split stopper chunks).
 """
 
@@ -20,6 +20,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 from ..core import project as ballance_project
+from ..extract import release
 from ..core.nmo import Nmo
 from ..core.obj import (
     MAX_MESH_VERTICES as DEFAULT_MAX_MESH_VERTICES,
@@ -1719,7 +1720,7 @@ def _assemble_and_pack_board(
     ballance_project.write_json(out_dir / 'gameplay_semantics.json', semantics)
 
     final_nmo = out_nmo.resolve() if out_nmo else (out_dir / 'Level_01.NMO')
-    ballance_project.pack_release(
+    release.pack_release(
         out_dir,
         final_nmo,
         Nmo(str(nmo_bin)),

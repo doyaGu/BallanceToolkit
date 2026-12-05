@@ -17,7 +17,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from ballance.core import project
+from ballance.extract import release
 from ballance.core.nmo import Nmo, add_nmo_argument
 
 
@@ -49,7 +49,7 @@ def main() -> int:
     add_nmo_argument(parser)
     args = parser.parse_args()
     try:
-        result = project.pack_release(
+        result = release.pack_release(
             args.folder,
             args.output,
             Nmo(args.nmo),

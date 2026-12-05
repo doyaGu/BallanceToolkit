@@ -67,8 +67,8 @@ class FreeformPhysicsTests(unittest.TestCase):
             self.assertEqual(result.falls, [])
 
     def test_native_fan_tower_support_leaves_the_entry_clear(self):
-        from ballance.verify.scenery import check
-        from ballance.view.scene import load_project
+        from ballance.route.scenery_check import check
+        from ballance.extract.scene import load_project
         from ballance.route.layout import Layout
 
         course = {
@@ -163,7 +163,8 @@ class FreeformPhysicsTests(unittest.TestCase):
             self.assertEqual(result.falls, [])
 
     def test_authored_death_zones_catch_a_failed_jump_promptly(self):
-        from ballance.verify.play import play, STEER_FROM
+        from ballance.runtime.control import STEER_FROM
+        from ballance.verify.play import play
 
         course = {'start': {'heading': '+x'}, 'death_zones': {}, 'sectors': [[{'road': 60}]]}
         with tempfile.TemporaryDirectory(prefix='ballance-death-physics-') as tmp:
@@ -187,7 +188,7 @@ class FreeformPhysicsTests(unittest.TestCase):
     def test_helix_banked_floor_and_concave_platform(self):
         from ballance.verify.geometry import check
         from ballance.verify.play import play
-        from ballance.view.scene import load
+        from ballance.extract.scene import load
 
         course = {
             'death_zones': {},

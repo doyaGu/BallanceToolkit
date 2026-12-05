@@ -11,7 +11,7 @@ from PIL import ImageDraw
 
 from ..game.catalog import Mechanism, mechanism_of
 from .render import Camera
-from .scene import SceneObject
+from ..extract.scene import SceneObject
 
 ROUTE, STOP, TRACE_MARK, TRACE_TEXT = (
     (255, 230, 60),

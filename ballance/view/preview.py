@@ -3,7 +3,7 @@
 Produces reproducible textured panorama (`panorama.png`), mechanism-annotated
 overview (`overview.png`), optional 4-way isometric review sheet (`iso_4way.png`),
 and a structured `preview_manifest.json` summary. Uses in-process `libnmo`
-geometry loading via `view.scene.load`.
+geometry loading via `extract.scene.load`.
 """
 
 from __future__ import annotations
@@ -20,7 +20,7 @@ from ..game.catalog import CAMERA_DIRECTIONS
 from ..game.measures import BALL_RADIUS
 from .overlays import mechanism_labels, occlusion_overlays, route_overlays, trace_overlays
 from .render import Camera, PerspectiveCamera, Textures, render_perspective
-from .scene import SceneObject, load as load_scene
+from ..extract.scene import SceneObject, load as load_scene
 from .sheet import Frame, frame as frame_scene, panels, sheet
 
 __all__ = ['auto_scale', 'render_camera_pov_sheet', 'render_preview_bundle']

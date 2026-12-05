@@ -24,6 +24,7 @@ from .autoplay.refine import Refiner
 from .autoplay.sim import Sim
 from .autoplay.solve import SectorSearch
 from .core import evidence, project
+from .extract import release
 from .core.nmo import Nmo
 from .core.nmo_native import discover_data_dir, discover_library
 from .core.registry import Registry
@@ -75,7 +76,7 @@ from .view.diagnostic_export import (
     export_diagnostic_glb,
 )
 from .view.preview import render_camera_pov_sheet, render_preview_bundle
-from .view.scene import load as load_scene
+from .extract.scene import load as load_scene
 
 
 @dataclass(frozen=True)
@@ -258,7 +259,7 @@ def _run_build(args: argparse.Namespace) -> int:
     payload: dict[str, Any] = {'manifest': str(manifest), 'out': str(args.out.resolve())}
     if args.pack is not None:
         pack_nmo = nmo or _resolve_nmo(args.nmo)
-        payload['pack'] = project.pack_release(
+        payload['pack'] = release.pack_release(
             args.out, args.pack, pack_nmo, compress=args.compress, strict=args.strict
         )
     _emit(payload, as_json=args.json, text_lines=[f'built {manifest}'])
@@ -277,7 +278,7 @@ def _configure_pack(parser: argparse.ArgumentParser) -> None:
 
 
 def _run_pack(args: argparse.Namespace) -> int:
-    result = project.pack_release(
+    result = release.pack_release(
         args.folder,
         args.out,
         _resolve_nmo(args.nmo),
@@ -492,7 +493,7 @@ def _run_pipeline(args: argparse.Namespace) -> int:
     if spec.get('pack'):
         pack_cfg = spec['pack'] if isinstance(spec['pack'], dict) else {}
         packed_path = (out_dir / pack_cfg.get('out', 'Level_01.NMO')).resolve()
-        stages['pack'] = project.pack_release(
+        stages['pack'] = release.pack_release(
             build_dir,
             packed_path,
             nmo or _resolve_nmo(nmo_arg),

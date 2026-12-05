@@ -27,7 +27,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from ballance.autoplay.plan import default_plan, play  # noqa: E402
 from ballance.autoplay.steer import format_points  # noqa: E402
 from ballance.core.nmo import Nmo, add_nmo_argument  # noqa: E402
-from ballance.view import scene as scenes  # noqa: E402
+from ballance.extract import scene as scenes  # noqa: E402
 
 
 def main() -> int:

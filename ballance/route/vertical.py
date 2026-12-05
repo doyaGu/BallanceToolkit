@@ -344,7 +344,7 @@ def lay_helix(
     if 'elements' in piece:
         synth_piece['elements'] = piece['elements']
     if getattr(piece, 'origin', None) is not None:
-        from .identity import Piece as OriginPiece
+        from .ir.identity import Piece as OriginPiece
 
         synth_piece = OriginPiece(synth_piece, piece.origin)
 

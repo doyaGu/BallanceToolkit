@@ -31,7 +31,7 @@ from ..core.nmo_native import (
 )
 from ..game.catalog import CAMERA_RULES, mechanism_of
 from ..game.materials import textures_by_material
-from .scene import SceneObject
+from ..extract.scene import SceneObject
 
 FLOOR, WALL, RAIL, STOPPER, OTHER = (
     (205, 190, 155),

@@ -316,7 +316,7 @@ def main() -> int:
         action='store_true',
         help='With --pack, also fail on level-check warnings',
     )
-    from ballance.core import project
+    from ballance.extract import release
     from ballance.core.nmo import Nmo, add_nmo_argument
 
     add_nmo_argument(parser)
@@ -333,7 +333,7 @@ def main() -> int:
             nmo=nmo,
         )
         if status == 0 and args.pack is not None:
-            result = project.pack_release(
+            result = release.pack_release(
                 Path(args.out),
                 args.pack,
                 nmo,

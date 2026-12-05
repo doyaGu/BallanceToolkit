@@ -21,14 +21,14 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from ballance.core import project
+from ballance.extract import release
 from ballance.core.nmo import Nmo
 from ballance.core.nmo_native import discover_library
 from ballance.core.scripts import attach_scripts
 from ballance.extract.check import check as check_level
 from ballance.route import build as route_build
 from ballance.verify.compare import compare_nmo
-from ballance.view.scene import level_objects, load_level
+from ballance.extract.scene import level_objects, load_level
 
 NMO_BIN = os.environ.get('NMO_TEST_CLI') or os.environ.get('NMO')
 ELEMENTS_DIR = os.environ.get('BALLANCE_ELEMENTS_DIR')
@@ -204,7 +204,7 @@ class NmoNativeParityTests(unittest.TestCase):
                 cli_nmo.data('object', 'export', '--id', str(first_id), str(out_native)),
             )
 
-            # 3. Binary mesh view parity + view.scene load_level & level_objects parity
+            # 3. Binary mesh view parity + extract.scene load_level & level_objects parity
             views = native_nmo.mesh_views(out_native, include_materials=True)
             self.assertIsNotNone(views)
             assert views is not None
@@ -263,7 +263,7 @@ class NmoNativeParityTests(unittest.TestCase):
             )
             self.assertEqual(rc2, 0)
             before_count = native_nmo.data('convert', 'version', str(raw_nmo))['object_count']
-            project.pack_release(proj2, raw_nmo, native_nmo, compress=0, check=False)
+            release.pack_release(proj2, raw_nmo, native_nmo, compress=0, check=False)
             after_count = native_nmo.data('convert', 'version', str(raw_nmo))['object_count']
             cli_after_count = cli_nmo.data('convert', 'version', str(raw_nmo))['object_count']
             self.assertEqual(after_count, cli_after_count)

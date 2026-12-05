@@ -17,7 +17,8 @@ from ..core.project import digest, write_json
 from ..game.resources import resource
 from ..route.layout import Part
 from ..route import motions
-from . import harness, motion_trace
+from . import motion_trace
+from ..runtime import harness
 
 # Local ball start and target: excite the native body by gravity/contact.
 PROBES = {

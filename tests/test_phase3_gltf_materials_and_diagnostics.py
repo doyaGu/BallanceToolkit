@@ -20,6 +20,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from ballance import cli
 from ballance.core import project
+from ballance.extract import release
 from ballance.core.gltf import (
     DiagnosticMeshSpec,
     append_meshes_to_glb,
@@ -35,7 +36,7 @@ from ballance.game.materials import load_presets
 from ballance.route import build as route_build
 from ballance.route.gltf_import import import_gltf_asset, prepare_custom_materials
 from ballance.route.shadow_split import mesh_has_vertical_overlap
-from ballance.verify import harness
+from ballance.runtime import harness
 from ballance.verify.ivp import FRAME_MS_STR
 from ballance.verify.play import play as play_level
 from ballance.view.diagnostic_export import (
@@ -816,7 +817,7 @@ class Phase3LiveEndToEndTests(unittest.TestCase):
 
             # 2. Pack compressed release .nmo (validates with `nmo validate all` + `extract.check`).
             release_nmo = root / 'Phase3Gate_Release.NMO'
-            pack_res = project.pack_release(
+            pack_res = release.pack_release(
                 proj_dir,
                 release_nmo,
                 nmo,

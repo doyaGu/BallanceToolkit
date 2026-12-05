@@ -13,7 +13,7 @@ from .model import model, edited_route, impact
 from .spatial import compiled
 from . import commands
 from ballance.verify import report
-from ballance.view.scene import load_project
+from ballance.extract.scene import load_project
 
 
 def read(path):

@@ -21,7 +21,7 @@ if str(APP_ROOT) not in sys.path:
     sys.path.insert(0, str(APP_ROOT))
 
 from ballance import cli  # noqa: E402
-from ballance.autoplay.sim import State  # noqa: E402
+from ballance.runtime.control import State  # noqa: E402
 from ballance.core.nmo import Nmo  # noqa: E402
 from ballance.core.space import Space  # noqa: E402
 from ballance.plan import plan_level_graph  # noqa: E402
@@ -47,7 +47,7 @@ from ballance.verify.semantic_solver import (  # noqa: E402
     supports_checkpoint_pool,
 )
 from ballance.view.preview import render_camera_pov_sheet  # noqa: E402
-from ballance.view.scene import SceneObject, Triangle  # noqa: E402
+from ballance.extract.scene import SceneObject, Triangle  # noqa: E402
 
 NMO_BIN = os.environ.get('NMO_TEST_CLI')
 GAME_DIR = os.environ.get('BALLANCE_GAME_DIR')
@@ -371,7 +371,7 @@ class Phase6UnitTests(unittest.TestCase):
 class Phase6LiveTests(unittest.TestCase):
     def test_room_body_binding_and_starting_in_second_sector(self) -> None:
         from ballance.runtime import resolve_run_input
-        from ballance.verify.bodies import bind_box
+        from ballance.runtime.bodies import bind_box
         from ballance.runtime.control import replay_control_commands
 
         nmo, game = Nmo(NMO_BIN), Path(GAME_DIR)

@@ -27,7 +27,7 @@ from ..core.obj import Box
 from ..core.registry import Registry, load_spec
 from ..core.space import bounds
 from ..game.catalog import mechanism_of
-from .scene import SceneObject, load as load_scene
+from ..extract.scene import SceneObject, load as load_scene
 
 DIAGNOSTIC_CONFIG: dict[str, Any] = load_spec('gltf_rules')['diagnostic_layers']
 LAYER_SPECS: dict[str, dict[str, Any]] = {

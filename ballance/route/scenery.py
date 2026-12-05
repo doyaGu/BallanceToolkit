@@ -22,7 +22,7 @@ from ..game.measures import (
 from ..kit.floors import CELL, WALL
 from ..kit.architecture import bar
 from .layout import Layout
-from .clashes import part_boxes, placed_box as _placed
+from .clashes import part_boxes, placed_box
 from ..core.space import Space, Volume, bounds, inflate
 from .spaces import route_space, part_id, SCENERY_MARGIN
 from . import attachments
@@ -147,7 +147,7 @@ class _Clearance:
         for kind in kinds:
             key = kind, turn
             if key not in self.meshes:
-                box = _placed(self.assets.out / self.assets.mesh(kind), [0, 0, 0], turn)
+                box = placed_box(self.assets.out / self.assets.mesh(kind), [0, 0, 0], turn)
                 if box is None:
                     raise ValueError(f'{kind}: empty scenery mesh')
                 self.meshes[key] = box

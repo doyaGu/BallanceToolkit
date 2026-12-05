@@ -25,11 +25,11 @@ from ballance.runtime import (  # noqa: E402
     resolve_run_input,
     supports_checkpoint_pool,
 )
+from ballance.autoplay.objectives import expand_batch, push_box_macro_commands  # noqa: E402
 from ballance.verify import semantic_solver  # noqa: E402
 from ballance.verify.anti_cheese import AntiCheeseInvariant, fuzz_anti_cheese  # noqa: E402
 from ballance.verify.semantic_solver import (  # noqa: E402
     SemanticSubgoal,
-    _push_box_macro_commands,
     solve_level_hierarchical,
 )
 
@@ -112,7 +112,7 @@ class Stage2UnitTests(unittest.TestCase):
         parent.fork.side_effect = [first, second]
         second.run.side_effect = RuntimeError('worker failed')
         with self.assertRaisesRegex(RuntimeError, 'worker failed'):
-            semantic_solver._expand_batch([(parent, 'step 1 0', []), (parent, 'step 1 1', [])], 1)
+            expand_batch([(parent, 'step 1 0', []), (parent, 'step 1 1', [])], 1)
         first.close.assert_called_once()
         second.close.assert_called_once()
         parent.close.assert_not_called()
@@ -138,7 +138,7 @@ class Stage2UnitTests(unittest.TestCase):
             bodies={10: ('P_Box_10', (7.5, 0.5, 0.0))},
             next=None,
         )
-        self.assertIsNone(_push_box_macro_commands(sg, st_wrong, 600))
+        self.assertIsNone(push_box_macro_commands(sg, st_wrong, 600))
 
         # Exact bound `P_Box_1` present -> emits align + push macro commands!
         st_right = State(
@@ -152,7 +152,7 @@ class Stage2UnitTests(unittest.TestCase):
             bodies={1: ('P_Box_1', (7.5, 0.5, 0.0))},
             next=None,
         )
-        cmds = _push_box_macro_commands(sg, st_right, 600)
+        cmds = push_box_macro_commands(sg, st_right, 600)
         self.assertIsNotNone(cmds)
         assert cmds is not None
         self.assertEqual(len(cmds), 2)

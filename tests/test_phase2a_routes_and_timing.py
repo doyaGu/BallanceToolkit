@@ -15,13 +15,13 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from ballance.core import project as core_project
+from ballance.extract import release
 from ballance.core.nmo import Nmo
 from ballance.core.obj import Mesh
 from ballance.rooms.board import RoomBoard, add_textured_box, compile_board
 from ballance.route import build as route_build, layout as route_layout
 from ballance.route.witness import compile_routes_witness, scan_proximity_hazards
-from ballance.verify.death_zone_timing import evaluate_death_slab_timing
+from ballance.game.death_zone_timing import evaluate_death_slab_timing
 from ballance.verify.routes import (
     VERDICT_BREACHED,
     VERDICT_FAIL,
@@ -639,7 +639,7 @@ class Phase2ALiveIvpFixtureTests(unittest.TestCase):
         rc = route_build.build(route, work_dir, self.elements, name)
         self.assertEqual(rc, 0)
         nmo_out = work_dir / f'{name}.nmo'
-        core_project.pack_release(
+        release.pack_release(
             work_dir,
             nmo_out,
             Nmo(str(self.nmo)),
@@ -876,7 +876,7 @@ class Phase2ALiveIvpFixtureTests(unittest.TestCase):
         mdoc['scenes'][0]['objects'] = objs
         mpath.write_text(json.dumps(mdoc, indent=2) + '\n', encoding='utf-8')
         out_nmo = work_dir / 'Polling_Level.nmo'
-        core_project.pack_release(
+        release.pack_release(
             work_dir,
             out_nmo,
             Nmo(str(self.nmo)),

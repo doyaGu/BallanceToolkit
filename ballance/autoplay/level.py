@@ -29,7 +29,7 @@ from pathlib import Path
 
 from ..core.nmo import Nmo
 from ..runtime import RETAIL_START_BALLS, steer_from
-from ..view import scene as scenes
+from ..extract import scene as scenes
 from .actions import Action, Actions
 from .explore import Explorer, Link, Patches, find_way, links, patches, point, route
 from .modules import NO_GROUND, PUSHABLE, Placed, fans, ground_parts, placed

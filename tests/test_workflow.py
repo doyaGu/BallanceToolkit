@@ -20,8 +20,8 @@ from ballance.route.layout import Layout, Part
 from ballance.verify.play import play, read_run, watch
 from ballance.verify.geometry import Finding
 from ballance.verify.report import verify, write
-from ballance.verify.scenery import check as check_scenery
-from ballance.view.scene import load_project
+from ballance.route.scenery_check import check as check_scenery
+from ballance.extract.scene import load_project
 
 
 class WorkflowTests(unittest.TestCase):

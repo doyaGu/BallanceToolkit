@@ -20,7 +20,7 @@ from ..route import motions
 from ..route.assets import Assets
 from ..route.layout import Layout
 from ..route.motion_stops import prepare as prepare_motion_stops
-from ..view.scene import load
+from ..extract.scene import load
 from .camera_occlusion import analyze_camera_occlusion
 from .clearance import check as clearance_check
 from .gameplay import inspect as gameplay_check
@@ -37,7 +37,7 @@ from .motion_trace import inspect as motion_trace
 from .motions import check as motion_check
 from .play import FRAME_MS, Play, play, steer_from
 from .resources import check as resource_check, dependency_paths
-from .scenery import check as scenery_check
+from ..route.scenery_check import check as scenery_check
 
 __all__ = ['VERIFICATION_GATES', 'summary', 'to_gate_results', 'verify', 'write']
 

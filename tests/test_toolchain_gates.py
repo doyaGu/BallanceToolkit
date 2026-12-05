@@ -15,6 +15,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from ballance.core.nmo import Nmo, compose_matrix, matrix_of, place
 from ballance.core.obj import Mesh, read_obj, write_box
 from ballance.core import project as core_project
+from ballance.extract import release
+from ballance.route import shadow_split
+from ballance.core import obj as core_obj
 from ballance.extract import check as level_check
 from ballance.game.resources import resource
 from ballance.kit import railings, sculpt
@@ -31,8 +34,8 @@ from ballance.route import (
     props as route_props,
     scenery as route_scenery,
 )
-from ballance.verify import harness as verify_harness
-from ballance.view import scene as view_scene
+from ballance.runtime import harness as verify_harness
+from ballance.extract import scene as view_scene
 
 
 def _area(points: list[tuple[float, float, float]]) -> float:
@@ -137,7 +140,7 @@ class ManifestSharingAndSkyLayerTests(unittest.TestCase):
             self.assertEqual(by_name['P_Extra_Point_01']['mesh'], {'of': 'PS_FourFlames_01'})
             self.assertEqual(by_name['P_Extra_Point_02']['mesh'], {'of': 'PS_FourFlames_01'})
             self.assertEqual(by_name['PR_Resetpoint_02']['mesh'], {'of': 'PS_FourFlames_01'})
-            # Consumers (view.scene.load_project and falls) resolve mesh.of cleanly.
+            # Consumers (extract.scene.load_project and falls) resolve mesh.of cleanly.
             loaded = view_scene.load_project(out, hidden=True)
             loaded_names = {o.name for o in loaded}
             self.assertIn('P_Extra_Point_02', loaded_names)
@@ -700,7 +703,7 @@ class BatchRemediationRegressionTests(unittest.TestCase):
         self.assertGreaterEqual(len(chunks), 2)
         # Every chunk overlapping ext_lower in XZ must keep fmin.y > -12 + 4.0 (-8.0).
         for ch in chunks:
-            bb = build._mesh_bbox(ch)
+            bb = core_obj.mesh_bbox(ch)
             assert bb is not None
             if min(bb[1], 25.0) - max(bb[0], 15.0) > 0.1 and min(bb[5], 7.5) - max(bb[4], -2.5) > 0.1:
                 self.assertGreater(bb[2], -8.0, f'chunk {bb} dips into lower deck ball band')
@@ -795,7 +798,7 @@ class BatchRemediationRegressionTests(unittest.TestCase):
             target.write_bytes(sentinel)
             nmo = Nmo(os.environ['NMO_TEST_CLI'])
             with self.assertRaisesRegex(ValueError, 'blocked'):
-                core_project.pack_release(
+                release.pack_release(
                     proj, target, nmo, compress=0, check=True, strict=False, block_codes=('no_checkpoints',)
                 )
             self.assertEqual(target.read_bytes(), sentinel)
@@ -940,7 +943,7 @@ class BatchRemediationRegressionTests(unittest.TestCase):
             )
 
         def _mesh_to_mock(m, mid):
-            faces = build._extract_mesh_faces(m)
+            faces = core_obj.extract_faces(m)
             verts = []
             idxs = []
             for _mat, _keys, pts in faces:
@@ -976,7 +979,7 @@ class BatchRemediationRegressionTests(unittest.TestCase):
         chunks = build.split_sector_floors(sec)
         self.assertGreaterEqual(len(chunks), 2)
         for ch in chunks:
-            self.assertFalse(build._mesh_has_vertical_overlap(ch))
+            self.assertFalse(shadow_split.mesh_has_vertical_overlap(ch))
         ents = [(f'Chunk_{i}', {'current_mesh': i + 1, 'world_matrix': ident}) for i in range(len(chunks))]
         meshes = {i + 1: _mesh_to_mock(ch, i + 1) for i, ch in enumerate(chunks)}
         rep_split = level_check.Report()
@@ -1065,8 +1068,8 @@ class BatchRemediationRegressionTests(unittest.TestCase):
         route_b = _make_route(9.6999)
         lay_a = route_layout.Layout(route_a)
         lay_b = route_layout.Layout(route_b)
-        ext_a, ctx_a = build._level_shadow_receivers(lay_a, None)
-        ext_b, ctx_b = build._level_shadow_receivers(lay_b, None)
+        ext_a, ctx_a = shadow_split.level_shadow_receivers(lay_a, None)
+        ext_b, ctx_b = shadow_split.level_shadow_receivers(lay_b, None)
         self.assertTrue(ctx_a[0] and ctx_b[0])
         self.assertEqual(len(build.split_sector_floors(lay_a.sectors[0], external_receivers=ext_a[0])), 1)
         self.assertGreater(len(build.split_sector_floors(lay_b.sectors[0], external_receivers=ext_b[0])), 1)
@@ -1161,11 +1164,11 @@ class BatchRemediationRegressionTests(unittest.TestCase):
         orig_probe = Mesh()
         platform_triangle(orig_probe, 0.0, 0.0, upper_verts, 5.0)
         orig_up_area = 0.0
-        for _mat, _keys, pts in build._extract_mesh_faces(orig_probe):
-            for tri in build._face_upward_tris(pts):
+        for _mat, _keys, pts in core_obj.extract_faces(orig_probe):
+            for tri in shadow_split.face_upward_tris(pts):
                 orig_up_area += _area(list(tri))
 
-        s2_raw = build._sector_raw_fragments(s2)
+        s2_raw = shadow_split.sector_raw_fragments(s2)
         ext_for_s1 = [bb for _, _, bb, _ in s2_raw]
         s1_chunks = build.split_sector_floors(s1, external_receivers=ext_for_s1)
         s2_chunks = build.split_sector_floors(s2)
@@ -1174,19 +1177,19 @@ class BatchRemediationRegressionTests(unittest.TestCase):
         # Verify total upward area preserved and all clipped UVs remain finite & linear.
         split_up_area = 0.0
         for ch in s1_chunks:
-            for _mat, keys, pts in build._extract_mesh_faces(ch):
+            for _mat, keys, pts in core_obj.extract_faces(ch):
                 for key in keys:
                     uv_toks = key[1].split()
                     self.assertEqual(uv_toks[0], 'vt')
                     u_val, v_val = float(uv_toks[1]), float(uv_toks[2])
                     self.assertTrue(math.isfinite(u_val) and math.isfinite(v_val))
-                for tri in build._face_upward_tris(pts):
+                for tri in shadow_split.face_upward_tris(pts):
                     split_up_area += _area(list(tri))
         self.assertAlmostEqual(split_up_area, orig_up_area, places=3)
 
         # Feed emitted chunks into extract.check and confirm ZERO shadow_aabb_bleed.
         def _mesh_to_mock(m, mid):
-            faces = build._extract_mesh_faces(m)
+            faces = core_obj.extract_faces(m)
             verts = []
             idxs = []
             for _mat, _keys, pts in faces:

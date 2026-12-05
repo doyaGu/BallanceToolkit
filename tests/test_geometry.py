@@ -8,7 +8,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from ballance.core.obj import Triangle
 from ballance.verify.geometry import holes, open_walls
-from ballance.view.scene import SceneObject
+from ballance.extract.scene import SceneObject
 
 
 class BallanceTests(unittest.TestCase):

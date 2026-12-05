@@ -178,13 +178,11 @@ def _project_input(
             raise ValueError('packed release belongs to a different project build')
         _check_digest(level, level_sha)
     elif pack_project:
-        artifact = project.pack_release(folder, level, nmo, compress=0, check=False)
+        artifact = project.pack_release(folder, level, nmo, compress=0)
         level_sha = artifact['nmo_sha256']
     else:
         with tempfile.TemporaryDirectory() as td:
-            expected = project.pack_release(
-                folder, Path(td) / 'reference.nmo', nmo, compress=0, check=False
-            )
+            expected = project.pack_release(folder, Path(td) / 'reference.nmo', nmo, compress=0)
             level_sha = expected['nmo_sha256']
         _check_digest(level, level_sha)
     deps = project.native_dynamics_dependencies(folder)

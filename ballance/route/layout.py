@@ -1,6 +1,6 @@
 """A route laid out on the floors' grid: the track, sector by sector.
 
-The Layout walks the route's pieces (ballance.route.pieces lays each one),
+The Layout walks the route's pieces (ballance.route.adapters lays each one),
 keeping where the track is (Track), and gathers what the level holds: each
 sector's floors (one grid for each part off the others' grid), the funnels,
 pads and roads off the grid, the rails, the elements and modules, the
@@ -556,7 +556,7 @@ class Layout:
     def _join(self, name: str, t: Track, sector: Sector, port_name=None) -> None:
         if name in self.polygon_nodes:
             from dataclasses import replace
-            from . import ports
+            from .ir import ports
 
             selected = self.polygon_nodes[name].get(port_name)
             if selected is None or selected['used']:

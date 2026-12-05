@@ -9,7 +9,7 @@ import json
 
 from ballance.game.resources import catalog
 from ballance.route import attachments, motions
-from ballance.route.identity import pointer
+from ballance.route.ir.identity import pointer
 from ballance.route.spaces import part_id
 
 
@@ -134,7 +134,7 @@ def compiled(view, folder):
         o['name']: o
         for o in json.loads((folder / 'manifest.json').read_text())['scenes'][0]['objects']
     }
-    from ballance.route.clashes import _placed
+    from ballance.route.clashes import placed_box
 
     for binding in spatial['attachments']:
         parent = parents.get(binding['parent'])
@@ -149,7 +149,7 @@ def compiled(view, folder):
         for name in binding['objects']:
             obj = objects[name]
             transform = obj['transform']
-            box = _placed(
+            box = placed_box(
                 folder / obj['mesh']['obj'],
                 transform['position'],
                 transform.get('rotation_euler_deg', [0, 0, 0])[1],

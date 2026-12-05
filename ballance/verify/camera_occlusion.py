@@ -19,7 +19,7 @@ import numpy as np
 from ..core.nmo_native import NativeSceneBvh, has_native_scene_query
 from ..game.catalog import CAMERA_DIRECTIONS, CAMERA_RULES
 from ..game.measures import BALL_RADIUS
-from ..view.scene import SceneObject
+from ..extract.scene import SceneObject
 
 __all__ = [
     'CAMERA_DIRECTION_ORDER',

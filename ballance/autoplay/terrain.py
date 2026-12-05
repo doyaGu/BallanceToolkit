@@ -21,7 +21,7 @@ from dataclasses import dataclass, field
 
 from ..game.catalog import MARKERS, element_kind
 from ..kit.rails import GAUGE
-from ..view.scene import SceneObject
+from ..extract.scene import SceneObject
 
 CELL = 1.0
 MERGE = 0.6  # heights closer than this in a cell are one floor

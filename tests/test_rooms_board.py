@@ -84,7 +84,7 @@ def _make_one_way_stopper_board(stopper_side: str) -> RoomBoard:
 
 def _push_box_east_in_ivp(nmo_exe: Path, game_dir: Path, nmo_file: Path) -> tuple[float, float]:
     """Drive the Wood ball east from START into the crate on B via headless IVP."""
-    from ballance.verify import harness
+    from ballance.runtime import harness
 
     base = harness.ensure(Nmo(str(nmo_exe)))
     with tempfile.TemporaryDirectory(prefix='board-ivp-') as tmp:
@@ -399,7 +399,7 @@ class RoomBoardLiveCompileAndIvpTests(unittest.TestCase):
     def test_empty_box_pit_triggers_ball_off_instead_of_softlocking(self):
         if self.game is None:
             self.skipTest('requires BALLANCE_GAME for live IVP check')
-        from ballance.verify import harness
+        from ballance.runtime import harness
 
         b = RoomBoard('EmptyPitDeath', start_ball='Wood')
         b.set_sector(1)

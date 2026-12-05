@@ -12,7 +12,7 @@ from PIL import Image, ImageDraw
 
 from ..game.catalog import MECHANISMS, Mechanism
 from .render import Camera, Textures, render
-from .scene import SceneObject
+from ..extract.scene import SceneObject
 
 # Each view: (title, yaw, pitch); "view" is the one --yaw and --pitch give.
 VIEWS = {

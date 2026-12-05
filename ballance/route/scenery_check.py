@@ -11,8 +11,8 @@ import math
 from ..core.obj import inset_box as _inset
 from ..core.space import Space, Volume, bounds, overlap
 from ..game.measures import CLASH_HEADROOM
-from ..route.spaces import route_space, SCENERY_MARGIN
-from ..route.attachments import supported, surface_contact, symmetric
+from .spaces import route_space, SCENERY_MARGIN
+from .attachments import supported, surface_contact, symmetric
 
 SCENERY = ('Tower_', 'Floor_Columns_', 'Stick_', 'Support_Scenery')
 
