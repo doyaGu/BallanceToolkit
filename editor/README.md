@@ -17,7 +17,7 @@ From the repository root, with `BALLANCE`, `BALLANCE_ELEMENTS` and `NMO` set to
 absolute paths:
 
 ```sh
-python3 apps/ballance-editor/run.py .local/ballance/route.json out/ballance-editor \
+python3 editor/run.py .local/ballance/route.json out/ballance-editor \
   --elements "$BALLANCE_ELEMENTS" --game "$BALLANCE" --nmo "$NMO" --open
 ```
 
@@ -28,20 +28,20 @@ ignored workspace for drafts, generated meshes and playback traces.
 The server prints its loopback URL; `--port` selects a fixed port. Without
 `--open`, open the printed URL yourself. Stop the server with Ctrl-C.
 
-The default toolchain is the sibling `apps/ballance` directory. A relocated
-application accepts `--toolchain /path/to/apps/ballance` or the
+The default toolchain is the repository root, one directory above `editor/`.
+A relocated application accepts `--toolchain /path/to/BallanceToolkit` or the
 `BALLANCE_TOOLCHAIN` environment variable; the command-line option takes
 precedence. Paths to the route, workspace and assets are resolved from the
 working directory. To inspect the options from the repository root:
 
 ```sh
-python3 apps/ballance-editor/run.py --help
+python3 editor/run.py --help
 ```
 
-The former `apps/ballance/scripts/ballance_edit_level.py` launcher and
+The former `scripts/ballance_edit_level.py` launcher and
 `ballance.editor` package have been removed. Use `run.py` and
 `ballance_editor`; there is no compatibility launcher in the toolchain.
-See the [level builder guide](../../docs/ballance-level-builder.md) for native
+See the [level builder guide](../docs/ballance-level-builder.md) for native
 asset extraction and CLI build requirements.
 
 ## Drafts and local play
@@ -62,7 +62,7 @@ running probe; reset it against the new draft before continuing.
 `local-play/` contains the probe's level, generated runtime overlays, log and
 spawn record. A local probe does not produce full-level completion evidence.
 Use the toolchain's level verifier for checkpoint, reward, gameplay-condition
-and finish coverage. The [control protocol](../../docs/cli-reference.md#controlled-runs)
+and finish coverage. The [control protocol](https://github.com/doyaGu/libnmo/blob/main/docs/cli-reference.md#controlled-runs)
 explains the native process used for stepping.
 
 ## Development and checks
@@ -71,19 +71,19 @@ With a Python virtual environment active, install the development dependencies.
 Use Node.js 24 for the pinned frontend tools:
 
 ```sh
-python3 -m pip install Pillow -r apps/ballance-editor/requirements-dev.txt
-npm --prefix apps/ballance-editor ci
-make -C apps/ballance-editor check-style
-make -C apps/ballance-editor test
+python3 -m pip install Pillow -r editor/requirements-dev.txt
+npm --prefix editor ci
+make -C editor check-style
+make -C editor test
 ```
 
-`check-style` runs Ruff, ESLint and Prettier. `make -C apps/ballance-editor format`
+`check-style` runs Ruff, ESLint and Prettier. `make -C editor format`
 formats Python and frontend files and applies ESLint's automatic control-flow
 fixes. Tests can also be run independently:
 
 ```sh
-python3 -m unittest discover -s apps/ballance-editor/tests -v
-npm --prefix apps/ballance-editor test
+python3 -m unittest discover -s editor/tests -v
+npm --prefix editor test
 ```
 
 Native integration tests are skipped when their assets are unavailable. To run
@@ -93,7 +93,7 @@ directories:
 ```sh
 BALLANCE="$BALLANCE" BALLANCE_ELEMENTS="$BALLANCE_ELEMENTS" \
 NMO_TEST_CLI="$NMO" NMO_TEST_PHYSICS=1 \
-make -C apps/ballance-editor test
+make -C editor test
 ```
 
 `BALLANCE_TOOLCHAIN` selects the external package for tests too. The independence
@@ -106,7 +106,7 @@ The tracked suite uses independent fixtures. Tests that require a particular
 authored map stay with its local files and are outside normal discovery.
 A prepared workspace may provide `.local/ballance/run_tests.py --editor` for
 those preserved tests; that runner and its map inputs are not part of a fresh
-clone. See [authored maps and shared tooling](../../CONTRIBUTING.md#authored-maps-and-shared-tooling)
+clone. See [authored maps and shared tooling](../CONTRIBUTING.md#authored-maps-and-shared-tooling)
 for storage rules and the optional local commit guard.
 
 ## Code layout

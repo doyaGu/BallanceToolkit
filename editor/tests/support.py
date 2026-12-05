@@ -6,7 +6,7 @@ import sys
 
 APP_ROOT = Path(__file__).resolve().parents[1]
 TOOLCHAIN_ROOT = (
-    Path(os.environ.get('BALLANCE_TOOLCHAIN', APP_ROOT.parent / 'ballance')).expanduser().resolve()
+    Path(os.environ.get('BALLANCE_TOOLCHAIN', APP_ROOT.parent)).expanduser().resolve()
 )
 sys.path.insert(0, str(APP_ROOT))
 sys.path.insert(0, str(TOOLCHAIN_ROOT))

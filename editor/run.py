@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Launch the standalone Ballance editor against an external toolchain."""
+"""Launch the Ballance editor against the toolchain it ships with (or --toolchain)."""
 
 import argparse
 import os
@@ -13,7 +13,7 @@ def main():
         '--toolchain',
         type=Path,
         default=os.environ.get(
-            'BALLANCE_TOOLCHAIN', Path(__file__).resolve().parent.parent / 'ballance'
+            'BALLANCE_TOOLCHAIN', Path(__file__).resolve().parent.parent
         ),
     )
     args, remaining = bootstrap.parse_known_args()
