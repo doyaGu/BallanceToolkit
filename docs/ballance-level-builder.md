@@ -342,7 +342,7 @@ Ball_Wood,Ball_Stone,Ball_Paper <test base>`: the files are looked for in
 
 ## The Test Base
 
-`ballance.verify.harness` writes a composition of libnmo's own to play a
+`ballance.runtime.harness` writes a composition of libnmo's own to play a
 level in, in place of the game's `base.cmo`: no intro, no menu, no
 tutorial, the level built and started at once (the ball rolls by frame
 280, where the game's menu took 1000). The level's gameplay is the game's

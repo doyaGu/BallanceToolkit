@@ -8,6 +8,14 @@
 - Keep authored maps, recorded solutions and map-only tests out of Git (`.local/`, `out/`,
   ignored `data/` files); see CONTRIBUTING.md.
 
+## Layers
+
+- Keep the package layered as README "Layers" describes; the table in
+  `tests/test_architecture_boundaries.py` is the source of truth and must match the imports
+  exactly. Change both together.
+- Import every name from the module that defines it. Do not add forwarding modules,
+  compatibility re-exports or `_old_name = name` aliases; move the callers instead.
+
 ## libnmo
 
 - Reach libnmo only through `ballance/core/libnmo.py` (CLI, shared library, Virtools tables).
