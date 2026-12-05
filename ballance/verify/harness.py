@@ -43,9 +43,11 @@ from ..runtime.harness import (
     ensure,
     loading_manager_script,
     script_entry,
+    run_env,
     send,
     setup_ms,
     start_script,
+    tables_dir,
     write,
 )
 
@@ -89,8 +91,10 @@ __all__ = [
     'ensure',
     'loading_manager_script',
     'script_entry',
+    'run_env',
     'send',
     'setup_ms',
     'start_script',
+    'tables_dir',
     'write',
 ]
