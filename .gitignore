@@ -1,2 +1,23 @@
 __pycache__/
+*.pyc
+.pytest_cache/
 .ruff_cache/
+node_modules/
+/out/
+
+# Authored maps and map-bound local regression fixtures stay outside Git.
+/.local/
+# data/ tracks shared catalogs only; authored data remains local.
+/data/*
+!/data/base_ballance_bb_manifest.json
+!/data/level_materials.json
+!/data/mechanism_parameters.json
+!/data/motion_catalog.json
+!/data/resource_catalog.json
+/scripts/ballance_sample_level.py
+/tests/test_shortcuts.py
+/tests/test_tolerance.py
+/tests/test_local_play.py
+/tests/test_editor_dynamics.py
+/editor/tests/test_local_play.py
+/editor/tests/test_editor_dynamics.py

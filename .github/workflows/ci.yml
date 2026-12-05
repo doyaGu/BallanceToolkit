@@ -1,0 +1,55 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  toolchain:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      # The toolchain reads libnmo's Virtools tables; tests that need the nmo
+      # CLI or the game skip without them.
+      - uses: actions/checkout@v4
+        with:
+          repository: doyaGu/libnmo
+          path: libnmo
+          sparse-checkout: data
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install numpy pillow
+      - name: Test the toolchain
+        env:
+          LIBNMO_ROOT: ${{ github.workspace }}/libnmo
+        run: python -m unittest discover -s tests
+
+  editor:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          repository: doyaGu/libnmo
+          path: libnmo
+          sparse-checkout: data
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - run: python -m pip install numpy pillow
+      - run: npm --prefix editor ci
+      - name: Test the editor
+        env:
+          LIBNMO_ROOT: ${{ github.workspace }}/libnmo
+        run: |
+          python -m unittest discover -s editor/tests
+          npm --prefix editor test

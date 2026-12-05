@@ -647,8 +647,8 @@ connection to hide a gap. Native mechanism placement and physics use the separat
 Geometry and route tests do not need a game installation:
 
 ```sh
-python3 -m unittest discover -s apps/ballance/tests -p test_freeform.py -v
-python3 -m unittest discover -s apps/ballance/tests -p test_floor_transitions.py -v
+python3 -m unittest discover -s tests -p test_freeform.py -v
+python3 -m unittest discover -s tests -p test_floor_transitions.py -v
 ```
 
 The floor-transition tests check thickness stations, different profile knots,
@@ -664,8 +664,8 @@ export BALLANCE=/path/to/Ballance
 export BALLANCE_ELEMENTS=/path/to/extracted-elements
 export NMO_TEST_CLI=/path/to/nmo
 export NMO_TEST_PHYSICS=1
-python3 -m unittest discover -s apps/ballance/tests -p test_freeform_physics.py -v
-python3 -m unittest discover -s apps/ballance/tests -p test_floor_transitions.py -v
+python3 -m unittest discover -s tests -p test_freeform_physics.py -v
+python3 -m unittest discover -s tests -p test_floor_transitions.py -v
 ```
 
 Use absolute paths. These small fixtures exercise shared code without a local

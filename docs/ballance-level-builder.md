@@ -1,7 +1,7 @@
 # Ballance Level Builder
 
-How to build, check and play a Ballance level with the tools in
-`apps/ballance`. What a level file holds, and the measurements the builder
+How to build, check and play a Ballance level with the tools in this
+repository. What a level file holds, and the measurements the builder
 follows, are in [ballance-level-format.md](ballance-level-format.md).
 For curves, multiway platforms, connectors and scenery attachment rules,
 see [Free-form Ballance geometry](ballance-freeform.md). Named mechanisms,
@@ -24,7 +24,7 @@ recorded results stay local. A fresh clone supplies no complete playable map.
 
 Keep new map sources under `.local/ballance/` and generated builds under `out/`.
 Both directories are ignored. Existing ignored map inputs in
-`apps/ballance/data/` may remain at their current paths; only the shared catalogs
+`data/` may remain at their current paths; only the shared catalogs
 listed in [The Data](#the-data) are tracked there. Do not copy a local map into
 a tracked example, test or documentation block.
 
@@ -43,7 +43,7 @@ explains local test discovery, archives and the optional workspace commit guard.
 - The element meshes, exported once from the original levels:
 
 ```sh
-apps/ballance/scripts/ballance_level_elements.py <GAME_ROOT> -o <elements> --nmo <path-to-nmo>
+scripts/ballance_level_elements.py <GAME_ROOT> -o <elements> --nmo <path-to-nmo>
 ```
 
   These are one mesh of each marker and element kind, the `SkyLayer` plane,
@@ -60,11 +60,11 @@ apps/ballance/scripts/ballance_level_elements.py <GAME_ROOT> -o <elements> --nmo
 ## From a Route to a Level
 
 ```sh
-apps/ballance/scripts/ballance_build_level.py <route.json> <out> --elements <elements>
+scripts/ballance_build_level.py <route.json> <out> --elements <elements>
 nmo patch apply --project <out>/manifest.json -o <out>/Level_01.NMO
-apps/ballance/scripts/ballance_check_level.py <out>/Level_01.NMO
-apps/ballance/scripts/ballance_verify_level.py <out> --play 12000 --game <GAME_ROOT>
-apps/ballance/scripts/ballance_play_level.py <out>
+scripts/ballance_check_level.py <out>/Level_01.NMO
+scripts/ballance_verify_level.py <out> --play 12000 --game <GAME_ROOT>
+scripts/ballance_play_level.py <out>
 ```
 
 `ballance_build_level.py` lays the route out and writes into `<out>`:
@@ -276,7 +276,7 @@ artifact to its recorded inputs, generator sources, CLI and available native
 resource dependencies. Check whether a saved result still applies:
 
 ```sh
-apps/ballance/scripts/ballance_check_evidence.py <out>/validation.json
+scripts/ballance_check_evidence.py <out>/validation.json
 ```
 
 This command returns 0 for `current`, 1 for `stale` and 2 for `unavailable`.
@@ -316,9 +316,9 @@ autopilot plays it as the verifier does; with `--self`, you roll the ball
 with the arrow keys:
 
 ```sh
-apps/ballance/scripts/ballance_play_level.py <out>
-apps/ballance/scripts/ballance_play_level.py <out> --self
-apps/ballance/scripts/ballance_play_level.py <out> --sector 3
+scripts/ballance_play_level.py <out>
+scripts/ballance_play_level.py <out> --self
+scripts/ballance_play_level.py <out> --sector 3
 ```
 
 The level plays as level 1, in the test base, until the window is closed;
@@ -331,7 +331,7 @@ To inspect a finish approach manually, let the driver reach it and then
 release control at a known frame:
 
 ```sh
-apps/ballance/scripts/ballance_play_level.py <out> --sector 3 --approach --handoff-frame 2400
+scripts/ballance_play_level.py <out> --sector 3 --approach --handoff-frame 2400
 ```
 
 Underneath it is `nmo behavior run --window --delta 16.667 --write <dir>
@@ -364,7 +364,7 @@ the ball, standing on it, reaches itself; the skipped ones are stopped.
 It is written once to the system's temporary folder (`ballance-harness`,
 one file per sector and starting ball) with `nmo patch apply`: a project manifest for its
 objects, `nmo data fill` for its arrays and an edit plan for its scripts.
-The [test-base implementation record](plans/2026-11-02-ballance-test-base.md)
+The [test-base implementation record](https://github.com/doyaGu/libnmo/blob/main/docs/plans/2026-11-02-ballance-test-base.md)
 describes loading, sector setup and isolated contact probes.
 
 ## Drawing a Level
@@ -375,7 +375,7 @@ every mechanism, element and marker with its sector, and draws the route's
 points and a ball's `steer.csv` on top:
 
 ```sh
-apps/ballance/scripts/ballance_map_view.py <out> --trace <out>/steer.csv --views top,iso \
+scripts/ballance_map_view.py <out> --trace <out>/steer.csv --views top,iso \
     --around P_Modul_37_01 35 --textures <GAME_ROOT>/Textures -o view.png
 ```
 
@@ -385,7 +385,7 @@ The autoplay planner accepts an original level file and an optional local
 plan. It writes steering points for the native runner:
 
 ```sh
-python3 apps/ballance/scripts/ballance_autoplay.py \
+python3 scripts/ballance_autoplay.py \
   <level-file> <local-plan.json> -o <local-route.txt> --nmo <path-to-nmo>
 ```
 
@@ -397,7 +397,7 @@ not establish completion of an original level.
 
 ## The Data
 
-These five files are the tracked exceptions in `apps/ballance/data/`:
+These five files are the tracked exceptions in `data/`:
 
 | File | Contents |
 |------|----------|
@@ -408,8 +408,8 @@ These five files are the tracked exceptions in `apps/ballance/data/`:
 
 ## The Package
 
-The scripts in `apps/ballance/scripts` are thin. The work is in the
-`ballance` package beside them (`apps/ballance/ballance`), in layers, each
+The scripts in `scripts` are thin. The work is in the
+`ballance` package beside them (`ballance`), in layers, each
 using only those before it:
 
 | Layer | Contents |

@@ -73,7 +73,7 @@ of `PS_FourFlames` and `PC_TwoFlames` hold no mesh: the game draws the start's
 flame pillars and the checkpoints with the level object's own mesh, so these
 two need the game's meshes, not a box.
 
-`apps/ballance/scripts/ballance_level_elements.py <GAME_ROOT> -o <dir>` exports one
+`scripts/ballance_level_elements.py <GAME_ROOT> -o <dir>` exports one
 mesh of each kind from the original levels, and the `SkyLayer` plane, as
 `<Kind>.obj`. The meshes are the game's, so they come from a local
 installation; nothing of them is kept with libnmo.
@@ -190,7 +190,7 @@ the area's edge stays raised, so a wide road narrows into the area through an
 X-shaped `Floor_Top_ProfileFlat` piece with raised shoulders, and the area's
 border cells at the gap are `Floor_Top_ProfileFlat` too. Where a wide road
 goes on as a narrow one, its end cells beside the narrow one are raised
-corners. `ballance.kit.floors` (in `apps/ballance/ballance`) builds floors by
+corners. `ballance.kit.floors` (in `ballance`) builds floors by
 this rule from rectangles of areas and roads, which may slope along their
 length.
 
@@ -354,11 +354,11 @@ and textures that stay in the game's `Textures` folder.
 
 The original levels share one set of 48 materials, named like
 `Floor_Top_Flat`, `Floor_Side`, `Rail`, each the same in every level.
-`apps/ballance/data/level_materials.json` holds them as manifest materials; it is
+`data/level_materials.json` holds them as manifest materials; it is
 written by
 
 ```sh
-apps/ballance/scripts/ballance_level_materials.py <GAME_ROOT> -o apps/ballance/data/level_materials.json
+scripts/ballance_level_materials.py <GAME_ROOT> -o data/level_materials.json
 ```
 
 Root `materials` are shared: each becomes one CKMaterial with its own name.
@@ -388,7 +388,7 @@ nmo patch apply --project manifest.json -o Level_01.NMO
 The generated file also holds a CKScene and an object named after the
 document. They made no difference in the engine runs.
 
-`apps/ballance/scripts/ballance_build_level.py` writes such a manifest from
+`scripts/ballance_build_level.py` writes such a manifest from
 a route, the track as the ball rolls it, following the rules in this
 document. [ballance-level-builder.md](ballance-level-builder.md) describes
 it and the tools around it: routes, checks, playing a level through and
@@ -397,7 +397,7 @@ watching it.
 ## Checking a Level
 
 ```sh
-apps/ballance/scripts/ballance_check_level.py [--json] Level_01.NMO
+scripts/ballance_check_level.py [--json] Level_01.NMO
 ```
 
 reads a level with the nmo CLI and reports what this document's rules say:

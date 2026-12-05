@@ -1,6 +1,6 @@
 # Ballance native resources and motion
 
-[`resource_catalog.json`](../apps/ballance/data/resource_catalog.json) owns 67 resource descriptions covering all 99
+[`resource_catalog.json`](../data/resource_catalog.json) owns 67 resource descriptions covering all 99
 native mesh kinds exported by the element tool: every `P_Modul_*` mechanism,
 ball changer, reward, loose ball, box, dome, native static assembly, scenery
 component, marker, pad and sky plane used by the existing route adapters.
@@ -14,16 +14,16 @@ Balloon owns the finite departure corridor. Compatibility constants in
 List the available placement entries or inspect a complete description:
 
 ```sh
-python3 apps/ballance/scripts/ballance_resource_catalog.py
-python3 apps/ballance/scripts/ballance_resource_catalog.py Pusher
-python3 apps/ballance/scripts/ballance_resource_catalog.py --json
+python3 scripts/ballance_resource_catalog.py
+python3 scripts/ballance_resource_catalog.py Pusher
+python3 scripts/ballance_resource_catalog.py --json
 ```
 
 Refresh selected resources from a local game installation without re-extracting
 every unrelated module:
 
 ```sh
-python3 apps/ballance/scripts/ballance_level_elements.py <GAME_ROOT> \
+python3 scripts/ballance_level_elements.py <GAME_ROOT> \
   -o <ELEMENTS_DIR> --resources FanTower Balloon --nmo <path-to-nmo>
 ```
 
@@ -148,7 +148,7 @@ to that frame. These settings move the native assembly and its runtime entry
 without moving the route piece's supporting floor. The activation sector must
 be an existing sector. Unknown instance IDs and setting fields are errors.
 
-[`mechanism_parameters.json`](../apps/ballance/data/mechanism_parameters.json)
+[`mechanism_parameters.json`](../data/mechanism_parameters.json)
 defines each kind's parameter names, defaults, ranges, units and native parameter
 IDs. The current catalog has profiles for six kinds: `P_Modul_18`,
 `P_Modul_17`, `P_Modul_25`, `P_Modul_37`, `P_Modul_41` and `P_Modul_26`.
@@ -226,9 +226,9 @@ SHA-256 hashes, without including native meshes. Refresh it with the local
 installation and the current CLI:
 
 ```sh
-python3 apps/ballance/scripts/ballance_motion_catalog.py \
+python3 scripts/ballance_motion_catalog.py \
   --game <GAME_ROOT> --nmo <path-to-nmo> \
-  --out apps/ballance/data/motion_catalog.json
+  --out data/motion_catalog.json
 ```
 
 The catalog participates in the generator fingerprint. Verification with
@@ -305,7 +305,7 @@ level and a separate generated harness. It leaves the installed levels and
 native mechanism graphs unchanged:
 
 ```sh
-python3 apps/ballance/scripts/ballance_verify_native_motion.py \
+python3 scripts/ballance_verify_native_motion.py \
   --game "$BALLANCE" --nmo "$NMO" --out out/native-motion-seven
 ```
 

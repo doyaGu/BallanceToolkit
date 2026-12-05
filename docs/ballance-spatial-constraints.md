@@ -125,9 +125,9 @@ After building your own route into `out/level`, run a fresh native check with
 `BALLANCE` and `NMO` set to absolute paths:
 
 ```sh
-python3 apps/ballance/scripts/ballance_verify_level.py out/level \
+python3 scripts/ballance_verify_level.py out/level \
   --play 24000 --game "$BALLANCE" --nmo "$NMO"
-python3 apps/ballance/scripts/ballance_check_evidence.py out/level/validation.json
+python3 scripts/ballance_check_evidence.py out/level/validation.json
 ```
 
 Choose a frame budget that covers the intended run. Without `--play`, static

@@ -47,7 +47,7 @@ a fresh clone does not include a map-specific suite. After building your local
 route into `out/level`, set `BALLANCE` and `NMO` to absolute paths and run:
 
 ```sh
-python3 apps/ballance/scripts/ballance_verify_scenarios.py \
+python3 scripts/ballance_verify_scenarios.py \
   out/level .local/ballance/scenarios.json \
   --out out/scenarios --game "$BALLANCE" --nmo "$NMO"
 ```
@@ -121,7 +121,7 @@ these files and the suite report. Exit 0 means all selected cases passed;
 Check a retained report before relying on it:
 
 ```sh
-python3 apps/ballance/scripts/ballance_check_evidence.py out/scenarios/scenarios.json
+python3 scripts/ballance_check_evidence.py out/scenarios/scenarios.json
 ```
 
 Keep the suite, raw traces, reports and evidence sidecars local. The same boundary
@@ -134,7 +134,7 @@ prove that a level has no soft locks, or establish manual-play difficulty.
 
 ## Shared regression coverage
 
-The tracked [tolerance tests](../apps/ballance/tests/test_tolerance_contracts.py)
+The tracked [tolerance tests](../tests/test_tolerance_contracts.py)
 compile a small mechanism fixture and feed synthetic observations through the
 reporting code. They cover axis and product sampling, duplicate controls, invalid
 references, release-body identity and measured rotation. A zero-perturbation run
@@ -142,7 +142,7 @@ must reproduce the reference physics trace byte for byte; a mismatch invalidates
 the control. Death before completion, death after completion and checkpoint
 respawn remain distinct outcomes. Respawn timing alone does not prove a retry.
 
-The [shortcut tests](../apps/ballance/tests/test_shortcut_contracts.py) cover
+The [shortcut tests](../tests/test_shortcut_contracts.py) cover
 rotated local coordinates, repeated-XZ anchors, non-overlapping route splices
 and checkpoint boundaries. Synthetic runs exercise the normal, individual and
 combined profiles. Reaching the finish cannot hide a missed checkpoint, failed

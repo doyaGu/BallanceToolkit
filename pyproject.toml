@@ -1,0 +1,22 @@
+[build-system]
+requires = ['setuptools>=69']
+build-backend = 'setuptools.build_meta'
+
+[project]
+name = 'ballance-toolkit'
+version = '0.1.0'
+description = 'Build, check, play and solve custom Ballance levels on top of libnmo'
+readme = 'README.md'
+license = 'MIT'
+requires-python = '>=3.10'
+dependencies = ['numpy', 'pillow']
+
+[project.optional-dependencies]
+learn = ['torch']
+dev = ['ruff==0.16.9']
+
+[tool.setuptools.packages.find]
+include = ['ballance*']
+
+[tool.setuptools.package-data]
+ballance = ['specs/*.json']
