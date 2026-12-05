@@ -31,9 +31,8 @@ import subprocess
 import tempfile
 from pathlib import Path
 
+from ..core import libnmo
 from ..core.nmo import Nmo
-
-DATA_DIR = Path(__file__).resolve().parents[4] / 'data'  # libnmo's BB and type tables
 
 STRING, INTEGER, BOOLEAN = '6BD010E2-115617EA', '5A5716FD-44E276D7', '1AD52A8E-5E741920'
 SCRIPT, BEOBJECT, ARRAY = '7EA4176D-1B405D30', '71D80779-402F42F3', '024D52F1-678223B2'
@@ -523,9 +522,18 @@ def _probe_script(
         plan.link(script, (physics, 'output:Out1'), (impulse, 'input:In'))
 
 
-def _effective_data_dir() -> Path:
-    raw = os.environ.get('NMO_DATA_DIR')
-    return Path(raw).resolve() if raw else DATA_DIR.resolve()
+def tables_dir(nmo: Nmo | None = None) -> Path:
+    """libnmo's BB and type tables, as the given CLI would read them."""
+    return libnmo.require_data_dir(nmo.executable if nmo is not None else None)
+
+
+def run_env(nmo: Nmo) -> dict[str, str]:
+    """The environment for running nmo, with its tables pinned."""
+    env = dict(os.environ)
+    found = libnmo.data_dir(nmo.executable)
+    if found is not None:
+        env.setdefault('NMO_DATA_DIR', str(found))
+    return env
 
 
 def write(
@@ -548,7 +556,7 @@ def write(
     """
     if probe_position is not None and probe_physics is None:
         raise ValueError('a local probe requires native ball physics parameters')
-    resolved_data = data_dir.resolve() if data_dir is not None else _effective_data_dir()
+    resolved_data = data_dir.resolve() if data_dir is not None else tables_dir(nmo)
     env = dict(os.environ)
     env['NMO_DATA_DIR'] = str(resolved_data)
 
@@ -745,7 +753,7 @@ CACHE = Path(tempfile.gettempdir()) / 'ballance-harness'
 
 
 def cache_fingerprint(nmo: Nmo, data_dir: Path | None = None) -> str:
-    resolved_data = data_dir.resolve() if data_dir is not None else _effective_data_dir()
+    resolved_data = data_dir.resolve() if data_dir is not None else tables_dir(nmo)
     h = hashlib.sha256()
     me = Path(__file__)
     if me.is_file():
@@ -781,7 +789,7 @@ def setup_ms(sector: int) -> int:
 def ensure(nmo: Nmo, sector: int = 1, ball: str = 'Wood') -> Path:
     """The harness starting at sector with ball, keyed by harness/table/CLI
     fingerprint and published atomically so concurrent workers never race."""
-    data_dir = _effective_data_dir()
+    data_dir = tables_dir(nmo)
     tag = cache_fingerprint(nmo, data_dir=data_dir)
     name = (
         f'test_base_{tag}.cmo'

@@ -1,6 +1,6 @@
 """In-process libnmo C API bridge for high-throughput document read, edit, and export.
 
-Wraps libnmo's stable consumer C API via ctypes (matching `bindings/python/nmo`)
+Wraps libnmo's stable consumer C API via ctypes (matching libnmo's `bindings/python/nmo`)
 so `ballance.core.nmo.Nmo` can inspect, validate, compare, export glTF, and
 apply script edit plans in-process without repeated CLI subprocess startup,
 data-table reloads, or redundant `.nmo` decompression.
@@ -26,6 +26,8 @@ import struct
 import sys
 from typing import Any, Iterator, Sequence
 import weakref
+
+from . import libnmo
 
 __all__ = [
     'EXPECTED_ABI_VERSION',
@@ -521,17 +523,9 @@ def _library_names() -> list[str]:
     return ['libnmo.so', 'libnmo.so.3']
 
 
-def discover_data_dir() -> Path | None:
+def discover_data_dir(executable: str | None = None) -> Path | None:
     """Locate libnmo's Virtools metadata catalog directory (`data/`)."""
-    env = os.environ.get('NMO_DATA_DIR')
-    if env:
-        p = Path(env)
-        if p.is_dir():
-            return p
-    repo_data = Path(__file__).resolve().parents[4] / 'data'
-    if (repo_data / 'virtools_building_blocks.json').is_file():
-        return repo_data
-    return None
+    return libnmo.data_dir(executable)
 
 
 def discover_library(executable: str | None = None) -> Path | None:
@@ -556,12 +550,6 @@ def discover_library(executable: str | None = None) -> Path | None:
         else:
             # Do not attach an unrelated system library to a synthetic/mock CLI path.
             return None
-
-    bundled_dir = Path(__file__).resolve().parents[4] / 'bindings' / 'python' / 'nmo'
-    for name in names:
-        cand = bundled_dir / name
-        if cand.is_file():
-            return cand
 
     found = ctypes.util.find_library('nmo')
     if found and Path(found).is_file():

@@ -54,7 +54,6 @@ from ballance.verify.shadow_render import (
 )
 from ballance.view.scene import SceneObject
 
-REPO_ROOT = Path(__file__).resolve().parents[3]
 NMO_BIN = os.environ.get('NMO_TEST_CLI') or os.environ.get('NMO')
 GAME_DIR = os.environ.get('BALLANCE_GAME_DIR') or os.environ.get('BALLANCE')
 ELEMENTS_DIR = os.environ.get('BALLANCE_ELEMENTS_DIR')
@@ -439,7 +438,6 @@ class Phase5LiveHeadlessTests(unittest.TestCase):
 
     def test_m51_live_positive_control_shadow_differential_regression(self) -> None:
         assert NMO_BIN is not None and GAME_DIR is not None
-        os.environ.setdefault('NMO_DATA_DIR', str(REPO_ROOT / 'data'))
         nmo = Nmo(NMO_BIN)
         game = Path(GAME_DIR)
 
@@ -471,7 +469,6 @@ class Phase5LiveHeadlessTests(unittest.TestCase):
 
     def test_m52_and_m53_live_camera_occlusion_and_headless_preview_cli(self) -> None:
         assert NMO_BIN is not None and GAME_DIR is not None and ELEMENTS_DIR is not None
-        os.environ.setdefault('NMO_DATA_DIR', str(REPO_ROOT / 'data'))
         nmo = Nmo(NMO_BIN)
 
         with tempfile.TemporaryDirectory(prefix='phase5-live-preview-') as td:

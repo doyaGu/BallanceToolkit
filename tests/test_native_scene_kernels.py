@@ -250,9 +250,10 @@ class NativeSceneKernelsTest(unittest.TestCase):
         self.assertLess(float(diff.mean()), 0.25)
 
     def test_extract_scene_geometry_and_lazy_packed_scene_object(self) -> None:
-        box_path = Path(__file__).resolve().parents[3] / 'data' / 'Ballance' / 'P_Box.nmo'
+        game = os.environ.get('BALLANCE_GAME_DIR', '')
+        box_path = Path(game, '3D Entities', 'PH', 'P_Box.nmo')
         nmo_cli = os.environ.get('NMO_TEST_CLI')
-        if not box_path.is_file() or not nmo_cli or not has_native_scene_query():
+        if not game or not box_path.is_file() or not nmo_cli or not has_native_scene_query():
             self.skipTest('P_Box.nmo fixture or native libnmo CLI unavailable')
 
         nmo = Nmo(nmo_cli)

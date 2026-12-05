@@ -40,7 +40,6 @@ from ballance.rooms.primitives import (
     add_textured_box,
 )
 
-REPO_ROOT = Path(__file__).resolve().parents[3]
 
 
 def _find_nmo() -> Path | None:
@@ -95,7 +94,7 @@ def _push_box_east_in_ivp(nmo_exe: Path, game_dir: Path, nmo_file: Path) -> tupl
         phys_csv = work / 'physics.csv'
         waypoints = [(-2.5, 0.0), (5.0, 0.0), (12.5, 0.0)]
         steer_str = ';'.join(f'{x:g},{z:g}' for x, z in waypoints)
-        env = {**os.environ, 'NMO_DATA_DIR': str(REPO_ROOT / 'data')}
+        env = harness.run_env(Nmo(str(nmo_exe)))
         proc = subprocess.run(
             [
                 str(nmo_exe),
@@ -434,7 +433,7 @@ class RoomBoardLiveCompileAndIvpTests(unittest.TestCase):
             work = root / 'run'
             work.mkdir()
             shutil.copyfile(res['nmo'], work / 'Level_01.NMO')
-            env = {**os.environ, 'NMO_DATA_DIR': str(REPO_ROOT / 'data')}
+            env = harness.run_env(Nmo(str(self.nmo)))
             proc = subprocess.run(
                 [
                     str(self.nmo),

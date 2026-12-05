@@ -82,9 +82,10 @@ def run_route_probe_ivp(
     """Run `nmo_path` headless in libnmo + libivp along waypoints and return a SHA-256-bound trace."""
     nmo_path = Path(nmo_path).resolve()
     digest = sha256_file(nmo_path)
-    base = harness.ensure(Nmo(str(nmo_bin)))
+    tool = Nmo(str(nmo_bin))
+    base = harness.ensure(tool)
     if data_dir is None:
-        data_dir = Path(__file__).resolve().parents[3] / 'data'
+        data_dir = harness.tables_dir(tool)
 
     with tempfile.TemporaryDirectory(prefix='route-probe-') as tmp:
         work = Path(tmp)

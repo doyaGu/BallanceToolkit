@@ -15,7 +15,6 @@ import sys
 import tempfile
 import unittest
 
-REPO_ROOT = Path(__file__).resolve().parents[3]
 APP_ROOT = Path(__file__).resolve().parents[1]
 if str(APP_ROOT) not in sys.path:
     sys.path.insert(0, str(APP_ROOT))
@@ -173,7 +172,6 @@ class Stage4OfflineUnitTests(unittest.TestCase):
 class Stage4LiveCliTests(unittest.TestCase):
     def test_live_solve_source_refine_trace_preview_and_retail_level1_sector1(self) -> None:
         assert NMO_BIN is not None and GAME_DIR is not None and ELEMENTS_DIR is not None
-        os.environ.setdefault('NMO_DATA_DIR', str(REPO_ROOT / 'data'))
         nmo = Nmo(NMO_BIN)
         has_pool = supports_checkpoint_pool(nmo)
         workers = '2' if has_pool else '1'

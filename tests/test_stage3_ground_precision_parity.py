@@ -21,7 +21,6 @@ import unittest
 
 import numpy as np
 
-REPO_ROOT = Path(__file__).resolve().parents[3]
 APP_ROOT = Path(__file__).resolve().parents[1]
 if str(APP_ROOT) not in sys.path:
     sys.path.insert(0, str(APP_ROOT))
@@ -170,7 +169,6 @@ class Stage3PrecisionAndParityUnitTests(unittest.TestCase):
 class Stage3LiveRetailParityTests(unittest.TestCase):
     def test_live_ph_collision_face_counts_preserved_and_level1_ground_exact_parity(self) -> None:
         assert NMO_BIN is not None and GAME_DIR is not None
-        os.environ.setdefault('NMO_DATA_DIR', str(REPO_ROOT / 'data'))
         nmo = Nmo(NMO_BIN)
         game = Path(GAME_DIR)
 

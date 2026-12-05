@@ -83,7 +83,7 @@ class Nmo:
         if lib_path is None or not lib_path.is_file():
             return None
         try:
-            self._native = _get_shared_native(lib_path, discover_data_dir())
+            self._native = _get_shared_native(lib_path, discover_data_dir(self.executable))
         except (OSError, ImportError, RuntimeError):
             self._native = None
         return self._native

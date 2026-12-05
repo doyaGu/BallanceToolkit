@@ -107,15 +107,15 @@ def _run_ivp_push_probe(
     """Run level_nmo headless in libnmo + libivp and return ball + P_Box trajectories."""
     from ballance.verify import harness
 
-    base = harness.ensure(Nmo(str(nmo_bin)))
-    data_dir = Path(__file__).resolve().parents[3] / 'data'
+    tool = Nmo(str(nmo_bin))
+    base = harness.ensure(tool)
     with tempfile.TemporaryDirectory(prefix='phase1a-ivp-') as tmp:
         work = Path(tmp)
         shutil.copyfile(level_nmo, work / 'Level_01.NMO')
         steer_csv = work / 'steer.csv'
         phys_csv = work / 'physics.csv'
         steer_str = ';'.join(f'{x:g},{z:g}' for x, z in waypoints)
-        env = {**os.environ, 'NMO_DATA_DIR': str(data_dir)}
+        env = harness.run_env(tool)
         proc = subprocess.run(
             [
                 str(nmo_bin),

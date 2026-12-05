@@ -36,7 +36,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from ballance import cli
-from ballance.core import project
+from ballance.core import libnmo, project
 from ballance.core.nmo import Nmo
 from ballance.core.obj import write_box
 from ballance.core.scripts import (
@@ -73,7 +73,6 @@ from ballance.verify.scripts import (
     verify_visual_schedules,
 )
 
-REPO_ROOT = Path(__file__).resolve().parents[3]
 NMO_BIN = os.environ.get('NMO_TEST_CLI') or os.environ.get('NMO')
 GAME_DIR = os.environ.get('BALLANCE_GAME_DIR') or os.environ.get('BALLANCE')
 ELEMENTS_DIR = os.environ.get('BALLANCE_ELEMENTS_DIR')
@@ -92,7 +91,6 @@ def _live_env_ready() -> bool:
 
 def _nmo() -> Nmo:
     assert NMO_BIN is not None
-    os.environ.setdefault('NMO_DATA_DIR', str(REPO_ROOT / 'data'))
     return Nmo(NMO_BIN)
 
 
@@ -387,8 +385,9 @@ class Phase4UnitTests(unittest.TestCase):
         for op_name, raw_guid in rules['parameter_operations'].items():
             guid = normalize_guid(raw_guid)
             self.assertIn(guid, op_wl, f'curated op {op_name} ({guid}) missing from whitelist')
-        param_types_path = REPO_ROOT / 'data/virtools_parameter_types.json'
-        if param_types_path.is_file():
+        tables = libnmo.data_dir()
+        param_types_path = tables / 'virtools_parameter_types.json' if tables else None
+        if param_types_path is not None and param_types_path.is_file():
             known_types = {
                 normalize_guid(t.get('guid_hex'))
                 for t in json.loads(param_types_path.read_text(encoding='utf-8'))

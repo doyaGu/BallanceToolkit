@@ -251,8 +251,9 @@ def main() -> int:
             f'arrives at frame {frame}, {time.time() - began:.0f} s'
         )
     base = harness.ensure(nmo, args.first)
+    tables = harness.tables_dir(nmo)
     print(
-        f'watch: cd {args.game} && NMO_DATA_DIR={harness.DATA_DIR} {nmo.executable} behavior run '
+        f'watch: cd {args.game} && NMO_DATA_DIR={tables} {nmo.executable} behavior run '
         f'--control --window --delta 16.666666 --physics ivp --write {args.work} '
         f'--path {args.game} --observe Ball_Wood --steer-object {BALLS} {base} '
         f'< {route} > /dev/null'

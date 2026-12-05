@@ -27,7 +27,6 @@ from unittest import mock
 
 import numpy as np
 
-REPO_ROOT = Path(__file__).resolve().parents[3]
 APP_ROOT = Path(__file__).resolve().parents[1]
 if str(APP_ROOT) not in sys.path:
     sys.path.insert(0, str(APP_ROOT))
@@ -466,7 +465,6 @@ class SolverAndObjectivesOptimizationUnitTests(unittest.TestCase):
 class LiveAntiCheeseParallelDeterminismTests(unittest.TestCase):
     def test_live_level1_workers_1_vs_4_identical_clean_and_breach(self) -> None:
         assert NMO_BIN is not None and GAME_DIR is not None
-        os.environ.setdefault('NMO_DATA_DIR', str(REPO_ROOT / 'data'))
         nmo = Nmo(NMO_BIN)
         game = Path(GAME_DIR)
         if not supports_checkpoint_pool(nmo):

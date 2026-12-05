@@ -13,10 +13,10 @@ import os
 from pathlib import Path
 from typing import Any
 
+from ..core import libnmo
 from ..core.registry import load_spec
 from ..core.scripts import SCRIPT_EMITTERS
 
-_REPO_DATA_DIR = Path(__file__).resolve().parents[4] / 'data'
 ZERO_GUID = '00000000-00000000'
 
 
@@ -44,7 +44,9 @@ def _load_data_json(filename: str) -> list[dict[str, Any]]:
     env_dir = os.environ.get('NMO_DATA_DIR')
     if env_dir:
         candidates.append(Path(env_dir) / filename)
-    candidates.append(_REPO_DATA_DIR / filename)
+    found = libnmo.data_dir()
+    if found is not None:
+        candidates.append(found / filename)
     for path in candidates:
         if path.is_file():
             return json.loads(path.read_text(encoding='utf-8'))

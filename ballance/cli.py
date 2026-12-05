@@ -977,7 +977,7 @@ def _run_doctor(args: argparse.Namespace) -> int:
     )
     nmo_ok = exe_resolved is not None
     native_lib = discover_library(exe_resolved or nmo.executable) if nmo_ok else None
-    data_dir = discover_data_dir()
+    data_dir = discover_data_dir(exe_resolved or nmo.executable)
     pool_ok = supports_checkpoint_pool(nmo) if nmo_ok else False
 
     game = _resolve_game(str(args.game) if args.game else None)

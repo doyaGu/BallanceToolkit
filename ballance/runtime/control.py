@@ -167,8 +167,7 @@ def launch_control(
         shutil.copyfile(source, work / 'Level_01.NMO')
         stage_runtime_files(work, runtime_files)
         base = harness.ensure(nmo, sector, ball)
-    env = dict(os.environ)
-    env.setdefault('NMO_DATA_DIR', str(harness.DATA_DIR))
+    env = harness.run_env(nmo)
     return subprocess.Popen(
         [
             nmo.executable,

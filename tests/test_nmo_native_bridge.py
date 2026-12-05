@@ -30,7 +30,6 @@ from ballance.route import build as route_build
 from ballance.verify.compare import compare_nmo
 from ballance.view.scene import level_objects, load_level
 
-REPO_ROOT = Path(__file__).resolve().parents[3]
 NMO_BIN = os.environ.get('NMO_TEST_CLI') or os.environ.get('NMO')
 ELEMENTS_DIR = os.environ.get('BALLANCE_ELEMENTS_DIR')
 
@@ -127,7 +126,6 @@ class NmoNativeParityTests(unittest.TestCase):
 
     def test_native_matches_cli_exactly_across_read_check_compare_and_scripts(self) -> None:
         assert NMO_BIN is not None and ELEMENTS_DIR is not None
-        os.environ.setdefault('NMO_DATA_DIR', str(REPO_ROOT / 'data'))
         native_nmo = Nmo(NMO_BIN, use_native=True)
         cli_nmo = Nmo(NMO_BIN, use_native=False)
         self.assertTrue(native_nmo.native_available)

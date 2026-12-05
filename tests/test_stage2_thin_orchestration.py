@@ -12,7 +12,6 @@ import tempfile
 import unittest
 from unittest import mock
 
-REPO_ROOT = Path(__file__).resolve().parents[3]
 APP_ROOT = Path(__file__).resolve().parents[1]
 if str(APP_ROOT) not in sys.path:
     sys.path.insert(0, str(APP_ROOT))
@@ -216,7 +215,6 @@ class Stage2LiveTests(unittest.TestCase):
 
     def test_live_resolved_run_input_retail_and_custom_project_and_trace_export(self) -> None:
         assert NMO_BIN is not None and GAME_DIR is not None and ELEMENTS_DIR is not None
-        os.environ.setdefault('NMO_DATA_DIR', str(REPO_ROOT / 'data'))
         nmo = Nmo(NMO_BIN)
         game = Path(GAME_DIR)
         elem = Path(ELEMENTS_DIR)

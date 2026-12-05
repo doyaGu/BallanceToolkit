@@ -181,7 +181,7 @@ def probe(name, game, out, nmo, frames=1600, *, recovery=False):
         'template_matches': template_matches,
         'harness_sha256': digest(base),
         'nmo_sha256': digest(Path(nmo.executable)),
-        'operation_types_sha256': digest(harness.DATA_DIR / 'virtools_operation_types.json'),
+        'operation_types_sha256': digest(harness.tables_dir(nmo) / 'virtools_operation_types.json'),
         'probe_level_sha256': digest(level),
         'modified_markers': [],
         'probe_placement_at_ms': 6000 + harness.setup_ms(sector),

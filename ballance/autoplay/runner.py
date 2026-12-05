@@ -13,7 +13,6 @@ from __future__ import annotations
 
 import csv
 import math
-import os
 import re
 import shutil
 import subprocess
@@ -107,8 +106,7 @@ class Runner:
         folder.mkdir(parents=True)
         level = folder / 'Level_01.NMO'
         shutil.copyfile(self.source, level)
-        env = dict(os.environ)
-        env.setdefault('NMO_DATA_DIR', str(harness.DATA_DIR))
+        env = harness.run_env(self.nmo)
         for name_, x, y, z in moves:
             moved = folder / 'moved.nmo'
             result = subprocess.run(
@@ -133,8 +131,7 @@ class Runner:
         folder = self.folder(name, moves)
         base = harness.ensure(self.nmo, sector, ball)
         start = steer_from(sector)
-        env = dict(os.environ)
-        env.setdefault('NMO_DATA_DIR', str(harness.DATA_DIR))
+        env = harness.run_env(self.nmo)
         (folder / 'points.txt').write_text(format_points(points) + '\n', encoding='utf-8')
         with open(folder / 'run.log', 'wb') as log:
             subprocess.run(

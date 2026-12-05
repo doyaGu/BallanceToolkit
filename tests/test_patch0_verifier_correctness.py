@@ -28,7 +28,6 @@ from typing import Any
 import unittest
 from unittest import mock
 
-REPO_ROOT = Path(__file__).resolve().parents[3]
 APP_ROOT = Path(__file__).resolve().parents[1]
 if str(APP_ROOT) not in sys.path:
     sys.path.insert(0, str(APP_ROOT))
@@ -505,7 +504,6 @@ class Patch0LiveLevel1CounterexampleTests(unittest.TestCase):
     def test_live_level1_phantom_checkpoint_and_transient_zone_and_setup_isolation(self) -> None:
         lvl1 = _live_level1_path()
         assert lvl1 is not None and NMO_BIN is not None and GAME_DIR is not None
-        os.environ.setdefault('NMO_DATA_DIR', str(REPO_ROOT / 'data'))
         nmo = Nmo(NMO_BIN)
         game = Path(GAME_DIR)
         has_pool = supports_checkpoint_pool(nmo)

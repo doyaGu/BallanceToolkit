@@ -16,7 +16,6 @@ import unittest
 import numpy as np
 from PIL import Image
 
-REPO_ROOT = Path(__file__).resolve().parents[3]
 APP_ROOT = Path(__file__).resolve().parents[1]
 if str(APP_ROOT) not in sys.path:
     sys.path.insert(0, str(APP_ROOT))
@@ -418,7 +417,6 @@ class Phase6LiveTests(unittest.TestCase):
 
     def test_m62_live_benchmark_hierarchical_solve_replay_and_budget_exhausted(self) -> None:
         assert NMO_BIN is not None and GAME_DIR is not None and ELEMENTS_DIR is not None
-        os.environ.setdefault('NMO_DATA_DIR', str(REPO_ROOT / 'data'))
         nmo = Nmo(NMO_BIN)
         game = Path(GAME_DIR)
         elem = Path(ELEMENTS_DIR)
@@ -495,7 +493,6 @@ class Phase6LiveTests(unittest.TestCase):
 
     def test_m63_live_anti_cheese_fuzz_catches_breach_and_clears_after_fix(self) -> None:
         assert NMO_BIN is not None and GAME_DIR is not None and ELEMENTS_DIR is not None
-        os.environ.setdefault('NMO_DATA_DIR', str(REPO_ROOT / 'data'))
         nmo = Nmo(NMO_BIN)
         game = Path(GAME_DIR)
         elem = Path(ELEMENTS_DIR)
@@ -584,7 +581,6 @@ class Phase6LiveTests(unittest.TestCase):
 
     def test_m64_live_dx_doctor_and_solve_cli(self) -> None:
         assert NMO_BIN is not None and GAME_DIR is not None and ELEMENTS_DIR is not None
-        os.environ.setdefault('NMO_DATA_DIR', str(REPO_ROOT / 'data'))
         buf = io.StringIO()
         with redirect_stdout(buf):
             rc = cli.main(

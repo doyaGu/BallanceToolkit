@@ -40,7 +40,6 @@ from ballance.verify.routes import (
     sha256_file,
 )
 
-REPO_ROOT = Path(__file__).resolve().parents[3]
 
 
 def _find_nmo() -> Path | None:
