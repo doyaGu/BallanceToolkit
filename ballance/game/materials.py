@@ -1,5 +1,5 @@
 """The materials of the original levels, as project manifest materials
-(apps/ballance/data/level_materials.json, written by
+(data/level_materials.json, written by
 ballance_level_materials.py)."""
 
 from __future__ import annotations

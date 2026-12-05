@@ -6,7 +6,7 @@ colors, render settings and texture in every level it appears in.  This
 script reads them from the level files with the nmo CLI and writes them as
 the root "materials" of a project manifest (see docs/ballance-level-format.md),
 so a generated level can use the game's own materials by name
-(apps/ballance/data/level_materials.json is its output).
+(data/level_materials.json is its output).
 
 When a material differs between levels, the variant most levels use is kept
 and the others are reported on stderr.
