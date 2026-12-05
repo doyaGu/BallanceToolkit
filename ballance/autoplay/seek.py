@@ -271,6 +271,7 @@ class SlidePusher:
     start: Point3
     weight: tuple[int, Point3] | None = None
     run_back: float = 14.0
+    ball: str | None = 'Stone'  # the ball that pushes the frame; None: the one the player has
 
     @property
     def approach(self) -> Point3:
@@ -281,7 +282,7 @@ class SlidePusher:
 
     @property
     def material(self) -> str | None:
-        return 'Stone' if self.weight is None else None
+        return self.ball if self.weight is None else None
 
     def reached(self, state: State) -> bool:
         seen = (state.bodies or {}).get(self.body)
@@ -302,7 +303,10 @@ class SlidePusher:
             return _roll_weight(
                 state, self.weight[0], self.pusher.axis, 'roll weight into pusher', retreat=True,
             )
-        if state.ball != self.material or math.dist(state.at, self.approach) > 18.0:
+        if (
+            (self.material is not None and state.ball != self.material)
+            or math.dist(state.at, self.approach) > 18.0
+        ):
             return []
         end = self._on_axis(1.5)
         backs = [self.run_back]

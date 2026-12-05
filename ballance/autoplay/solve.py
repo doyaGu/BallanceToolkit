@@ -81,6 +81,7 @@ REGULAR_COST_RATIO = 3.0  # try the simpler guide first when the estimated costs
 SWITCH_TRIES = 8000
 WEIGHT_TRIES = 2100
 PUSHER_TRIES = 4600
+GOAL_REACH = 6.0  # a guide's step this near a sector's goal marker passes it
 BRIDGE_TRIES = 3600
 MOMENTUM_TRIES = 3600
 RETURN_TRIES = 2600
@@ -344,6 +345,8 @@ class Solver:
         self._goal_balls_cache: dict[int, frozenset[str] | None] = {}
         self._static_guides: dict[int, Guide] = {}
         self._terrain_search = True
+        self._pushers_at_hand = False  # push frames with the ball at hand where stone can't be had
+        self._pushers_at_hand_help = False  # some on-route pusher would be pushed so
 
     @property
     def run_input(self) -> ResolvedRunInput:
@@ -888,6 +891,7 @@ class Solver:
         if terrain_search and at_checkpoint and self._prefer_regular(sector, sim):
             preferred = False
             self.log('  prefer regular terrain guidance for this sector')
+        self._pushers_at_hand_help = False
         try:
             for mode in (preferred, not preferred):
                 self._terrain_search = mode
@@ -897,8 +901,15 @@ class Solver:
                 found = search()
                 if found:
                     return found
+            if self._pushers_at_hand_help:
+                # Only once the usual passes fail, so a sector they solve is solved as before.
+                self._terrain_search = preferred
+                self._pushers_at_hand = True
+                self.log('  retry pushing frames with the ball at hand')
+                return search() or None
             return None
         finally:
+            self._pushers_at_hand = False
             self._terrain_search = terrain_search or self._terrain_search
 
     def _run_sector_attempt(
@@ -1262,6 +1273,27 @@ class Solver:
         return slide
 
     @staticmethod
+    def _pusher_ball(
+        slide: SlidePusher, ways: Ways, start: State, goal: Point3,
+    ) -> SlidePusher:
+        """A stone pushes a frame furthest, so it does so where the sector has
+        one to give.  Where becoming stone means passing the sector's goal first
+        (a stone transformer beyond its checkpoint), or there is none at all,
+        the ball the player has pushes it."""
+        if not start.ball or start.ball == slide.ball:
+            return slide
+        guide = Guide(ways, slide.approach, goal_ball=slide.ball)
+        guide.start_from(start.at, start.ball)
+        if guide.remaining(start.at, start.ball) < NOWHERE and not any(
+            math.hypot(at[0] - goal[0], at[2] - goal[2]) < GOAL_REACH
+            and abs(at[1] - goal[1]) < GOAL_REACH
+            for _, node, _, _ in guide.steps(start.at, start.ball, math.inf)
+            for at in (guide.place(node),)
+        ):
+            return slide
+        return replace(slide, ball=None)
+
+    @staticmethod
     def _mechanism_module(objective: PressSwitch | SlidePusher | DropBridge) -> str:
         if isinstance(objective, PressSwitch):
             part = objective.switch.part
@@ -1395,6 +1427,15 @@ class Solver:
         mechanisms.extend(self._drop_bridges(there, start, loose, ways))
         stacks = self._stacks(there, loose)
         mechanisms, stacks = self._filter_on_route(sector, there, start, mechanisms, stacks)
+        goal = self.ground.marks[self.goals[sector - 1]]
+        for index, mechanism in enumerate(mechanisms):
+            if isinstance(mechanism, SlidePusher):
+                at_hand = self._pusher_ball(mechanism, ways, start, goal)
+                if at_hand is not mechanism:
+                    # Stone can't be had in this sector: a later pass may push with this ball.
+                    self._pushers_at_hand_help = True
+                    if self._pushers_at_hand:
+                        mechanisms[index] = at_hand
         crates = self._crate_approaches(sector, there, start)
         pending: deque[Objective] = deque(self._order_mechanisms(there, start, mechanisms))
         # A lower stone can complete a road to the next stack's crate.

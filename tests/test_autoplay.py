@@ -2204,6 +2204,52 @@ class RefineAndLearnTests(unittest.TestCase):
         slide = SlidePusher(Pusher('P_Modul_01_01:P_Modul_01_Pusher', (-1.0, 0.0)), 1, (20.0, 1.1, 10.0))
         self.assertIsNone(Solver._pusher_exit(slide, (20.0, 0.0, 40.0)).material)
 
+    def test_pusher_is_pushed_by_stone_only_where_the_sector_has_stone(self):
+        floor = ground((0, 60, 0, 5, 0.0))
+        pusher = Pusher('P_Modul_01_01:P_Modul_01_Pusher', (1.0, 0.0))
+        slide = SlidePusher(pusher, 1, (20.0, 1.1, 2.5))
+        wood = State(0, 0, 0, False, 'Wood', (1.5, 2.0, 2.5), (0.0, 0.0, 0.0), {}, None)
+        stone = State(0, 0, 0, False, 'Stone', (1.5, 2.0, 2.5), (0.0, 0.0, 0.0), {}, None)
+        goal = (30.5, 2.0, 2.5)
+
+        def pick(trafos, state):
+            return Solver._pusher_ball(slide, Ways(floor, trafos=trafos), state, goal).material
+
+        # Stone within the sector, or already held: the stone pushes, as before.
+        self.assertEqual(pick({'P_Trafo_Stone_01': (3.5, 2.0, 2.5)}, wood), 'Stone')
+        self.assertEqual(pick({}, stone), 'Stone')
+        # Becoming stone means passing the sector's goal, or there is no stone: the ball one has.
+        self.assertIsNone(pick({'P_Trafo_Stone_01': (45.5, 2.0, 2.5)}, wood))
+        self.assertIsNone(pick({}, wood))
+        any_ball = replace(slide, ball=None)
+        self.assertTrue(any_ball.actions(State(0, 0, 0, False, 'Wood', any_ball.approach,
+                                               (0.0, 0.0, 0.0), {}, None)))
+        self.assertFalse(slide.actions(State(0, 0, 0, False, 'Wood', slide.approach,
+                                             (0.0, 0.0, 0.0), {}, None)))
+
+    def test_pushers_go_to_the_ball_at_hand_only_after_the_usual_passes_fail(self):
+        def run(solved_in):
+            solver = Solver.__new__(Solver)
+            solver.log = lambda _: None
+            solver._terrain_search = True
+            solver._pushers_at_hand = False
+            passes = []
+
+            def search():
+                passes.append(solver._pushers_at_hand)
+                solver._pushers_at_hand_help = True  # a pusher could take the ball at hand
+                return 'way' if len(passes) == solved_in else None
+
+            found = solver._with_terrain_fallback(
+                1, SimpleNamespace(rebase=lambda: None), False, search,
+            )
+            return found, passes, solver._pushers_at_hand
+
+        self.assertEqual(run(1), ('way', [False], False))
+        self.assertEqual(run(2), ('way', [False, False], False))
+        self.assertEqual(run(3), ('way', [False, False, True], False))
+        self.assertEqual(run(4), (None, [False, False, True], False))
+
     def test_guide_and_seeker_respect_goal_balls_for_checkpoint_carryover(self):
         # Corridor with a Wood trafo at x=10; goal at x=20 disallows Stone via goal_balls.
         floor = ground((0, 22, 0, 5, 0.0))
