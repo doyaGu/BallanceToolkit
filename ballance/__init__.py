@@ -34,12 +34,12 @@ extract.check` and `route.build -> verify.scenery`):
 - runtime: thin low-level execution layer (`harness`, `control`, `run_input`)
   depending strictly on `core` and `game` (shared by `autoplay` and `verify`
   so `autoplay` never depends on `verify`);
-- autoplay: headless autonomous solving (`PoolConnection`, `SimPool`, `PoolSim`,
-  `Sim`, `space`, `Guide`, `Seeker`, `Solver`, `Refiner`), strictly below `verify`;
+- autoplay: headless autonomous solving (`PoolConnection`, `MeasuredConnection`,
+  `SimPool`, `PoolSim`, `Sim`, `space`, `Guide`, `Seeker`, `Solver`, `Refiner`),
+  strictly below `verify`;
 - verify: declarative `VERIFICATION_GATES` (`verify.gates`, `verify.report`),
-  shared IVP parsers (`verify.ivp`), route/structural/checkpoint verifiers
-  (`routes`, `compare`, `checkpoint`, `checkpoint_pool`, `pool_search`,
-  `semantic_solver`, `anti_cheese`, `scenarios`, `shortcuts`, `tolerance`);
+  shared IVP parsers (`verify.ivp`), route/structural verifiers
+  (`routes`, `compare`, `semantic_solver`, `anti_cheese`, `scenarios`, `shortcuts`, `tolerance`);
 - cli / `__main__`: unified `python3 -m ballance` CLI and declarative
   `pipeline` runner orchestrating all layers from top-level entrypoints.
 """

@@ -5,6 +5,8 @@ from __future__ import annotations
 from collections import deque
 from dataclasses import dataclass
 import json
+import os
+import sys
 
 from ..runtime.control import MOST, Probe, State, read_state as _state
 from .steer import SteerPoint, format_points
@@ -81,6 +83,72 @@ class PoolConnection:
             if failed and self.process.poll() is None:
                 self.process.kill()
             self.process.__exit__(None, None, None)
+
+
+
+class MeasuredConnection(PoolConnection):
+    """A pool connection that keeps the worker's peak memory once it is closed."""
+
+    peak_rss = None
+
+    def close(self):
+        if sys.platform == 'win32' and not self.closed and self.process is not None:
+            self.peak_rss = _windows_peak_working_set(self.process.pid)
+        super().close()
+
+    def reap(self):
+        if hasattr(os, 'wait4'):
+            _, status, usage = os.wait4(self.process.pid, 0)
+            self.process.returncode = os.waitstatus_to_exitcode(status)
+            self.peak_rss = usage.ru_maxrss * (1 if sys.platform == 'darwin' else 1024)
+        return self.process.wait()
+
+
+def _windows_peak_working_set(pid):
+    """Read the kernel's working-set high-water mark while the worker is still alive."""
+    import ctypes
+    from ctypes import wintypes
+
+    class ProcessMemoryCounters(ctypes.Structure):
+        _fields_ = [
+            ('cb', wintypes.DWORD),
+            ('PageFaultCount', wintypes.DWORD),
+            ('PeakWorkingSetSize', ctypes.c_size_t),
+            ('WorkingSetSize', ctypes.c_size_t),
+            ('QuotaPeakPagedPoolUsage', ctypes.c_size_t),
+            ('QuotaPagedPoolUsage', ctypes.c_size_t),
+            ('QuotaPeakNonPagedPoolUsage', ctypes.c_size_t),
+            ('QuotaNonPagedPoolUsage', ctypes.c_size_t),
+            ('PagefileUsage', ctypes.c_size_t),
+            ('PeakPagefileUsage', ctypes.c_size_t),
+        ]
+
+    kernel = ctypes.WinDLL('kernel32', use_last_error=True)
+    kernel.OpenProcess.argtypes = (wintypes.DWORD, wintypes.BOOL, wintypes.DWORD)
+    kernel.OpenProcess.restype = wintypes.HANDLE
+    kernel.CloseHandle.argtypes = (wintypes.HANDLE,)
+    kernel.CloseHandle.restype = wintypes.BOOL
+    kernel.K32GetProcessMemoryInfo.argtypes = (
+        wintypes.HANDLE,
+        ctypes.POINTER(ProcessMemoryCounters),
+        wintypes.DWORD,
+    )
+    kernel.K32GetProcessMemoryInfo.restype = wintypes.BOOL
+    query_limited_information = 0x1000
+    handle = kernel.OpenProcess(query_limited_information, False, pid)
+    if not handle:
+        raise ctypes.WinError(ctypes.get_last_error())
+    try:
+        counters = ProcessMemoryCounters()
+        counters.cb = ctypes.sizeof(counters)
+        if not kernel.K32GetProcessMemoryInfo(handle, ctypes.byref(counters), counters.cb):
+            raise ctypes.WinError(ctypes.get_last_error())
+        if not counters.PeakWorkingSetSize:
+            raise RuntimeError('the live worker reported an empty peak working set')
+        return counters.PeakWorkingSetSize
+    finally:
+        kernel.CloseHandle(handle)
+
 
 
 @dataclass

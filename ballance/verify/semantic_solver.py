@@ -26,6 +26,7 @@ from ..autoplay.objectives import (
     subgoal_satisfied,
     subgoal_state_bucket,
 )
+from ..autoplay.pool import MeasuredConnection
 from ..autoplay.solve import SectorSearch, Solver
 from ..core import project
 from ..core.nmo import Nmo
@@ -47,7 +48,6 @@ from ..runtime import (
     supports_checkpoint_pool,
 )
 from ..runtime.run_input import check_output_paths
-from .checkpoint_pool import Client
 
 __all__ = [
     'ACTION_KEYS',
@@ -279,7 +279,7 @@ def open_level_pool(
     cache: int | None = None,
     runtime_files: Sequence[tuple[str, Path]] = (),
     run_input: ResolvedRunInput | None = None,
-) -> Iterator[tuple[Client, int, State, list[str]]]:
+) -> Iterator[tuple[MeasuredConnection, int, State, list[str]]]:
     """Launch `nmo behavior run --control --pool <workers> --physics ivp-region` for `level_nmo`."""
     level_nmo = Path(level_nmo).resolve()
     game = Path(game).resolve()
@@ -296,7 +296,7 @@ def open_level_pool(
         runtime_files=runtime_files,
         run_input=run_input,
     ) as process:
-        client = Client(process)
+        client = MeasuredConnection(process)
         try:
             target = steer_from(sector)
             opening: list[str] = []
