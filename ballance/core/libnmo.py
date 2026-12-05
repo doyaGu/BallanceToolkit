@@ -64,6 +64,21 @@ def data_dir(executable: str | os.PathLike | None = None) -> Path | None:
     return None
 
 
+def pin_data_dir(executable: str | os.PathLike | None = None) -> Path | None:
+    """Set NMO_DATA_DIR for this process and its children, if it is not set.
+
+    nmo reads `./data` of its working directory before the tables beside it,
+    and this repository's own `data/` (catalogs, not tables) would win when
+    nmo runs from here; pinning the tables keeps every child on libnmo's.
+    """
+    if os.environ.get('NMO_DATA_DIR'):
+        return Path(os.environ['NMO_DATA_DIR'])
+    found = data_dir(executable)
+    if found is not None:
+        os.environ['NMO_DATA_DIR'] = str(found)
+    return found
+
+
 def require_data_dir(executable: str | os.PathLike | None = None) -> Path:
     """data_dir(), or an error that says how to point at libnmo."""
     found = data_dir(executable)

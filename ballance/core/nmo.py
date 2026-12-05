@@ -13,6 +13,7 @@ import subprocess
 from pathlib import Path
 from typing import Any
 
+from . import libnmo
 from .nmo_native import (
     NativeMeshView,
     NativeNmo,
@@ -55,6 +56,7 @@ class Nmo:
             if found or os.path.dirname(executable)
             else executable
         )
+        libnmo.pin_data_dir(self.executable)
         self._use_native = use_native
         self._explicit_library = Path(library_path) if library_path is not None else None
         self._native_checked = False
