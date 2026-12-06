@@ -30,6 +30,15 @@ from ..core.nmo import (
     matrix_of,
     parse_floats as _parse_floats,
 )
+from ..core.script_graphs import ObjectAnchorTable
+from ..extract.unpack_scripts import extract_data_array
+
+_EXTRA_3D_ENTITY_CLASSES: frozenset[str] = frozenset(
+    {'CK3dEntity', 'CKCamera', 'CKTargetCamera', 'CKLight', 'CKTargetLight'}
+)
+_EXTRA_SCRIPT_HOST_CLASSES: frozenset[str] = _EXTRA_3D_ENTITY_CLASSES | frozenset(
+    {'CKBeObject', 'CKDataArray'}
+)
 
 _DUMP_HEADER_ID_RE = re.compile(r'\[#\d+\]')
 _DUMP_NAMED_REF_RE = re.compile(r'#\d+(\s*\([^)]+\))')
@@ -532,14 +541,102 @@ def snapshot_nmo(path: Path, nmo: Nmo) -> dict[str, Any]:
             )
         )
 
-    # Pure CKBeObject script containers (e.g. Train_Dispatcher in Skyrail Cross)
-    for o in obj_list:
-        if o['class_name'] == 'CKBeObject':
-            beo = nmo.data('object', 'export', '--id', str(o['id']), str(path))['objects'][0]
-            bf_map = {f['name']: f for f in beo.get('fields', [])}
-            for sid in bf_map.get('scripts', {}).get('items') or []:
+    # Pure CKBeObject & other non-CK3dObject script hosts, extra 3D entities, and CKDataArrays
+    extra_entities: dict[str, list[dict[str, Any]]] = {}
+    data_arrays: dict[str, list[dict[str, Any]]] = {}
+    extra_host_ids = [
+        (int(o['id']), str(o['class_name']))
+        for o in obj_list
+        if o['class_name'] in _EXTRA_SCRIPT_HOST_CLASSES
+    ]
+    if extra_host_ids:
+        anchors: ObjectAnchorTable | None = None
+        if any(
+            cls in ('CKTargetCamera', 'CKTargetLight', 'CKDataArray')
+            for _, cls in extra_host_ids
+        ):
+            entity_by_mesh_id: dict[int, int] = {}
+            for ent in raw_entities:
+                mid = int(field_values(ent).get('current_mesh') or 0)
+                if mid and mid not in entity_by_mesh_id:
+                    entity_by_mesh_id[mid] = int(ent['id'])
+            anchors = ObjectAnchorTable(obj_list, entity_by_mesh_id=entity_by_mesh_id)
+
+        for oid, cls_name in extra_host_ids:
+            obj = nmo.data('object', 'export', '--id', str(oid), str(path))['objects'][0]
+            of_map = {f['name']: f for f in obj.get('fields', [])}
+            of = field_values(obj)
+            oname = str(obj.get('name') or '')
+            for sid in of_map.get('scripts', {}).get('items') or []:
                 sname = obj_by_id.get(int(sid), (f'#unknown:{sid}', ''))[0]
-                script_attachments.append(['CKBeObject', str(beo['name']), sname])
+                script_attachments.append([cls_name, oname, sname])
+
+            if cls_name in _EXTRA_3D_ENTITY_CLASSES:
+                vis_raw = str(of.get('visibility_flags', ''))
+                mat = matrix_of(str(of.get('world_matrix', '')))
+                erec: dict[str, Any] = {
+                    'class_name': cls_name,
+                    'name': oname,
+                    'visible': 'CK_OBJECT_INTERFACEOBJ' in vis_raw,
+                    'world_matrix': mat,
+                    'position': [mat[12], mat[13], mat[14]] if len(mat) == 16 else None,
+                }
+                if cls_name in ('CKCamera', 'CKTargetCamera'):
+                    cam: dict[str, Any] = {
+                        'fov': _q(float(of.get('fov') or 0.0), 4),
+                        'near': _q(float(of.get('near_plane') or 0.0), 4),
+                        'far': _q(float(of.get('far_plane') or 0.0), 4),
+                    }
+                    if cls_name == 'CKTargetCamera' and anchors is not None:
+                        tgt_id = int(of.get('target') or 0)
+                        cam['target'] = anchors.anchor_for_id(tgt_id) if tgt_id else None
+                    erec['camera'] = cam
+                elif cls_name in ('CKLight', 'CKTargetLight'):
+                    ld_raw = of.get('light_data')
+                    ld = (
+                        {
+                            e['name']: e.get('value')
+                            for e in ld_raw
+                            if isinstance(e, dict) and 'name' in e
+                        }
+                        if isinstance(ld_raw, list)
+                        else {}
+                    )
+                    lgt: dict[str, Any] = {
+                        'type': str(ld.get('type') or ''),
+                        'diffuse': _parse_rgba(ld.get('diffuse')),
+                        'range': _q(float(ld.get('range') or 0.0), 4),
+                    }
+                    if cls_name == 'CKTargetLight' and anchors is not None:
+                        tgt_id = int(of.get('target') or 0)
+                        lgt['target'] = anchors.anchor_for_id(tgt_id) if tgt_id else None
+                    erec['light'] = lgt
+                extra_entities.setdefault(f'{cls_name}:{oname}', []).append(erec)
+            elif cls_name == 'CKDataArray' and anchors is not None:
+                extracted = extract_data_array(path, obj, anchors, nmo)
+                drec: dict[str, Any] = {
+                    'name': oname,
+                    'order': int(of.get('order') or 0),
+                    'column_index': int(of.get('column_index') or 0),
+                    'key_column': int(
+                        of.get('key_column') if of.get('key_column') is not None else -1
+                    ),
+                    'columns': extracted['columns'] if extracted is not None else [],
+                    'rows': extracted['rows'] if extracted is not None else [],
+                }
+                data_arrays.setdefault(oname, []).append(drec)
+
+        for recs in extra_entities.values():
+            recs.sort(
+                key=lambda r: (
+                    r['visible'],
+                    tuple(round(v, 4) for v in r['world_matrix']),
+                    json.dumps(r.get('camera'), sort_keys=True),
+                    json.dumps(r.get('light'), sort_keys=True),
+                )
+            )
+        for recs in data_arrays.values():
+            recs.sort(key=lambda r: json.dumps(r, sort_keys=True))
     script_attachments.sort()
 
     # Behaviors & top-level scripts
@@ -632,6 +729,8 @@ def snapshot_nmo(path: Path, nmo: Nmo) -> dict[str, Any]:
         'groups': groups,
         'markers': markers,
         'entities': entities_by_name,
+        'extra_entities': extra_entities,
+        'data_arrays': data_arrays,
         'materials': materials,
         'scripts': {
             'behavior_count': behavior_count,
@@ -940,6 +1039,60 @@ def compare_snapshots(
                     {'count': len(rgraphs[sname])},
                     {'count': len(cgraphs[sname])},
                 )
+            )
+
+    # 7. Non-CK3dObject 3D entities (CK3dEntity, CKCamera/CKTargetCamera, CKLight/CKTargetLight)
+    rextra = ref.get('extra_entities', {})
+    cextra = cand.get('extra_entities', {})
+    for key in sorted(set(rextra) | set(cextra)):
+        if key not in rextra:
+            report.diffs.append(
+                DiffItem('entity', key, f'extra object in candidate (count={len(cextra[key])})', 0, len(cextra[key]))
+            )
+            continue
+        if key not in cextra:
+            report.diffs.append(
+                DiffItem('entity', key, f'missing object in candidate (count={len(rextra[key])})', len(rextra[key]), 0)
+            )
+            continue
+        rlist = rextra[key]
+        clist = cextra[key]
+        if len(rlist) != len(clist):
+            report.diffs.append(
+                DiffItem('entity', key, f'instance count differs ({len(rlist)} vs {len(clist)})', len(rlist), len(clist))
+            )
+            continue
+        for idx, (re_obj, ce_obj) in enumerate(zip(rlist, clist)):
+            subj = key if len(rlist) == 1 else f'{key}[{idx}]'
+            if re_obj['visible'] != ce_obj['visible']:
+                report.diffs.append(
+                    DiffItem('visibility', subj, f'visibility differs ({re_obj["visible"]} vs {ce_obj["visible"]})', re_obj['visible'], ce_obj['visible'])
+                )
+            ok_mat, max_d = _matrices_close(re_obj['world_matrix'], ce_obj['world_matrix'], transform_tol)
+            if not ok_mat:
+                report.diffs.append(
+                    DiffItem('transform', subj, f'world_matrix differs (max_delta={max_d:.5f})', re_obj['position'], ce_obj['position'])
+                )
+            if re_obj.get('camera') != ce_obj.get('camera'):
+                report.diffs.append(
+                    DiffItem('camera', subj, 'camera settings or target differ', re_obj.get('camera'), ce_obj.get('camera'))
+                )
+            if re_obj.get('light') != ce_obj.get('light'):
+                report.diffs.append(
+                    DiffItem('light', subj, 'light settings or target differ', re_obj.get('light'), ce_obj.get('light'))
+                )
+
+    # 8. CKDataArray tables
+    rdata = ref.get('data_arrays', {})
+    cdata = cand.get('data_arrays', {})
+    for dname in sorted(set(rdata) | set(cdata)):
+        if dname not in rdata:
+            report.diffs.append(DiffItem('data_array', dname, 'extra CKDataArray in candidate', 0, len(cdata[dname])))
+        elif dname not in cdata:
+            report.diffs.append(DiffItem('data_array', dname, 'missing CKDataArray in candidate', len(rdata[dname]), 0))
+        elif rdata[dname] != cdata[dname]:
+            report.diffs.append(
+                DiffItem('data_array', dname, 'CKDataArray metadata, columns, or rows differ', rdata[dname], cdata[dname])
             )
 
     return report

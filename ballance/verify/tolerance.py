@@ -389,7 +389,7 @@ def run_tolerance(source, specification, out, nmo, game, selected=None):
     level = project.pack(source, nmo)
     manifest = json.loads((source / 'manifest.json').read_text())
     markers = {
-        o['name']: o['transform']['position']
+        o['name']: project.object_position(o)
         for s in manifest['scenes']
         for o in s['objects']
         if o['name'].startswith('PR_Resetpoint_')

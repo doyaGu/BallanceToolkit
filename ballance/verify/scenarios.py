@@ -422,7 +422,7 @@ def run_suite(source, specification, out, nmo, game, selected=None):
     level = project.pack(source, nmo)
     manifest = json.loads((source / 'manifest.json').read_text())
     markers = {
-        obj['name']: obj['transform']['position']
+        obj['name']: project.object_position(obj)
         for scene in manifest['scenes']
         for obj in scene['objects']
         if obj['name'].startswith('PR_Resetpoint_')

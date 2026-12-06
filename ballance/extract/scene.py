@@ -17,7 +17,7 @@ from typing import Any
 
 from ..core.nmo import NativeMeshView, Nmo, compose_matrix, field_values, matrix_of, place, turn
 from ..core.obj import Triangle, read_obj
-from ..core.project import mesh_owners, object_mesh
+from ..core.project import mesh_owners, object_mesh, object_position
 
 # Hidden objects are left out, as the game does; and so is the cloud plane.
 LEFT_OUT = {'SkyLayer'}
@@ -467,9 +467,15 @@ def load_level(path: Path, nmo: Nmo, hidden: bool = False) -> list[SceneObject]:
 
 def load_project(folder: Path, hidden: bool = False) -> list[SceneObject]:
     manifest = json.loads((folder / 'manifest.json').read_text(encoding='utf-8'))
-    owners = mesh_owners(
-        [obj for scn in manifest.get('scenes', []) for obj in scn.get('objects', [])]
-    )
+    all_objects = [obj for scn in manifest.get('scenes', []) for obj in scn.get('objects', [])]
+    owners = mesh_owners(all_objects)
+    root_groups_by_ref: dict[str, list[str]] = {}
+    for grp in manifest.get('groups', []):
+        gname = grp.get('name')
+        if not gname:
+            continue
+        for ref in grp.get('objects') or ():
+            root_groups_by_ref.setdefault(str(ref), []).append(str(gname))
     scene = []
     for scn in manifest.get('scenes', []):
         for obj in scn.get('objects', []):
@@ -481,10 +487,22 @@ def load_project(folder: Path, hidden: bool = False) -> list[SceneObject]:
             ):
                 continue
             transform = obj.get('transform', {})
-            pos = transform.get('position', [0, 0, 0])
-            rot = transform.get('rotation_euler_deg', [0, 0, 0])
-            scale = transform.get('scale', [1, 1, 1])
-            m = compose_matrix(pos, rot, scale)
+            raw_matrix = transform.get('matrix')
+            if isinstance(raw_matrix, list) and len(raw_matrix) == 16:
+                m = [float(v) for v in raw_matrix]
+                pos = (m[12], m[13], m[14])
+            else:
+                pos_list = object_position(obj)
+                pos = (pos_list[0], pos_list[1], pos_list[2])
+                rot = transform.get('rotation_euler_deg', [0, 0, 0])
+                scale = transform.get('scale', [1, 1, 1])
+                m = compose_matrix(pos, rot, scale)
+            groups = list(obj.get('groups', []))
+            for ref_key in (obj.get('id'), obj.get('name')):
+                if ref_key:
+                    for gname in root_groups_by_ref.get(str(ref_key), ()):
+                        if gname not in groups:
+                            groups.append(gname)
             triangles = [
                 Triangle(
                     t.material,
@@ -497,9 +515,9 @@ def load_project(folder: Path, hidden: bool = False) -> list[SceneObject]:
             scene.append(
                 SceneObject(
                     obj['name'],
-                    obj.get('groups', []),
+                    groups,
                     triangles,
-                    tuple(pos),
+                    pos,
                     visible=obj.get('visible') is not False,
                 )
             )

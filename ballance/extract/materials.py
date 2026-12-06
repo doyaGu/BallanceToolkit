@@ -57,11 +57,29 @@ TEXTURE_FORMATS = {
     '_16_ARGB1555': 'argb1555',
     '_16_ARGB4444': 'argb4444',
 }
+FILTER_MODES = {
+    1: 'nearest',
+    2: 'linear',
+    3: 'mip_nearest',
+    4: 'mip_linear',
+    5: 'linear_mip_nearest',
+    6: 'linear_mip_linear',
+    7: 'anisotropic',
+}
+WRAP_MODES = {
+    1: 'wrap',
+    2: 'mirror',
+    3: 'clamp',
+    4: 'border',
+}
 
 # A new CKMaterial's render settings (RCKMaterial's constructor).
 DEFAULT_TEXTURE_BLEND = 4
 DEFAULT_SOURCE_BLEND = 2
 DEFAULT_DEST_BLEND = 1
+DEFAULT_MIN_FILTER = 2
+DEFAULT_MAG_FILTER = 2
+DEFAULT_WRAP = 1
 
 
 def export(nmo: Nmo, path: Path, class_name: str) -> list[dict]:
@@ -120,6 +138,153 @@ def material_entry(material: dict, textures: dict[int, dict]) -> dict:
         entry['blend'] = blend
     if value('alpha_test'):
         entry['alpha'] = {'func': ALPHA_FUNCS[value('alpha_func')], 'ref': value('alpha_ref')}
+    if value('two_sided'):
+        entry['two_sided'] = True
+    if not value('z_write'):
+        entry['z_write'] = False
+    return entry
+
+
+def _decode_slot_filename(raw: str) -> str:
+    try:
+        decoded = json.loads(raw)
+        if isinstance(decoded, str):
+            return decoded
+    except ValueError:
+        pass
+    return raw
+
+
+def texture_file_stem(path: str) -> str:
+    """Match libnmo's nmo_project_texture_file_stem for external texture naming."""
+    leaf = path.replace('\\', '/').rsplit('/', 1)[-1]
+    dot = leaf.rfind('.')
+    if dot > 0:
+        return leaf[:dot]
+    return leaf or path
+
+
+def is_embedded_texture(texture: dict) -> bool:
+    """True when a CKTexture carries an embedded bitmap rather than external slot paths."""
+    fields = texture['fields']
+    return int(fields.get('bitmap_kind', {}).get('value') or 0) != 0
+
+
+def unpack_material_entry(
+    material: dict,
+    textures: dict[int, dict],
+    embedded_paths: dict[int, str],
+    *,
+    name_override: str | None = None,
+    warnings: list[str] | None = None,
+) -> dict:
+    """Convert any CKMaterial (with external or embedded textures and slots 0..3) into a manifest entry."""
+    fields = material['fields']
+    mat_name = name_override if name_override is not None else str(material['name'])
+    entry: dict = {'name': mat_name}
+    for key in ('diffuse', 'ambient', 'specular', 'emissive'):
+        entry[key] = color(fields[key])
+    entry['specular_power'] = round(float(fields['power']['value']), 4)
+
+    slot_specs: list[tuple[int, str, str, bool, str | None]] = []
+    for slot in range(4):
+        tex_field = fields.get(f'texture_{slot}')
+        tex_id = int(tex_field['value'] or 0) if tex_field else 0
+        if tex_id not in textures:
+            continue
+        tex = textures[tex_id]
+        tfields = tex['fields']
+        tname = str(tex.get('name') or '')
+        video = tfields.get('desired_video_format', {}).get('value')
+        fmt = (
+            TEXTURE_FORMATS[video]
+            if tfields.get('has_desired_video_format', {}).get('value') and video in TEXTURE_FORMATS
+            else None
+        )
+        if tex_id in embedded_paths:
+            slot_specs.append((slot, embedded_paths[tex_id], tname, False, fmt))
+        elif not is_embedded_texture(tex):
+            names = tfields.get('slot_filenames', {}).get('items') or []
+            path = _decode_slot_filename(names[0]) if names else tname
+            if path:
+                slot_specs.append((slot, path, tname, True, fmt))
+            elif warnings is not None:
+                warnings.append(
+                    f'material {mat_name!r} slot {slot}: empty external texture {tname!r} skipped'
+                )
+        elif warnings is not None:
+            warnings.append(
+                f'material {mat_name!r} slot {slot}: embedded texture {tname!r} was not extracted'
+            )
+
+    if slot_specs:
+        external_flags = {is_ext for _, _, _, is_ext, _ in slot_specs}
+        if len(external_flags) > 1 and warnings is not None:
+            warnings.append(
+                f'material {mat_name!r} mixes external and embedded texture slots; keeping slot 0 mode'
+            )
+        is_external = slot_specs[0][3]
+        if is_external:
+            entry['texture_save'] = 'external'
+        chosen_fmt = next((fmt for _, _, _, _, fmt in slot_specs if fmt), None)
+        if chosen_fmt:
+            entry['texture_format'] = chosen_fmt
+
+        extra_slots: list[dict] = []
+        for slot, path, tname, slot_ext, _ in slot_specs:
+            if slot_ext != is_external:
+                continue
+            default_name = (
+                texture_file_stem(path)
+                if is_external
+                else (f'{mat_name}_Texture' if slot == 0 else f'{mat_name}_Texture{slot}')
+            )
+            needs_name = bool(tname) and (not is_external or tname != default_name)
+            if slot == 0:
+                entry['texture'] = path
+                if needs_name:
+                    entry['texture_name'] = tname
+            else:
+                slot_entry: dict = {'slot': slot, 'path': path}
+                if needs_name:
+                    slot_entry['name'] = tname
+                extra_slots.append(slot_entry)
+        if extra_slots:
+            entry['textures'] = extra_slots
+
+    def value(name: str) -> int:
+        return int(fields[name]['value'])
+
+    blend: dict = {}
+    tb = value('texture_blend')
+    if tb != DEFAULT_TEXTURE_BLEND and tb in TEXTURE_BLENDS:
+        blend['texture'] = TEXTURE_BLENDS[tb]
+    if value('alpha_blend'):
+        sb, db = value('source_blend'), value('dest_blend')
+        if sb in BLEND_FACTORS:
+            blend['source'] = BLEND_FACTORS[sb]
+        if db in BLEND_FACTORS:
+            blend['destination'] = BLEND_FACTORS[db]
+    if blend:
+        entry['blend'] = blend
+
+    filt: dict = {}
+    minf, magf = value('min_filter'), value('mag_filter')
+    if minf != DEFAULT_MIN_FILTER and minf in FILTER_MODES:
+        filt['min'] = FILTER_MODES[minf]
+    if magf != DEFAULT_MAG_FILTER and magf in FILTER_MODES:
+        filt['mag'] = FILTER_MODES[magf]
+    if filt:
+        entry['filter'] = filt
+
+    wrap = value('address_mode')
+    if wrap != DEFAULT_WRAP and wrap in WRAP_MODES:
+        entry['wrap'] = WRAP_MODES[wrap]
+
+    if value('alpha_test'):
+        af = value('alpha_func')
+        if af in ALPHA_FUNCS:
+            entry['alpha'] = {'func': ALPHA_FUNCS[af], 'ref': value('alpha_ref')}
     if value('two_sided'):
         entry['two_sided'] = True
     if not value('z_write'):

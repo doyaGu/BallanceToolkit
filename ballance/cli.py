@@ -25,6 +25,7 @@ from .autoplay.sim import Sim
 from .autoplay.solve import SectorSearch
 from .core import evidence, project
 from .extract import release
+from .extract.unpack import unpack_level
 from .core.nmo import Nmo
 from .core.nmo_native import discover_data_dir, discover_library
 from .core.registry import Registry
@@ -266,6 +267,92 @@ def _run_build(args: argparse.Namespace) -> int:
     return 0
 
 
+def _configure_unpack(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument('level', type=Path, help='Input .nmo level file')
+    parser.add_argument('-o', '--out', type=Path, required=True, help='Output project directory')
+    parser.add_argument('--nmo', help='Path to nmo CLI (default: $NMO)')
+    parser.add_argument(
+        '--overwrite',
+        action='store_true',
+        help='Replace an existing non-empty output directory',
+    )
+    parser.add_argument(
+        '--allow-unsupported',
+        action='store_true',
+        help='Skip unmodeled Virtools classes with a warning instead of failing',
+    )
+    parser.add_argument(
+        '--verify-roundtrip',
+        action='store_true',
+        help='Repack the unpacked project to a temporary .nmo and verify structural equivalence',
+    )
+    parser.add_argument(
+        '--compress',
+        type=int,
+        default=9,
+        help='Compression level used during --verify-roundtrip (0-9)',
+    )
+    parser.add_argument('--json', action='store_true')
+
+
+def _run_unpack(args: argparse.Namespace) -> int:
+    nmo = _resolve_nmo(args.nmo)
+    result = unpack_level(
+        args.level,
+        args.out,
+        nmo,
+        overwrite=args.overwrite,
+        allow_unsupported=args.allow_unsupported,
+    )
+    ok = True
+    if args.verify_roundtrip:
+        with tempfile.TemporaryDirectory(prefix='.nmo-roundtrip-') as tmp:
+            repacked = Path(tmp) / 'roundtrip.nmo'
+            pack_info = project.pack_release(
+                Path(result['out_dir']),
+                repacked,
+                nmo,
+                compress=args.compress,
+                checker=None,
+            )
+            cmp_report = compare_nmo(args.level, repacked, nmo)
+            result['roundtrip'] = {
+                'equal': cmp_report.equal,
+                'diff_count': len(cmp_report.diffs),
+                'counts_by_category': cmp_report.counts_by_category(),
+                'size_bytes': pack_info['size_bytes'],
+                'diffs': [d.to_dict() for d in cmp_report.diffs],
+            }
+            ok = cmp_report.equal
+
+    counts = result['counts']
+    extras_parts: list[str] = []
+    if counts.get('scripts'):
+        extras_parts.append(f'{counts["scripts"]} scripts ({counts.get("behaviors", 0)} behaviors)')
+    if counts.get('data_arrays'):
+        extras_parts.append(f'{counts["data_arrays"]} data arrays')
+    extras_suffix = (', ' + ', '.join(extras_parts)) if extras_parts else ''
+    lines = [
+        f'unpacked {result["source_name"]} -> {result["out_dir"]} '
+        f'({counts["objects"]} objects, {counts["meshes"]} meshes, '
+        f'{counts["materials"]} materials, '
+        f'{counts["textures_embedded"]} embedded / {counts["textures_external"]} external textures, '
+        f'{counts["groups"]} groups{extras_suffix})'
+    ]
+    for warn in result.get('warnings') or ():
+        lines.append(f'  warning: {warn}')
+    if 'roundtrip' in result:
+        rt = result['roundtrip']
+        lines.append(
+            f'  roundtrip: {"MATCH" if rt["equal"] else "DIFF"} '
+            f'({rt["diff_count"]} diff(s), {rt["size_bytes"]} B)'
+        )
+        for d in rt['diffs'][:20]:
+            lines.append(f'    [{d["category"]}] {d["subject"]}: {d["message"]}')
+    _emit(result, as_json=args.json, text_lines=lines)
+    return 0 if ok else 1
+
+
 def _configure_pack(parser: argparse.ArgumentParser) -> None:
     parser.add_argument('folder', type=Path, help='Built level project directory')
     parser.add_argument('-o', '--out', type=Path, required=True, help='Output .nmo file')
@@ -360,11 +447,11 @@ def _run_compare(args: argparse.Namespace) -> int:
     report = compare_nmo(args.expected, args.actual, _resolve_nmo(args.nmo))
     payload = report.to_dict()
     lines = [
-        f'compare: {"MATCH" if report.match else "DIFF"} ({len(report.diffs)} diff(s))',
-        *[f'  [{d.category}] {d.target}: {d.message}' for d in report.diffs[:30]],
+        f'compare: {"MATCH" if report.equal else "DIFF"} ({len(report.diffs)} diff(s))',
+        *[f'  [{d.category}] {d.subject}: {d.message}' for d in report.diffs[:30]],
     ]
     _emit(payload, as_json=args.json, text_lines=lines)
-    return 0 if report.match else 1
+    return 0 if report.equal else 1
 
 
 def _configure_export_scene(parser: argparse.ArgumentParser) -> None:
@@ -1668,6 +1755,7 @@ for _cmd in (
     CliCommand('catalog', 'Inspect declarative toolchain specs and registries', _configure_catalog, _run_catalog),
     CliCommand('plan', 'Compile level_graph.json into standard route.json', _configure_plan, _run_plan),
     CliCommand('build', 'Compile route.json into a Ballance project folder', _configure_build, _run_build),
+    CliCommand('unpack', 'Unpack a .nmo level file into a repackable project folder', _configure_unpack, _run_unpack),
     CliCommand('pack', 'Atomically pack and check a project folder into .nmo', _configure_pack, _run_pack),
     CliCommand('check', 'Run static Virtools/Ballance checks on an .nmo file', _configure_check, _run_check),
     CliCommand('verify', 'Run declarative verification gates on a level', _configure_verify, _run_verify),

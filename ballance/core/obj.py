@@ -63,7 +63,7 @@ def read_obj(path: Path) -> list[Triangle]:
         elif t[0] == 'vn':
             vns.append((float(t[1]), float(t[2]), float(t[3])))
         elif t[0] == 'usemtl':
-            material = t[1]
+            material = line.strip()[6:].strip() or None
         elif t[0] == 'f':
             corners = []
             for word in t[1:]:

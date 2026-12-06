@@ -23,7 +23,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from ..core.nmo import Nmo
-from ..core.project import pack
+from ..core.project import object_position, pack
 from ..core import evidence
 from ..route.motions import template_paths
 from ..runtime import BALLS, FRAME_MS, harness, steer_from
@@ -356,7 +356,7 @@ def read_run(folder: Path, frames: int, sector: int = 1) -> Play:
     skipped = {f'Sector_{n:02d}' for n in range(1, sector)}
     for obj in manifest['scenes'][0]['objects']:
         if obj['name'].startswith(REWARDS) and not skipped & set(obj.get('groups', [])):
-            at = obj['transform']['position']
+            at = object_position(obj)
             near = min(math.dist(at, where) for _, where in result.trace)
             result.rewards.append(
                 {'name': obj['name'], 'where': at, 'nearest': near, 'reached': near <= REACH}

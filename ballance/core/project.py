@@ -17,6 +17,12 @@ import uuid
 from typing import Any, Callable
 
 from .nmo import Nmo
+from .script_graphs import (
+    DATA_ARRAYS_FILE,
+    SCRIPT_GRAPHS_FILE,
+    apply_data_arrays,
+    apply_script_graphs,
+)
 from .scripts import attach_scripts
 
 BUILD_RECORD = 'build_info.json'
@@ -40,6 +46,8 @@ SIDE_FILES = (
     'native_dynamics.json',
     'scripts.json',
     'script_keyframes.json',
+    SCRIPT_GRAPHS_FILE,
+    DATA_ARRAYS_FILE,
 )
 
 
@@ -176,12 +184,32 @@ def digest(path: Path) -> str:
 
 
 def mesh_owners(objects: list[dict]) -> dict[str, str]:
-    """Maps each manifest object name that defines mesh.obj to its OBJ path."""
-    return {
-        obj['name']: obj['mesh']['obj']
-        for obj in objects
-        if isinstance(obj.get('mesh'), dict) and obj['mesh'].get('obj')
-    }
+    """Maps each manifest object id and name that defines mesh.obj to its OBJ path."""
+    owners: dict[str, str] = {}
+    for obj in objects:
+        mesh = obj.get('mesh')
+        if not isinstance(mesh, dict) or not mesh.get('obj'):
+            continue
+        obj_path = mesh['obj']
+        obj_id = obj.get('id')
+        if isinstance(obj_id, str) and obj_id:
+            owners[obj_id] = obj_path
+        name = obj.get('name')
+        if isinstance(name, str) and name:
+            owners.setdefault(name, obj_path)
+    return owners
+
+
+def object_position(obj: dict) -> list[float]:
+    """Return an object's world position from transform.matrix or transform.position."""
+    transform = obj.get('transform') or {}
+    matrix = transform.get('matrix')
+    if isinstance(matrix, list) and len(matrix) == 16:
+        return [float(matrix[12]), float(matrix[13]), float(matrix[14])]
+    pos = transform.get('position')
+    if isinstance(pos, list) and len(pos) == 3:
+        return [float(pos[0]), float(pos[1]), float(pos[2])]
+    return [0.0, 0.0, 0.0]
 
 
 def object_mesh(obj: dict, owners: dict[str, str]) -> str | None:
@@ -200,6 +228,23 @@ def native_dynamics_dependencies(folder: Path) -> list[str]:
     return list(json.loads(path.read_text(encoding='utf-8'))['files'])
 
 
+def _collect_material_files(mat: Any, files: set[str]) -> None:
+    if not isinstance(mat, dict):
+        return
+    if str(mat.get('texture_save', 'embedded')).lower() == 'external':
+        return
+    tex = mat.get('texture')
+    if isinstance(tex, str) and tex:
+        files.add(tex)
+    for slot in mat.get('textures') or ():
+        if isinstance(slot, str) and slot:
+            files.add(slot)
+        elif isinstance(slot, dict):
+            path = slot.get('path')
+            if isinstance(path, str) and path:
+                files.add(path)
+
+
 def inputs(folder: Path) -> list[str]:
     manifest = json.loads((folder / 'manifest.json').read_text(encoding='utf-8'))
     files = {'manifest.json'}
@@ -208,17 +253,11 @@ def inputs(folder: Path) -> list[str]:
             mesh = (obj.get('mesh') or {}).get('obj')
             if mesh:
                 files.add(mesh)
+            _collect_material_files(obj.get('material'), files)
+            for mat in obj.get('materials') or ():
+                _collect_material_files(mat, files)
     for mat in manifest.get('materials', []):
-        if not isinstance(mat, dict):
-            continue
-        if str(mat.get('texture_save', 'embedded')).lower() == 'external':
-            continue
-        tex = mat.get('texture')
-        if isinstance(tex, str) and tex:
-            files.add(tex)
-        for slot in mat.get('textures') or ():
-            if isinstance(slot, str) and slot:
-                files.add(slot)
+        _collect_material_files(mat, files)
     files.update(name for name in SIDE_FILES if (folder / name).is_file())
     files.update(native_dynamics_dependencies(folder))
     return sorted(files)
@@ -293,15 +332,37 @@ def inspect(folder: Path) -> dict:
     }
 
 
-def _apply_project_scripts(folder: Path, raw: Path, out: Path, nmo: Nmo) -> Path:
+def _has_project_extras(folder: Path) -> bool:
+    return any(
+        (folder / name).is_file()
+        for name in ('scripts.json', DATA_ARRAYS_FILE, SCRIPT_GRAPHS_FILE)
+    )
+
+
+def _apply_project_extras(folder: Path, raw: Path, stage_dir: Path, nmo: Nmo) -> Path:
+    current = raw
     scripts_path = folder / 'scripts.json'
-    if not scripts_path.is_file():
-        return raw
-    scripts_doc = json.loads(scripts_path.read_text(encoding='utf-8'))
-    if not scripts_doc.get('scripts'):
-        return raw
-    attach_scripts(raw, out, scripts_doc, nmo)
-    return out
+    if scripts_path.is_file():
+        scripts_doc = json.loads(scripts_path.read_text(encoding='utf-8'))
+        if scripts_doc.get('scripts'):
+            nxt = stage_dir / 'scripted.nmo'
+            attach_scripts(current, nxt, scripts_doc, nmo)
+            current = nxt
+    arrays_path = folder / DATA_ARRAYS_FILE
+    if arrays_path.is_file():
+        arrays_doc = json.loads(arrays_path.read_text(encoding='utf-8'))
+        if any(arr.get('columns') for arr in (arrays_doc.get('arrays') or [])):
+            nxt = stage_dir / 'data_arrays.nmo'
+            apply_data_arrays(current, nxt, arrays_doc, nmo)
+            current = nxt
+    graphs_path = folder / SCRIPT_GRAPHS_FILE
+    if graphs_path.is_file():
+        graphs_doc = json.loads(graphs_path.read_text(encoding='utf-8'))
+        if graphs_doc.get('scripts'):
+            nxt = stage_dir / 'script_graphs.nmo'
+            apply_script_graphs(current, nxt, graphs_doc, nmo)
+            current = nxt
+    return current
 
 
 def pack(folder: Path, nmo: Nmo) -> Path:
@@ -311,12 +372,12 @@ def pack(folder: Path, nmo: Nmo) -> Path:
         if not (folder / name).is_file():
             raise ValueError(f'missing project input: {folder / name}')
     level = folder / 'Level_01.NMO'
-    scripts_path = folder / 'scripts.json'
-    if scripts_path.is_file():
+    if _has_project_extras(folder):
         with tempfile.TemporaryDirectory(prefix='.nmo-pack-', dir=folder) as tmp:
-            raw = Path(tmp) / 'raw.nmo'
+            stage_dir = Path(tmp)
+            raw = stage_dir / 'raw.nmo'
             nmo.run('patch', 'apply', '--project', str(folder / 'manifest.json'), '-o', str(raw))
-            built = _apply_project_scripts(folder, raw, Path(tmp) / 'scripted.nmo', nmo)
+            built = _apply_project_extras(folder, raw, stage_dir, nmo)
             shutil.copyfile(built, level)
     else:
         nmo.run('patch', 'apply', '--project', str(folder / 'manifest.json'), '-o', str(level))
@@ -358,7 +419,7 @@ def pack_release(
         stage_dir = Path(tmp)
         raw = stage_dir / 'raw.nmo'
         nmo.run('patch', 'apply', '--project', str(folder / 'manifest.json'), '-o', str(raw))
-        built = _apply_project_scripts(folder, raw, stage_dir / 'scripted.nmo', nmo)
+        built = _apply_project_extras(folder, raw, stage_dir, nmo)
         if compress > 0:
             staged = stage_dir / 'packed.nmo'
             nmo.run(
