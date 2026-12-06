@@ -33,6 +33,8 @@ class Book:
         self.path = path
         self.steps: dict[str, list[int]] = {}  # ball|kind: wins, losses
         self.options: dict[str, list[int]] = {}  # ball|kind ahead|family: wins, tries
+        self._step_keys: dict[tuple[str, tuple], str] = {}
+        self._opt_keys: dict[tuple[str, tuple, str], str] = {}
         if path is not None and path.is_file():
             saved = json.loads(path.read_text(encoding='utf-8'))
             self.steps, self.options = saved.get('steps', {}), saved.get('options', {})
@@ -44,13 +46,22 @@ class Book:
             self.path.write_text(json.dumps(kept, indent=1, sort_keys=True), encoding='utf-8')
 
     def step(self, ball: str, kind: tuple, won: bool) -> None:
-        count = self.steps.setdefault(_name(ball, *kind), [0, 0])
-        count[not won] += 1
-        if count[not won] >= MOST:  # both halved: the older counts fade
+        sk = self._step_keys.get((ball, kind))
+        if sk is None:
+            sk = self._step_keys[(ball, kind)] = _name(ball, *kind)
+        count = self.steps.get(sk)
+        if count is None:
+            count = self.steps[sk] = [0, 0]
+        idx = 0 if won else 1
+        count[idx] += 1
+        if count[idx] >= MOST:  # both halved: the older counts fade
             count[0], count[1] = count[0] // 2, count[1] // 2
 
     def _odds(self, ball: str, kind: tuple, doubt: float = 0.0) -> float:
-        wins, losses = self.steps.get(_name(ball, *kind), (0, 0))
+        sk = self._step_keys.get((ball, kind))
+        if sk is None:
+            sk = self._step_keys[(ball, kind)] = _name(ball, *kind)
+        wins, losses = self.steps.get(sk, (0, 0))
         return (losses + doubt) / (wins + TRUST)
 
     def price(self, ball: str, kind: tuple, doubt: float = 0.0) -> float:
@@ -63,7 +74,12 @@ class Book:
         return min(DEAREST, TRY_COST * max(0.0, self._odds(ball, kind, doubt) - plain))
 
     def option(self, ball: str, ahead: tuple, family: str, won: bool) -> None:
-        count = self.options.setdefault(_name(ball, *ahead, family), [0, 0])
+        ok = self._opt_keys.get((ball, ahead, family))
+        if ok is None:
+            ok = self._opt_keys[(ball, ahead, family)] = _name(ball, *ahead, family)
+        count = self.options.get(ok)
+        if count is None:
+            count = self.options[ok] = [0, 0]
         count[0] += won
         count[1] += 1
         if count[1] >= MOST:
@@ -71,5 +87,8 @@ class Book:
 
     def chance(self, ball: str, ahead: tuple, family: str) -> float:
         """How likely an option of a family is to get on, before a step of a kind."""
-        wins, tries = self.options.get(_name(ball, *ahead, family), (0, 0))
+        ok = self._opt_keys.get((ball, ahead, family))
+        if ok is None:
+            ok = self._opt_keys[(ball, ahead, family)] = _name(ball, *ahead, family)
+        wins, tries = self.options.get(ok, (0, 0))
         return (wins + TRUST * FAMILIES[family]) / (tries + TRUST)

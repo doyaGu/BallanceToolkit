@@ -164,6 +164,19 @@ class Stage4OfflineUnitTests(unittest.TestCase):
         self.assertEqual(parsed.backend, 'pool')
         self.assertEqual(parsed.workers, 2)
 
+        # By default: the pool where the nmo has it, a worker for each spare core,
+        # several checkpoint states between sectors and several searches of each.
+        parsed = ballance_seek_level._parse_args(['1', '--game', '/tmp/g', '--work', '/tmp/w'])
+        self.assertEqual((parsed.backend, parsed.workers), ('auto', None))
+        self.assertEqual((parsed.sector_beam, parsed.seeds), (3, 3))
+        from unittest import mock
+        for found in ('pool', 'fork'):
+            args = ballance_seek_level._parse_args(['1', '--game', '/tmp/g', '--work', '/tmp/w'])
+            with mock.patch.object(ballance_seek_level, 'resolve_backend', return_value=found):
+                ballance_seek_level._resolve_backend(args, None)
+            want = ballance_seek_level.default_workers() if found == 'pool' else 1
+            self.assertEqual((args.backend, args.workers), (found, want))
+
 
 @unittest.skipUnless(
     _live_ready(),

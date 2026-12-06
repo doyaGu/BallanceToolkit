@@ -32,8 +32,12 @@ from ballance.autoplay.sim import Sim  # noqa: E402
 from ballance.autoplay.solve import Solver, replay_route  # noqa: E402
 from ballance.core.nmo import Nmo, add_nmo_argument  # noqa: E402
 from ballance.runtime import harness  # noqa: E402
+from ballance.runtime.control import resolve_backend  # noqa: E402
 from ballance.runtime.run_input import level_source, resolve_run_input  # noqa: E402
 from ballance.verify.play import BALLS  # noqa: E402
+
+SEEDS = 3  # searches of a sector by default, each branching its own way
+SECTOR_BEAM = 3  # checkpoint states carried between sectors by default
 
 
 def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -53,8 +57,8 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument('--quick', action='store_true', help='Keep each way as first found')
     parser.add_argument('--again', type=int, default=1, help='Times each sector is sought')
     parser.add_argument(
-        '--seeds', type=int, default=1,
-        help='Searches of a sector gone on with in turn, the first to arrive kept',
+        '--seeds', type=int, default=SEEDS,
+        help=f'Searches of a sector gone on with in turn, the first to arrive kept (default {SEEDS})',
     )
     parser.add_argument('--refine', type=int, default=None, help='Times the way is refined by frames')
     parser.add_argument('--beam', type=int, default=None, help='Beam width for frame-by-frame refiner')
@@ -68,7 +72,7 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument(
         '--sector-beam', type=int, default=None,
-        help='Pareto-diverse checkpoint states carried between sectors (default 1)',
+        help=f'Pareto-diverse checkpoint states carried between sectors (default {SECTOR_BEAM})',
     )
     parser.add_argument(
         '--pipeline', action=argparse.BooleanOptionalAction, default=None,
@@ -80,12 +84,12 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument('--route', action='store_true', help='Refine the route WORK already has')
     parser.add_argument(
-        '--backend', choices=('fork', 'pool'), default='fork',
-        help='Simulation backend for search and refinement',
+        '--backend', choices=('auto', 'fork', 'pool'), default='auto',
+        help='Simulation backend for search and refinement (default: pool where the nmo has it)',
     )
     parser.add_argument(
-        '--workers', type=int, default=1,
-        help='Native pool worker count, 1..32 (default 1)',
+        '--workers', type=int, default=None,
+        help='Native pool worker count, 1..32 (default: the cores less two, at most 16; 1 for fork)',
     )
     parser.add_argument(
         '--turn', type=int,
@@ -103,16 +107,16 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         if args.refine is None:
             args.refine = 2
         if args.beam is None:
-            args.beam = 8 if args.workers >= 16 else 6
+            args.beam = 8 if (args.workers or default_workers()) >= 16 else 6
         args.multiscale = True
     else:
         if args.sector_beam is None:
-            args.sector_beam = 1
+            args.sector_beam = SECTOR_BEAM
         if args.refine is None:
             args.refine = 0
         if args.beam is None:
             args.beam = 2
-    if not (1 <= args.workers <= 32):
+    if args.workers is not None and not (1 <= args.workers <= 32):
         parser.error('--workers must be between 1 and 32')
     if args.sector_beam < 1:
         parser.error('--sector-beam must be positive')
@@ -124,11 +128,23 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         parser.error('--turn must be positive')
     if args.at_once is not None and args.at_once < 1:
         parser.error('--at-once must be positive')
-    if args.workers != 1 and args.backend != 'pool':
+    if args.workers not in (None, 1) and args.backend == 'fork':
         parser.error('--workers > 1 requires --backend pool')
     if args.backend == 'fork' and os.name != 'posix':
         parser.error('--backend fork requires POSIX; use --backend pool on this platform')
     return args
+
+
+def default_workers() -> int:
+    """Pool workers by default: the machine's cores less two, at most 16."""
+    return max(1, min(16, (os.cpu_count() or 3) - 2))
+
+
+def _resolve_backend(args: argparse.Namespace, nmo: Nmo) -> None:
+    """The pool, with a worker for each spare core, where the nmo has it; else fork."""
+    args.backend = resolve_backend(nmo, args.backend)
+    if args.workers is None:
+        args.workers = default_workers() if args.backend == 'pool' else 1
 
 
 def _read_route_commands(route: Path, opening: list[str]) -> list[str]:
@@ -146,6 +162,9 @@ def _write_route(route: Path, opening: list[str], commands: list[str]) -> None:
 def main() -> int:
     args = _parse_args()
     nmo = Nmo(args.nmo)
+    _resolve_backend(args, nmo)
+    print(f'backend {args.backend}, {args.workers} workers, sector beam {args.sector_beam}, '
+          f'{args.seeds} seeds', flush=True)
     began = time.time()
     route, best = args.work / 'route.ctl', args.work / 'best.json'
 

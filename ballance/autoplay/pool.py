@@ -12,8 +12,86 @@ from ..runtime.control import MOST, Probe, State, read_state as _state
 from .steer import SteerPoint, format_points
 
 
+class JobFailed(ValueError):
+    """A pool job the game answered with an error; error names it."""
+
+    def __init__(self, item: dict) -> None:
+        super().__init__(f'wait_any: {item}')
+        self.error = item.get('error')
+
+
+_encode_json = json.JSONEncoder(separators=(',', ':')).encode
+_decode_json = json.JSONDecoder().decode
+
+
+def _decode_reply_defer_bodies(line: str) -> dict:
+    """Decode a pool JSON reply while leaving large 'bodies' arrays as raw JSON strings."""
+    marker = '"bodies":['
+    idx = line.find(marker)
+    if idx < 0:
+        return _decode_json(line)
+    parts: list[str] = []
+    raw_bodies: list[str] = []
+    pos = 0
+    n = len(line)
+    while idx >= 0:
+        start = idx + 9  # points at '['
+        if start + 1 >= n:
+            return _decode_json(line)
+        nxt = line[start + 1]
+        if nxt == ']':
+            end = start + 2
+            raw = '[]'
+        elif nxt == '[':
+            close = line.find(']]', start + 1)
+            if close < 0:
+                return _decode_json(line)
+            end = close + 2
+            if end >= n or line[end] not in ',}':
+                return _decode_json(line)
+            raw = line[start:end]
+            if '\\' in raw or (raw.count('"') & 1):
+                return _decode_json(line)
+        else:
+            return _decode_json(line)
+        parts.append(line[pos:start])
+        parts.append(str(len(raw_bodies)))
+        raw_bodies.append(raw)
+        pos = end
+        idx = line.find(marker, pos)
+    parts.append(line[pos:])
+    try:
+        reply = _decode_json(''.join(parts))
+    except ValueError:
+        return _decode_json(line)
+    if not isinstance(reply, dict):
+        return _decode_json(line)
+    attached = 0
+    st = reply.get('state')
+    if isinstance(st, dict):
+        b = st.get('bodies')
+        if isinstance(b, int) and 0 <= b < len(raw_bodies):
+            st['bodies'] = raw_bodies[b]
+            attached += 1
+    results = reply.get('results')
+    if isinstance(results, list):
+        for item in results:
+            if isinstance(item, dict):
+                st = item.get('state')
+                if isinstance(st, dict):
+                    b = st.get('bodies')
+                    if isinstance(b, int) and 0 <= b < len(raw_bodies):
+                        st['bodies'] = raw_bodies[b]
+                        attached += 1
+    if attached != len(raw_bodies):
+        return _decode_json(line)
+    return reply
+
+
 class PoolConnection:
     """The coordinator replies to protocol requests in order. Jobs may complete in any order."""
+
+    _defer_bodies = False
 
     def __init__(self, process):
         self.process = process
@@ -22,10 +100,12 @@ class PoolConnection:
         self.closed = False
 
     def exchange(self, op, **args):
+        if op == 'status' and getattr(self, '_pending_releases', None):
+            self._flush_releases()
         self.sequence += 1
         data = dict(id=self.sequence, op=op, **args)
         try:
-            self.process.stdin.write(json.dumps(data, separators=(',', ':')) + '\n')
+            self.process.stdin.write(_encode_json(data) + '\n')
             self.process.stdin.flush()
             line = self.process.stdout.readline()
         except OSError:
@@ -35,7 +115,7 @@ class PoolConnection:
             self.broken = True
             raise ValueError(f'native pool exited before answering {op} #{self.sequence}')
         try:
-            reply = json.loads(line)
+            reply = _decode_reply_defer_bodies(line) if self._defer_bodies else _decode_json(line)
         except ValueError:
             self.broken = True
             raise
@@ -160,29 +240,24 @@ class _Handle:
 
 
 class SimPool(PoolConnection):
+    _RELEASE_FLUSH_THRESHOLD = 128
+    _defer_bodies = True
+
     def __init__(self, process, workers):
         super().__init__(process)
         self.workers = workers
         self.branches = 0
+        self._pending_releases: list[int] = []
 
-    def release(self, handle):
-        if handle is not None:
-            handle.references -= 1
-            if not handle.references and not self.broken:
-                try:
-                    self.request('release', node=handle.node)
-                except (OSError, ValueError, RuntimeError):
-                    self.broken = True
-                    raise
-
-    def release_many(self, handles):
-        nodes = []
-        for handle in handles:
-            if handle is None:
-                continue
-            handle.references -= 1
-            if not handle.references:
-                nodes.append(handle.node)
+    def _flush_releases(self, extra_nodes=()):
+        pending = getattr(self, '_pending_releases', None)
+        if pending:
+            nodes = list(pending)
+            pending.clear()
+            if extra_nodes:
+                nodes.extend(extra_nodes)
+        else:
+            nodes = list(extra_nodes)
         if not nodes or self.broken:
             return
         try:
@@ -193,6 +268,38 @@ class SimPool(PoolConnection):
         except (OSError, ValueError, RuntimeError):
             self.broken = True
             raise
+
+    def release(self, handle):
+        if handle is not None:
+            handle.references -= 1
+            if not handle.references and not self.broken:
+                self._flush_releases((handle.node,))
+
+    def release_many(self, handles, *, defer: bool = False):
+        nodes = []
+        for handle in handles:
+            if handle is None:
+                continue
+            handle.references -= 1
+            if not handle.references:
+                nodes.append(handle.node)
+        if not nodes:
+            return
+        pending = getattr(self, '_pending_releases', None)
+        if defer and pending is not None:
+            pending.extend(nodes)
+            if len(pending) >= self._RELEASE_FLUSH_THRESHOLD:
+                self._flush_releases()
+            return
+        self._flush_releases(nodes)
+
+    def close(self):
+        if not self.closed and not self.broken and getattr(self, '_pending_releases', None):
+            try:
+                self._flush_releases()
+            except Exception:
+                pass
+        super().close()
 
     def submit_batch(self, items):
         if not items:
@@ -256,24 +363,32 @@ class SimPool(PoolConnection):
         results = self.wait_any(list(by_job))
         completed = []
         to_release = []
+        pending = getattr(self, '_pending_releases', None)
         for item in results:
             sim = by_job[item['job']]
             sim.job = None
             if not item['ok']:
-                completed.append((sim, ValueError(f"wait_any: {item}")))
+                completed.append((sim, JobFailed(item)))
                 continue
             previous = sim.handle
             sim.handle = _Handle(item['node'])
             sim.latest = item['state']
             sim.replies.append(sim.latest)
             if previous is not None:
-                to_release.append(previous)
+                previous.references -= 1
+                if not previous.references:
+                    if pending is not None:
+                        pending.append(previous.node)
+                    else:
+                        to_release.append(previous.node)
             completed.append((sim, None))
         if to_release:
-            self.release_many(to_release)
+            self._flush_releases(to_release)
+        elif pending and len(pending) >= self._RELEASE_FLUSH_THRESHOLD:
+            self._flush_releases()
         return completed
 
-    def close_many(self, sims):
+    def close_many(self, sims, *, defer: bool = False):
         """Close several branches of this pool using one batched handle release."""
         closing = []
         for sim in sims:
@@ -289,6 +404,7 @@ class SimPool(PoolConnection):
             return
         was_broken = self.broken
         error = None
+        defer_release = defer and self.branches > len(closing)
         try:
             for job, _ in closing:
                 if job is not None and not self.broken:
@@ -299,7 +415,7 @@ class SimPool(PoolConnection):
                         if error is None:
                             error = exc
             try:
-                self.release_many([handle for _, handle in closing])
+                self.release_many([handle for _, handle in closing], defer=defer_release)
             except (OSError, ValueError, RuntimeError) as exc:
                 self.broken = True
                 if error is None:
@@ -457,11 +573,11 @@ class SimPool(PoolConnection):
 class PoolSim:
     """One independently advanceable branch. Send and receive follow the ordinary Sim FIFO."""
 
-    def __init__(self, pool, snapshot, handle=None):
+    def __init__(self, pool, snapshot, handle=None, *, state=None):
         self.pool = pool
         self.handle = handle
         self.latest = snapshot
-        self.state = _state(snapshot)
+        self.state = _state(snapshot) if state is None else state
         self.opening = []
         self.replies = deque()
         self.queued = deque()
@@ -524,6 +640,7 @@ class PoolSim:
         Earlier roots stay installed until no live branch or job still needs them.
         """
         if self.pool.workers > 1:
+            self.pool._flush_releases()
             reply = self.pool.exchange('root', node=self._source().node)
             if not reply['ok']:
                 err = reply.get('error')
@@ -536,7 +653,7 @@ class PoolSim:
     def fork(self):
         source = self._source()
         source.references += 1
-        return PoolSim(self.pool, self.latest, source)
+        return PoolSim(self.pool, self.latest, source, state=self.state)
 
     def fork_and_submit_many_seqs(self, command_seqs):
         """Fork one child per non-empty command sequence, running each in one C advance job."""
@@ -568,7 +685,7 @@ class PoolSim:
         source.references += len(jobs)
         children = []
         for entry in jobs:
-            child = PoolSim(self.pool, self.latest, source)
+            child = PoolSim(self.pool, self.latest, source, state=self.state)
             child.job = entry['job']
             children.append(child)
         return children

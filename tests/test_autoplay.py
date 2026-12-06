@@ -24,7 +24,9 @@ from ballance.autoplay.guide import (
     NOWHERE, SETTLE_TRIES, Flight, Guide, Lift, Ways, _flight_allowed, part_kind,
 )
 from ballance.autoplay.modules import BridgeSwitch, FanField, Pusher
-from ballance.autoplay.seek import DropBridge, LowerStack, PressSwitch, ReachFloor, Seeker, SlidePusher, Try
+from ballance.autoplay.seek import (
+    DropBridge, LowerStack, PressSwitch, RaiseLift, ReachFloor, Seeker, SlidePusher, Try,
+)
 from ballance.autoplay.sim import Sim
 from ballance.runtime.control import State, read_state as _state
 from ballance.runtime.run_input import retail_start_ball
@@ -2250,6 +2252,119 @@ class RefineAndLearnTests(unittest.TestCase):
         self.assertEqual(run(3), ('way', [False, False, True], False))
         self.assertEqual(run(4), (None, [False, False, True], False))
 
+    def test_aids_lead_and_the_usual_passes_follow_where_they_were_used(self):
+        def run(solved_in, used):
+            solver = Solver.__new__(Solver)
+            solver.log = lambda _: None
+            solver._terrain_search = True
+            solver._pushers_at_hand = solver._aids = False
+            passes = []
+
+            def search():
+                passes.append((solver._pushers_at_hand, solver._aids))
+                solver._pushers_at_hand_help = True
+                solver._aids_help = solver._aids_help or used
+                return 'way' if len(passes) == solved_in else None
+
+            found = solver._with_terrain_fallback(
+                1, SimpleNamespace(rebase=lambda: None), False, search,
+            )
+            return found, passes, solver._pushers_at_hand, solver._aids
+
+        aided = [(False, True), (False, True)]
+        usual = [(False, False), (False, False)]
+        pushers = [(True, False)]
+        self.assertEqual(run(1, True), ('way', aided[:1], False, False))
+        self.assertEqual(run(3, True), ('way', aided + usual[:1], False, False))
+        self.assertEqual(run(6, True), (None, aided + usual + pushers, False, False))
+        # With nothing for the aids, the passes are the usual ones.
+        self.assertEqual(run(4, False), (None, aided + pushers, False, False))
+
+    def test_stacks_met_before_a_mechanism_are_lowered_first_by_the_aids(self):
+        ways = Ways(ground((0, 60, 0, 5, 0.0)))
+        start = State(0, 0, 0, False, 'Stone', (1.5, 2.0, 2.5), (0.0, 0.0, 0.0), {}, None)
+        bridge = DropBridge('P_Modul_25_01:P_Modul_25_Bridge', 7, (40.5, 0.0, 2.5), (1.0, 0.0))
+        before = LowerStack('P_Modul_34_01', (15.5, 2.5, 2.5), 3, (15.5, 4.0, 2.5), (1.0, 0.0))
+        beyond = LowerStack('P_Modul_34_02', (55.5, 2.5, 2.5), 4, (55.5, 4.0, 2.5), (1.0, 0.0))
+        self.assertEqual(
+            Solver._stacks_before_mechanisms(ways, start, [bridge], [before, beyond]), [before],
+        )
+        self.assertEqual(Solver._stacks_before_mechanisms(ways, start, [], [before]), [])
+
+    def test_drawbridge_tipped_by_an_arm_is_dropped_by_turning_the_arm(self):
+        from ballance.core.obj import Triangle
+        from ballance.extract.scene import SceneObject
+
+        # The plank falls towards -z; the arm reaches from it to a paddle 20 to the left.
+        hinge = (20.0, 0.0, 30.0)
+        arm = SceneObject('P_Modul_17_01:Modul17_Dreharme', [], [Triangle(
+            '', [(21.0, 1.5, 30.0), (0.0, 1.5, 30.5), (0.0, 1.5, 29.5)], [], [],
+        )], (10.0, 4.0, 30.0))
+        ways = Ways(ground((-5, 25, 15, 45, 0.0)))
+        paddle = Solver._arm_paddle(hinge, ways, {9: arm})
+        self.assertIsNotNone(paddle)
+        self.assertAlmostEqual(paddle[0], 0.0)
+        self.assertAlmostEqual(paddle[2], 30.5)
+        self.assertIsNone(Solver._arm_paddle((20.0, 0.0, 10.0), ways, {9: arm}))
+
+        bridge = DropBridge('P_Modul_25_01:P_Modul_25_Bridge', 7, hinge, (0.0, -1.0), paddle=paddle)
+        self.assertEqual((bridge.approach[0], bridge.approach[2]), (0.0, 22.5))
+        actions = bridge.actions(SimpleNamespace(ball='Stone', at=(0.0, 1.0, 22.5)))
+        self.assertEqual([label for label, _ in actions], ['turn arm'] * 3)
+        self.assertEqual(actions[0][1][1], 'steer 120 0 0,34.5,,rush')
+        self.assertEqual(bridge.actions(SimpleNamespace(ball='Stone', at=(20.0, 1.0, 36.0))), [])
+        self.assertEqual(bridge.actions(SimpleNamespace(ball='Paper', at=(0.0, 1.0, 22.5))), [])
+
+    def test_a_search_that_loses_nearly_every_try_got_nowhere(self):
+        def seeker(left, *came):
+            nodes = {i: SimpleNamespace(left=l, came=c) for i, (l, c) in enumerate(came)}
+            return SimpleNamespace(root=SimpleNamespace(left=left), nodes=nodes)
+
+        self.assertTrue(Solver._got_nowhere(seeker(200.0, (198.0, {'new': 5}))))
+        self.assertTrue(Solver._got_nowhere(seeker(
+            200.0, (200.0, {'lost': 300, 'new': 20}), (132.0, {'lost': 40, 'crashed': 2}),
+        )))
+        self.assertFalse(Solver._got_nowhere(seeker(
+            200.0, (200.0, {'lost': 100, 'new': 40}), (132.0, {'stalled': 30}),
+        )))
+
+    def test_a_failed_pool_command_is_a_lost_try_not_a_broken_pool(self):
+        from ballance.autoplay.pool import JobFailed
+        from ballance.autoplay.seek import _lost_try
+
+        self.assertTrue(_lost_try(JobFailed({'job': 1, 'ok': False, 'error': 'command_failed'})))
+        self.assertFalse(_lost_try(JobFailed({'job': 1, 'ok': False, 'error': 'invalid_setup'})))
+        self.assertFalse(_lost_try(ValueError('pool branch is closed')))
+
+    def test_lift_walls_are_pushed_off_from_its_middle_and_it_counts_once_it_rises(self):
+        from ballance.core.obj import Triangle
+        from ballance.extract.scene import SceneObject
+
+        def piece(name, at):
+            return SceneObject(f'P_Modul_03_01:{name}', [], [Triangle('', [at, at, at], [], [])], at)
+
+        centre = (20.0, 1.0, 20.0)
+        pieces = {1: piece('P_Modul_03_Floor', centre), 2: piece('P_Modul_03_Gate', (20.0, 3.0, 11.5))}
+        pieces.update({3 + k: piece(f'P_Modul_03_Wall0{k + 1}', at) for k, at in enumerate(
+            [(26.0, 4.0, 20.0), (20.0, 4.0, 28.5), (14.0, 4.0, 20.0)]
+        )})
+        state = SimpleNamespace(bodies={body: (p.name, p.at) for body, p in pieces.items()})
+        ways = Ways(ground((10, 30, 0, 30, 0.0)))
+        (lift,) = Solver._lifts(state, pieces, ways)
+        self.assertEqual(lift.floor, 1)
+        self.assertEqual([(round(x, 1), round(z, 1)) for x, z in lift.walls],
+                         [(31.0, 20.0), (20.0, 31.0), (9.0, 20.0)])
+        self.assertAlmostEqual(lift.gate[2], 7.5)
+
+        (label, commands), = lift.actions(SimpleNamespace(ball='Wood', at=(20.5, 2.0, 7.5)))
+        self.assertEqual(label, 'raise lift')
+        self.assertEqual(commands[0], 'steer 120 0 20,20')
+        self.assertEqual(commands[1:3], ('steer 90 0 31,20', 'steer 120 0 20,20'))
+        self.assertEqual(commands[-1], 'step 300 0')
+        self.assertEqual(lift.actions(SimpleNamespace(ball='Stone', at=(20.5, 2.0, 7.5))), [])
+        self.assertFalse(lift.reached(SimpleNamespace(bodies={1: ('F', (20.0, 3.0, 20.0))})))
+        self.assertTrue(lift.reached(SimpleNamespace(bodies={1: ('F', (20.0, 20.0, 20.0))})))
+
     def test_guide_and_seeker_respect_goal_balls_for_checkpoint_carryover(self):
         # Corridor with a Wood trafo at x=10; goal at x=20 disallows Stone via goal_balls.
         floor = ground((0, 22, 0, 5, 0.0))
@@ -3941,6 +4056,437 @@ class RouteOptimizationTests(unittest.TestCase):
             cmds_b, frame_b = res_b
             self.assertLess(frame_b, 130)
             self.assertEqual(cmds_b[-2:], ['steer 160 0 20.00,0.00', 's2_need_center'])
+
+    def test_press_switch_weighted_chute_retreats_and_rejects_chute_drop(self):
+        from ballance.autoplay.modules import BridgeSwitch
+        from ballance.autoplay.seek import PressSwitch
+
+        sw = BridgeSwitch('P_Modul_37_01:Bridge', (-501.5, -24.7, 196.8), (0.0, 1.0))
+        press = PressSwitch(sw, body=10, weight=(20, (-501.5, -15.4, 163.1)))
+        opened_turns = {10: (0.0, 0.0, -1.0, 0.0, 1.0, 0.0, 1.0, 0.0, 0.0)}
+
+        # Actions must retreat and include the -1.0 tap so the ball doesn't plunge down the chute.
+        near_stone = State(
+            100, 0, 0, False, 'Wood', (-501.5, -15.4, 155.0), (0.0, 0.0, 0.0),
+            {10: ('Bridge', (-501.5, -24.7, 196.8)), 20: ('P_Ball_Stone_01', (-501.5, -15.4, 163.1))},
+            None, opened_turns,
+        )
+        actions = press.actions(near_stone)
+        self.assertEqual(len(actions), 3)
+        self.assertTrue(all(len(cmds) == 4 for _, cmds in actions))
+        self.assertIn('162.1', actions[0][1][1])  # 163.1 - 1.0 tap target
+
+        # Reject: bridge open, but loose stone never moved.
+        unmoved_stone = State(
+            200, 0, 0, False, 'Wood', (-501.5, -15.4, 155.0), (0.0, 0.0, 0.0),
+            {10: ('Bridge', (-501.5, -24.7, 196.8)), 20: ('P_Ball_Stone_01', (-501.5, -15.4, 163.5))},
+            None, opened_turns,
+        )
+        self.assertFalse(press.reached(unmoved_stone))
+
+        # Reject: stone moved, but player slid down the chute behind it.
+        slid_down = State(
+            200, 0, 0, False, 'Wood', (-501.4, -22.6, 187.6), (0.0, 0.0, 0.0),
+            {10: ('Bridge', (-501.5, -24.7, 196.8)), 20: ('P_Ball_Stone_01', (-501.5, -24.7, 196.8))},
+            None, opened_turns,
+        )
+        self.assertFalse(press.reached(slid_down))
+
+        # Accept: bridge open, stone rolled onto pedal, player retreated safely on upper ledge.
+        safe_upper = State(
+            200, 0, 0, False, 'Wood', (-501.5, -15.4, 155.1), (0.0, 0.0, 0.0),
+            {10: ('Bridge', (-501.5, -24.7, 196.8)), 20: ('P_Ball_Stone_01', (-501.5, -24.7, 196.8))},
+            None, opened_turns,
+        )
+        self.assertTrue(press.reached(safe_upper))
+
+    def test_got_nowhere_detects_trapped_pocket_and_allows_escaped_search(self):
+        from ballance.autoplay.seek import Node
+
+        root_st = State(0, 0, 0, False, 'Wood', (0.0, 0.0, 0.0), (0.0, 0.0, 0.0), {}, None)
+        root = Node(None, 'start', (), root_st, ('r',), 100.0, None)
+        root.came = {'lost': 400, 'stayed': 150}
+        near_st = State(50, 0, 0, False, 'Wood', (5.0, 0.0, 0.0), (0.0, 0.0, 0.0), {}, None)
+        near = Node(root, 'n1', (), near_st, ('n1',), 80.0, None)
+        near.came = {'lost': 100, 'new': 1}
+        trapped = SimpleNamespace(root=root, nodes={'r': root, 'n1': near})
+        self.assertTrue(Solver._got_nowhere(trapped))
+
+        far_st = State(50, 0, 0, False, 'Wood', (25.0, 0.0, 0.0), (0.0, 0.0, 0.0), {}, None)
+        far = Node(root, 'n2', (), far_st, ('n2',), 80.0, None)
+        escaped = SimpleNamespace(root=root, nodes={'r': root, 'n2': far})
+        self.assertFalse(Solver._got_nowhere(escaped))
+
+    def test_checkpoint_entry_lost_and_root_doomed_guard(self):
+        from ballance.autoplay.seek import Node
+
+        terrain = ground((0, 12, 0, 12, 0.0))
+        solver = Solver.__new__(Solver)
+        solver.ground = terrain
+        before = State(100, 0, 1, False, 'Stone', (5.5, 2.0, 5.5), (0.4, 0.0, 0.0), {}, None)
+        ok_after = State(200, 0, 1, False, 'Stone', (7.5, 2.0, 5.5), (0.1, 0.0, 0.0), {}, None)
+        fallen_after = State(200, 0, 1, False, 'Stone', (20.0, -30.0, 5.5), (0.1, -0.5, 0.0), {}, None)
+        self.assertFalse(solver._checkpoint_entry_lost(before, ok_after))
+        self.assertTrue(solver._checkpoint_entry_lost(before, fallen_after))
+
+        # _root_doomed aborts only when 1 node has 8+ rounds and >=64 tries with 100% deaths.
+        root = Node(None, 'start', (), fallen_after, ('start',), 100.0, None)
+        root.rounds = 8
+        root.came = {'lost': 70}
+        sk = Seeker.__new__(Seeker)
+        sk.racing = False
+        sk.root = root
+        sk.nodes = {'start': root}
+        sk.tries = 70
+        self.assertTrue(sk._root_doomed())
+        root.came = {'lost': 69, 'stayed': 1}
+        self.assertFalse(sk._root_doomed())
+
+    def test_restless_detects_rotating_and_stirring_ignores_distant_parts(self):
+        # 1) _restless detects a body rotating in place during idle frames.
+        class RotStubSim:
+            def __init__(self, step_idx=0):
+                self.step_idx = step_idx
+                self.state = self._make(0)
+
+            @staticmethod
+            def _make(idx):
+                ang = 0.05 * idx
+                c, s = math.cos(ang), math.sin(ang)
+                return State(
+                    idx * 30, 0, 0, False, 'Wood', (0.0, 2.0, 0.0), (0.0, 0.0, 0.0),
+                    {7: ('P_Modul_41', (10.0, 0.0, 0.0))}, None,
+                    {7: (c, -s, 0.0, s, c, 0.0, 0.0, 0.0, 1.0)},
+                )
+
+            def fork(self):
+                return RotStubSim(self.step_idx)
+
+            def step(self, frames, keys=0):
+                self.step_idx += 1
+                self.state = self._make(self.step_idx)
+                return self.state
+
+            def close(self):
+                pass
+
+        sk = Seeker.__new__(Seeker)
+        sk.root_sim = RotStubSim()
+        sk.began = dict(sk.root_sim.state.bodies)
+        sk.began_turns = dict(sk.root_sim.state.turns)
+        self.assertIn(7, sk._restless())
+
+        # 2) _stirring ignores bodies > 120 units away, still detects nearby stirring parts.
+        sk.restless = set()
+        sk.parts = {7: SimpleNamespace(name='P_Modul_41_01:P_Modul_41')}
+        b_far = State(
+            0, 0, 0, False, 'Wood', (0.0, 2.0, 0.0), (0.0, 0.0, 0.0),
+            {7: ('P_Modul_41', (500.0, 0.0, 0.0))}, None,
+        )
+        a_far = State(
+            30, 0, 0, False, 'Wood', (0.0, 2.0, 0.0), (0.0, 0.0, 0.0),
+            {7: ('P_Modul_41', (501.0, 0.0, 0.0))}, None,
+        )
+        self.assertFalse(sk._stirring(b_far, a_far))
+        b_near = State(
+            0, 0, 0, False, 'Wood', (0.0, 2.0, 0.0), (0.0, 0.0, 0.0),
+            {7: ('P_Modul_41', (10.0, 0.0, 0.0))}, None,
+        )
+        a_near = State(
+            30, 0, 0, False, 'Wood', (0.0, 2.0, 0.0), (0.0, 0.0, 0.0),
+            {7: ('P_Modul_41', (11.0, 0.0, 0.0))}, None,
+        )
+        self.assertTrue(sk._stirring(b_near, a_near))
+
+    def test_pareto_frontier_drops_same_pad_duplicates_and_keeps_distinct_ball_or_speed(self):
+        from ballance.autoplay.solve import _SectorCandidate, _select_sector_frontier
+
+        class StubSim:
+            def __init__(self, frame, ball, x, vx):
+                self.state = State(frame, 0, 1, False, ball, (x, 2.0, 0.0), (vx, 0.0, 0.0), {}, None)
+                self.closed = False
+
+            def close(self):
+                self.closed = True
+
+        # Same checkpoint pad (x=10 vs x=12), 2 frames apart, 0.02 speed diff -> dominated duplicate!
+        s_best = StubSim(100, 'Stone', 10.0, 0.41)
+        s_dup = StubSim(102, 'Stone', 12.0, 0.43)
+        s_fast = StubSim(108, 'Stone', 11.0, 0.52)  # +0.11 speed gain -> Pareto non-dominated
+        s_wood = StubSim(112, 'Wood', 10.5, 0.30)   # distinct ball -> always kept
+        kept = _select_sector_frontier(
+            [_SectorCandidate([], s, s.state.frame, False, s.state) for s in (s_best, s_dup, s_fast, s_wood)],
+            width=3,
+            next_dir=(1.0, 0.0),
+        )
+        self.assertEqual([c.frame for c in kept], [100, 112, 108])
+        self.assertTrue(s_dup.closed)
+        for c in kept:
+            c.close()
+
+    def test_optimization_parity_room_guide_settle_ways_base_and_shorten_modes(self):
+        from ballance.autoplay import guide as gmod
+        from ballance.autoplay import space as spmod
+
+        # 1) Vectorized space.room() matches per-triangle reference.
+        tris = np.array([
+            [[0.0, 0.0, 0.0], [4.0, 0.0, 0.0], [0.0, 0.0, 4.0]],
+            [[4.0, 0.0, 4.0], [4.0, 0.0, 0.0], [0.0, 0.0, 4.0]],
+            [[1.0, 3.0, 1.0], [3.0, 3.5, 1.0], [1.0, 3.0, 3.0]],
+        ], dtype=np.float64)
+        got_room = spmod.room(tris)
+        self.assertIn((1, 1), got_room)
+        u, t = got_room[(1, 1)]
+        self.assertLess(u, t)
+
+        # 2) Build a >256-node terrain so scipy Dijkstra + _build_roll_edges + base_ways all execute.
+        terrain = ground((0, 24, 0, 16, 0.0), (26, 36, 0, 16, -2.0))
+        ways_fast = Ways(terrain)
+        # Reference path via non-empty tangents forces neighbours()+_step() fallback.
+        t_tan = Terrain(terrain.layers, terrain.rails, {(-999, -999): (1.0, 0.0)}, set(), terrain.marks, terrain.spans)
+        ways_ref = Ways(t_tan)
+        self.assertEqual(ways_fast.width, ways_ref.width)
+        self.assertEqual(ways_fast.rim, ways_ref.rim)
+        self.assertEqual(ways_fast.flights, ways_ref.flights)
+
+        # 3) base_ways flight reuse parity after modifying a local cell.
+        layers2 = {c: list(hs) for c, hs in terrain.layers.items()}
+        layers2[(5, 5)] = [0.5]
+        t2 = Terrain(layers2, terrain.rails, {}, set(), terrain.marks, terrain.spans)
+        w_base_inc = Ways(t2, base_ways=ways_fast)
+        w_base_scr = Ways(t2)
+        self.assertEqual(w_base_inc.rim, w_base_scr.rim)
+        self.assertEqual(set(w_base_inc.flights), set(w_base_scr.flights))
+
+        # 4) Guide._settle scipy vs pure-Python parity (including places, extra, unknown) + first_hard.
+        g_scipy = Guide(ways_fast, (33.5, -2.0, 7.5))
+        g_scipy.places[(g_scipy.spot((10, 7, 0)), 'Wood')] = (1, 3)
+        g_scipy.extra[((12, 7, 0), (13, 7, 0), 'Wood')] = 25.0
+        g_scipy.start_from((2.5, 2.0, 7.5), 'Wood')
+
+        orig_scipy = gmod._HAS_SCIPY
+        try:
+            gmod._HAS_SCIPY = False
+            g_py = Guide(ways_fast, (33.5, -2.0, 7.5))
+            g_py.places[(g_py.spot((10, 7, 0)), 'Wood')] = (1, 3)
+            g_py.extra[((12, 7, 0), (13, 7, 0), 'Wood')] = 25.0
+            g_py.start_from((2.5, 2.0, 7.5), 'Wood')
+        finally:
+            gmod._HAS_SCIPY = orig_scipy
+
+        self.assertAlmostEqual(
+            g_scipy.remaining((2.5, 2.0, 7.5), 'Wood'),
+            g_py.remaining((2.5, 2.0, 7.5), 'Wood'),
+            places=6,
+        )
+        fd, fk = g_scipy.first_hard((2.5, 2.0, 7.5), 'Wood', 32.0)
+        for cut in (4.0, 8.0, 16.0, 28.0):
+            expected_kind = fk if fd < cut else ('roll', 'open')
+            self.assertEqual(expected_kind, g_scipy.ahead_kind((2.5, 2.0, 7.5), 'Wood', cut))
+
+        # 5) Seeker._shorten_guided_modes matches Seeker.guided bit-for-bit, and safe_single clear parity.
+        st = State(0, 0, 0, False, 'Wood', (2.5, 2.0, 7.5), (0.2, 0.0, 0.0), {}, None)
+        sk = Seeker.__new__(Seeker)
+        sk.guide = g_scipy
+        steps_ext = g_scipy.steps(st.at, st.ball, 50.0)
+        full_way = [g_scipy.place(steps_ext[0][0])]
+        full_cum = [0.0]
+        for s in steps_ext:
+            pt = g_scipy.place(s[1])
+            full_cum.append(full_cum[-1] + math.dist(full_way[-1], pt))
+            full_way.append(pt)
+        full_conds = [g_scipy.condition(s) for s in steps_ext]
+        for cells in (6.0, 14.0, 26.0):
+            fast_modes = dict(sk._shorten_guided_modes(st, cells, full_way, full_conds, full_cum))
+            for rush, tight, pace, tag in (
+                (False, False, 1.0, 'go'),
+                (True, False, 1.0, 'rush'),
+                (True, True, 1.0, 'cut'),
+                (False, False, 1.55, 'pace'),
+            ):
+                ref = sk.guided(st, cells, rush=rush, tight=tight, pace=pace)
+                self.assertEqual(fast_modes[tag], ref[0])
+
+    def test_rope_bridge_flex_distant_restless_and_isolated_lift_recovery(self):
+        # 1) P_Modul_29_Platte flexing 1-2 units is ignored in moved() and _stirring(),
+        #    while a broken slat dropping > 4.5 units is recorded as (body, None).
+        sk = Seeker.__new__(Seeker)
+        sk.base = SimpleNamespace(ways=SimpleNamespace(omitted=set()))
+        sk.parts = {
+            1: SimpleNamespace(name='P_Modul_29_01:P_Modul_29_Platte07'),
+            2: SimpleNamespace(name='P_Box_01:P_Box_MF'),
+        }
+        sk.began = {
+            1: ('P_Modul_29_Platte07', (10.0, 0.0, 10.0)),
+            2: ('P_Box_MF', (200.0, 0.0, 10.0)),
+        }
+        sk.began_turns = {}
+        sk.restless = set()
+        sk.late = set()
+        sk.switches = {}
+        sk.pushers = {}
+        sk.wandered = {}
+        flex = State(0, 0, 0, False, 'Wood', (10.0, 2.0, 10.0), (0.0, 0.0, 0.0),
+                     {1: ('P_Modul_29_Platte07', (10.0, -1.5, 10.0)),
+                      2: ('P_Box_MF', (200.0, 0.0, 10.0))}, None)
+        self.assertEqual(sk.moved(flex), frozenset())
+        prev = State(0, 0, 0, False, 'Wood', (10.0, 2.0, 10.0), (0.0, 0.0, 0.0),
+                     {1: ('P_Modul_29_Platte07', (10.0, 0.0, 10.0)),
+                      2: ('P_Box_MF', (200.0, 0.0, 10.0))}, None)
+        self.assertFalse(sk._stirring(prev, flex))
+        broken = State(0, 0, 0, False, 'Stone', (10.0, 2.0, 10.0), (0.0, 0.0, 0.0),
+                       {1: ('P_Modul_29_Platte07', (10.0, -6.0, 10.0)),
+                        2: ('P_Box_MF', (200.0, 0.0, 10.0))}, None)
+        self.assertEqual(sk.moved(broken), frozenset({(1, None)}))
+
+        # 2) Distant wandering body (>120 units away) is immediately marked restless by _by_itself,
+        #    and lies() filters active restless poses while preserving fallen (body, None).
+        pnode = SimpleNamespace(state=prev, key=(0, 0, 0, 'Wood', frozenset()))
+        cnode = SimpleNamespace(state=prev, key=(0, 0, 0, 'Wood', frozenset({(2, (101, 0, 5))})))
+        sk._by_itself(pnode, cnode)
+        self.assertIn(2, sk.restless)
+        self.assertEqual(sk.lies(frozenset({(2, (101, 0, 5))})), frozenset())
+        self.assertEqual(sk.lies(frozenset({(2, None)})), frozenset({(2, None)}))
+
+        # 3) Guide._join() bridges from fresh/isolated nodes even when near_rim is empty.
+        terrain = ground((0, 6, 0, 6, 0.0), (12, 18, 0, 6, 16.0))
+        base_ways = Ways(terrain)
+        # Move a flat 3x3 slab to (0..3, y=16.0, 0..3) — isolated above lower floor, not in base_ways.rim.
+        slab = np.array([
+            [[0.0, 16.0, 0.0], [3.0, 16.0, 0.0], [0.0, 16.0, 3.0]],
+            [[3.0, 16.0, 3.0], [3.0, 16.0, 0.0], [0.0, 16.0, 3.0]],
+        ], dtype=np.float64)
+        moved_ways = base_ways.with_parts(set(), [('P_Modul_03_01:P_Modul_03_Floor', slab)])
+        self.assertTrue(moved_ways.fresh)
+        self.assertFalse(moved_ways.fresh & moved_ways.rim)
+        g = Guide(moved_ways, (15.5, 16.0, 3.5))
+        g.start_from((1.5, 18.0, 1.5), 'Wood')
+        self.assertLess(g.remaining((1.5, 18.0, 1.5), 'Wood'), NOWHERE)
+
+    def test_lazy_state_and_guide_trace_and_regular_parity(self):
+        from dataclasses import replace as dc_replace
+        from ballance.runtime.control import read_state
+
+        # 1) Lazy State bodies/turns descriptors preserve equality, replace(), and lazy decoding.
+        doc = {
+            'frame': 42,
+            'gameplay': {'deaths': 0, 'checkpoints': 1, 'finished': False},
+            'ball': {'name': 'Ball_Wood', 'position': [1.0, 2.0, 3.0], 'velocity': [0.1, 0.0, 0.2]},
+            'bodies': [[7, 'P_Modul_25_Bridge', 10.0, 20.0, 30.0, 1, 0, 0, 0, 1, 0, 0, 0, 1]],
+        }
+        st = read_state(doc)
+        self.assertIn('_raw_bodies', st.__dict__)
+        self.assertNotIn('bodies', st.__dict__)
+        self.assertNotIn('turns', st.__dict__)
+        self.assertEqual(st.turns, {7: (1, 0, 0, 0, 1, 0, 0, 0, 1)})
+        self.assertNotIn('bodies', st.__dict__)
+        self.assertEqual(st.bodies, {7: ('P_Modul_25_Bridge', (10.0, 20.0, 30.0))})
+        self.assertNotIn('_raw_bodies', st.__dict__)
+        st_rep = dc_replace(read_state(doc), ball='Stone')
+        self.assertEqual(st_rep.ball, 'Stone')
+        self.assertEqual(st_rep.turns, {7: (1, 0, 0, 0, 1, 0, 0, 0, 1)})
+        direct = State(
+            42, 0, 1, False, 'Wood', (1.0, 2.0, 3.0), (0.1, 0.0, 0.2),
+            {7: ('P_Modul_25_Bridge', (10.0, 20.0, 30.0))}, None,
+            {7: (1, 0, 0, 0, 1, 0, 0, 0, 1)},
+        )
+        self.assertEqual(read_state(doc), direct)
+
+        # 2) Ways.regular() sparse grade-rewrite matches full rewrite and Guide._trace matches uncached.
+        slope_layers = {(i, j): [float(i) * 0.4] for i in range(20) for j in range(16)}
+        slope_terrain = Terrain(slope_layers, set(), {}, set(), {}, {})
+        w_full = Ways(slope_terrain)
+        w_reg = w_full.regular()
+        for node, edges in w_reg.back.items():
+            for _, _, k in edges:
+                self.assertNotEqual(w_reg.kinds[k][0], 'grade')
+        g = Guide(w_full, (18.5, 18 * 0.4, 7.5))
+        g.start_from((1.5, 1 * 0.4 + 2.0, 7.5), 'Wood')
+        a_short = g.ahead((1.5, 1 * 0.4 + 2.0, 7.5), 'Wood', 6.0)
+        s_mid = g.steps((1.5, 1 * 0.4 + 2.0, 7.5), 'Wood', 12.0)
+        a_cached = g.ahead((1.5, 1 * 0.4 + 2.0, 7.5), 'Wood', 6.0)
+        self.assertEqual(a_short, a_cached)
+        self.assertEqual(len(g.steps((1.5, 1 * 0.4 + 2.0, 7.5), 'Wood', 12.0)), len(s_mid))
+
+    def test_deferred_bodies_decode_and_settle_limit_parity(self):
+        import json
+        from ballance.autoplay.pool import _decode_reply_defer_bodies
+        from ballance.runtime.control import non_ball_bodies_key, read_state
+
+        # 1) Deferred JSON bodies slicing handles Ball_Wood at start/middle/end and fallback cases.
+        raw_reply = {
+            'id': 9,
+            'ok': True,
+            'results': [
+                {
+                    'job': 1,
+                    'ok': True,
+                    'node': 10,
+                    'state': {
+                        'frame': 100,
+                        'gameplay': {'deaths': 0, 'checkpoints': 0, 'finished': False},
+                        'ball': {'name': 'Ball_Wood', 'position': [1.0, 2.0, 3.0], 'velocity': [0, 0, 0]},
+                        'bodies': [
+                            [1, 'Ball_Wood', 1.0, 2.0, 3.0, 1, 0, 0, 0, 1, 0, 0, 0, 1],
+                            [2, 'P_Box_01', 10.0, 0.0, 5.0, 1, 0, 0, 0, 1, 0, 0, 0, 1],
+                        ],
+                    },
+                },
+                {
+                    'job': 2,
+                    'ok': True,
+                    'node': 11,
+                    'state': {
+                        'frame': 110,
+                        'gameplay': {'deaths': 0, 'checkpoints': 0, 'finished': False},
+                        'ball': {'name': 'Ball_Wood', 'position': [5.0, 2.0, 3.0], 'velocity': [0, 0, 0]},
+                        'bodies': [
+                            [1, 'Ball_Wood', 5.0, 2.0, 3.0, 1, 0, 0, 0, 1, 0, 0, 0, 1],
+                            [2, 'P_Box_01', 10.0, 0.0, 5.0, 1, 0, 0, 0, 1, 0, 0, 0, 1],
+                        ],
+                    },
+                },
+            ],
+        }
+        line = json.dumps(raw_reply, separators=(',', ':'))
+        decoded = _decode_reply_defer_bodies(line)
+        self.assertIsInstance(decoded['results'][0]['state']['bodies'], str)
+        s0 = read_state(decoded['results'][0]['state'])
+        s1 = read_state(decoded['results'][1]['state'])
+        # Same non-Ball bodies key even though Ball_Wood moved, without decoding JSON.
+        self.assertEqual(non_ball_bodies_key(s0), non_ball_bodies_key(s1))
+        self.assertNotIn('bodies', s0.__dict__)
+        # Accessing .bodies decodes accurately and preserves _non_ball_raw.
+        self.assertEqual(s0.bodies[2], ('P_Box_01', (10.0, 0.0, 5.0)))
+        self.assertEqual(s0.turns[2], (1, 0, 0, 0, 1, 0, 0, 0, 1))
+        self.assertEqual(non_ball_bodies_key(s0), non_ball_bodies_key(s1))
+
+        # Escaped / unusual string containing ']]' falls back cleanly to standard json.loads.
+        weird = json.dumps({
+            'id': 10, 'ok': True,
+            'state': {'bodies': [[1, 'Weird]]Name', 0, 0, 0]]},
+        }, separators=(',', ':'))
+        w_dec = _decode_reply_defer_bodies(weird)
+        self.assertEqual(w_dec['state']['bodies'], [[1, 'Weird]]Name', 0, 0, 0]])
+
+        # 2) Guide._settle_scipy() with sparse hard_by_bidx & WIDE limit matches unlimited Dijkstra.
+        layers = {(i, j): [0.0] for i in range(25) for j in range(15)}
+        ways = Ways(Terrain(layers, set(), {}, set(), {}, {}))
+        g = Guide(ways, (22.5, 0.0, 7.5))
+        g.start_from((2.5, 2.0, 7.5), 'Wood')
+        c_init = g.remaining((2.5, 2.0, 7.5), 'Wood')
+        self.assertTrue(math.isfinite(g._last_origin_cost))
+        # Add hard place penalties and re-settle (triggers sparse sb index + limit).
+        for x in range(6, 16):
+            g.places[(g.spot((x, 7, 0)), 'Wood')] = [0, 5]
+        g.stale = True
+        c_limited = g.remaining((2.5, 2.0, 7.5), 'Wood')
+        self.assertGreater(c_limited, c_init)
+        # Compare against unlimited settle.
+        g._last_origin_cost = math.inf
+        g.stale = True
+        c_unlim = g.remaining((2.5, 2.0, 7.5), 'Wood')
+        self.assertAlmostEqual(c_limited, c_unlim, places=6)
 
 
 if __name__ == '__main__':

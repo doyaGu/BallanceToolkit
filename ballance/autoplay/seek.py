@@ -41,6 +41,7 @@ import heapq
 import math
 import random
 import select
+from bisect import bisect_left
 from collections import deque
 from collections.abc import Callable, Collection
 from dataclasses import dataclass, field, replace
@@ -49,9 +50,11 @@ import numpy as np
 
 from .guide import BALL_UP, EASY, Flight, Guide, Lift, part_kind
 from .modules import BridgeSwitch, Pusher
-from .pool import PoolSim
+from .pool import JobFailed, PoolSim
 from .sim import Sim
-from ..runtime.control import DOWN, LEFT, RIGHT, UP, State, read_state as _state
+from ..runtime.control import (
+    DOWN, LEFT, RIGHT, UP, State, non_ball_bodies_key, read_state as _state,
+)
 from .steer import SteerPoint, format_points, simplify
 
 Point3 = tuple[float, float, float]
@@ -75,9 +78,11 @@ MOVED = 1.0  # a body this far off where it began has been moved
 TURNED = 0.35  # one where it began, an axis of it this far off, has been turned (20 degrees)
 STIR = (0.1, 0.02)  # a part changing this much in position or angle is still moving
 WANDERS = 6  # places a body found moved by itself may be at, and not move by itself
-GUIDES = 16  # guides kept for parts lying elsewhere than they began (the least used go)
+GUIDES = 128  # guides kept for parts lying elsewhere than they began (the least used go)
 GONE = 15.0  # one this far under it has fallen off
 RESTLESS = 0.3  # a body moving this far with the ball still moves by itself
+ARM_RUN_UP = 8.0  # how far behind a rotating arm's paddle a run at it begins
+LIFT_RISEN = 8.0  # a lift's floor this far over where it began has risen
 IDLE_FRAMES = 600  # include mechanisms that wake after the sector starts
 IDLE_STEP = 30  # sample interval for idle motion and oscillation bounds
 OSC_SPAN = 1.5  # minimum excursion to treat a restless body as periodic
@@ -210,6 +215,7 @@ def _roll_weight(
     dx, dz = axis
     x0, _, z0 = _behind_weight(weight[1], axis)
     back = (f'steer 140 0 {x0:g},{z0:g}',) if retreat else ()
+    throughs = (-1.0, 1.5, 3.0) if retreat else (1.5, 3.0)
     return [
         (label, (
             f'steer 230 0 {x0:g},{z0:g}',
@@ -217,7 +223,7 @@ def _roll_weight(
             *back,
             'step 240 0',
         ))
-        for through in (1.5, 3.0)
+        for through in throughs
     ]
 
 
@@ -241,16 +247,33 @@ class PressSwitch:
 
     def reached(self, state: State) -> bool:
         seen = (state.bodies or {}).get(self.body)
-        return (
+        if not (
             seen is not None and math.dist(self.switch.pedal, seen[1]) < 6.0
             and self.switch.opened((state.turns or {}).get(self.body))
-        )
+        ):
+            return False
+        if self.weight is None:
+            return True
+        weight_body, weight_start = self.weight
+        weight_now = (state.bodies or {}).get(weight_body)
+        if weight_now is not None and math.dist(weight_now[1], weight_start) <= 3.0:
+            return False
+        px, py, pz = self.switch.pedal
+        if math.dist(state.at, (px, py + BALL_UP, pz)) <= 8.0:
+            return False
+        if weight_start[1] > py + 4.0 and state.at[1] < weight_start[1] - 4.0:
+            dx, dz = self.switch.towards
+            rx, rz = state.at[0] - weight_start[0], state.at[2] - weight_start[2]
+            if rx * dx + rz * dz > 0.0 and abs(rx * dz - rz * dx) < 8.0:
+                return False
+        return True
 
     def actions(self, state: State) -> list[tuple[str, tuple[str, ...]]]:
         dx, dz = self.switch.towards
         if self.weight is not None:
             return _roll_weight(
-                state, self.weight[0], self.switch.towards, 'roll weight onto switch'
+                state, self.weight[0], self.switch.towards, 'roll weight onto switch',
+                retreat=True,
             )
         x, y, z = self.switch.pedal
         if state.ball != 'Stone' or math.dist(state.at, (x, y + BALL_UP, z)) > 11.0:
@@ -440,11 +463,17 @@ class DropBridge:
     hinge: Point3
     towards: tuple[float, float]
     material: str = 'Stone'
+    # A rotating arm's far paddle (P_Modul_17): pushed against the fall, it
+    # turns the arm, whose near end knocks the plank down.  None: push the plank.
+    paddle: Point3 | None = None
 
     @property
     def approach(self) -> Point3:
-        x, y, z = self.hinge
         dx, dz = self.towards
+        if self.paddle is not None:
+            x, y, z = self.paddle
+            return x + ARM_RUN_UP * dx, y, z + ARM_RUN_UP * dz
+        x, y, z = self.hinge
         return x - 5.5 * dx, y, z - 5.5 * dz
 
     def opened(self, axes: tuple | None) -> bool:
@@ -458,6 +487,8 @@ class DropBridge:
     def actions(self, state: State) -> list[tuple[str, tuple[str, ...]]]:
         if state.ball not in ('Stone', 'Wood'):
             return []
+        if self.paddle is not None:
+            return self._turn_arm(state)
         x, y, z = self.hinge
         dx, dz = self.towards
         if math.dist(state.at, (x, y + BALL_UP, z)) > 14.0:
@@ -475,8 +506,56 @@ class DropBridge:
             for across in (0.0, -1.2, 1.2)
         ]
 
+    def _turn_arm(self, state: State) -> list[tuple[str, tuple[str, ...]]]:
+        """Run along the arm's road from behind its paddle and through it."""
+        ax, ay, az = self.approach
+        if math.dist(state.at, (ax, ay + BALL_UP, az)) > 14.0:
+            return []
+        px, _, pz = self.paddle
+        dx, dz = self.towards
+        ex, ez = px - 4.0 * dx, pz - 4.0 * dz
+        return [
+            ('turn arm', (
+                f'steer 160 0 {ax - across * dz:g},{az + across * dx:g}',
+                f'steer 120 0 {ex - across * dz:g},{ez + across * dx:g},,rush',
+                'step 40 0',
+            ))
+            for across in (0.0, -1.2, 1.2)
+        ]
 
-Objective = PressSwitch | SlidePusher | DropBridge | ReachFloor | LowerStack
+
+@dataclass(frozen=True, slots=True)
+class RaiseLift:
+    """P_Modul_03, the lift: its floor and walls are too heavy for its spring
+    until the ball pushes the walls off, rolling out toward each and back;
+    then it rides the floor up.  Only a wood ball gets up (stone sinks it,
+    paper stalls at the first wall)."""
+    part: str
+    floor: int
+    centre: Point3  # the floor where it began
+    walls: tuple[tuple[float, float], ...]  # rolled out to, one for each wall
+    gate: Point3  # the road before the gate, where the ball comes in
+    material: str = 'Wood'
+
+    @property
+    def approach(self) -> Point3:
+        return self.gate
+
+    def reached(self, state: State) -> bool:
+        floor = (state.bodies or {}).get(self.floor)
+        return floor is not None and floor[1][1] > self.centre[1] + LIFT_RISEN
+
+    def actions(self, state: State) -> list[tuple[str, tuple[str, ...]]]:
+        x, y, z = self.gate
+        if state.ball != self.material or math.dist(state.at, (x, y + BALL_UP, z)) > 10.0:
+            return []
+        cx, _, cz = self.centre
+        into = f'steer 120 0 {cx:g},{cz:g}'
+        pushes = [c for wx, wz in self.walls for c in (f'steer 90 0 {wx:g},{wz:g}', into)]
+        return [('raise lift', (into, *pushes, 'step 300 0'))]
+
+
+Objective = PressSwitch | SlidePusher | DropBridge | RaiseLift | ReachFloor | LowerStack
 
 
 @dataclass(slots=True)
@@ -489,13 +568,19 @@ class _ParentSlot:
     restless: frozenset[int]
 
 
+def _lost_try(err: BaseException) -> bool:
+    """A pool job whose command the game failed: a try lost, as a game ended
+    under the fork backend is, not a broken pool."""
+    return isinstance(err, JobFailed) and err.error == 'command_failed'
+
+
 def _parallel_pool(sim: Sim | None):
     if isinstance(sim, PoolSim) and sim.pool.workers > 1:
         return sim.pool
     return None
 
 
-def _close_sims(sims: list[Sim]) -> None:
+def _close_sims(sims: list[Sim], *, defer: bool = False) -> None:
     if not sims:
         return
     grouped: dict[int, tuple[object, list[PoolSim]]] = {}
@@ -512,7 +597,7 @@ def _close_sims(sims: list[Sim]) -> None:
     first_error = None
     for pool, group in grouped.values():
         try:
-            pool.close_many(group)
+            pool.close_many(group, defer=defer)
         except Exception as exc:
             if first_error is None:
                 first_error = exc
@@ -524,6 +609,15 @@ def _close_sims(sims: list[Sim]) -> None:
                 first_error = exc
     if first_error is not None:
         raise first_error
+
+
+def _flush_pool_releases(sim: Sim) -> None:
+    ppool = _parallel_pool(sim)
+    if ppool is not None and getattr(ppool, '_pending_releases', None):
+        try:
+            ppool._flush_releases()
+        except Exception:
+            pass
 
 
 @dataclass
@@ -545,6 +639,7 @@ class Seeker:
     at_once: int = AT_ONCE  # parallel batch size during shorten()
     pipeline: bool = False  # deterministic head-of-line sliding-window pool dispatch
     goal_pool: int = 1  # Pareto-diverse checkpoint arrivals retained during race()
+    ways_cache: dict[tuple[int, frozenset], object] | None = None
     tries: int = 0
     frames: int = 0
     nodes: dict[tuple, Node] = field(default_factory=dict)
@@ -574,7 +669,11 @@ class Seeker:
             if name.startswith('P_Trafo_')
         ]
         self.corners: dict[int, np.ndarray | None] = {}
+        self._box_params: dict[int, tuple[float, float, float, float, float, float] | None] = {}
         self._began_boxes: dict[int, tuple] = {}
+        self._part_tris: dict[int, np.ndarray] = {}
+        self._moved_watch_ver: int = -1
+        self._moved_watch: list[tuple] = []
         self.built = 0  # guides worked out for other arrangements
         self.wandered: dict[int, set] = {}  # where bodies were found having moved by themselves
         if self.restless is None or self.oscillators is None:
@@ -593,15 +692,39 @@ class Seeker:
     def _restless(self) -> set[int]:
         """The bodies that move with the ball left alone, and periodic ones' bounds."""
         initial = self.began | (self.root_sim.state.bodies or {})
+        initial_turns = dict(getattr(self, 'began_turns', None) or {})
+        initial_turns.update(getattr(self.root_sim.state, 'turns', None) or {})
         sim, moving = self.root_sim.fork(), set()
         samples: dict[int, list[Point3]] = {body: [at] for body, (_, at) in initial.items()}
-        for _ in range(IDLE_FRAMES // IDLE_STEP):
+        prev_pos: dict[int, Point3] = {body: at for body, (_, at) in initial.items()}
+        prev_turns: dict[int, tuple] = dict(initial_turns)
+        steps = IDLE_FRAMES // IDLE_STEP
+        half_steps = steps // 2
+        turn_idle = TURNED * 0.5
+        for step_idx in range(steps):
             state = sim.step(IDLE_STEP, 0)
+            turns = getattr(state, 'turns', None) or {}
             for body, (_, at) in (state.bodies or {}).items():
-                if body in initial:
-                    samples.setdefault(body, []).append(at)
-                    if math.dist(at, initial[body][1]) > RESTLESS:
+                if body not in initial:
+                    continue
+                samples.setdefault(body, []).append(at)
+                if math.dist(at, initial[body][1]) > RESTLESS:
+                    moving.add(body)
+                t_now = turns.get(body)
+                t0 = initial_turns.get(body)
+                if t_now and t0 and max(abs(a - b) for a, b in zip(t_now, t0)) > turn_idle:
+                    moving.add(body)
+                if step_idx >= half_steps and body not in moving:
+                    p_old = prev_pos.get(body)
+                    if p_old is not None and math.dist(at, p_old) > STIR[0]:
                         moving.add(body)
+                    else:
+                        t_old = prev_turns.get(body)
+                        if t_now and t_old and max(abs(a - b) for a, b in zip(t_now, t_old)) > STIR[1]:
+                            moving.add(body)
+                prev_pos[body] = at
+                if t_now:
+                    prev_turns[body] = t_now
         sim.close()
         oscillators: dict[int, tuple[Point3, Point3, float]] = {}
         for body in moving:
@@ -629,48 +752,162 @@ class Seeker:
         self.oscillators = oscillators
         return moving
 
-    def moved(self, state: State) -> frozenset:
-        """What the ball has moved: the bodies off where they began."""
-        found = []
+    def _watch_list(self) -> list[tuple]:
+        """Pre-classified watch entries for Seeker.moved(), rebuilt only when restless grows."""
+        restless = self.restless
+        ver = len(restless)
+        cached_ver = getattr(self, '_moved_watch_ver', -1)
+        if cached_ver == ver and hasattr(self, '_moved_watch'):
+            return self._moved_watch
+        parts = getattr(self, 'parts', None) or {}
+        late = getattr(self, 'late', ())
+        switches = getattr(self, 'switches', None) or {}
+        pushers = getattr(self, 'pushers', None) or {}
+        began_turns = getattr(self, 'began_turns', None) or {}
+        watch: list[tuple] = []
         for body, (name, at) in self.began.items():
             if name.startswith('Ball_'):
                 continue
-            now = (state.bodies or {}).get(body)
-            if now is None and body in self.late:
-                continue  # not put there yet
-            if now is None or now[1][1] < at[1] - GONE:
-                if body in self.parts or body not in self.restless:
+            in_parts = body in parts
+            is_restless = body in restless
+            if is_restless and not in_parts:
+                continue
+            part = parts.get(body)
+            is_rope = part is not None and part_kind(part.name) == 'P_Modul_29_Platte'
+            watch.append((
+                body, at[0], at[1], at[2], at,
+                in_parts, is_restless, body in late, is_rope,
+                switches.get(body), pushers.get(body), began_turns.get(body),
+            ))
+        self._moved_watch = watch
+        self._moved_watch_ver = ver
+        return watch
+
+    def moved(self, state: State) -> frozenset:
+        """What the ball has moved: the bodies off where they began."""
+        raw_key = non_ball_bodies_key(state)
+        if raw_key is not None:
+            ver = len(self.restless)
+            mcache = getattr(self, '_moved_by_raw', None)
+            if mcache is None or getattr(self, '_moved_raw_ver', -1) != ver:
+                mcache = {}
+                self._moved_by_raw = mcache
+                self._moved_raw_ver = ver
+            else:
+                cached = mcache.get(raw_key)
+                if cached is not None:
+                    return cached
+        found = []
+        bodies = state.bodies or {}
+        bodies_get = bodies.get
+        turns = None
+        turns_loaded = False
+        gone_th = GONE
+        moved_sq = MOVED * MOVED
+        turned_th = TURNED
+        for (
+            body, ax, ay, az, at, in_parts, is_restless, is_late, is_rope,
+            switch, pusher, was,
+        ) in self._watch_list():
+            now = bodies_get(body)
+            if now is None:
+                if is_late:
+                    continue  # not put there yet
+                found.append((body, None))
+                continue
+            nx, ny, nz = now[1]
+            if ny < ay - gone_th:
+                found.append((body, None))
+                continue
+            if is_restless:
+                continue
+            if is_rope:
+                # Hanging rope-bridge slats flex 1-2 units under normal traversal;
+                # only record a slat when the bridge splits and it drops away.
+                if ny < ay - 4.5:
                     found.append((body, None))
                 continue
-            if body in self.restless:
-                continue
-            switch = self.switches.get(body)
             if switch is not None:
-                if switch.opened((state.turns or {}).get(body)):
+                if not turns_loaded:
+                    turns = state.turns or {}
+                    turns_loaded = True
+                if switch.opened(turns.get(body)):
                     found.append((body, 'open'))
                 continue
-            pusher = self.pushers.get(body)
             if pusher is not None and pusher.cleared(at, now[1]):
                 found.append((body, 'clear'))
                 continue
-            if math.dist(now[1], at) > MOVED:
-                found.append((body, tuple(round(v / 2.0) for v in now[1])))
-            else:
-                # where it was, but turned (a plank on its hinge): the room it takes up now,
-                # coarsely (a wheel a quarter turn on takes up the same, and is as it was)
-                was, axes = self.began_turns.get(body), (state.turns or {}).get(body)
-                if was and axes and max(abs(a - b) for a, b in zip(was, axes)) > TURNED:
-                    corners = self._corners(body)
-                    if corners is None:
+            dx = nx - ax
+            dy = ny - ay
+            dz = nz - az
+            if dx * dx + dy * dy + dz * dz > moved_sq:
+                found.append((body, (round(nx * 0.5), round(ny * 0.5), round(nz * 0.5))))
+            elif was:
+                if not turns_loaded:
+                    turns = state.turns or {}
+                    turns_loaded = True
+                axes = turns.get(body)
+                if axes and (
+                    abs(was[0] - axes[0]) > turned_th
+                    or abs(was[1] - axes[1]) > turned_th
+                    or abs(was[2] - axes[2]) > turned_th
+                    or abs(was[3] - axes[3]) > turned_th
+                    or abs(was[4] - axes[4]) > turned_th
+                    or abs(was[5] - axes[5]) > turned_th
+                    or abs(was[6] - axes[6]) > turned_th
+                    or abs(was[7] - axes[7]) > turned_th
+                    or abs(was[8] - axes[8]) > turned_th
+                ):
+                    box_p = self._box_extents(body)
+                    if box_p is None:
                         found.append((body, tuple(round(v * 2.0) for v in axes)))
                         continue
-                    there = corners @ np.array(axes).reshape(3, 3) + np.array(now[1])
-                    box = tuple(
-                        round(float(v) / 2.0) for v in (*there.min(axis=0), *there.max(axis=0))
+                    cx, cy, cz, hx, hy, hz = box_p
+                    r00, r01, r02, r10, r11, r12, r20, r21, r22 = axes
+                    wx = cx * r00 + cy * r10 + cz * r20 + nx
+                    wy = cx * r01 + cy * r11 + cz * r21 + ny
+                    wz = cx * r02 + cy * r12 + cz * r22 + nz
+                    ex = abs(r00) * hx + abs(r10) * hy + abs(r20) * hz
+                    ey = abs(r01) * hx + abs(r11) * hy + abs(r21) * hz
+                    ez = abs(r02) * hx + abs(r12) * hy + abs(r22) * hz
+                    box = (
+                        round((wx - ex) * 0.5),
+                        round((wy - ey) * 0.5),
+                        round((wz - ez) * 0.5),
+                        round((wx + ex) * 0.5),
+                        round((wy + ey) * 0.5),
+                        round((wz + ez) * 0.5),
                     )
                     if box != self._began_box(body):
                         found.append((body, box))
-        return frozenset(found)
+        result = frozenset(found)
+        if raw_key is not None:
+            if len(mcache) >= 512:
+                mcache.clear()
+            mcache[raw_key] = result
+        return result
+
+    def _box_extents(self, body: int) -> tuple[float, float, float, float, float, float] | None:
+        """Center and half-extents of a part's local bounding box, in its own axes."""
+        cache = getattr(self, '_box_params', None)
+        if cache is None:
+            cache = {}
+            self._box_params = cache
+        if body not in cache:
+            corners = self._corners(body)
+            if corners is None:
+                cache[body] = None
+            else:
+                low, high = corners[0], corners[-1]
+                cache[body] = (
+                    float((low[0] + high[0]) * 0.5),
+                    float((low[1] + high[1]) * 0.5),
+                    float((low[2] + high[2]) * 0.5),
+                    float((high[0] - low[0]) * 0.5),
+                    float((high[1] - low[1]) * 0.5),
+                    float((high[2] - low[2]) * 0.5),
+                )
+        return cache[body]
 
     def _corners(self, body: int) -> np.ndarray | None:
         """The corners of the box a part fills, in the part's own axes."""
@@ -707,12 +944,20 @@ class Seeker:
         return frozenset(
             (body, pose) for body, pose in moved
             if body in self.parts
+            and (pose is None or body not in self.restless)
             and self.parts[body].name not in self.base.ways.omitted
         )
 
     def _lying(self, body: int, state: State) -> np.ndarray:
         """A part's triangles where its body is now."""
-        points = np.array([t.points for t in self.parts[body].triangles], dtype=np.float64)
+        tris_cache = getattr(self, '_part_tris', None)
+        if tris_cache is None:
+            tris_cache = {}
+            self._part_tris = tris_cache
+        points = tris_cache.get(body)
+        if points is None:
+            points = np.array([t.points for t in self.parts[body].triangles], dtype=np.float64)
+            tris_cache[body] = points
         at, now = np.array(self.began[body][1]), np.array(state.bodies[body][1])
         was, axes = self.began_turns.get(body), (state.turns or {}).get(body)
         if not was or not axes:
@@ -732,15 +977,23 @@ class Seeker:
                 # the one used longest ago goes (the world as the sector begins stays)
                 old = next(k for k in self.guides if k)
                 del self.guides[old]
-            come = [
-                (self.parts[body].name, self._lying(body, node.state))
-                for body, pose in lies if pose not in (None, 'clear')
-                and body in (node.state.bodies or {})
-            ]
-            ways = self.base.ways.with_parts(
-                {self.parts[body].name for body, _ in lies}, come,
-                cleared={self.parts[body].name for body, pose in lies if pose == 'clear'},
-            )
+            wcache = self.ways_cache
+            wkey = (id(self.base.ways), lies) if wcache is not None else None
+            ways = wcache.get(wkey) if wcache is not None else None
+            if ways is None:
+                come = [
+                    (self.parts[body].name, self._lying(body, node.state))
+                    for body, pose in lies if pose not in (None, 'clear')
+                    and body in (node.state.bodies or {})
+                ]
+                ways = self.base.ways.with_parts(
+                    {self.parts[body].name for body, _ in lies}, come,
+                    cleared={self.parts[body].name for body, pose in lies if pose == 'clear'},
+                )
+                if wcache is not None and wkey is not None:
+                    if len(wcache) >= 256:
+                        del wcache[next(iter(wcache))]
+                    wcache[wkey] = ways
             guide = Guide(
                 ways, self.base.goal, book=self.base.book, flight_doubt=self.base.flight_doubt,
                 goal_ball=self.base.goal_ball, goal_balls=self.base.goal_balls,
@@ -902,36 +1155,84 @@ class Seeker:
         steered at, or slowly and held to the line (careful: for an edge, a
         beam, a way through something).  tight allows apex-cutting lines that
         hug an inside edge over supported ground."""
-        steps = self.guide.steps(state.at, state.ball, cells + TAIL)
-        if not steps:
-            return None
-        way = [self.guide.place(steps[0][0])]
-        gone, cut = 0.0, 0
-        flight = None
+        guide = self.guide
         on = (state.at[0], state.at[1] - BALL_UP, state.at[2])
-        for n, step in enumerate(steps, 1):
-            condition = self.guide.condition(step)
-            landing = self.guide.place(step[1])
-            if isinstance(condition, Lift):
-                if gone < cells:
-                    points = simplify([on] + way)[1:]
-                    clearance = LIFT_CLEARANCE[0 if careful else 2 if rush else 1]
-                    height = min(condition.ceiling, condition.height + clearance)
-                    points.append(SteerPoint(condition.x, condition.z, height))
-                    points.append(SteerPoint(landing[0], landing[2], precision=careful))
-                    distance = gone + math.dist(way[-1], landing)
-                    frames = int(distance / SLOWEST) + SPARE + LIFT_WAIT
-                    return f'steer {frames} 0 {format_points(points)}', distance
+        flight = None
+        if hasattr(guide, '_trace'):
+            steps_all, places_all, cum_all, _, step_count = guide._trace(state.at, state.ball, cells + TAIL)
+            if not step_count:
+                return None
+            kinds = guide.ways.kinds
+            cond_fn = guide.condition
+            lift_idx = -1
+            for idx_s in range(step_count):
+                kname = kinds[steps_all[idx_s][3]][0]
+                if kname == 'lift':
+                    lift_idx = idx_s
+                    break
+            if lift_idx >= 0:
+                if cum_all[lift_idx] < cells:
+                    condition = cond_fn(steps_all[lift_idx])
+                    if isinstance(condition, Lift):
+                        way_l = places_all[: lift_idx + 1]
+                        landing = places_all[lift_idx + 1]
+                        points = simplify([on] + way_l)[1:]
+                        clearance = LIFT_CLEARANCE[0 if careful else 2 if rush else 1]
+                        height = min(condition.ceiling, condition.height + clearance)
+                        points.append(SteerPoint(condition.x, condition.z, height))
+                        points.append(SteerPoint(landing[0], landing[2], precision=careful))
+                        distance = cum_all[lift_idx + 1]
+                        frames = int(distance / SLOWEST) + SPARE + LIFT_WAIT
+                        return f'steer {frames} 0 {format_points(points)}', distance
                 # Lookahead ends on the approach until an option takes the lift.
-                break
-            if gone < cells:
-                if flight is None and isinstance(condition, Flight) and condition.speed >= EASY:
-                    flight = n, condition
-                gone += math.dist(way[-1], landing)
-                cut = n
-            way.append(landing)
-        if cut == 0:
-            return None
+                way_steps = lift_idx
+            else:
+                way_steps = step_count
+            if way_steps == 0:
+                return None
+            cut = min(way_steps, bisect_left(cum_all, cells, 0, way_steps + 1))
+            if cut == 0:
+                return None
+            gone = cum_all[cut]
+            if not (careful or rush or aside or stop):
+                for idx_s in range(cut):
+                    if kinds[steps_all[idx_s][3]][0] == 'flight':
+                        cond = cond_fn(steps_all[idx_s])
+                        if isinstance(cond, Flight) and cond.speed >= EASY:
+                            flight = idx_s + 1, cond
+                            break
+            way = places_all[: way_steps + 1]
+            full_len = step_count
+        else:
+            steps = guide.steps(state.at, state.ball, cells + TAIL)
+            if not steps:
+                return None
+            way = [guide.place(steps[0][0])]
+            gone, cut = 0.0, 0
+            for n, step in enumerate(steps, 1):
+                condition = guide.condition(step)
+                landing = guide.place(step[1])
+                if isinstance(condition, Lift):
+                    if gone < cells:
+                        points = simplify([on] + way)[1:]
+                        clearance = LIFT_CLEARANCE[0 if careful else 2 if rush else 1]
+                        height = min(condition.ceiling, condition.height + clearance)
+                        points.append(SteerPoint(condition.x, condition.z, height))
+                        points.append(SteerPoint(landing[0], landing[2], precision=careful))
+                        distance = gone + math.dist(way[-1], landing)
+                        frames = int(distance / SLOWEST) + SPARE + LIFT_WAIT
+                        return f'steer {frames} 0 {format_points(points)}', distance
+                    # Lookahead ends on the approach until an option takes the lift.
+                    break
+                if gone < cells:
+                    if flight is None and isinstance(condition, Flight) and condition.speed >= EASY:
+                        flight = n, condition
+                    gone += math.dist(way[-1], landing)
+                    cut = n
+                way.append(landing)
+            if cut == 0:
+                return None
+            full_len = len(steps)
         if careful:
             # Keep the guide's centerline anchor (way[0]) and tight curve tolerance so C's
             # cross-track tracking (i > 0) locks onto narrow rails from the very first segment.
@@ -952,11 +1253,11 @@ class Seeker:
             if careful
             else simplify([way[cut]] + self.straight(way[cut], way[cut + 1 :], tight=tight))[1:]
         )
-        if len(way) == len(steps) + 1 and (
-            gone < cells or len(way) - 1 == cut or math.dist(way[-1], self.guide.goal) < 3.0
+        if len(way) == full_len + 1 and (
+            gone < cells or len(way) - 1 == cut or math.dist(way[-1], guide.goal) < 3.0
         ):
             # the way ends at the goal: on to where the goal itself is
-            ahead.append(SteerPoint(self.guide.goal[0], self.guide.goal[2]))
+            ahead.append(SteerPoint(guide.goal[0], guide.goal[2]))
             if cut == len(way) - 1:
                 points, ahead = points + ahead, []
         if rush:
@@ -992,91 +1293,202 @@ class Seeker:
                 point.hold = -1
         return approach + simplify([landing] + self.straight(landing, way[step + 1 : cut + 1]))
 
-    def clear(self, a: Point3, b: Point3, tight: bool = False) -> bool:
-        """Whether the straight from a to b (places on the ground) runs over
-        ground all the way; with tight=False, a full cell clear of edges; with
-        tight=True, hugging inside edges is allowed where at least two sides
-        stay supported."""
-        layers = self.guide.ground.layers
+    def _clear_state(
+        self, layers: dict,
+    ) -> tuple[
+        tuple[dict[Point3, dict[Point3, bool]], dict[Point3, dict[Point3, bool]]],
+        dict[tuple[int, int], float],
+    ]:
+        """Return (two-level result_cache by tight, safe_single_cell_heights) for a terrain layers dict."""
         caches = getattr(self, '_clear_caches', None)
         if caches is None:
             caches = {}
             self._clear_caches = caches
         lid = id(layers)
         entry = caches.get(lid)
-        if entry is None or entry[0] is not layers:
-            cache: dict[tuple[Point3, Point3, bool], bool] = {}
-            caches[lid] = (layers, cache)
+        if entry is not None and entry[0] is layers:
+            return entry[1], entry[2]
+        cache: tuple[dict[Point3, dict[Point3, bool]], dict[Point3, dict[Point3, bool]]] = ({}, {})
+        # A single-layer cell whose 4 cardinal neighbors all lie within (BESIDE_LINE - ON_LINE)
+        # of its height guarantees 0 side misses for any query height within ON_LINE of it.
+        margin = BESIDE_LINE - ON_LINE
+        safe_single: dict[tuple[int, int], float] = {}
+        layers_get = layers.get
+        for cell, hs in layers.items():
+            if len(hs) != 1:
+                continue
+            h0 = hs[0]
+            ci, cj = cell
+            s1 = layers_get((ci + 1, cj))
+            if not s1 or (abs(s1[0] - h0) > margin if len(s1) == 1 else all(abs(hh - h0) > margin for hh in s1)):
+                continue
+            s2 = layers_get((ci - 1, cj))
+            if not s2 or (abs(s2[0] - h0) > margin if len(s2) == 1 else all(abs(hh - h0) > margin for hh in s2)):
+                continue
+            s3 = layers_get((ci, cj + 1))
+            if not s3 or (abs(s3[0] - h0) > margin if len(s3) == 1 else all(abs(hh - h0) > margin for hh in s3)):
+                continue
+            s4 = layers_get((ci, cj - 1))
+            if not s4 or (abs(s4[0] - h0) > margin if len(s4) == 1 else all(abs(hh - h0) > margin for hh in s4)):
+                continue
+            safe_single[cell] = h0
+        caches[lid] = (layers, cache, safe_single)
+        return cache, safe_single
+
+    def clear(self, a: Point3, b: Point3, tight: bool = False) -> bool:
+        """Whether the straight from a to b (places on the ground) runs over
+        ground all the way; with tight=False, a full cell clear of edges; with
+        tight=True, hugging inside edges is allowed where at least two sides
+        stay supported."""
+        layers = self.guide.ground.layers
+        caches_t, safe_single = self._clear_state(layers)
+        by_src = caches_t[1 if tight else 0]
+        sub = by_src.get(a)
+        if sub is not None:
+            cached = sub.get(b)
+            if cached is not None:
+                return cached
         else:
-            cache = entry[1]
-        key = (a, b, tight)
-        cached = cache.get(key)
-        if cached is not None:
-            return cached
+            if len(by_src) >= 32768:
+                by_src.clear()
+            sub = by_src[a] = {}
 
         ax, ay, az = a
         dx, dy, dz = b[0] - ax, b[1] - ay, b[2] - az
         steps = math.ceil(math.hypot(dx, dz) / 0.5)
         if steps <= 1:
-            if len(cache) < 65536:
-                cache[key] = True
+            sub[b] = True
             return True
         layers_get = layers.get
+        safe_get = safe_single.get
         floor = math.floor
         on_line = ON_LINE
         beside_line = BESIDE_LINE
         max_miss = 2 if tight else 0
+        inv_steps = 1.0 / steps
         ok = True
-        for n in range(1, steps):
-            t = n / steps
+        mid = steps >> 1
+        # Test midpoint first to reject chords across gaps/corners in 1 step.
+        n = mid
+        first_iter = True
+        while True:
+            t = n * inv_steps
             h = ay + dy * t
             i = floor(ax + dx * t)
             j = floor(az + dz * t)
-            hs = layers_get((i, j))
-            if not hs:
-                ok = False
-                break
-            found = False
-            for hh in hs:
-                if abs(hh - h) <= on_line:
-                    found = True
+            cell = (i, j)
+            sh0 = safe_get(cell)
+            if sh0 is not None:
+                if abs(sh0 - h) > on_line:
+                    ok = False
                     break
-            if not found:
-                ok = False
-                break
-            misses = 0
-            for cell in ((i + 1, j), (i - 1, j), (i, j + 1), (i, j - 1)):
-                shs = layers_get(cell)
-                side_ok = False
-                if shs:
-                    for hh in shs:
-                        if abs(hh - h) <= beside_line:
-                            side_ok = True
-                            break
-                if not side_ok:
-                    misses += 1
-                    if misses > max_miss:
+            else:
+                hs = layers_get(cell)
+                if not hs:
+                    ok = False
+                    break
+                if len(hs) == 1:
+                    if abs(hs[0] - h) > on_line:
                         ok = False
                         break
-            if not ok:
+                else:
+                    for hh in hs:
+                        if abs(hh - h) <= on_line:
+                            break
+                    else:
+                        ok = False
+                        break
+                misses = 0
+                for ncell in ((i + 1, j), (i - 1, j), (i, j + 1), (i, j - 1)):
+                    shs = layers_get(ncell)
+                    if not shs:
+                        misses += 1
+                        if misses > max_miss:
+                            ok = False
+                            break
+                    elif len(shs) == 1:
+                        if abs(shs[0] - h) > beside_line:
+                            misses += 1
+                            if misses > max_miss:
+                                ok = False
+                                break
+                    else:
+                        for hh in shs:
+                            if abs(hh - h) <= beside_line:
+                                break
+                        else:
+                            misses += 1
+                            if misses > max_miss:
+                                ok = False
+                                break
+                if not ok:
+                    break
+            if first_iter:
+                first_iter = False
+                n = 1
+                if n == mid:
+                    n += 1
+            else:
+                n += 1
+                if n == mid:
+                    n += 1
+            if n >= steps:
                 break
-        if len(cache) < 65536:
-            cache[key] = ok
+        sub[b] = ok
         return ok
 
     def straight(self, at: Point3, way: list[Point3], tight: bool = False) -> list[Point3]:
         """From a place on the ground, the way's points with those left out
         that a straight line over clear ground passes: fewer bends to slow
         down for, and less far."""
+        if not way:
+            return []
+        layers = self.guide.ground.layers
+        scaches = getattr(self, '_straight_caches', None)
+        if scaches is None:
+            scaches = {}
+            self._straight_caches = scaches
+        lid = id(layers)
+        sentry = scaches.get(lid)
+        if sentry is not None and sentry[0] is layers:
+            scache = sentry[1]
+        else:
+            scache = {}
+            scaches[lid] = (layers, scache)
+        skey = (at, tuple(way), tight)
+        hit_way = scache.get(skey)
+        if hit_way is not None:
+            return list(hit_way)
+        caches_t, _ = self._clear_state(layers)
+        by_src = caches_t[1 if tight else 0]
+        by_src_get = by_src.get
+        clear = self.clear
         kept, last, n = [], at, 0
-        while n < len(way):
+        way_len = len(way)
+        while n < way_len:
             far = n
-            for m in range(min(len(way) - 1, n + FAR_LINE), n, -1):
-                if self.clear(last, way[m], tight=tight):
-                    far = m
-                    break
+            hi = way_len - 1 if n + FAR_LINE >= way_len else n + FAR_LINE
+            sub = by_src_get(last)
+            if sub is not None:
+                sub_get = sub.get
+                for m in range(hi, n, -1):
+                    wm = way[m]
+                    hit = sub_get(wm)
+                    if hit is None:
+                        hit = clear(last, wm, tight=tight)
+                    if hit:
+                        far = m
+                        break
+            else:
+                for m in range(hi, n, -1):
+                    if clear(last, way[m], tight=tight):
+                        far = m
+                        break
             kept.append(way[far])
             last, n = way[far], far + 1
+        if len(scache) >= 8192:
+            scache.clear()
+        scache[skey] = tuple(kept)
         return kept
 
     def run_up(self, state: State, back: float, cells: float) -> tuple[str, str, float] | None:
@@ -1286,6 +1698,67 @@ class Seeker:
                 return True
         return False
 
+    def _lookahead_scan(
+        self, state: State, *, need_first_hard: bool, need_mech: bool,
+    ) -> tuple[bool, bool, bool, float, tuple]:
+        """Scan the guide's way ahead once to get narrow, seesaw, blocker, and first_hard."""
+        need = max(
+            NARROW_LOOKAHEAD,
+            32.0 if need_first_hard else 0.0,
+            20.0 if need_mech else 0.0,
+        )
+        guide = self.guide
+        kinds = guide.ways.kinds
+        narrow = False
+        seesaw = False
+        blocker = False
+        first_dist = math.inf
+        first_kind: tuple = ('roll', 'open')
+        if hasattr(guide, '_trace'):
+            steps_all, _, cum_all, _, count = guide._trace(state.at, state.ball, need)
+            for idx_s in range(count):
+                gone = cum_all[idx_s]
+                kind = kinds[steps_all[idx_s][3]]
+                base = kind[2] if kind[0] == 'grade' else kind
+                if not narrow and gone < NARROW_LOOKAHEAD and base in (('roll', 'beam'), ('roll', 'narrow')):
+                    narrow = True
+                if need_mech:
+                    if not seesaw and gone < 20.0 and base == ('ride', 'P_Modul_30_Wippe'):
+                        seesaw = True
+                    if (
+                        not blocker and gone < 16.0 and len(base) >= 2
+                        and base[0] in ('push', 'ride')
+                        and isinstance(base[1], str) and base[1].startswith(('P_Ball_', 'P_Box_'))
+                    ):
+                        blocker = True
+                if need_first_hard and first_dist == math.inf and gone < 32.0 and kind != ('roll', 'open'):
+                    first_dist = gone
+                    first_kind = kind
+            return narrow, seesaw, blocker, first_dist, first_kind
+        steps = guide.steps(state.at, state.ball, need)
+        place = guide.place
+        dist_fn = math.dist
+        gone = 0.0
+        for a, b, _, kind_idx in steps:
+            kind = kinds[kind_idx]
+            base = kind[2] if kind[0] == 'grade' else kind
+            if not narrow and gone < NARROW_LOOKAHEAD and base in (('roll', 'beam'), ('roll', 'narrow')):
+                narrow = True
+            if need_mech:
+                if not seesaw and gone < 20.0 and base == ('ride', 'P_Modul_30_Wippe'):
+                    seesaw = True
+                if (
+                    not blocker and gone < 16.0 and len(base) >= 2
+                    and base[0] in ('push', 'ride')
+                    and isinstance(base[1], str) and base[1].startswith(('P_Ball_', 'P_Box_'))
+                ):
+                    blocker = True
+            if need_first_hard and first_dist == math.inf and gone < 32.0 and kind != ('roll', 'open'):
+                first_dist = gone
+                first_kind = kind
+            gone += dist_fn(place(a), place(b))
+        return narrow, seesaw, blocker, first_dist, first_kind
+
     def options(self, node: Node) -> list[tuple]:
         """The tries of a state's next turn: label, command, cells of the
         guide's way followed, and, for an option along it, its family and
@@ -1317,7 +1790,7 @@ class Seeker:
                 if near:
                     before = self.seeded[min(near)[1]][1]
                     found.append((f'as before: {before.label}', before.commands, 0.0, '', ()))
-        elif self.objective is not None and turn <= 1:
+        elif self.objective is not None and node.rounds == 0:
             found += [
                 (label, commands, 0.0, '', ())
                 for label, commands in self.objective.actions(state)
@@ -1329,14 +1802,28 @@ class Seeker:
                 ahead = self.guide.ahead_kind(state.at, state.ball, cells) if family else ()
                 found.append((label, (made[0],), made[1], family, ahead))
 
-        narrow = not self.racing and self._narrow_ahead(state)
+        need_mech = not self.racing and node.rounds == 0
+        if not self.racing:
+            narrow, seesaw_ahead, blocker_ahead, first_dist, first_kind = self._lookahead_scan(
+                state, need_first_hard=(turn in (0, 1)), need_mech=need_mech,
+            )
+        else:
+            narrow = seesaw_ahead = blocker_ahead = False
+            first_dist, first_kind = (
+                self.guide.first_hard(state.at, state.ball, 32.0)
+                if turn in (0, 1) else (math.inf, ('roll', 'open'))
+            )
         if turn in (0, 1):
             # along the way: first the four that have got on most, before such a step
             book = self.guide.book
+
+            def ahead_kind_fast(cells: float) -> tuple:
+                return first_kind if first_dist < cells else ('roll', 'open')
+
             ranked = sorted(
                 ALONG,
                 key=lambda o: -math.sqrt(o[1]) * book.chance(
-                    state.ball, self.guide.ahead_kind(state.at, state.ball, o[1]), o[0]
+                    state.ball, ahead_kind_fast(o[1]), o[0]
                 ),
             )
             if narrow:
@@ -1346,11 +1833,14 @@ class Seeker:
                 if family == 'runup':
                     made = self.run_up(state, how['back'], cells)
                     if made:
-                        ahead = self.guide.ahead_kind(state.at, state.ball, cells)
+                        ahead = ahead_kind_fast(cells)
                         found.append((f'run up {cells}', made[:2], made[2], family, ahead))
                     continue
                 aside = f' aside {how["aside"]:+g}' if 'aside' in how else ''
-                guided(f'{"go" if aside else family} {cells}{aside}', cells, family, **how)
+                made = self.guided(state, cells, **how)
+                if made:
+                    ahead = ahead_kind_fast(cells)
+                    found.append((f'{"go" if aside else family} {cells}{aside}', (made[0],), made[1], family, ahead))
             if narrow and turn == 0 and state.speed > 0.20:
                 guided('careful 24 slow', 24, 'careful', careful=True, pace=0.65)
         elif turn in (2, 3):
@@ -1390,14 +1880,14 @@ class Seeker:
             for _ in range(6):
                 keys, frames = self.random.choice(KEYS), self.random.randint(10, 90)
                 found.append((f'keys {keys} {frames}', (f'step {frames} {keys}',), 0.0, '', ()))
-        if not self.racing and node.rounds == 0:
+        if need_mech:
             found += [
                 (label, given, 0.0, '', ()) for label, given in self.wait_crossings(state)
             ]
-            if self._seesaw_ahead(state):
+            if seesaw_ahead:
                 guided('seesaw 28', 28, 'careful', careful=True, pace=0.75)
                 guided('seesaw 24 go', 24, 'go', pace=0.65)
-            if self._blocker_ahead(state):
+            if blocker_ahead:
                 found += [(label, (command,), 0.0, '', ()) for label, command in self.pushes(state)]
         if (not self.racing and self.guide.ways.terrain_search
                 and node.rounds == 0 and state.ball in ('Wood', 'Stone')):
@@ -1539,23 +2029,71 @@ class Seeker:
     ) -> bool:
         """Whether a part of the level still moves (a plank falling, a bridge
         swinging): a state is not taken till they have come to rest."""
+        if not self.parts:
+            return False
+        nb_b = non_ball_bodies_key(before)
+        if nb_b is not None and nb_b == non_ball_bodies_key(after):
+            return False
         skip = self.restless if restless is None else restless
-        for body in self.parts:
+        stir_parts = getattr(self, '_stir_parts_cache', None)
+        if stir_parts is None:
+            stir_parts = [
+                (body, part_kind(part.name) == 'P_Modul_30_Wippe')
+                for body, part in self.parts.items()
+                if part_kind(part.name) != 'P_Modul_29_Platte'
+            ]
+            self._stir_parts_cache = stir_parts
+        b_bodies = before.bodies or {}
+        a_bodies = after.bodies or {}
+        b_turns = None
+        a_turns = None
+        turns_loaded = False
+        b_get = b_bodies.get
+        a_get = a_bodies.get
+        bax, bay, baz = before.at
+        aax, aay, aaz = after.at
+        far_sq = 120.0 * 120.0
+        wippe_sq = 12.0 * 12.0
+        stir_pos, stir_turn = STIR
+        stir_pos_sq = stir_pos * stir_pos
+        for body, is_wippe in stir_parts:
             if body in skip:
                 continue
-            a, b = (before.bodies or {}).get(body), (after.bodies or {}).get(body)
+            a, b = b_get(body), a_get(body)
             if a is None or b is None:
                 continue
-            if (
-                part_kind(self.parts[body].name) == 'P_Modul_30_Wippe'
-                and math.dist(after.at, b[1]) < 12.0
-            ):
+            ax, ay, az = a[1]
+            bx, by, bz = b[1]
+            adx, ady, adz = aax - bx, aay - by, aaz - bz
+            dist_a_sq = adx * adx + ady * ady + adz * adz
+            if dist_a_sq > far_sq:
+                bdx, bdy, bdz = bax - ax, bay - ay, baz - az
+                if bdx * bdx + bdy * bdy + bdz * bdz > far_sq:
+                    # Distant background bodies (e.g. another sector's planks) cannot be
+                    # reacting to the ball; do not stall every try waiting on them.
+                    continue
+            if is_wippe and dist_a_sq < wippe_sq:
                 # Do not force idle settles while the ball is actively tipping/riding a seesaw.
                 continue
-            if math.dist(a[1], b[1]) > STIR[0]:
+            ddx, ddy, ddz = ax - bx, ay - by, az - bz
+            if ddx * ddx + ddy * ddy + ddz * ddz > stir_pos_sq:
                 return True
-            ta, tb = (before.turns or {}).get(body), (after.turns or {}).get(body)
-            if ta and tb and max(abs(x - y) for x, y in zip(ta, tb)) > STIR[1]:
+            if not turns_loaded:
+                b_turns = before.turns or {}
+                a_turns = after.turns or {}
+                turns_loaded = True
+            ta, tb = b_turns.get(body), a_turns.get(body)
+            if ta and tb and (
+                abs(ta[0] - tb[0]) > stir_turn
+                or abs(ta[1] - tb[1]) > stir_turn
+                or abs(ta[2] - tb[2]) > stir_turn
+                or abs(ta[3] - tb[3]) > stir_turn
+                or abs(ta[4] - tb[4]) > stir_turn
+                or abs(ta[5] - tb[5]) > stir_turn
+                or abs(ta[6] - tb[6]) > stir_turn
+                or abs(ta[7] - tb[7]) > stir_turn
+                or abs(ta[8] - tb[8]) > stir_turn
+            ):
                 return True
         return False
 
@@ -1565,9 +2103,14 @@ class Seeker:
         itself (arms that turn once woken), and where it is tells no state
         from another; one that comes to a few (a plank that falls once woken)
         is part of the world the ball has made."""
+        switches = getattr(self, 'switches', ())
+        pushers = getattr(self, 'pushers', ())
         for body, there in node.key[4] - parent.key[4]:
             at = self.began[body][1]
-            if min(math.dist(at, parent.state.at), math.dist(at, node.state.at)) > PUSH_NEAR:
+            far = min(math.dist(at, parent.state.at), math.dist(at, node.state.at))
+            if there is not None and far > 120.0 and body not in switches and body not in pushers:
+                self.restless.add(body)
+            elif far > PUSH_NEAR:
                 seen = self.wandered.setdefault(body, set())
                 seen.add(there)
                 if len(seen) > WANDERS:
@@ -1672,27 +2215,36 @@ class Seeker:
         ordered_frame = sorted(pool, key=lambda n: (n.state.frame, -exit_proj(n)))
         chosen: list[Node] = [ordered_frame[0]]
         chosen_ids = {id(chosen[0])}
-        # Slot 2+: highest exit velocity aligned with the next sector's entry direction.
+        # Slot 2+: distinct ball first, then Pareto-nondominated higher exit velocity / distinct pose.
+        seen_balls = {chosen[0].state.ball}
+        for cand in ordered_frame[1:]:
+            if len(chosen) >= count:
+                break
+            if cand.state.ball not in seen_balls:
+                chosen.append(cand)
+                chosen_ids.add(id(cand))
+                seen_balls.add(cand.state.ball)
         ordered_vel = sorted(pool, key=lambda n: (-exit_proj(n), n.state.frame))
         for cand in ordered_vel:
             if len(chosen) >= count:
                 break
             if id(cand) in chosen_ids:
                 continue
+            cproj = exit_proj(cand)
+            dominated = any(
+                other.state.ball == cand.state.ball
+                and other.state.frame <= cand.state.frame
+                and exit_proj(other) >= cproj - 0.08
+                for other in chosen
+            )
+            if dominated:
+                continue
             distinct = all(
                 other.state.ball != cand.state.ball
-                or abs(exit_proj(cand) - exit_proj(other)) >= 0.06
-                or math.dist(cand.state.at, other.state.at) >= 1.5
-                or abs(cand.state.frame - other.state.frame) >= 8
+                or abs(cproj - exit_proj(other)) >= 0.08
                 for other in chosen
             )
             if distinct:
-                chosen.append(cand)
-                chosen_ids.add(id(cand))
-        for cand in ordered_frame:
-            if len(chosen) >= count:
-                break
-            if id(cand) not in chosen_ids:
                 chosen.append(cand)
                 chosen_ids.add(id(cand))
         return chosen
@@ -1907,6 +2459,14 @@ class Seeker:
             return cmd
         return None
 
+    def _root_doomed(self) -> bool:
+        """True when the root has yielded zero surviving states across 8+ rounds of 100% deaths."""
+        if self.racing or len(self.nodes) != 1 or self.root.rounds < 8 or self.tries < 64:
+            return False
+        came = self.root.came
+        total = sum(came.values())
+        return total >= 64 and came.get('lost', 0) + came.get('crashed', 0) == total
+
     def _commit_slot(self, slot: _ParentSlot) -> Node | None:
         """Commit one completed parent slot in deterministic attempt order, freeing discarded sims."""
         reached: Node | None = None
@@ -1928,7 +2488,7 @@ class Seeker:
             if processed < len(ordered):
                 discarded.extend(a.sim for a in ordered[processed:])
             if discarded:
-                _close_sims(discarded)
+                _close_sims(discarded, defer=True)
         if slot.node.held and not slot.node.spent:
             self._push(slot.node)
         return reached
@@ -1951,69 +2511,72 @@ class Seeker:
         next_log = self.tries + 1000
 
         def launch_next() -> None:
-            skipped: list[Node] = []
-            try:
-                while len(in_flight) < window and self.queue and self.tries < tries:
-                    taken = self._take(limit=1)
-                    if not taken:
-                        break
-                    node = taken[0]
-                    options = self.options(node)
-                    node.rounds += 1
-                    if not options:
-                        node.spent = self.racing
-                        if node.held and not node.spent:
-                            skipped.append(node)
-                        continue
-                    try:
-                        sim = self.sim_of(node)
-                    except (RuntimeError, OSError):
-                        if node is self.root:
-                            raise
-                        if node.sim is not None:
-                            node.sim.close()
-                            node.sim = None
-                        self._record_crashed(node)
-                        if node.held and not node.spent:
-                            skipped.append(node)
-                        continue
-                    valid = [opt for opt in options if opt[1]]
-                    if not valid:
-                        if node.held and not node.spent:
-                            skipped.append(node)
-                        continue
-                    try:
-                        children = sim.fork_and_submit_many(
-                            [given[0] for _, given, _, _, _ in valid]
+            for _ in range(4):
+                skipped: list[Node] = []
+                try:
+                    while len(in_flight) < window and self.queue and self.tries < tries:
+                        taken = self._take(limit=1)
+                        if not taken:
+                            break
+                        node = taken[0]
+                        options = self.options(node)
+                        node.rounds += 1
+                        if not options:
+                            node.spent = self.racing
+                            if node.held and not node.spent:
+                                skipped.append(node)
+                            continue
+                        try:
+                            sim = self.sim_of(node)
+                        except (RuntimeError, OSError):
+                            if node is self.root:
+                                raise
+                            if node.sim is not None:
+                                node.sim.close()
+                                node.sim = None
+                            self._record_crashed(node)
+                            if node.held and not node.spent:
+                                skipped.append(node)
+                            continue
+                        valid = [opt for opt in options if opt[1]]
+                        if not valid:
+                            if node.held and not node.spent:
+                                skipped.append(node)
+                            continue
+                        try:
+                            children = sim.fork_and_submit_many(
+                                [given[0] for _, given, _, _, _ in valid]
+                            )
+                        except (RuntimeError, OSError):
+                            self._record_crashed(node, len(valid))
+                            if node.held and not node.spent:
+                                skipped.append(node)
+                            continue
+                        slot = _ParentSlot(
+                            node=node,
+                            pending_count=len(valid),
+                            finished=[],
+                            restless=frozenset(getattr(self, 'restless', None) or ()),
                         )
-                    except (RuntimeError, OSError):
-                        self._record_crashed(node, len(valid))
-                        if node.held and not node.spent:
-                            skipped.append(node)
-                        continue
-                    slot = _ParentSlot(
-                        node=node,
-                        pending_count=len(valid),
-                        finished=[],
-                        restless=frozenset(getattr(self, 'restless', None) or ()),
-                    )
-                    for order_idx, ((label, given, way, family, ahead), copy) in enumerate(
-                        zip(valid, children), 1
-                    ):
-                        self.tries += 1
-                        pool_active[copy] = (
-                            slot,
-                            Try(
-                                node, label, [given[0]], copy, way=way, family=family,
-                                ahead=ahead, pending=list(given[1:]), order=order_idx,
-                            ),
-                        )
-                    for guide in self.guides.values():
-                        guide.tries = self.tries
-                    in_flight.append(slot)
-            finally:
-                for node in skipped:
-                    self._push(node)
+                        for order_idx, ((label, given, way, family, ahead), copy) in enumerate(
+                            zip(valid, children), 1
+                        ):
+                            self.tries += 1
+                            pool_active[copy] = (
+                                slot,
+                                Try(
+                                    node, label, [given[0]], copy, way=way, family=family,
+                                    ahead=ahead, pending=list(given[1:]), order=order_idx,
+                                ),
+                            )
+                        for guide in self.guides.values():
+                            guide.tries = self.tries
+                        in_flight.append(slot)
+                finally:
+                    for node in skipped:
+                        self._push(node)
+                if in_flight or not skipped:
+                    break
 
         try:
             launch_next()
@@ -2022,6 +2585,8 @@ class Seeker:
                     reached = self._commit_slot(in_flight.popleft())
                     if reached is not None:
                         return reached
+                    if self._root_doomed():
+                        return None
                     self._let_go()
                     next_log = self._log_progress(next_log)
                     # Refill the fixed window after committing this single head slot,
@@ -2040,7 +2605,7 @@ class Seeker:
                         to_close.append(attempt.sim)
                         slot.pending_count -= 1
                         current = None
-                        if ppool.broken or isinstance(err, ValueError):
+                        if ppool.broken or (isinstance(err, ValueError) and not _lost_try(err)):
                             if fatal_err is None:
                                 fatal_err = err
                         else:
@@ -2065,7 +2630,7 @@ class Seeker:
                     current = None
                 if to_close:
                     try:
-                        ppool.close_many(to_close)
+                        ppool.close_many(to_close, defer=True)
                     except Exception:
                         if fatal_err is None:
                             raise
@@ -2097,9 +2662,10 @@ class Seeker:
                 leftover.append(current.sim)
             if leftover:
                 try:
-                    _close_sims(leftover)
+                    _close_sims(leftover, defer=True)
                 except Exception:
                     pass
+            _flush_pool_releases(self.root_sim)
         return None
 
     def seek(
@@ -2208,7 +2774,7 @@ class Seeker:
                             if err is not None:
                                 to_close.append(attempt.sim)
                                 current = None
-                                if ppool.broken or isinstance(err, ValueError):
+                                if ppool.broken or (isinstance(err, ValueError) and not _lost_try(err)):
                                     if fatal_err is None:
                                         fatal_err = err
                                 else:
@@ -2328,6 +2894,8 @@ class Seeker:
                 on_round(decisions, self.nodes.values())
             if reached is not None:
                 return reached
+            if self._root_doomed():
+                return None
             self._let_go()
             next_log = self._log_progress(next_log)
         return None
@@ -2344,6 +2912,113 @@ class Seeker:
             return allowed is None or not state.ball or state.ball in allowed
         return False
 
+    def _shorten_guided_modes(
+        self,
+        state: State,
+        cells: float,
+        full_way: list[Point3],
+        full_conds: list[Flight | Lift | None],
+        full_cum: list[float],
+    ) -> list[tuple[str, str]]:
+        """Build shorten's (go, rush, cut, pace) commands from precomputed guide steps."""
+        k_end = min(len(full_conds), bisect_left(full_cum, cells + TAIL))
+        if k_end <= 0:
+            return []
+        on = (state.at[0], state.at[1] - BALL_UP, state.at[2])
+        gone, cut = 0.0, 0
+        flight = None
+        way_end = 1
+        for n in range(1, k_end + 1):
+            cond = full_conds[n - 1]
+            if isinstance(cond, Lift):
+                if gone < cells:
+                    pts_base = simplify([on] + full_way[:n])[1:]
+                    landing = full_way[n]
+                    distance = full_cum[n]
+                    frames = int(distance / SLOWEST) + SPARE + LIFT_WAIT
+                    out: list[tuple[str, str]] = []
+                    for rush, tag in ((False, 'go'), (True, 'rush'), (True, 'cut'), (False, 'pace')):
+                        clearance = LIFT_CLEARANCE[2 if rush else 1]
+                        height = min(cond.ceiling, cond.height + clearance)
+                        pts = [
+                            *pts_base,
+                            SteerPoint(cond.x, cond.z, height),
+                            SteerPoint(landing[0], landing[2], precision=False),
+                        ]
+                        out.append((tag, f'steer {frames} 0 {format_points(pts)}'))
+                    return out
+                break
+            if gone < cells:
+                if flight is None and isinstance(cond, Flight) and cond.speed >= EASY:
+                    flight = n, cond
+                gone = full_cum[n]
+                cut = n
+            way_end = n + 1
+        if cut == 0:
+            return []
+        seg_way = full_way[:way_end]
+        goal_pt = self.guide.goal
+        add_goal = (
+            way_end == k_end + 1
+            and (gone < cells or way_end - 1 == cut or math.dist(seg_way[-1], goal_pt) < 3.0)
+        )
+        at_end = (cut == way_end - 1)
+        frames = int(gone / SLOWEST) + SPARE
+
+        # Compute plain straight (tight=False) once, shared across go, rush, and pace.
+        pts_plain = simplify([on] + self.straight(on, seg_way[1 : cut + 1], tight=False))[1:]
+        ahead_plain = simplify(
+            [seg_way[cut]] + self.straight(seg_way[cut], seg_way[cut + 1 :], tight=False)
+        )[1:]
+        if flight is not None:
+            pts_go = self._flight_points(on, seg_way, flight[0], cut, state.velocity, flight[1])
+        else:
+            pts_go = pts_plain
+
+        def finish_cmd(
+            pts: list[SteerPoint], ahead: list[SteerPoint], *, rush: bool, pace: float,
+        ) -> str:
+            if add_goal:
+                goal_sp = SteerPoint(goal_pt[0], goal_pt[2])
+                if at_end:
+                    pts = [*pts, goal_sp]
+                    ahead = []
+                else:
+                    ahead = [*ahead, goal_sp]
+            all_pts = [*pts, *ahead]
+            if rush:
+                all_pts = [
+                    SteerPoint(p.x, p.z, p.y, -1, p.wait, p.precision, p.push)
+                    for p in all_pts
+                ]
+            paced = f'pace={pace:g} ' if pace != 1.0 else ''
+            return f'steer {frames} {len(ahead)} {paced}{format_points(all_pts)}'
+
+        # go and pace share exact points and formatting except for 'pace=1.55 '.
+        if add_goal:
+            goal_sp = SteerPoint(goal_pt[0], goal_pt[2])
+            if at_end:
+                go_all = [*pts_go, goal_sp]
+                go_ahead_len = 0
+            else:
+                go_all = [*pts_go, *ahead_plain, goal_sp]
+                go_ahead_len = len(ahead_plain) + 1
+        else:
+            go_all = [*pts_go, *ahead_plain]
+            go_ahead_len = len(ahead_plain)
+        go_fmt = format_points(go_all)
+        go_cmd = f'steer {frames} {go_ahead_len} {go_fmt}'
+        pace_cmd = f'steer {frames} {go_ahead_len} pace=1.55 {go_fmt}'
+        rush_cmd = finish_cmd(pts_plain, ahead_plain, rush=True, pace=1.0)
+
+        # cut uses tight=True.
+        pts_tight = simplify([on] + self.straight(on, seg_way[1 : cut + 1], tight=True))[1:]
+        ahead_tight = simplify(
+            [seg_way[cut]] + self.straight(seg_way[cut], seg_way[cut + 1 :], tight=True)
+        )[1:]
+        cut_cmd = finish_cmd(pts_tight, ahead_tight, rush=True, pace=1.0)
+        return [('go', go_cmd), ('rush', rush_cmd), ('cut', cut_cmd), ('pace', pace_cmd)]
+
     def shorten(self, goal: Node, passes: int = 3) -> Node:
         """A quicker way to the goal than the one found, if trying finds one:
         from each state on the way, the guide's way to a state a few steps
@@ -2356,6 +3031,7 @@ class Seeker:
             steps.insert(0, Step(node.label, node.commands))
             node = node.parent
         best = goal.state.frame
+        fast_guided = (type(self).guided is Seeker.guided and 'guided' not in self.__dict__)
         for _ in range(passes):
             # the way played once more, a copy of the game kept at each state
             sims = [self.root_sim.fork()]
@@ -2363,46 +3039,106 @@ class Seeker:
                 for step in steps[:-1]:
                     sim = sims[-1].fork()
                     sims.append(sim)
-                    for command in step.commands:
-                        sim.run(command)
+                    if isinstance(sim, PoolSim) and len(step.commands) > 1:
+                        sim.run_many(step.commands)
+                    else:
+                        for command in step.commands:
+                            sim.run(command)
                 found = []  # frame, first step replaced, steps
                 tried = []
+                seen_tried: set[tuple[int, int, str]] = set()
                 for i, sim in enumerate(sims):
                     state = sim.state
                     self.guide = self.guides.get(self.lies(self.moved(state)), self.base)
-                    way = self.guide.ahead(state.at, state.ball, 400.0)
-                    along = [0.0]
-                    for a, b in zip(way, way[1:]):
-                        along.append(along[-1] + math.dist(a, b))
+                    if fast_guided:
+                        steps_400 = self.guide.steps(state.at, state.ball, 400.0)
+                        if not steps_400:
+                            continue
+                        place = self.guide.place
+                        way = [place(steps_400[0][0])]
+                        along = [0.0]
+                        for step_s in steps_400:
+                            pt = place(step_s[1])
+                            along.append(along[-1] + math.dist(way[-1], pt))
+                            way.append(pt)
+                    else:
+                        way = self.guide.ahead(state.at, state.ball, 400.0)
+                        along = [0.0]
+                        for a, b in zip(way, way[1:]):
+                            along.append(along[-1] + math.dist(a, b))
+                    if len(way) < 2:
+                        continue
+                    targets: list[tuple[int, float]] = []
                     for skip in SKIPS:
                         j = i + skip
-                        if j > len(steps) or len(way) < 2:
+                        if j > len(steps):
                             break
                         if j == len(steps):
                             cells = along[-1] + 1.0
                         else:
                             to = sims[j].state.at
+                            tx, tz = to[0], to[2]
                             near = min(
                                 range(len(way)),
-                                key=lambda n: math.hypot(way[n][0] - to[0], way[n][2] - to[2]),
+                                key=lambda n: math.hypot(way[n][0] - tx, way[n][2] - tz),
                             )
-                            if math.hypot(way[near][0] - to[0], way[near][2] - to[2]) > OFF_WAY:
+                            if math.hypot(way[near][0] - tx, way[near][2] - tz) > OFF_WAY:
                                 continue
                             cells = along[near]
-                        if cells < 2.0:
-                            continue
-                        for rush, tight, pace, tag in (
-                            (False, False, 1.0, 'go'),
-                            (True, False, 1.0, 'rush'),
-                            (True, True, 1.0, 'cut'),
-                            (False, False, 1.55, 'pace'),
-                        ):
-                            made = self.guided(state, cells, rush=rush, tight=tight, pace=pace)
-                            if made:
+                        if cells >= 2.0:
+                            targets.append((j, cells))
+                    if not targets:
+                        continue
+                    if fast_guided:
+                        max_need = max(c for _, c in targets) + TAIL
+                        if max_need <= along[-1]:
+                            steps_ext = steps_400
+                            full_way = way
+                            full_cum = along
+                        else:
+                            steps_ext = self.guide.steps(state.at, state.ball, max_need)
+                            if not steps_ext:
+                                continue
+                            place = self.guide.place
+                            full_way = [place(steps_ext[0][0])]
+                            full_cum = [0.0]
+                            for step_s in steps_ext:
+                                pt = place(step_s[1])
+                                full_cum.append(full_cum[-1] + math.dist(full_way[-1], pt))
+                                full_way.append(pt)
+                        cond_fn = self.guide.condition
+                        full_conds = [cond_fn(s) for s in steps_ext]
+                        for j, cells in targets:
+                            for tag, cmd in self._shorten_guided_modes(
+                                state, cells, full_way, full_conds, full_cum,
+                            ):
+                                dedup = (i, j, cmd)
+                                if dedup in seen_tried:
+                                    continue
+                                seen_tried.add(dedup)
                                 label = f'{tag} {cells:.0f}'
-                                tried.append((i, j, [Step(label, (made[0],))] + steps[j:]))
-                for first in range(0, len(tried), self.at_once):
-                    chunk = tried[first : first + self.at_once]
+                                tried.append((i, j, [Step(label, (cmd,))] + steps[j:]))
+                    else:
+                        for j, cells in targets:
+                            for rush, tight, pace, tag in (
+                                (False, False, 1.0, 'go'),
+                                (True, False, 1.0, 'rush'),
+                                (True, True, 1.0, 'cut'),
+                                (False, False, 1.55, 'pace'),
+                            ):
+                                made = self.guided(state, cells, rush=rush, tight=tight, pace=pace)
+                                if made:
+                                    dedup = (i, j, made[0])
+                                    if dedup in seen_tried:
+                                        continue
+                                    seen_tried.add(dedup)
+                                    label = f'{tag} {cells:.0f}'
+                                    tried.append((i, j, [Step(label, (made[0],))] + steps[j:]))
+                chunk_size = (
+                    max(self.at_once, 256) if isinstance(sims[0], PoolSim) else self.at_once
+                )
+                for first in range(0, len(tried), chunk_size):
+                    chunk = tried[first : first + chunk_size]
                     group = []
                     going = []
                     try:

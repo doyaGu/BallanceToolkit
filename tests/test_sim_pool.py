@@ -606,6 +606,43 @@ class SimPoolTests(unittest.TestCase):
         sim.close()
         pool.close.assert_called_once()
 
+    def test_wait_sims_batches_zero_ref_releases_and_flushes_on_close_or_rebase(self):
+        from ballance.autoplay.pool import _Handle
+
+        pool = SimPool(None, 4)
+        pool.close = Mock()
+        calls = []
+
+        def fake_request(op, **args):
+            calls.append((op, args))
+            if op == 'submit_batch':
+                return dict(jobs=[dict(job=50 + i, worker=i) for i in range(len(args['items']))])
+            if op == 'wait_any':
+                return dict(
+                    results=[dict(job=args['jobs'][0], ok=True, node=201, state=snapshot(10))]
+                )
+            if op in ('release', 'release_batch'):
+                return {}
+            raise AssertionError((op, args))
+
+        pool.request = Mock(side_effect=fake_request)
+        sim = PoolSim(pool, snapshot(0), _Handle(100))
+        # fork() reuses cached immutable State without reparsing snapshot.
+        child = sim.fork()
+        self.assertIs(child.state, sim.state)
+        child.close()
+        # Submit on sim (whose handle 100 now has references=1) so wait_sims queues node 100.
+        pool.submit_sims([(sim, 'step 10 0')])
+        done = pool.wait_sims([sim])
+        self.assertEqual(len(done), 1)
+        # Deferred release is buffered rather than firing a 1-node RPC mid-loop.
+        self.assertEqual([op for op, _ in calls if op in ('release', 'release_batch')], [])
+        # Closing sim flushes buffered node 100 together with current handle 201 in one batch.
+        sim.close()
+        release_batches = [args['nodes'] for op, args in calls if op == 'release_batch']
+        self.assertEqual(release_batches, [[100, 201]])
+        pool.close.assert_called_once()
+
 
 @unittest.skipUnless(
     os.environ.get('NMO_TEST_PHYSICS') == '1'

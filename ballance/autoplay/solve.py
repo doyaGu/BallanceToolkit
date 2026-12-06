@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import heapq
 import math
+import random
 import time
 from collections import deque
 from collections.abc import Callable
@@ -59,7 +60,7 @@ from .pool import PoolSim
 from .search import nearest, neighbours
 from .seek import (
     AT_ONCE, EXIT_FRAME_MARGIN, TURN, DropBridge, LowerStack, Node, Objective, PressSwitch,
-    ReachFloor, Seeker, SlidePusher,
+    RaiseLift, ReachFloor, Seeker, SlidePusher,
 )
 from .seek import commands, labels
 from .sim import Sim
@@ -82,7 +83,14 @@ SWITCH_TRIES = 8000
 WEIGHT_TRIES = 2100
 PUSHER_TRIES = 4600
 GOAL_REACH = 6.0  # a guide's step this near a sector's goal marker passes it
+ARM_REACH = 4.0  # a rotating arm's end this near a drawbridge's plank knocks it
 BRIDGE_TRIES = 3600
+CLEAR_AGAIN = 2  # times a clearing that leaves the ball stuck is sought again
+NOWHERE_GAIN = 5.0  # a search that gets the ball no nearer than this got nowhere
+NOWHERE_LOST = 0.9  # a search that loses this share of its tries got nowhere
+LIFT_TRIES = 12000  # a lift may stand at the far end of its sector
+LIFT_WALL_OUT = 11.0  # how far from a lift's middle the ball rolls toward each wall
+LIFT_GATE_OUT = 13.0  # where before a lift's gate the ball comes in from
 MOMENTUM_TRIES = 3600
 RETURN_TRIES = 2600
 STACK_TRIES = 4000
@@ -251,28 +259,37 @@ def _select_sector_frontier(
     kept: list[_SectorCandidate] = [eligible[0]]
     kept_ids = {id(eligible[0])}
 
-    # Prefer highest exit velocity aligned with the next sector's entry direction.
+    # Prefer distinct ball first, then Pareto-nondominated higher exit velocity / distinct pose.
+    seen_balls = {kept[0].final_state.ball}
+    for cand in eligible[1:]:
+        if len(kept) >= width:
+            break
+        if cand.final_state.ball not in seen_balls:
+            kept.append(cand)
+            kept_ids.add(id(cand))
+            seen_balls.add(cand.final_state.ball)
+
     by_vel = sorted(eligible, key=lambda c: (-exit_proj(c), c.frame))
     for cand in by_vel:
         if len(kept) >= width:
             break
         if id(cand) in kept_ids:
             continue
+        cproj = exit_proj(cand)
+        dominated = any(
+            other.final_state.ball == cand.final_state.ball
+            and other.frame <= cand.frame
+            and exit_proj(other) >= cproj - 0.08
+            for other in kept
+        )
+        if dominated:
+            continue
         distinct = all(
             other.final_state.ball != cand.final_state.ball
-            or abs(exit_proj(cand) - exit_proj(other)) >= 0.06
-            or math.dist(cand.final_state.at, other.final_state.at) >= 1.5
-            or abs(cand.frame - other.frame) >= 8
+            or abs(cproj - exit_proj(other)) >= 0.08
             for other in kept
         )
         if distinct:
-            kept.append(cand)
-            kept_ids.add(id(cand))
-
-    for cand in eligible:
-        if len(kept) >= width:
-            break
-        if id(cand) not in kept_ids:
             kept.append(cand)
             kept_ids.add(id(cand))
 
@@ -341,12 +358,16 @@ class Solver:
         self.book = Book(book)
         self._ways: dict[frozenset, Ways] = {}
         self._regular_ways: dict[frozenset, Ways] = {}
+        self._fitted_ways: dict[tuple[int, frozenset], Ways] = {}
         self._idle_cache: dict[tuple, tuple[set[int], dict]] = {}
         self._goal_balls_cache: dict[int, frozenset[str] | None] = {}
         self._static_guides: dict[int, Guide] = {}
+        self._sector_templates: dict[tuple[int, str], list[tuple[Leg, State]]] = {}
         self._terrain_search = True
         self._pushers_at_hand = False  # push frames with the ball at hand where stone can't be had
         self._pushers_at_hand_help = False  # some on-route pusher would be pushed so
+        self._aids = False  # lower stacks met before mechanisms first; turn drawbridge arms
+        self._aids_help = False  # some stack or arm was used so
 
     @property
     def run_input(self) -> ResolvedRunInput:
@@ -473,9 +494,14 @@ class Solver:
         if key not in self._ways:
             fixed = [p for p in self.parts if p.name not in key]
             terrain, in_way, on_top = ground_with(self.scene, fixed, loose, full=self.ground)
+            base_ways = getattr(self, '_static_ways', None)
+            if base_ways is None and getattr(self, '_multi_sector', False):
+                self._static_ways = Ways(self.ground, self.fans, self.trafos)
+                base_ways = self._static_ways
             self._ways[key] = Ways(
                 terrain, self.fans, self.trafos, in_way, on_top,
                 [(part_kind(p.name), p.at) for p in loose],
+                base_ways=base_ways,
             )
         ways = self._ways[key]
         if self._terrain_search:
@@ -638,6 +664,7 @@ class Solver:
                 )
             else:
                 end = last or len(self.goals)
+                self._multi_sector = end > first
                 if beam_width > 1:
                     # The frontier owns the opening world and all subsequent branches.
                     opening, sim = sim, None
@@ -802,6 +829,7 @@ class Solver:
                 keep_k = 1 if is_last else beam_width
                 next_dir = None if is_last else self._next_sector_dir(sector)
                 next_frontier = []
+                self._sector_templates = {}
                 for entry_idx, entry in enumerate(frontier):
                     assert entry.sim is not None
                     at_checkpoint = bool(entry.legs and entry.legs[-1].sector == sector - 1)
@@ -819,6 +847,15 @@ class Solver:
                         )
                     finally:
                         entry.close()
+                    if exits and entry.final_state.ball:
+                        bucket = self._sector_templates.setdefault(
+                            (sector, entry.final_state.ball), []
+                        )
+                        for leg, _ in exits:
+                            if leg.commands:
+                                bucket.append((leg, entry.final_state))
+                        bucket.sort(key=lambda item: item[0].frames)
+                        del bucket[3:]
                     for leg, next_game in exits:
                         next_frontier.append(_SectorCandidate(
                             legs=entry.legs + [leg],
@@ -863,6 +900,7 @@ class Solver:
                 solution.frame = winner.frame
                 solution.final_state = winner.final_state
         finally:
+            self._sector_templates = {}
             for cand in frontier:
                 cand.close()
             for cand in next_frontier:
@@ -891,26 +929,43 @@ class Solver:
         if terrain_search and at_checkpoint and self._prefer_regular(sector, sim):
             preferred = False
             self.log('  prefer regular terrain guidance for this sector')
-        self._pushers_at_hand_help = False
+        self._pushers_at_hand_help = self._aids_help = False
         try:
-            for mode in (preferred, not preferred):
-                self._terrain_search = mode
-                if mode != preferred:
-                    self.log('  retry with slope and mechanism guidance' if mode else
-                             '  retry with regular terrain guidance')
-                found = search()
+            # The aids lead: they lower the stacks met before a mechanism first and
+            # turn the arms that drop drawbridges.  Where they found nothing to use,
+            # these passes are the usual ones.
+            self._aids = True
+            found = self._terrain_passes(preferred, search)
+            if found:
+                return found
+            self._aids = False
+            if self._aids_help:
+                # The usual passes, so a sector they solve is solved as before.
+                self.log('  retry without the stack and arm aids')
+                found = self._terrain_passes(preferred, search)
                 if found:
                     return found
+            self._terrain_search = preferred
             if self._pushers_at_hand_help:
-                # Only once the usual passes fail, so a sector they solve is solved as before.
-                self._terrain_search = preferred
                 self._pushers_at_hand = True
                 self.log('  retry pushing frames with the ball at hand')
                 return search() or None
             return None
         finally:
-            self._pushers_at_hand = False
+            self._pushers_at_hand = self._aids = False
             self._terrain_search = terrain_search or self._terrain_search
+
+    def _terrain_passes(self, preferred: bool, search: Callable[[], object]):
+        """Search under the preferred terrain guidance, then the alternate."""
+        for mode in (preferred, not preferred):
+            self._terrain_search = mode
+            if mode != preferred:
+                self.log('  retry with slope and mechanism guidance' if mode else
+                         '  retry with regular terrain guidance')
+            found = search()
+            if found:
+                return found
+        return None
 
     def _run_sector_attempt(
         self, sector: int, there: State, sim: Sim, tries: int, seeds: int, again: int,
@@ -939,12 +994,211 @@ class Solver:
                     break
         return goal
 
+    def _transplant_leg_candidates(
+        self, sector: int, sim: Sim, templates: list[tuple[Leg, State]], *,
+        keep_k: int, next_dir: tuple[float, float] | None, sure: bool,
+    ) -> list[tuple[Leg, Sim]]:
+        """Replay a sibling beam entry's solved route via fast pool probes before searching anew."""
+        if not isinstance(sim, PoolSim):
+            return []
+        began = time.time()
+        start = sim.state
+        goal_balls = None if sector >= len(self.goals) else self._sector_goal_balls(sector)
+
+        def arrived_ok(st: State) -> bool:
+            if st.deaths != start.deaths:
+                return False
+            if st.finished:
+                return True
+            if st.checkpoints > start.checkpoints:
+                return goal_balls is None or not st.ball or st.ball in goal_balls
+            return False
+
+        cp = self.ground.marks[self.goals[sector - 2]] if sector >= 2 else None
+        brake_cmd = f'steer {STOP} 0 {cp[0]:g},{cp[2]:g}' if cp is not None else None
+        variants: list[tuple[list[str], list[str], Leg]] = []
+        seen_cmds: set[tuple[str, ...]] = set()
+
+        def add_variant(cmds: list[str], lbls: list[str], tpl: Leg) -> None:
+            if not cmds:
+                return
+            key = tuple(cmds)
+            if key in seen_cmds:
+                return
+            seen_cmds.add(key)
+            variants.append((cmds, lbls, tpl))
+
+        for tpl_leg, _ in templates:
+            cmds = list(tpl_leg.commands)
+            lbls = list(tpl_leg.labels)
+            add_variant(cmds, lbls, tpl_leg)
+            if brake_cmd is not None and lbls:
+                if lbls[0] == 'wait for sector':
+                    rest_idx = 0
+                    while rest_idx < len(lbls) and lbls[rest_idx] == 'wait for sector':
+                        rest_idx += 1
+                    add_variant(
+                        [brake_cmd, *cmds],
+                        ['settle at checkpoint', *lbls],
+                        tpl_leg,
+                    )
+                    if rest_idx < len(cmds):
+                        add_variant(
+                            [brake_cmd, f'step {SWAP} 0', *cmds[rest_idx:]],
+                            ['settle at checkpoint', 'wait for sector', *lbls[rest_idx:]],
+                            tpl_leg,
+                        )
+                elif lbls[0] != 'settle at checkpoint':
+                    add_variant(
+                        [brake_cmd, *cmds],
+                        ['settle at checkpoint', *lbls],
+                        tpl_leg,
+                    )
+
+        if not variants:
+            return []
+
+        probe_reqs: list[tuple[Sim, list[str]]] = []
+        probe_map: list[tuple[int, bool]] = []
+        for idx, (cmds, _, _) in enumerate(variants):
+            probe_reqs.append((sim, cmds))
+            probe_map.append((idx, True))
+            if len(cmds) > 1:
+                probe_reqs.append((sim, cmds[:-1]))
+                probe_map.append((idx, False))
+        try:
+            states = sim.pool.probe_commands_many(probe_reqs)
+        except (RuntimeError, OSError, ValueError):
+            return []
+
+        full_st: dict[int, State] = {}
+        prev_st: dict[int, State] = {}
+        for (idx, is_full), st in zip(probe_map, states):
+            if is_full:
+                full_st[idx] = st
+            else:
+                prev_st[idx] = st
+
+        winners: list[tuple[int, list[str], list[str], Leg, State]] = []
+        for idx, (cmds, lbls, tpl_leg) in enumerate(variants):
+            st_end = full_st.get(idx)
+            if st_end is None or not arrived_ok(st_end):
+                continue
+            st_prev = prev_st.get(idx)
+            if st_prev is not None and arrived_ok(st_prev):
+                lo, hi = 1, len(cmds) - 1
+                best_k, best_st = hi, st_prev
+                while lo < hi:
+                    mid = (lo + hi) // 2
+                    try:
+                        mid_st = sim.pool.probe_commands_many([(sim, cmds[:mid])])[0]
+                    except (RuntimeError, OSError, ValueError):
+                        best_k = -1
+                        break
+                    if arrived_ok(mid_st):
+                        best_k, best_st = mid, mid_st
+                        hi = mid
+                    else:
+                        lo = mid + 1
+                if best_k <= 0:
+                    continue
+                winners.append((best_st.frame, cmds[:best_k], lbls[:best_k], tpl_leg, best_st))
+            else:
+                winners.append((st_end.frame, cmds, lbls, tpl_leg, st_end))
+
+        if not winners:
+            return []
+
+        # Pick up to keep_k diverse winning replays (fastest + highest aligned exit velocity).
+        def proj(st: State) -> float:
+            if next_dir is None:
+                return st.speed
+            return st.velocity[0] * next_dir[0] + st.velocity[2] * next_dir[1]
+
+        winners.sort(key=lambda item: (item[0], -proj(item[4])))
+        chosen = [winners[0]]
+        if keep_k > 1 and len(winners) > 1:
+            for cand in sorted(winners[1:], key=lambda item: (-proj(item[4]), item[0])):
+                if len(chosen) >= keep_k:
+                    break
+                if all(
+                    cand[1] != other[1]
+                    and (
+                        abs(proj(cand[4]) - proj(other[4])) >= 0.06
+                        or abs(cand[0] - other[0]) >= 8
+                    )
+                    for other in chosen
+                ):
+                    chosen.append(cand)
+
+        results: list[tuple[Leg, Sim]] = []
+        try:
+            for _, win_cmds, win_lbls, _, _ in chosen:
+                child = sim.fork()
+                try:
+                    child.run_many(win_cmds)
+                    if not arrived_ok(child.state):
+                        child.close()
+                        continue
+                except BaseException:
+                    child.close()
+                    raise
+                frames = child.state.frame - start.frame
+                sure_score = None
+                if sure and len(results) == 0 and win_cmds:
+                    chance = random.Random(1)
+                    offs = []
+                    for _ in range(SURE_OF):
+                        off = list(win_cmds)
+                        for at in sorted(
+                            chance.sample(range(len(off)), min(3, len(off))), reverse=True
+                        ):
+                            off.insert(at, f'step {chance.randint(1, 3)} 0')
+                        offs.append(off)
+                    try:
+                        sure_states = sim.pool.probe_commands_many([(sim, o) for o in offs])
+                        sure_score = sum(arrived_ok(st) for st in sure_states)
+                    except (RuntimeError, OSError, ValueError):
+                        sure_score = None
+                elapsed = time.time() - began
+                leg = Leg(
+                    sector, start.ball, win_cmds, win_lbls,
+                    frames, 0, elapsed, frames, frames, sure_score,
+                )
+                results.append((leg, child))
+        except BaseException:
+            for _, child in results:
+                child.close()
+            raise
+        if results:
+            best_leg = results[0][0]
+            self.log(
+                f'  transplanted route: {best_leg.frames} frames in {len(best_leg.labels)} steps; '
+                f'0 tries, {best_leg.seconds:.2f} s'
+                + (f' ({len(results)} exits)' if len(results) > 1 else '')
+                + (f'; sure {best_leg.sure} of {SURE_OF}' if best_leg.sure is not None else '')
+            )
+        return results
+
     def _find_leg_candidates(
         self, sector: int, sim: Sim, at_checkpoint: bool, *,
         tries: int, seeds: int, again_times: int, shorten: bool, sure: bool, race: bool,
         keep_k: int = 1, next_dir: tuple[float, float] | None = None,
     ) -> list[tuple[Leg, Sim]]:
         """Choose up to keep_k Pareto-diverse exits through one sector."""
+        templates = getattr(self, '_sector_templates', None)
+        if at_checkpoint and templates and sim.state.ball:
+            matched = [
+                item for item in templates.get((sector, sim.state.ball), ())
+                if abs(sim.state.speed - item[1].speed) < 0.20
+            ]
+            if matched:
+                transplanted = self._transplant_leg_candidates(
+                    sector, sim, matched, keep_k=keep_k, next_dir=next_dir,
+                    sure=sure and keep_k == 1,
+                )
+                if transplanted:
+                    return transplanted
         if keep_k <= 1:
             found = self._find_leg(
                 sector, sim, at_checkpoint, tries=tries, seeds=seeds,
@@ -1203,6 +1457,9 @@ class Solver:
             probe = Seeker.__new__(Seeker)
             probe.root_sim = sim
             probe.began = dict(there.bodies or sim.state.bodies or {})
+            probe.began_turns = dict(
+                getattr(there, 'turns', None) or getattr(sim.state, 'turns', None) or {}
+            )
             restless = probe._restless()
             cached = (restless, dict(probe.oscillators))
             self._idle_cache[key] = cached
@@ -1238,6 +1495,7 @@ class Solver:
             turn=self.turn,
             at_once=self.at_once,
             pipeline=self.pipeline,
+            ways_cache=self._fitted_ways,
         )
 
     def _direct_route_possible(self, sector: int, there: State, start: State) -> bool:
@@ -1297,11 +1555,75 @@ class Solver:
     def _mechanism_module(objective: PressSwitch | SlidePusher | DropBridge) -> str:
         if isinstance(objective, PressSwitch):
             part = objective.switch.part
-        elif isinstance(objective, DropBridge):
+        elif isinstance(objective, (DropBridge, RaiseLift)):
             part = objective.part
         else:
             part = objective.pusher.part
         return part.split(':', 1)[0]
+
+    @staticmethod
+    def _lifts(there: State, loose: dict[int, SceneObject], ways: Ways) -> list[RaiseLift]:
+        """The lifts (P_Modul_03) whose walls still stand round their floor:
+        the ball rolls out toward each wall from the floor's middle, and comes
+        in through the gate from the road before it."""
+        bodies = there.bodies or {}
+        modules: dict[str, dict[str, tuple[int, Point3]]] = {}
+        for body, part in loose.items():
+            if body in bodies and part.name.startswith('P_Modul_03'):
+                module, _, piece = part.name.partition(':')
+                modules.setdefault(module, {})[piece] = (body, bodies[body][1])
+        lifts = []
+        for module, pieces in sorted(modules.items()):
+            floor = next((v for k, v in pieces.items() if k.endswith('_Floor')), None)
+            gate = next((v[1] for k, v in pieces.items() if k.endswith('_Gate')), None)
+            walls = [v[1] for k, v in sorted(pieces.items()) if '_Wall' in k]
+            if floor is None or gate is None or not walls:
+                continue
+            body, (cx, cy, cz) = floor
+
+            def out(at: Point3, far: float) -> tuple[float, float]:
+                dx, dz = at[0] - cx, at[2] - cz
+                length = math.hypot(dx, dz) or 1.0
+                return cx + far * dx / length, cz + far * dz / length
+
+            gx, gz = out(gate, LIFT_GATE_OUT)
+            node = nearest(ways.ground, (gx, cy, gz), 3)
+            if node is None:
+                continue
+            entry = ways.place(node)
+            if math.hypot(entry[0] - gx, entry[2] - gz) > 3.5:
+                continue
+            lifts.append(RaiseLift(
+                f'{module}:P_Modul_03_Floor', body, (cx, cy, cz),
+                tuple(out(wall, LIFT_WALL_OUT) for wall in walls), entry,
+            ))
+        return lifts
+
+    @staticmethod
+    def _arm_paddle(hinge: Point3, ways: Ways, loose: dict[int, SceneObject]) -> Point3 | None:
+        """The far paddle of a rotating arm (P_Modul_17) whose near end reaches
+        over this drawbridge, on the floor of the road beneath it."""
+        for part in loose.values():
+            if part_kind(part.name) != 'Modul17_Dreharme':
+                continue
+            pts = [p for t in part.triangles for p in t.points]
+            if not pts:
+                continue
+
+            def across(p: Point3) -> float:
+                return math.hypot(p[0] - hinge[0], p[2] - hinge[2])
+
+            if across(min(pts, key=across)) > ARM_REACH:
+                continue
+            far = max(pts, key=across)
+            node = nearest(ways.ground, (far[0], min(p[1] for p in pts) - 1.0, far[2]), 3)
+            if node is None:
+                continue
+            at = ways.place(node)
+            if math.hypot(at[0] - far[0], at[2] - far[2]) > 3.5:
+                continue
+            return far[0], at[1], far[2]
+        return None
 
     def _drop_bridges(
         self, there: State, start: State, loose: dict[int, SceneObject], ways: Ways,
@@ -1329,6 +1651,12 @@ class Solver:
                 (min(p[2] for p in pts) + max(p[2] for p in pts)) / 2.0,
             )
             probe = DropBridge(part.name, body, hinge, (dx, dz))
+            paddle = self._arm_paddle(hinge, ways, loose)
+            if paddle is not None:
+                # The aids turn the arm rather than push the plank.
+                self._aids_help = True
+                if self._aids:
+                    probe = replace(probe, paddle=paddle)
             app_node = nearest(ways.ground, probe.approach, 3)
             if app_node is None or math.dist(ways.place(app_node), probe.approach) > 3.5:
                 continue
@@ -1425,6 +1753,12 @@ class Solver:
             for body, part in loose.items() if part.name in self.pushers
         )
         mechanisms.extend(self._drop_bridges(there, start, loose, ways))
+        lifts = self._lifts(there, loose, ways)
+        if lifts:
+            # The aids raise lifts by pushing their walls off.
+            self._aids_help = True
+            if self._aids:
+                mechanisms.extend(lifts)
         stacks = self._stacks(there, loose)
         mechanisms, stacks = self._filter_on_route(sector, there, start, mechanisms, stacks)
         goal = self.ground.marks[self.goals[sector - 1]]
@@ -1439,9 +1773,38 @@ class Solver:
         crates = self._crate_approaches(sector, there, start)
         pending: deque[Objective] = deque(self._order_mechanisms(there, start, mechanisms))
         # A lower stone can complete a road to the next stack's crate.
-        pending.extend(sorted(stacks, key=lambda goal: (goal.crate[1], math.dist(goal.crate, start.at))))
+        ordered_stacks = sorted(stacks, key=lambda goal: (goal.crate[1], math.dist(goal.crate, start.at)))
+        early = self._stacks_before_mechanisms(ways, start, mechanisms, ordered_stacks)
+        if early:
+            # A stack met before a mechanism: the aids lower it first.
+            self._aids_help = True
+            if self._aids:
+                pending.extendleft(reversed(early))
+                ordered_stacks = [stack for stack in ordered_stacks if stack not in early]
+        pending.extend(ordered_stacks)
         pending.extend(crates)
         return pending, stacks, crates
+
+    @staticmethod
+    def _stacks_before_mechanisms(
+        ways: Ways, start: State, mechanisms: list[PressSwitch | SlidePusher | DropBridge],
+        stacks: list[LowerStack],
+    ) -> list[LowerStack]:
+        """The stacks the guide reaches sooner than some mechanism.  A stone
+        standing on its crate can block the way on, as Ballance_Sample's
+        P_Modul_34 stands in the run-up to the climb behind it."""
+        if not stacks or not mechanisms:
+            return []
+
+        def cost(goal: PressSwitch | SlidePusher | DropBridge | LowerStack) -> float:
+            guide = Guide(ways, goal.approach, goal_ball=goal.material)
+            guide.start_from(start.at, start.ball)
+            return guide.remaining(start.at, start.ball)
+
+        furthest = max((c for c in map(cost, mechanisms) if c < NOWHERE), default=None)
+        if furthest is None:
+            return []
+        return [stack for stack in stacks if cost(stack) < furthest]
 
     def _portfolio(
         self, sector: int, there: State, sim: Sim, tries: int, seeds: int, at_checkpoint: bool,
@@ -1458,11 +1821,35 @@ class Solver:
             fast = self._try_direct(sector, there, sim, min(tries, RETRY_TRIES))
             if fast is not None:
                 return fast
+        prev_aids_help = getattr(self, '_aids_help', False)
         run = self._try_mechanisms(
             sector, there, sim, tries, at_checkpoint, prepared=(pending, stacks, crates),
         )
         if run is not None:
             return run
+        if getattr(self, '_aids', False) and getattr(self, '_aids_help', False):
+            # Aids modified the mechanism plan and failed; try the original mechanism plan
+            # before burning full multi-seed mechanism-free search budgets.
+            self._aids = False
+            try:
+                self.log('  retry mechanisms without stack and arm aids')
+                run = self._try_mechanisms(sector, there, sim, tries, at_checkpoint)
+            finally:
+                self._aids = True
+                self._aids_help = prev_aids_help or getattr(self, '_aids_help', False)
+            if run is not None:
+                return run
+        if not getattr(self, '_pushers_at_hand', False) and getattr(self, '_pushers_at_hand_help', False):
+            # Stone is unavailable before the sector goal; retry pushing frames with the
+            # ball at hand before burning full multi-seed mechanism-free search budgets.
+            self._pushers_at_hand = True
+            try:
+                self.log('  retry mechanisms pushing frames with the ball at hand')
+                run = self._try_mechanisms(sector, there, sim, tries, at_checkpoint)
+            finally:
+                self._pushers_at_hand = False
+            if run is not None:
+                return run
         run = self._try_momentum(sector, there, sim, min(tries, MOMENTUM_TRIES))
         if run is not None:
             return run
@@ -1538,7 +1925,8 @@ class Solver:
                 math.dist(
                     p,
                     m.switch.pedal if isinstance(m, PressSwitch)
-                    else m.hinge if isinstance(m, DropBridge) else m.start,
+                    else m.hinge if isinstance(m, DropBridge)
+                    else m.centre if isinstance(m, RaiseLift) else m.start,
                 ) < 15.0
                 for p in path
             )
@@ -1548,6 +1936,22 @@ class Solver:
             if any(math.dist(p, s.crate) < 15.0 for p in path)
         ]
         return keep_mech, keep_stacks
+
+    def _checkpoint_entry_lost(self, before: State, after: State) -> bool:
+        """Whether coasting at a checkpoint killed the ball or dropped it off the platform."""
+        if after.deaths != before.deaths or after.checkpoints != before.checkpoints or not after.ball:
+            return True
+        if after.velocity[1] < -0.15 or after.at[1] < before.at[1] - 4.0:
+            return True
+        ground_map = getattr(self, 'ground', None)
+        if ground_map is not None and hasattr(ground_map, 'layers'):
+            node = nearest(ground_map, after.at, 2)
+            if node is None:
+                return True
+            floor_y = ground_map.layers[(node[0], node[1])][node[2]]
+            if abs((after.at[1] - BALL_UP) - floor_y) > 3.5:
+                return True
+        return False
 
     def _try_mechanisms(
         self, sector: int, there: State, sim: Sim, tries: int, at_checkpoint: bool,
@@ -1565,27 +1969,45 @@ class Solver:
         before: list[str] = []
         spent = 0
         cleared_any = False
+        stopped_short = False
         progress = 0
         deferred: dict[int, int] = {}
+        # Each clearing, with the game before it, so a clearing that leaves the ball
+        # where nothing gets on can be sought again with another seed.
+        cleared: list[tuple[Objective, Sim, int, int]] = []
+        seeds: dict[int, int] = {}
         try:
             if at_checkpoint:
                 # Levelinit can reuse a mechanism's body ID in the incoming sector.
                 # Start these objectives after that sector's bodies have appeared.
-                entry = sim.fork()
-                if stacks or crates:
-                    x, _, z = self.ground.marks[self.goals[sector - 2]]
-                    command = f'steer {STOP} 0 {x:g},{z:g}'
-                    entry.run(command)
-                    approach.append(command)
-                    before.append('settle at checkpoint')
-                while entry.state.frame < there.frame:
-                    command = f'step {there.frame - entry.state.frame} 0'
-                    state = entry.run(command)
-                    if state.deaths != sim.state.deaths or state.checkpoints != sim.state.checkpoints:
-                        return None
-                    approach.append(command)
-                    before.append('wait for sector')
-                if entry.state.deaths != sim.state.deaths or not entry.state.ball:
+                # If coasting drops a fast exit off the platform, retry after braking at checkpoint.
+                settled_modes = (True,) if (stacks or crates) else (False, True)
+                ready = False
+                for brake in settled_modes:
+                    if entry is not sim:
+                        entry.close()
+                    entry = sim.fork()
+                    approach.clear()
+                    before.clear()
+                    failed = False
+                    if brake and sector >= 2:
+                        x, _, z = self.ground.marks[self.goals[sector - 2]]
+                        command = f'steer {STOP} 0 {x:g},{z:g}'
+                        entry.run(command)
+                        approach.append(command)
+                        before.append('settle at checkpoint')
+                    while entry.state.frame < there.frame:
+                        command = f'step {there.frame - entry.state.frame} 0'
+                        state = entry.run(command)
+                        if state.deaths != sim.state.deaths or state.checkpoints != sim.state.checkpoints:
+                            failed = True
+                            break
+                        approach.append(command)
+                        before.append('wait for sector')
+                    if not failed and not self._checkpoint_entry_lost(sim.state, entry.state):
+                        ready = True
+                        break
+                if not ready:
                     return None
             while pending:
                 objective = pending.popleft()
@@ -1607,6 +2029,7 @@ class Solver:
                 budget = min(budget, limit)
                 goal = None
                 skipped_unreachable = 0
+                stuck = True  # every search of it got nowhere from where the ball was
                 for index, action in enumerate(search.actions):
                     weighted = isinstance(action, (PressSwitch, SlidePusher)) and action.weight is not None
                     cap = min(budget, WEIGHT_TRIES) if weighted else budget
@@ -1619,7 +2042,9 @@ class Solver:
                     if not isinstance(action, ReachFloor) and self._mechanism_unreachable(guide, entry.state):
                         skipped_unreachable += 1
                         continue
-                    seeker = self._seeker(sector, there, entry, 0, guide=guide, objective=action)
+                    seeker = self._seeker(
+                        sector, there, entry, seeds.get(id(objective), 0), guide=guide, objective=action,
+                    )
                     goal = None
                     try:
                         if bridge_return and self._unreachable_return(seeker, guide, entry.state):
@@ -1630,6 +2055,7 @@ class Solver:
                         spent += seeker.tries
                         budget -= seeker.tries
                         if goal is None:
+                            stuck = stuck and getattr(self, '_aids', False) and self._got_nowhere(seeker)
                             self._report_failure(seeker)
                             if budget <= 0:
                                 break
@@ -1676,6 +2102,26 @@ class Solver:
                         self.log(f'  continue from cleared {part}')
                         continue
                     if (
+                        stuck and cleared
+                        and seeds.get(id(cleared[-1][0]), 0) < CLEAR_AGAIN
+                        and tries * 3 // 4 - spent >= RETRY_TRIES
+                    ):
+                        # Where the last clearing left the ball nothing gets on: clear it again.
+                        last, before_it, approached, labelled = cleared.pop()
+                        seeds[id(last)] = seeds.get(id(last), 0) + 1
+                        self.log(
+                            f'  nothing gets on from where {self._mechanism_name(last)} left the ball;'
+                            f' clear it again'
+                        )
+                        if entry is not sim:
+                            entry.close()
+                        entry = before_it
+                        del approach[approached:], before[labelled:]
+                        pending.appendleft(objective)
+                        pending.appendleft(last)
+                        progress += 1
+                        continue
+                    if (
                         id(objective) not in deferred
                         and tries * 3 // 4 - spent >= min(RETRY_TRIES, tries // 4)
                         and any(id(other) not in deferred for other in pending)
@@ -1686,10 +2132,13 @@ class Solver:
                         continue
                     if cleared_any:
                         self.log(f'  stop mechanisms after {part}; continue with cleared state')
+                        stopped_short = True
                         break
                     return None
-                if entry is not sim:
-                    entry.close()
+                cleared.append((
+                    objective, entry, len(approach) - len(commands(goal)),
+                    len(before) - len(labels(goal)),
+                ))
                 entry = continue_from
                 cleared_any = True
                 progress += 1
@@ -1716,6 +2165,8 @@ class Solver:
                 # Preserve real goal-search budget after clearing mechanisms rather than
                 # starving continuation and discarding the cleared world state.
                 final_budget = max(tries - spent, tries * 3 // 4)
+                if stopped_short and getattr(self, '_aids', False) and getattr(self, '_aids_help', False):
+                    final_budget = min(final_budget, RETRY_TRIES)
                 attempt.goal = seeker.seek(max(1, final_budget))
                 if attempt.goal is not None:
                     return attempt
@@ -1725,8 +2176,37 @@ class Solver:
                 if attempt.goal is None:
                     attempt.close()
         finally:
+            for _, before_it, _, _ in cleared:
+                if before_it is not sim and before_it is not entry:
+                    before_it.close()
             if entry is not sim:
                 entry.close()
+
+    def _mechanism_name(self, objective: Objective) -> str:
+        return getattr(objective, 'part', None) or self._mechanism_module(objective)
+
+    @staticmethod
+    def _got_nowhere(seeker: Seeker) -> bool:
+        """No state the search reached is nearer the goal, or nearly every try lost the ball."""
+        best = min((node.left for node in seeker.nodes.values()), default=seeker.root.left)
+        if best >= seeker.root.left - NOWHERE_GAIN:
+            return True
+        tried = lost = 0
+        for node in seeker.nodes.values():
+            tried += sum(node.came.values())
+            lost += node.came.get('lost', 0) + node.came.get('crashed', 0)
+        if tried > 0 and lost >= NOWHERE_LOST * tried:
+            return True
+        root_state = getattr(seeker.root, 'state', None)
+        if root_state is not None and tried >= 500 and len(seeker.nodes) <= 80 and lost >= 0.65 * tried:
+            origin = root_state.at
+            if all(
+                getattr(node, 'state', None) is not None
+                and math.dist(node.state.at, origin) < 15.0
+                for node in seeker.nodes.values()
+            ):
+                return True
+        return False
 
     def _mechanism_search(
         self, objective: Objective, there: State, start: State,
@@ -1749,6 +2229,8 @@ class Solver:
             return _MechanismSearch(objective.part, 'stack', ways, actions, STACK_TRIES)
         if isinstance(objective, DropBridge):
             return _MechanismSearch(objective.part, 'drawbridge', ways, [objective], BRIDGE_TRIES)
+        if isinstance(objective, RaiseLift):
+            return _MechanismSearch(objective.part, 'lift', ways, [objective], LIFT_TRIES)
         actions = self._mechanism_actions(objective, there)
         if isinstance(objective, PressSwitch):
             return _MechanismSearch(objective.switch.part, 'switch', ways, actions, SWITCH_TRIES)

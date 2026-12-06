@@ -65,6 +65,95 @@ class State:
         return (self.velocity[0] ** 2 + self.velocity[2] ** 2) ** 0.5
 
 
+_decode_json = json.JSONDecoder().decode
+
+
+def non_ball_bodies_key(state: State) -> str | None:
+    """Return a canonical raw-JSON key for all non-Ball bodies if raw JSON is available."""
+    d = state.__dict__
+    cached = d.get('_non_ball_raw')
+    if cached is not None:
+        return cached
+    raw = d.get('_raw_bodies')
+    if not isinstance(raw, str):
+        return None
+    marker = ',"Ball_'
+    pos = raw.find(marker)
+    if pos < 0:
+        d['_non_ball_raw'] = raw
+        return raw
+    parts: list[str] = []
+    cur = 0
+    n = len(raw)
+    while pos >= 0:
+        open_br = raw.rfind('[', cur, pos)
+        close_br = raw.find(']', pos)
+        if open_br < 0 or close_br < 0:
+            return None
+        if open_br > cur and raw[open_br - 1] == ',':
+            parts.append(raw[cur : open_br - 1])
+            cur = close_br + 1
+        elif close_br + 1 < n and raw[close_br + 1] == ',':
+            parts.append(raw[cur:open_br])
+            cur = close_br + 2
+        else:
+            parts.append(raw[cur:open_br])
+            cur = close_br + 1
+        pos = raw.find(marker, cur)
+    parts.append(raw[cur:])
+    key = ''.join(parts)
+    d['_non_ball_raw'] = key
+    return key
+
+
+class _LazyBodies:
+    """Non-data descriptor: decodes State.bodies once on first access and caches in __dict__."""
+
+    def __get__(self, obj: State | None, owner: type | None = None):
+        if obj is None:
+            return None
+        d = obj.__dict__
+        raw = d.get('_raw_bodies')
+        if isinstance(raw, str):
+            non_ball_bodies_key(obj)
+            raw = _decode_json(raw)
+            d['_raw_bodies'] = raw
+        val = None if raw is None else {b[0]: (b[1], (b[2], b[3], b[4])) for b in raw}
+        d['bodies'] = val
+        if 'turns' in d:
+            d.pop('_raw_bodies', None)
+        return val
+
+
+class _LazyTurns:
+    """Non-data descriptor: decodes State.turns once on first access and caches in __dict__."""
+
+    def __get__(self, obj: State | None, owner: type | None = None):
+        if obj is None:
+            return None
+        d = obj.__dict__
+        raw = d.get('_raw_bodies')
+        if isinstance(raw, str):
+            non_ball_bodies_key(obj)
+            raw = _decode_json(raw)
+            d['_raw_bodies'] = raw
+        if raw and len(raw[0]) >= 14:
+            val = {
+                b[0]: (b[5], b[6], b[7], b[8], b[9], b[10], b[11], b[12], b[13])
+                for b in raw
+            }
+        else:
+            val = None
+        d['turns'] = val
+        if 'bodies' in d:
+            d.pop('_raw_bodies', None)
+        return val
+
+
+State.bodies = _LazyBodies()  # type: ignore[assignment]
+State.turns = _LazyTurns()  # type: ignore[assignment]
+
+
 @dataclass(frozen=True)
 class Probe:
     """Where holding keys and steering on left a copy of the game."""
@@ -95,24 +184,28 @@ class Probe:
 def read_state(line: str | dict[str, Any]) -> State:
     doc = json.loads(line) if isinstance(line, str) else line
     play, ball = doc['gameplay'], doc.get('ball')
-    bodies = doc.get('bodies')
+    raw_bodies = doc.get('bodies')
     grounded = play.get('grounded')
     camera = doc.get('camera')
-    return State(
-        frame=doc['frame'],
-        deaths=play['deaths'],
-        checkpoints=play['checkpoints'],
-        finished=play['finished'],
-        ball=ball['name'].replace('Ball_', '') if ball else '',
-        at=tuple(ball['position']) if ball else (0.0, 0.0, 0.0),
-        velocity=tuple(ball['velocity']) if ball else (0.0, 0.0, 0.0),
-        bodies=(None if bodies is None else {b[0]: (b[1], (b[2], b[3], b[4])) for b in bodies}),
-        next=doc['steer']['next'] if 'steer' in doc else None,
-        turns=({b[0]: tuple(b[5:14]) for b in bodies} if bodies and len(bodies[0]) >= 14 else None),
-        grounded=tuple(grounded) if grounded is not None else None,
-        camera=tuple(camera) if camera is not None and len(camera) == 4 else None,
-        keys=int(doc.get('keys', 0)),
-    )
+    st = State.__new__(State)
+    d = st.__dict__
+    d['frame'] = doc['frame']
+    d['deaths'] = play['deaths']
+    d['checkpoints'] = play['checkpoints']
+    d['finished'] = play['finished']
+    d['ball'] = ball['name'].replace('Ball_', '') if ball else ''
+    d['at'] = tuple(ball['position']) if ball else (0.0, 0.0, 0.0)
+    d['velocity'] = tuple(ball['velocity']) if ball else (0.0, 0.0, 0.0)
+    d['next'] = doc['steer']['next'] if 'steer' in doc else None
+    d['grounded'] = tuple(grounded) if grounded is not None else None
+    d['camera'] = tuple(camera) if camera is not None and len(camera) == 4 else None
+    d['keys'] = int(doc.get('keys', 0))
+    if raw_bodies is None:
+        d['bodies'] = None
+        d['turns'] = None
+    else:
+        d['_raw_bodies'] = raw_bodies
+    return st
 
 
 def stage_runtime_files(work: Path, runtime_files: Sequence[tuple[str, Path]]) -> None:

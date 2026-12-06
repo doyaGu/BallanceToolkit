@@ -106,14 +106,38 @@ def clearance(ground: Terrain) -> dict[Node, float]:
 def nearest(ground: Terrain, p: Point3, reach: int = 4) -> Node | None:
     """The node nearest a point, within reach cells of it."""
     i, j = math.floor(p[0] / CELL), math.floor(p[2] / CELL)
-    best = None
-    for di in range(-reach, reach + 1):
-        for dj in range(-reach, reach + 1):
-            for k, h in enumerate(ground.layers.get((i + di, j + dj), [])):
-                d = math.hypot(di, dj) + abs(h - p[1]) * 0.5
-                if best is None or d < best[0]:
-                    best = (d, (i + di, j + dj, k))
-    return best[1] if best else None
+    layers_get = ground.layers.get
+    py = p[1]
+    best_d = math.inf
+    best_node: Node | None = None
+    here = layers_get((i, j))
+    if here:
+        for k, h in enumerate(here):
+            d = abs(h - py) * 0.5
+            if d < best_d:
+                best_d = d
+                best_node = (i, j, k)
+        if best_d < 1.0:
+            return best_node
+    max_r = reach if best_d >= reach else min(reach, math.ceil(best_d))
+    hypot = math.hypot
+    best_d = math.inf
+    best_node = None
+    for di in range(-max_r, max_r + 1):
+        ci = i + di
+        for dj in range(-max_r, max_r + 1):
+            hs = layers_get((ci, j + dj))
+            if not hs:
+                continue
+            hd = hypot(di, dj)
+            if hd >= best_d:
+                continue
+            for k, h in enumerate(hs):
+                d = hd + abs(h - py) * 0.5
+                if d < best_d:
+                    best_d = d
+                    best_node = (ci, j + dj, k)
+    return best_node
 
 
 def find_path(
