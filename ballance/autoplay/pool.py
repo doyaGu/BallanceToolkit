@@ -248,6 +248,7 @@ class SimPool(PoolConnection):
         self.workers = workers
         self.branches = 0
         self._pending_releases: list[int] = []
+        self._supports_bodies_flag = True
 
     def _flush_releases(self, extra_nodes=()):
         pending = getattr(self, '_pending_releases', None)
@@ -304,6 +305,19 @@ class SimPool(PoolConnection):
     def submit_batch(self, items):
         if not items:
             return []
+        has_bodies = any('bodies' in item for item in items)
+        if has_bodies:
+            if not getattr(self, '_supports_bodies_flag', True):
+                items = [{k: v for k, v in item.items() if k != 'bodies'} for item in items]
+            else:
+                try:
+                    return self.request('submit_batch', items=items)['jobs']
+                except ValueError as exc:
+                    if not self.broken and "'invalid_request'" in str(exc):
+                        self._supports_bodies_flag = False
+                        items = [{k: v for k, v in item.items() if k != 'bodies'} for item in items]
+                        return self.request('submit_batch', items=items)['jobs']
+                    raise
         return self.request('submit_batch', items=items)['jobs']
 
     def wait_any(self, jobs):
@@ -317,7 +331,7 @@ class SimPool(PoolConnection):
                 self.broken = True
         return results
 
-    def submit_sims(self, pairs):
+    def submit_sims(self, pairs, *, bodies: bool = True):
         """Submit the next advance command for each idle PoolSim in one batch RPC."""
         if not pairs:
             return
@@ -340,8 +354,13 @@ class SimPool(PoolConnection):
                 sim.send(command)
         if not batch:
             return
+        use_omit = not bodies and getattr(self, '_supports_bodies_flag', True)
         items = [
-            dict(action='advance', node=sim.handle.node, commands=[command])
+            (
+                dict(action='advance', node=sim.handle.node, commands=[command], bodies=False)
+                if use_omit
+                else dict(action='advance', node=sim.handle.node, commands=[command])
+            )
             for sim, command in batch
         ]
         jobs = self.submit_batch(items)
@@ -507,7 +526,7 @@ class SimPool(PoolConnection):
                     break
         return results
 
-    def probe_commands_many(self, requests):
+    def probe_commands_many(self, requests, *, bodies: bool = True):
         """Run many (sim, commands) speculative probes in one pool batch RPC.
 
         Each request executes commands against the branch's current state without
@@ -531,12 +550,28 @@ class SimPool(PoolConnection):
                 source_nodes[sid] = node
             resolved.append((node, cmd_list))
         if self.workers <= 1:
-            return [
-                _state(self.request('probe', node=node, commands=cmd_list)['state'])
-                for node, cmd_list in resolved
-            ]
+            out = []
+            for node, cmd_list in resolved:
+                if not bodies and getattr(self, '_supports_bodies_flag', True):
+                    try:
+                        reply = self.request('probe', node=node, commands=cmd_list, bodies=False)
+                    except ValueError as exc:
+                        if not self.broken and "'invalid_request'" in str(exc):
+                            self._supports_bodies_flag = False
+                            reply = self.request('probe', node=node, commands=cmd_list)
+                        else:
+                            raise
+                else:
+                    reply = self.request('probe', node=node, commands=cmd_list)
+                out.append(_state(reply['state']))
+            return out
+        use_omit = not bodies and getattr(self, '_supports_bodies_flag', True)
         items = [
-            dict(action='probe', node=node, commands=cmd_list)
+            (
+                dict(action='probe', node=node, commands=cmd_list, bodies=False)
+                if use_omit
+                else dict(action='probe', node=node, commands=cmd_list)
+            )
             for node, cmd_list in resolved
         ]
         results = [None] * len(resolved)
@@ -655,7 +690,7 @@ class PoolSim:
         source.references += 1
         return PoolSim(self.pool, self.latest, source, state=self.state)
 
-    def fork_and_submit_many_seqs(self, command_seqs):
+    def fork_and_submit_many_seqs(self, command_seqs, *, bodies: bool = True):
         """Fork one child per non-empty command sequence, running each in one C advance job."""
         if not command_seqs:
             return []
@@ -677,8 +712,13 @@ class PoolSim:
                 self.pool.close_many(children)
                 raise
             return children
+        use_omit = not bodies and getattr(self.pool, '_supports_bodies_flag', True)
         items = [
-            dict(action='advance', node=source.node, commands=seq)
+            (
+                dict(action='advance', node=source.node, commands=seq, bodies=False)
+                if use_omit
+                else dict(action='advance', node=source.node, commands=seq)
+            )
             for seq in normalized
         ]
         jobs = self.pool.submit_batch(items)
@@ -690,9 +730,11 @@ class PoolSim:
             children.append(child)
         return children
 
-    def fork_and_submit_many(self, commands_list):
+    def fork_and_submit_many(self, commands_list, *, bodies: bool = True):
         """Fork one child per command and launch all of them in a single batch RPC."""
-        return self.fork_and_submit_many_seqs([[command] for command in commands_list])
+        return self.fork_and_submit_many_seqs(
+            [[command] for command in commands_list], bodies=bodies,
+        )
 
     def send(self, command):
         if self.closed:

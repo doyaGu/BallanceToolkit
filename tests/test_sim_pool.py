@@ -643,6 +643,42 @@ class SimPoolTests(unittest.TestCase):
         self.assertEqual(release_batches, [[100, 201]])
         pool.close.assert_called_once()
 
+    def test_bodies_false_falls_back_cleanly_on_older_pool_cli(self):
+        pool = SimPool(None, 4)
+        pool.close = Mock()
+        seen_items = []
+
+        def fake_exchange(op, **args):
+            if op == 'root':
+                return dict(ok=True, node=1, state=snapshot(0))
+            if op == 'submit_batch':
+                items = args['items']
+                seen_items.append(items)
+                if any('bodies' in it for it in items):
+                    return dict(ok=False, error='invalid_request')
+                return dict(ok=True, jobs=[dict(job=10 + i, worker=0) for i in range(len(items))])
+            if op == 'wait_any':
+                return dict(
+                    ok=True,
+                    results=[dict(job=j, ok=True, state=snapshot(j)) for j in args['jobs']],
+                )
+            return dict(ok=True)
+
+        pool.exchange = Mock(side_effect=fake_exchange)
+        parent = PoolSim(pool, snapshot(0))
+        states = pool.probe_commands_many([(parent, ['step 2 0'])], bodies=False)
+        self.assertEqual([s.frame for s in states], [10])
+        self.assertFalse(pool._supports_bodies_flag)
+        # First call tried bodies=False, second retried without bodies; subsequent calls omit it.
+        self.assertEqual(seen_items[0][0].get('bodies'), False)
+        self.assertNotIn('bodies', seen_items[1][0])
+        states2 = pool.probe_commands_many([(parent, ['step 3 0'])], bodies=False)
+        self.assertEqual([s.frame for s in states2], [10])
+        self.assertEqual(len(seen_items), 3)
+        self.assertNotIn('bodies', seen_items[2][0])
+        parent.close()
+        pool.close.assert_called_once()
+
 
 @unittest.skipUnless(
     os.environ.get('NMO_TEST_PHYSICS') == '1'

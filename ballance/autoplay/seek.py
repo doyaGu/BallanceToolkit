@@ -3145,8 +3145,10 @@ class Seeker:
                         if isinstance(sims[0], PoolSim):
                             pool = sims[0].pool
                             root_deaths = self.root.state.deaths
+                            need_bodies = self.objective is not None
                             states = pool.probe_commands_many(
-                                [(sims[i], [rest[0].commands[0]]) for i, _, rest in chunk]
+                                [(sims[i], [rest[0].commands[0]]) for i, _, rest in chunk],
+                                bodies=need_bodies,
                             )
                             going_specs: list[tuple[int, int, list[Step]]] = []
                             for (i, j, rest), state in zip(chunk, states):
@@ -3167,7 +3169,9 @@ class Seeker:
                                     (sims[i], [c for s in rest for c in s.commands])
                                     for i, _, rest in going_specs
                                 ]
-                                tail_states = pool.probe_commands_many(tail_reqs)
+                                tail_states = pool.probe_commands_many(
+                                    tail_reqs, bodies=need_bodies,
+                                )
                                 verify_specs = [
                                     (i, rest)
                                     for (i, _, rest), st in zip(going_specs, tail_states)
@@ -3185,7 +3189,8 @@ class Seeker:
                                         for i, items in by_parent.items():
                                             if pool.workers > 1:
                                                 copies = sims[i].fork_and_submit_many(
-                                                    [cmds[0] for _, cmds in items]
+                                                    [cmds[0] for _, cmds in items],
+                                                    bodies=need_bodies,
                                                 )
                                                 for copy, (rest, cmds) in zip(copies, items):
                                                     copy.queued.extend(cmds[1:])
@@ -3201,7 +3206,7 @@ class Seeker:
                                     except BaseException:
                                         _close_sims([copy for copy, _ in plays])
                                         raise
-                                    results = self._read_many(plays)
+                                    results = self._read_many(plays, bodies=need_bodies)
                                     for (i, rest), came in zip(play_meta, results):
                                         if came and came[0] < best - BETTER:
                                             found.append((came[0], i, rest[: came[1]]))
@@ -3298,7 +3303,7 @@ class Seeker:
         return found or None
 
     def _read_many(
-        self, plays: list[tuple[Sim, list[Step]]],
+        self, plays: list[tuple[Sim, list[Step]]], *, bodies: bool = True,
     ) -> list[tuple[int, int] | None]:
         """Read several independent pipelined plays concurrently and close every sim."""
         queues = [
@@ -3339,7 +3344,7 @@ class Seeker:
                                 next_submits.append((sim, sim.queued.popleft()))
                                 active_pool[sim] = idx
                     if next_submits:
-                        ppool.submit_sims(next_submits)
+                        ppool.submit_sims(next_submits, bodies=bodies)
             else:
                 while pending:
                     next_pending = []
@@ -3379,8 +3384,10 @@ class Seeker:
             if isinstance(self.root_sim, PoolSim) and offs:
                 cmd_lists = [[c for step in off for c in step.commands] for off in offs]
                 if all(cmd_lists):
+                    need_bodies = self.objective is not None
                     states = self.root_sim.pool.probe_commands_many(
-                        [(self.root_sim, cmds) for cmds in cmd_lists]
+                        [(self.root_sim, cmds) for cmds in cmd_lists],
+                        bodies=need_bodies,
                     )
                     root_deaths = self.root.state.deaths
                     passed = 0
@@ -3394,14 +3401,19 @@ class Seeker:
                         for off in verify:
                             cmds = [c for step in off for c in step.commands]
                             if self.root_sim.pool.workers > 1:
-                                copy = self.root_sim.fork_and_submit_many([cmds[0]])[0]
+                                copy = self.root_sim.fork_and_submit_many(
+                                    [cmds[0]], bodies=need_bodies,
+                                )[0]
                                 copy.queued.extend(cmds[1:])
                             else:
                                 copy = self.root_sim.fork()
                                 for cmd in cmds:
                                     copy.send(cmd)
                             plays.append((copy, off))
-                        passed += sum(result is not None for result in self._read_many(plays))
+                        passed += sum(
+                            result is not None
+                            for result in self._read_many(plays, bodies=need_bodies)
+                        )
                     return passed
             for off in offs:
                 copy = self.root_sim.fork()
