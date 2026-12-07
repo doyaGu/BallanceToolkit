@@ -57,7 +57,14 @@ from .objectives import (
     subgoal_satisfied,
 )
 from .pool import PoolSim
-from .regions import INF_BREAKS, SectorBallPlan, plan_level_balls
+from .regions import (
+    INF_BREAKS,
+    SectorBallPlan,
+    default_finish_balls,
+    describe_next_break,
+    plan_level_balls,
+    propose_shortcuts,
+)
 from .search import nearest, neighbours
 from .seek import (
     AT_ONCE, EXIT_FRAME_MARGIN, TURN, DropBridge, LowerStack, Node, Objective, PressSwitch,
@@ -98,6 +105,8 @@ STACK_TRIES = 4000
 SURE_OF = 12  # plays a little off a way is tried with
 SAME_PART = 3.0  # a body this near a part of its name is that part
 CARRYOVER_GAP = 300.0  # next-sector cost excess that marks an arrival ball soft-locked
+SHORTCUT_PROBE_TRIES = 600  # Stage-1 landing probe budget per shortcut proposal
+MIN_SHORTCUT_GAIN_FRAMES = 15  # minimum frame saving required to accept a shortcut route
 
 
 @dataclass(frozen=True)
@@ -156,6 +165,21 @@ class Leg:
     sure: int | None = None  # of SURE_OF plays a little off, how many still arrived
 
 
+@dataclass(frozen=True, slots=True)
+class ShortcutReport:
+    """Outcome of probing one static shortcut proposal against the physics simulator."""
+
+    sector: int
+    kind: str
+    ball: str
+    launch_at: Point3
+    land_at: Point3
+    est_saved_cost: float
+    status: str  # 'won' | 'missed_landing' | 'missed_goal' | 'slower' | 'no_anchor'
+    saved_frames: int = 0
+    tries: int = 0
+
+
 @dataclass
 class Solution:
     level: int | Path
@@ -167,6 +191,7 @@ class Solution:
     final_state: State | None = None
 
     goal_results: list[GoalResult] = field(default_factory=list)
+    shortcut_reports: list[ShortcutReport] = field(default_factory=list)
 
     def commands(self) -> list[str]:
         return self.opening + [c for leg in self.legs for c in leg.commands]
@@ -339,6 +364,73 @@ def _is_number(level: object) -> bool:
     return isinstance(level, int) and not isinstance(level, bool)
 
 
+def _densify_route_anchors(
+    commands_list: list[str],
+    states: list[State],
+    *,
+    ways: Ways | None = None,
+    step_dist: float = 5.0,
+) -> tuple[list[tuple[Point3, str]], list[int]]:
+    """Densify `(position, ball)` anchors along a replayed leg, mapping each sample to command index."""
+    points: list[tuple[Point3, str]] = []
+    cmd_map: list[int] = []
+    if not states:
+        return points, cmd_map
+    for idx, cmd in enumerate(commands_list):
+        s0 = states[idx]
+        s1 = states[idx + 1]
+        ball = s0.ball or s1.ball
+        waypoints: list[tuple[float, float]] = [(s0.at[0], s0.at[2])]
+        if cmd.startswith('steer '):
+            parts = cmd.split(None, 3)
+            if len(parts) == 4:
+                for tok in parts[3].split(';'):
+                    coords = tok.split(',', 2)
+                    if len(coords) >= 2:
+                        try:
+                            wx, wz = float(coords[0]), float(coords[1])
+                        except ValueError:
+                            continue
+                        waypoints.append((wx, wz))
+        waypoints.append((s1.at[0], s1.at[2]))
+        y0, y1 = s0.at[1], s1.at[1]
+        seg_lens = [
+            math.hypot(waypoints[k + 1][0] - waypoints[k][0], waypoints[k + 1][1] - waypoints[k][1])
+            for k in range(len(waypoints) - 1)
+        ]
+        total_len = sum(seg_lens)
+        gone = 0.0
+        points.append((s0.at, ball))
+        cmd_map.append(idx)
+        for k, slen in enumerate(seg_lens):
+            if slen <= 1e-6:
+                continue
+            n_sub = max(1, int(slen // step_dist))
+            ax, az = waypoints[k]
+            bx, bz = waypoints[k + 1]
+            for m in range(1, n_sub + 1):
+                if k == len(seg_lens) - 1 and m == n_sub:
+                    continue
+                frac = m / n_sub
+                px = ax + (bx - ax) * frac
+                pz = az + (bz - az) * frac
+                t_all = (gone + slen * frac) / total_len if total_len > 1e-6 else 0.0
+                py = y0 + (y1 - y0) * t_all
+                if ways is not None:
+                    sn = nearest(ways.ground, (px, py - BALL_UP, pz), 2)
+                    if sn is not None:
+                        sh = ways.place(sn)[1] + BALL_UP
+                        if abs(sh - py) <= 10.0:
+                            py = sh
+                points.append(((px, py, pz), ball))
+                cmd_map.append(idx)
+            gone += slen
+    last = states[-1]
+    points.append((last.at, last.ball))
+    cmd_map.append(len(commands_list))
+    return points, cmd_map
+
+
 class Solver:
     def __init__(
         self,
@@ -374,6 +466,7 @@ class Solver:
         self._fitted_ways: dict[tuple[int, frozenset], Ways] = {}
         self._idle_cache: dict[tuple, tuple[set[int], dict]] = {}
         self._goal_balls_cache: dict[int, frozenset[str] | None] = {}
+        self._dp_min_sector: int = 1
         self._static_guides: dict[int, Guide] = {}
         self._sector_templates: dict[tuple[int, str], list[tuple[Leg, State]]] = {}
         self._terrain_search = True
@@ -536,13 +629,16 @@ class Solver:
         cache[sector] = guide
         return guide
 
-    def _ball_plan(self) -> SectorBallPlan | None:
-        cached = getattr(self, '_ball_plan_cache', None)
-        if cached is not None:
-            return cached
+    def _ball_plan(self, *, min_sector: int | None = None) -> SectorBallPlan | None:
         goals = getattr(self, 'goals', ())
         if not goals:
             return None
+        raw_min = getattr(self, '_dp_min_sector', 1) if min_sector is None else min_sector
+        want = max(1, min(len(goals), raw_min))
+        cached = getattr(self, '_ball_plan_cache', None)
+        cached_min = getattr(self, '_ball_plan_min_sector', len(goals) + 1)
+        if cached is not None and cached_min <= want:
+            return cached
         if not hasattr(self, '_static_ways'):
             if 'ground' not in self.__dict__ and not hasattr(self, 'game'):
                 return None
@@ -553,8 +649,10 @@ class Solver:
             goals,
             carryover_gap=CARRYOVER_GAP,
             join_break_slack=1,
+            min_sector=want,
         )
         self._ball_plan_cache = plan
+        self._ball_plan_min_sector = want
         return plan
 
     def _sector_goal_balls(self, sector: int) -> frozenset[str] | None:
@@ -565,15 +663,21 @@ class Solver:
         cache = getattr(self, '_goal_balls_cache', None)
         if cache is not None and sector in cache:
             return cache[sector]
-        plan = self._ball_plan()
-        allowed = plan.allowed_exit_balls.get(sector) if plan is not None else None
+        if sector == len(goals):
+            allowed = default_finish_balls(goals)
+        else:
+            want = min(sector, getattr(self, '_dp_min_sector', sector))
+            plan = self._ball_plan(min_sector=want)
+            allowed = plan.allowed_exit_balls.get(sector) if plan is not None else None
         if cache is not None:
             cache[sector] = allowed
         return allowed
 
     def guide(self, sector: int, state: State, *, retry: bool = False) -> Guide:
-        ways, goal = self.ways(state), self.ground.marks[self.goals[sector - 1]]
+        # Resolve DP constraints first so non-final single-sector runs build _static_ways once
+        # and let self.ways(state) derive sector Ways incrementally via base_ways.
         goal_balls = self._sector_goal_balls(sector)
+        ways, goal = self.ways(state), self.ground.marks[self.goals[sector - 1]]
         if goal_balls is not None:
             candidate = (
                 Guide(ways, goal, flight_doubt=0.0, goal_balls=goal_balls)
@@ -640,6 +744,7 @@ class Solver:
         shorten: bool = True, sure: bool = True, race: bool = True, again_times: int = 1,
         seeds: int = 1, sector_beam: int | None = None,
         *, plan: GoalPlan | None = None, search_marker_sectors: bool = False,
+        shortcuts: int = 0,
     ) -> Solution:
         """Seeks sectors first to last (the level's end), each with up to
         tries; stops at the first with no way found, or, with on, goes on
@@ -676,6 +781,7 @@ class Solver:
         else:
             sim = self._start(first, ball)
         opening_cp = sim.state.checkpoints
+        self._shortcut_reports: list[ShortcutReport] = []
         solution = Solution(self.level, list(sim.opening), frame=sim.state.frame, final_state=sim.state)
         try:
             if plan:
@@ -691,6 +797,7 @@ class Solver:
             else:
                 end = last or len(self.goals)
                 self._multi_sector = end > first
+                self._dp_min_sector = first
                 if beam_width > 1:
                     # The frontier owns the opening world and all subsequent branches.
                     opening, sim = sim, None
@@ -708,6 +815,7 @@ class Solver:
                         shorten=shorten,
                         sure=sure,
                         race=race,
+                        shortcuts=shortcuts,
                     )
                 self._terrain_search = True
                 self._terrain_search = first <= end and self._needs_material_change(first, sim)
@@ -745,6 +853,7 @@ class Solver:
                             shorten=shorten,
                             sure=sure,
                             race=race,
+                            shortcuts=shortcuts,
                         )
                     )
                     if target is not None:
@@ -792,6 +901,7 @@ class Solver:
         finally:
             if sim is not None:
                 sim.close()
+        solution.shortcut_reports = list(self._shortcut_reports)
         return solution
 
     def _needs_sector_search(self, goal: SemanticSubgoal, state: State, sector: int) -> bool:
@@ -840,7 +950,7 @@ class Solver:
     def _solve_sector_beam(
         self, solution: Solution, sim: Sim, ball: str, first: int, end: int, beam_width: int, *,
         on: bool, tries: int, seeds: int, again_times: int,
-        shorten: bool, sure: bool, race: bool,
+        shorten: bool, sure: bool, race: bool, shortcuts: int = 0,
     ) -> Solution:
         """Carry up to beam_width Pareto-diverse exits across sector boundaries."""
         frontier: list[_SectorCandidate] = [
@@ -869,7 +979,7 @@ class Solver:
                         exits = self._find_leg_candidates(
                             sector, entry.sim, at_checkpoint, tries=tries, seeds=seeds,
                             again_times=again_times, shorten=shorten, sure=sure, race=race,
-                            keep_k=keep_k, next_dir=next_dir,
+                            keep_k=keep_k, next_dir=next_dir, shortcuts=shortcuts,
                         )
                     finally:
                         entry.close()
@@ -910,7 +1020,11 @@ class Solver:
                 for cand in frontier:
                     cand.close()
                 total_exits = len(next_frontier)
-                plan = None if is_last else self._ball_plan()
+                plan = (
+                    None
+                    if is_last
+                    else self._ball_plan(min_sector=min(sector, getattr(self, '_dp_min_sector', sector)))
+                )
                 ball_rank = plan.tail_value.get(sector + 1) if plan is not None else None
                 frontier = _select_sector_frontier(
                     next_frontier, keep_k, next_dir=next_dir, ball_rank=ball_rank,
@@ -935,6 +1049,7 @@ class Solver:
                 cand.close()
             for cand in next_frontier:
                 cand.close()
+        solution.shortcut_reports = list(getattr(self, '_shortcut_reports', ()))
         return solution
 
     def _prefer_regular(self, sector: int, sim: Sim) -> bool:
@@ -1213,7 +1328,7 @@ class Solver:
     def _find_leg_candidates(
         self, sector: int, sim: Sim, at_checkpoint: bool, *,
         tries: int, seeds: int, again_times: int, shorten: bool, sure: bool, race: bool,
-        keep_k: int = 1, next_dir: tuple[float, float] | None = None,
+        keep_k: int = 1, next_dir: tuple[float, float] | None = None, shortcuts: int = 0,
     ) -> list[tuple[Leg, Sim]]:
         """Choose up to keep_k Pareto-diverse exits through one sector."""
         templates = getattr(self, '_sector_templates', None)
@@ -1233,6 +1348,7 @@ class Solver:
             found = self._find_leg(
                 sector, sim, at_checkpoint, tries=tries, seeds=seeds,
                 again_times=again_times, shorten=shorten, sure=sure, race=race,
+                shortcuts=shortcuts,
             )
             return [found] if found is not None else []
         res = self._with_terrain_fallback(
@@ -1243,6 +1359,22 @@ class Solver:
                 keep_k=keep_k, next_dir=next_dir,
             ),
         )
+        if res and shortcuts > 0:
+            better = self._try_shortcuts(
+                sector, sim, res[0][0], limit=shortcuts, shorten=shorten, sure=sure,
+            )
+            if better is not None:
+                cands = [
+                    _SectorCandidate([lg], gm, gm.state.frame, gm.state.finished, gm.state)
+                    for lg, gm in (better, *res)
+                ]
+                kept = _select_sector_frontier(cands, keep_k, next_dir=next_dir)
+                out: list[tuple[Leg, Sim]] = []
+                for cand in kept:
+                    assert cand.sim is not None
+                    out.append((cand.legs[0], cand.sim))
+                    cand.sim = None
+                return out
         return res or []
 
     def _search_leg_many(
@@ -1294,7 +1426,7 @@ class Solver:
                     attempt.close()
             if not collected:
                 assert failure is not None
-                self._report_failure(failure)
+                self._report_failure(failure, sector=sector)
                 return []
             kept = _select_sector_frontier(collected, keep_k, next_dir=next_dir)
             collected = []
@@ -1366,15 +1498,228 @@ class Solver:
     def _find_leg(
         self, sector: int, sim: Sim, at_checkpoint: bool, *,
         tries: int, seeds: int, again_times: int, shorten: bool, sure: bool, race: bool,
+        shortcuts: int = 0,
     ) -> tuple[Leg, Sim] | None:
         """Choose a way through one sector and return the game at its goal."""
-        return self._with_terrain_fallback(
+        found = self._with_terrain_fallback(
             sector, sim, at_checkpoint,
             lambda: self._search_leg(
                 sector, sim, at_checkpoint, tries=tries, seeds=seeds,
                 again_times=again_times, shorten=shorten, sure=sure, race=race,
             ),
         )
+        if found is not None and shortcuts > 0:
+            better = self._try_shortcuts(
+                sector, sim, found[0], limit=shortcuts, shorten=shorten, sure=sure,
+            )
+            if better is not None:
+                found[1].close()
+                return better
+        return found
+
+    def _try_shortcuts(
+        self,
+        sector: int,
+        sim: Sim,
+        incumbent_leg: Leg,
+        *,
+        limit: int,
+        probe_budget: int = SHORTCUT_PROBE_TRIES,
+        shorten: bool = True,
+        sure: bool = True,
+    ) -> tuple[Leg, Sim] | None:
+        """Probe top-`limit` static shortcut proposals from `incumbent_leg` using bounded searches."""
+        if limit <= 0 or not incumbent_leg.commands:
+            return None
+        began = time.time()
+        start = sim.state
+        there = self._bodies(sim)
+        ways = self.ways(there)
+        goal_at = self.ground.marks[self.goals[sector - 1]]
+        goal_balls = self._sector_goal_balls(sector)
+        base_guide = Guide(ways, goal_at, book=self.book, goal_balls=goal_balls)
+        reports = getattr(self, '_shortcut_reports', None)
+        if reports is None:
+            reports = []
+            self._shortcut_reports = reports
+
+        # 1) Replay incumbent commands once to capture command-boundary states.
+        walk_states: list[State] = [start]
+        walk = sim.fork()
+        try:
+            for cmd in incumbent_leg.commands:
+                walk_states.append(walk.run(cmd))
+        finally:
+            walk.close()
+
+        route_pts, sample_to_cmd = _densify_route_anchors(
+            incumbent_leg.commands, walk_states, ways=ways,
+        )
+        proposals = propose_shortcuts(ways, base_guide, route_pts, limit=limit)
+        if not proposals:
+            return None
+
+        def arrived_ok(st: State) -> bool:
+            if st.deaths != start.deaths:
+                return False
+            if st.finished:
+                return goal_balls is None or not st.ball or st.ball in goal_balls
+            if st.checkpoints > start.checkpoints:
+                return goal_balls is None or not st.ball or st.ball in goal_balls
+            return False
+
+        best_frames = incumbent_leg.frames
+        winner: tuple[Leg, Sim] | None = None
+        try:
+            for prop in proposals:
+                s_idx = min(max(0, prop.route_step_index), len(sample_to_cmd) - 1)
+                cmd_idx = max(0, min(sample_to_cmd[s_idx], len(incumbent_leg.commands) - 1))
+                prefix_cmds = incumbent_leg.commands[:cmd_idx]
+                prefix_lbls = incumbent_leg.labels[:cmd_idx]
+                branch = sim.fork()
+                s1: Seeker | None = None
+                land_sim: Sim | None = None
+                s2: Seeker | None = None
+                try:
+                    if prefix_cmds:
+                        branch.run_many(prefix_cmds)
+                    if (
+                        branch.state.deaths != start.deaths
+                        or branch.state.checkpoints != start.checkpoints
+                        or branch.state.finished
+                        or not branch.state.ball
+                    ):
+                        reports.append(ShortcutReport(
+                            sector, prop.kind, prop.ball, prop.launch_at, prop.land_at,
+                            prop.est_saved_cost, 'no_anchor',
+                        ))
+                        continue
+                    land_guide = Guide(ways, prop.land_at, flight_doubt=0.0)
+                    obj = ReachFloor(
+                        f'shortcut:{prop.kind}', prop.land_at, None, radius=6.0,
+                    )
+                    s1 = self._seeker(sector, there, branch, 0, guide=land_guide, objective=obj)
+                    hit = s1.seek(probe_budget)
+                    t1 = s1.tries
+                    if hit is None:
+                        reports.append(ShortcutReport(
+                            sector, prop.kind, prop.ball, prop.launch_at, prop.land_at,
+                            prop.est_saved_cost, 'missed_landing', tries=t1,
+                        ))
+                        continue
+                    mid_cmds = commands(hit)
+                    mid_lbls = labels(hit)
+                    land_sim = s1.sim_of(hit).fork()
+                    s1.close()
+                    s1 = None
+
+                    direct_done = arrived_ok(land_sim.state)
+                    if direct_done:
+                        tail_cmds: list[str] = []
+                        tail_lbls: list[str] = []
+                        t2 = 0
+                        end_sim = land_sim
+                        land_sim = None
+                    else:
+                        so_far = land_sim.state.frame - start.frame
+                        if so_far >= best_frames - MIN_SHORTCUT_GAIN_FRAMES:
+                            reports.append(ShortcutReport(
+                                sector, prop.kind, prop.ball, prop.launch_at, prop.land_at,
+                                prop.est_saved_cost, 'slower',
+                                saved_frames=incumbent_leg.frames - so_far, tries=t1,
+                            ))
+                            continue
+                        fin_guide = Guide(
+                            ways, goal_at, flight_doubt=0.0, goal_balls=goal_balls,
+                        )
+                        s2 = self._seeker(sector, there, land_sim, 0, guide=fin_guide)
+                        done = s2.seek(max(probe_budget * 3, 1800))
+                        t2 = s2.tries
+                        if done is None or not arrived_ok(done.state):
+                            reports.append(ShortcutReport(
+                                sector, prop.kind, prop.ball, prop.launch_at, prop.land_at,
+                                prop.est_saved_cost, 'missed_goal', tries=t1 + t2,
+                            ))
+                            continue
+                        if shorten:
+                            s2.close(keep=done)
+                            shorter = s2.shorten(done)
+                            if shorter is not done:
+                                if done.sim is not None:
+                                    done.sim.close()
+                                    done.sim = None
+                                done = shorter
+                        tail_cmds = commands(done)
+                        tail_lbls = labels(done)
+                        end_sim = done.sim
+                        done.sim = None
+                        if end_sim is None:
+                            end_sim = s2.sim_of(done).fork()
+
+                    try:
+                        new_frames = end_sim.state.frame - start.frame
+                        saved = incumbent_leg.frames - new_frames
+                        if not arrived_ok(end_sim.state) or new_frames > best_frames - MIN_SHORTCUT_GAIN_FRAMES:
+                            reports.append(ShortcutReport(
+                                sector, prop.kind, prop.ball, prop.launch_at, prop.land_at,
+                                prop.est_saved_cost, 'slower', saved_frames=saved, tries=t1 + t2,
+                            ))
+                            end_sim.close()
+                            continue
+                        full_cmds = prefix_cmds + mid_cmds + tail_cmds
+                        full_lbls = prefix_lbls + mid_lbls + tail_lbls
+                        sure_score: int | None = None
+                        if sure and full_cmds and isinstance(sim, PoolSim):
+                            chance = random.Random(1)
+                            offs = []
+                            for _ in range(SURE_OF):
+                                off = list(full_cmds)
+                                for at_i in sorted(
+                                    chance.sample(range(len(off)), min(3, len(off))), reverse=True
+                                ):
+                                    off.insert(at_i, f'step {chance.randint(1, 3)} 0')
+                                offs.append(off)
+                            try:
+                                sure_states = sim.pool.probe_commands_many([(sim, o) for o in offs])
+                                sure_score = sum(arrived_ok(st) for st in sure_states)
+                            except (RuntimeError, OSError, ValueError):
+                                sure_score = None
+                        new_leg = Leg(
+                            sector, start.ball, full_cmds, full_lbls,
+                            new_frames, incumbent_leg.tries + t1 + t2,
+                            incumbent_leg.seconds + (time.time() - began),
+                            incumbent_leg.found, new_frames, sure_score,
+                        )
+                        if winner is not None:
+                            winner[1].close()
+                        winner = (new_leg, end_sim)
+                        best_frames = new_frames
+                        reports.append(ShortcutReport(
+                            sector, prop.kind, prop.ball, prop.launch_at, prop.land_at,
+                            prop.est_saved_cost, 'won', saved_frames=saved, tries=t1 + t2,
+                        ))
+                        self.log(
+                            f'  shortcut won [{prop.kind}]: {new_frames} frames '
+                            f'(saved {saved}f, est {prop.est_saved_cost:.0f}, {t1 + t2} tries)'
+                            + (f'; sure {sure_score} of {SURE_OF}' if sure_score is not None else '')
+                        )
+                    except BaseException:
+                        if winner is None or winner[1] is not end_sim:
+                            end_sim.close()
+                        raise
+                finally:
+                    if s2 is not None:
+                        s2.close()
+                    if land_sim is not None:
+                        land_sim.close()
+                    if s1 is not None:
+                        s1.close()
+                    branch.close()
+        except BaseException:
+            if winner is not None:
+                winner[1].close()
+            raise
+        return winner
 
     def _search_leg(
         self, sector: int, sim: Sim, at_checkpoint: bool, *,
@@ -1412,7 +1757,7 @@ class Solver:
                         attempt.close()
             if best is None:
                 assert failure is not None
-                self._report_failure(failure)
+                self._report_failure(failure, sector=sector)
                 return None
             attempt, leg = best
             if sure:
@@ -1451,7 +1796,7 @@ class Solver:
             goal.state.frame - start.frame, attempt.prior_tries + seeker.tries, 0.0, found, raced,
         )
 
-    def _report_failure(self, seeker: Seeker) -> None:
+    def _report_failure(self, seeker: Seeker, *, sector: int | None = None) -> None:
         nearest = sorted(seeker.nodes.values(), key=lambda node: node.left)
         near, guide = nearest[0], seeker.guide
         x, y, z = near.state.at
@@ -1464,6 +1809,23 @@ class Solver:
             f'({x:.0f}, {y:.0f}, {z:.0f}) as {near.state.ball}, before '
             + ' '.join('/'.join(str(p) for p in kind) for kind in ahead[:5])
         )
+        if near.state.ball and hasattr(guide, 'ways'):
+            rid, rsize, nxt_brk = describe_next_break(guide, near.state.at, near.state.ball)
+            parts_diag: list[str] = []
+            if rid is not None:
+                parts_diag.append(f'region {rid} ({rsize} cells)')
+            if nxt_brk is not None:
+                near_str = f', near {list(nxt_brk.near_parts)}' if nxt_brk.near_parts else ''
+                parts_diag.append(
+                    f'next break {nxt_brk.src_region}->{nxt_brk.dst_region} '
+                    f'(gap {nxt_brk.horiz_gap:.1f}, dy {nxt_brk.delta_y:+.1f}{near_str})'
+                )
+            if sector is not None:
+                allowed = self._sector_goal_balls(sector)
+                if allowed is not None:
+                    parts_diag.append(f'dp exit balls {sorted(allowed)}')
+            if parts_diag:
+                self.log('  diag: ' + '; '.join(parts_diag))
         for ball in sorted({node.state.ball for node in nearest}):
             for node in [n for n in nearest if n.state.ball == ball][:2]:
                 x, y, z = node.state.at
@@ -2579,7 +2941,9 @@ class Solver:
         finally:
             ahead.close()
 
-    def replay(self, solution: Solution, first: int = 1) -> State:
+    def replay(
+        self, solution: Solution, first: int = 1, *, states_out: list[State] | None = None,
+    ) -> State:
         """The state a new game comes to, given the solution's commands."""
         return replay_route(
             self.nmo,
@@ -2589,6 +2953,7 @@ class Solver:
             first,
             solution.commands()[len(solution.opening) :],
             run_input=self.run_input,
+            states_out=states_out,
         )
 
 
@@ -2601,6 +2966,7 @@ def replay_route(
     commands: list[str],
     *,
     run_input: ResolvedRunInput | None = None,
+    states_out: list[State] | None = None,
 ) -> State:
     """Run the selected commands in a fresh continuous game and return its final observation."""
     if run_input is not None:
@@ -2616,8 +2982,12 @@ def replay_route(
             nmo, game, resolved.level_nmo, work, first, resolved.ball, run_input=resolved
         )
     try:
+        if states_out is not None:
+            states_out.append(sim.state)
         for command in commands:
-            sim.run(command)
+            st = sim.run(command)
+            if states_out is not None:
+                states_out.append(st)
         return sim.state
     finally:
         sim.close()

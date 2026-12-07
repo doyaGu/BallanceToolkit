@@ -353,12 +353,13 @@ class ReachFloor:
     material: str | None = None
     avoid: str | None = None
     run_up: bool = False
+    radius: float = 3.5
 
     def reached(self, state: State) -> bool:
         x, y, z = self.approach
         if (
             (self.material is not None and state.ball != self.material)
-            or math.dist(state.at, (x, y + BALL_UP, z)) >= 3.5
+            or math.dist(state.at, (x, y + BALL_UP, z)) >= self.radius
         ):
             return False
         return not self.run_up or getattr(state, 'speed', 0.0) < 0.16

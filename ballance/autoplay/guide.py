@@ -34,17 +34,19 @@ from __future__ import annotations
 
 import copy
 import heapq
+import itertools
 import math
 import re
 from bisect import bisect_left
 from collections import defaultdict, deque
-from collections.abc import Iterator
+from collections.abc import Collection, Iterator, Sequence
 from dataclasses import dataclass
 
 import numpy as np
 
 try:
     from scipy.sparse import csr_matrix as _csr_matrix
+    from scipy.sparse.csgraph import breadth_first_order as _csgraph_bfs
     from scipy.sparse.csgraph import dijkstra as _csgraph_dijkstra
     from scipy.spatial import cKDTree as _cKDTree
     _HAS_SCIPY = True
@@ -55,7 +57,8 @@ from ..game.catalog import FAN_BLOCKER_PREFIXES, mechanism_step_penalty
 from .ballistics import (
     BALL_FLIGHT_PARAMS,
     damped_arc_points,
-    max_horizontal_reach,
+    fall_time_frames,
+    hull_gain,
     required_launch_speed,
 )
 from .book import Book
@@ -287,6 +290,111 @@ class Lift:
     ceiling: float
 
 
+@dataclass(frozen=True, slots=True)
+class RollingGraphData:
+    """Ball-partitioned static rolling adjacency (flights, lifts, unknown, and foreign trafos excluded)."""
+
+    nodes: list[Node]
+    node_to_id: dict[Node, int]
+    places: list[Point3]
+    switch_ball: list[str | None]
+    edges_by_ball: dict[str, tuple[np.ndarray, np.ndarray]]
+
+
+def _matches_mechanism_spec(name: str, specs: Collection[str]) -> bool:
+    """Match a part/trafo name by full name, module prefix before `:`, or `part_kind()`."""
+    if not specs:
+        return False
+    if name in specs:
+        return True
+    module, sep, leaf = name.partition(':')
+    if sep and (module in specs or leaf in specs):
+        return True
+    return part_kind(name) in specs
+
+
+@dataclass(slots=True)
+class _LongDropBallTop2:
+    """Cached top-2 feasible long-drop candidates per `(u_idx, zone_id)` for one ball."""
+
+    u_idx: np.ndarray  # int32 index into _LongDropCache.rim_nodes
+    v_idx: np.ndarray  # int32 index into _LongDropCache.land_nodes
+    z_id: np.ndarray  # int32 index into _LongDropCache.zones
+    zkey: np.ndarray  # int64 sorted u_idx * n_zones + z_id
+    vr: np.ndarray  # float64
+    rv: np.ndarray  # float64
+    fv: np.ndarray  # float64
+    tv: np.ndarray  # float64
+    bi0: np.ndarray  # int32 min(ui, vi) - 1
+    bi1: np.ndarray  # int32 max(ui, vi) + 1
+    bj0: np.ndarray  # int32 min(uj, vj) - 1
+    bj1: np.ndarray  # int32 max(uj, vj) + 1
+    emitted: np.ndarray  # bool
+
+
+@dataclass(slots=True)
+class _LongDropCache:
+    """Reusable static long-drop buckets and top-2 candidates for incremental Ways updates."""
+
+    y_min: float
+    y_max: float
+    rim_buckets: dict[tuple[int, int, int, int], tuple[float, int, Node]]
+    rim_nodes: list[Node]
+    rim_y: np.ndarray
+    land_buckets: dict[tuple[int, int, int], tuple[int, float, Node]]
+    land_nodes: list[Node]
+    land_y: np.ndarray
+    zones: list[tuple[int, int, int]]
+    top2_by_ball: tuple[_LongDropBallTop2, _LongDropBallTop2, _LongDropBallTop2] | None
+
+
+def _empty_ball_top2() -> _LongDropBallTop2:
+    ei = np.empty(0, dtype=np.int32)
+    el = np.empty(0, dtype=np.int64)
+    ef = np.empty(0, dtype=np.float64)
+    eb = np.empty(0, dtype=bool)
+    return _LongDropBallTop2(ei, ei, ei, el, ef, ef, ef, ef, ei, ei, ei, ei, eb)
+
+
+def _max_reach_vec(drop_caps: np.ndarray) -> np.ndarray:
+    """Vectorized upper bound on horizontal reach across all balls for flat takeoff (vy0=0)."""
+    out = np.zeros(len(drop_caps), dtype=np.float64)
+    if len(drop_caps) == 0:
+        return out
+    max_v0 = max(TOP_SPEED.values())
+    cap_dist = LONG_FLIGHT_CAP * CELL
+    sqrt2 = math.sqrt(2.0)
+    f_eff = drop_caps + SAG
+    for b_name in BALLS:
+        bp = BALL_FLIGHT_PARAMS[b_name]
+        t_cap = fall_time_frames(f_eff, 0.0, bp)
+        valid = np.isfinite(t_cap) & (t_cap > 0.0)
+        if np.any(valid):
+            tv = t_cap[valid]
+            kb = bp.drag
+            a_int = -np.expm1(-np.minimum(kb * tv, 700.0)) / kb
+            s_disp = bp.air_accel * AIR_THRUST_SCALE * sqrt2 * (tv - a_int) / kb
+            reach_b = np.maximum(0.0, max_v0 * a_int + s_disp)
+            out[valid] = np.maximum(out[valid], reach_b)
+    return np.minimum(out, cap_dist)
+
+
+_SQRT2 = math.sqrt(2.0)
+# Per-ball exact algebraic constants for vy0=0 reach upper bound:
+#   r <= v_lim * min(1/k, sqrt(2*(f+SAG)/g)) + (a * AIR_THRUST_SCALE * gain / g) * (f+SAG) + eps
+_LONG_DROP_BALL_BOUNDS: tuple[tuple[str, float, float, float, float, float], ...] = tuple(
+    (
+        b_name,
+        TOP_SPEED[b_name] + 1e-6,
+        1.0 / BALL_FLIGHT_PARAMS[b_name].drag,
+        2.0 / BALL_FLIGHT_PARAMS[b_name].gravity,
+        BALL_FLIGHT_PARAMS[b_name].air_accel * AIR_THRUST_SCALE / BALL_FLIGHT_PARAMS[b_name].gravity,
+        BALL_FLIGHT_PARAMS[b_name].air_accel * AIR_THRUST_SCALE * _SQRT2 / BALL_FLIGHT_PARAMS[b_name].gravity,
+    )
+    for b_name in BALLS
+)
+
+
 class Ways:
     """What a ball may do on a ground: to each node, the nodes it is come to
     from, at what cost and by which kind of step (back; lifts for paper
@@ -325,6 +433,10 @@ class Ways:
                         ) < TRAFO_TARGET:
                             self.targets[(i, j, k)] = kind
         self.trafos: tuple[tuple[float, float, float, str], ...] = tuple(trafo_list)
+        self.trafo_names: dict[str, Point3] = {
+            name: (float(at[0]), float(at[1]), float(at[2]))
+            for name, at in (trafos or {}).items()
+        }
         self.kinds: list[tuple] = []
         self._kinds: dict[tuple, int] = {}
         self.back: dict[Node, list[tuple[Node, float, int]]] = defaultdict(list)
@@ -332,6 +444,7 @@ class Ways:
         self.lift_conditions: dict[tuple[Node, Node], Lift] = {}
         self._flight_records: list[tuple[Node, Node, float, float, float, float, str | None, float]] | None = None
         self._long_flight_records: list[tuple[Node, Node, float, float, float, float, str | None, float]] | None = None
+        self._long_drop_cache: _LongDropCache | None = None
         self._near_flight_count: int = 0
         self._flight_nodes_ij: tuple[np.ndarray, np.ndarray] | None = None
         self._flight_steps_ij: tuple[np.ndarray, np.ndarray] | None = None
@@ -430,8 +543,9 @@ class Ways:
             self.flights.append((node, step))
             self._record_flight_condition(node, step, raw_speed, only_ball, air_frames)
         self._near_flight_count = len(self.flights)
+        long_cache_box: list[_LongDropCache] | None = [] if save_records else None
         long_records: list[tuple[Node, Node, float, float, float, float, str | None, float]] = (
-            list(self._long_drop_flights()) if not ground.tangents else []
+            list(self._long_drop_flights(save_cache=long_cache_box)) if not ground.tangents else []
         )
         for node, step, cost, speed, raw_speed, fall, only_ball, air_frames in long_records:
             kind = self._flight_edge_kind(node, speed, fall, only_ball, air_frames)
@@ -441,6 +555,7 @@ class Ways:
         if records is not None:
             self._flight_records = records
             self._long_flight_records = long_records
+            self._long_drop_cache = long_cache_box[0] if long_cache_box else None
             self._flight_edge_ck = edge_ck
             self._flight_nodes_ij = (
                 np.array([r[0][0] for r in records], dtype=np.int32),
@@ -481,6 +596,12 @@ class Ways:
         for c in base_layers:
             if c not in layers:
                 changed_cells.add(c)
+        if spans is not base_spans:
+            for c in spans.keys() ^ base_spans.keys():
+                changed_cells.add(c)
+            for c, sp in spans.items():
+                if c not in layers and base_spans.get(c) != sp:
+                    changed_cells.add(c)
         if rails != base_rails:
             for ci, cj, _ in rails ^ base_rails:
                 changed_cells.add((ci, cj))
@@ -753,11 +874,14 @@ class Ways:
             self.flights.append((node, step))
             self._record_flight_condition(node, step, raw_speed, only_ball, air_frames)
         self._near_flight_count = len(self.flights)
-        long_iter = (
-            base_long
-            if not changed_cells and base_ways._long_flight_records is not None
-            else self._long_drop_flights()
-        )
+        if not changed_cells and base_ways._long_flight_records is not None:
+            long_iter = base_long
+        elif base_ways._long_drop_cache is not None:
+            long_iter = self._long_drop_flights_from_base(
+                base_ways, changed_cells, min_i, max_i, min_j, max_j,
+            )
+        else:
+            long_iter = self._long_drop_flights()
         for node, step, cost, speed, raw_speed, fall, only_ball, air_frames in long_iter:
             kind = self._flight_edge_kind(node, speed, fall, only_ball, air_frames)
             if step not in owned_back:
@@ -1337,20 +1461,17 @@ class Ways:
                         new.back[node] = [(p, c, grades_get(k, k)) for p, c, k in edges]
         return new
 
-    def _seesaw_bridges(
-        self, names: set[str] | None = None, own: set[Node] | None = None,
-    ) -> None:
-        """Connect each tilted seesaw's high end one-way to the floor it tips down to."""
+    def _fit_seesaw_decks(
+        self, names: set[str] | None = None,
+    ) -> list[tuple[str, dict[Node, Point3], float, float, float, float, float, float, float, list[Node]]]:
+        """Fit plane slope and locate high-end rim nodes for each tilted `P_Modul_30_Wippe` deck."""
         groups: dict[str, list[Node]] = defaultdict(list)
         for node, name in self.on_top.items():
             if node in self.dead or part_kind(name) != 'P_Modul_30_Wippe':
                 continue
             if names is None or name in names:
                 groups[name].append(node)
-        if not groups:
-            return
-        ride_kind = self.kind(('ride', 'P_Modul_30_Wippe'))
-        layers = self.ground.layers
+        fitted = []
         for name, nodes in groups.items():
             # Keep only the top deck layer per cell so underside rests do not skew tilt axis.
             by_cell: dict[tuple[int, int], tuple[float, Node]] = {}
@@ -1385,20 +1506,39 @@ class Ways:
                 continue
             ax, az = gx / grad, gz / grad
             high_pts = [p for p in places.values() if p[1] >= y_high - 1.0]
+            max_proj = max((p[0] - cx) * ax + (p[2] - cz) * az for p in high_pts)
+            high_nodes = [
+                n for n, p in places.items()
+                if p[1] >= y_high - 1.2 and (p[0] - cx) * ax + (p[2] - cz) * az >= max_proj - 2.5
+            ]
+            if not high_nodes:
+                continue
+            fitted.append((name, places, y_low, cx, cz, ax, az, grad, max_proj, high_nodes))
+        return fitted
 
+    def seesaw_decks(self) -> list[tuple[str, tuple[Node, ...], tuple[float, float], float]]:
+        """Public tilted seesaw metadata `(part_name, high_nodes, (ax, az), gradient)`."""
+        return [
+            (name, tuple(sorted(high_nodes)), (ax, az), grad)
+            for name, _, _, _, _, ax, az, grad, _, high_nodes in self._fit_seesaw_decks()
+        ]
+
+    def _seesaw_bridges(
+        self, names: set[str] | None = None, own: set[Node] | None = None,
+    ) -> None:
+        """Connect each tilted seesaw's high end one-way to the floor it tips down to."""
+        fitted = self._fit_seesaw_decks(names=names)
+        if not fitted:
+            return
+        ride_kind = self.kind(('ride', 'P_Modul_30_Wippe'))
+        layers = self.ground.layers
+        for name, places, y_low, cx, cz, ax, az, _, max_proj, high_nodes in fitted:
             def proj(p: Point3) -> float:
                 return (p[0] - cx) * ax + (p[2] - cz) * az
 
             def lat(p: Point3) -> float:
                 return -(p[0] - cx) * az + (p[2] - cz) * ax
 
-            max_proj = max(proj(p) for p in high_pts)
-            high_nodes = [
-                n for n, p in places.items()
-                if p[1] >= y_high - 1.2 and proj(p) >= max_proj - 2.5
-            ]
-            if not high_nodes:
-                continue
             low_deck = sorted(p[1] for p in places.values() if proj(p) <= 0.0)
             ref_low = low_deck[len(low_deck) // 2] if low_deck else y_low
             tx, tz = cx + (max_proj + 3.0) * ax, cz + (max_proj + 3.0) * az
@@ -1467,6 +1607,239 @@ class Ways:
         })
         new.flights = []
         return new
+
+    def rolling_graph_arrays(self) -> RollingGraphData:
+        """Return ball-partitioned forward rolling edge arrays (flights, lifts, and foreign trafos cut)."""
+        idx = self._graph_index()
+        v_count = len(idx.id_to_node)
+        switch_bidx = idx.switch_bidx
+        switch_ball: list[str | None] = [
+            _BALL_LEX[sb] if sb >= 0 else None for sb in switch_bidx
+        ]
+        kinds = self.kinds
+        kind_ok_by_bidx: tuple[list[bool], list[bool], list[bool]] = ([], [], [])
+        for bidx, ball in enumerate(_BALL_LEX):
+            flags = kind_ok_by_bidx[bidx]
+            limit = GRADE_LIMITS[ball]
+            for kt in kinds:
+                head = kt[0]
+                if head == 'grade':
+                    if kt[1] > limit:
+                        flags.append(False)
+                        continue
+                    inner = kt[2]
+                else:
+                    inner = kt
+                ih = inner[0]
+                if ih in ('roll', 'climb', 'fall'):
+                    flags.append(True)
+                elif ih in ('ride', 'push') and len(inner) >= 2:
+                    flags.append(mechanism_step_penalty(ih, inner[1], ball) < 500.0)
+                else:
+                    flags.append(False)
+
+        src_lists: tuple[list[int], list[int], list[int]] = ([], [], [])
+        dst_lists: tuple[list[int], list[int], list[int]] = ([], [], [])
+        back_adj = idx.back_adj
+        for nid in range(v_count):
+            steps = back_adj[nid]
+            if not steps:
+                continue
+            nsw = switch_bidx[nid]
+            for pid, _, kind, psw in steps:
+                if nsw >= 0:
+                    if (psw < 0 or psw == nsw) and kind_ok_by_bidx[nsw][kind]:
+                        src_lists[nsw].append(pid)
+                        dst_lists[nsw].append(nid)
+                elif psw >= 0:
+                    if kind_ok_by_bidx[psw][kind]:
+                        src_lists[psw].append(pid)
+                        dst_lists[psw].append(nid)
+                else:
+                    if kind_ok_by_bidx[0][kind]:
+                        src_lists[0].append(pid)
+                        dst_lists[0].append(nid)
+                    if kind_ok_by_bidx[1][kind]:
+                        src_lists[1].append(pid)
+                        dst_lists[1].append(nid)
+                    if kind_ok_by_bidx[2][kind]:
+                        src_lists[2].append(pid)
+                        dst_lists[2].append(nid)
+        edges_by_ball = {
+            ball: (
+                np.asarray(src_lists[_BALL_TO_LEX[ball]], dtype=np.int32),
+                np.asarray(dst_lists[_BALL_TO_LEX[ball]], dtype=np.int32),
+            )
+            for ball in BALLS
+        }
+        return RollingGraphData(
+            nodes=idx.id_to_node,
+            node_to_id=idx.node_to_id,
+            places=idx.places,
+            switch_ball=switch_ball,
+            edges_by_ball=edges_by_ball,
+        )
+
+    def without_mechanisms(
+        self,
+        *,
+        without: Collection[str] = (),
+        lock: Collection[str] = (),
+    ) -> Ways:
+        """Return a shallow-copied counterfactual Ways with parts/trafos removed or locked.
+
+        - `without`: removes matching parts (pushers open their road, bridges/platforms vanish,
+          box fan blockers unblock lifts) and removes matching transformers (`P_Trafo_*`).
+        - `lock`: freezes matching parts so `push`, `ride`, `blocked launch`, and `blocked lift`
+          edges touching them cannot be traversed.
+        """
+        without_set = frozenset(without)
+        lock_set = frozenset(lock)
+        if not without_set and not lock_set:
+            return self
+        new = copy.copy(self)
+        new.kinds = list(self.kinds)
+        new._kinds = dict(self._kinds)
+        new._index = None
+        new._delta = None
+        new._flight_spatial_cache = None
+        new.back = defaultdict(list, self.back)
+        new.lifts = defaultdict(list, self.lifts)
+        new.dead = set(self.dead)
+        new.in_way = dict(self.in_way)
+        new.on_top = dict(self.on_top)
+        new.omitted = self.omitted | without_set | lock_set
+
+        # 1) Counterfactual transformer removal (`without` matches P_Trafo_* names).
+        if without_set and self.trafo_names:
+            kept_trafos = {
+                name: at for name, at in self.trafo_names.items()
+                if not _matches_mechanism_spec(name, without_set)
+            }
+            if len(kept_trafos) != len(self.trafo_names):
+                new.trafo_names = kept_trafos
+                new_switch: dict[Node, str] = {}
+                new_targets: dict[Node, str] = {}
+                new_tlist: list[tuple[float, float, float, str]] = []
+                layers = self.ground.layers
+                for tname, at in kept_trafos.items():
+                    tkind = tname.split('_')[2]
+                    new_tlist.append((at[0], at[1], at[2], tkind))
+                    for i in range(
+                        math.floor((at[0] - TRAFO_REACH) / CELL),
+                        math.floor((at[0] + TRAFO_REACH) / CELL) + 1,
+                    ):
+                        for j in range(
+                            math.floor((at[2] - TRAFO_REACH) / CELL),
+                            math.floor((at[2] + TRAFO_REACH) / CELL) + 1,
+                        ):
+                            for k, h in enumerate(layers.get((i, j), ())):
+                                if math.dist((centre(i), h + BALL_UP, centre(j)), at) < TRAFO_REACH:
+                                    new_switch[(i, j, k)] = tkind
+                                if abs(h - at[1]) < 4.0 and math.hypot(
+                                    centre(i) - at[0], centre(j) - at[2]
+                                ) < TRAFO_TARGET:
+                                    new_targets[(i, j, k)] = tkind
+                new.switch = new_switch
+                new.targets = new_targets
+                new.trafos = tuple(new_tlist)
+
+        # 2) Remove `without` parts (open pushers/blockers, remove on_top decks, unblock lifts).
+        removed_in_way: set[Node] = set()
+        removed_on_top: set[Node] = set()
+        if without_set:
+            for node, pname in list(new.in_way.items()):
+                if _matches_mechanism_spec(pname, without_set):
+                    removed_in_way.add(node)
+                    del new.in_way[node]
+            for node, pname in list(new.on_top.items()):
+                if _matches_mechanism_spec(pname, without_set):
+                    removed_on_top.add(node)
+                    del new.on_top[node]
+            new.dead.update(removed_on_top)
+            for node in removed_on_top:
+                new.back[node] = []
+            for node in removed_in_way:
+                edges = self.back.get(node)
+                if edges:
+                    wk = self.width.get(node)
+                    new.back[node] = [
+                        (p, max(0.0, c - PUSH_COST), wk if wk is not None else k)
+                        if self.kinds[k][0] == 'push' else (p, c, k)
+                        for p, c, k in edges
+                    ]
+            new.blockers = {
+                b for b in self.blockers if not _matches_mechanism_spec(b, without_set)
+            }
+            if self.lifts and any(k[0] == 'blocked lift' for k in self.kinds):
+                lift_k = new.kind(('lift',))
+                for land, ledges in self.lifts.items():
+                    if any(self.kinds[k][0] == 'blocked lift' for _, _, k in ledges):
+                        rebuilt = []
+                        changed = False
+                        for foot, lcost, lkind in ledges:
+                            if self.kinds[lkind][0] == 'blocked lift':
+                                cur_b = new.in_way.get(foot) or new.on_top.get(foot)
+                                if not _is_fan_blocker(cur_b):
+                                    rebuilt.append((foot, lcost, lift_k))
+                                    changed = True
+                                    continue
+                            rebuilt.append((foot, lcost, lkind))
+                        if changed:
+                            new.lifts[land] = rebuilt
+
+        # 3) Lock `lock` parts (forbid traversing push/ride/blocked launch/blocked lift on them).
+        if lock_set:
+            locked_in_way = {
+                n for n, pname in new.in_way.items() if _matches_mechanism_spec(pname, lock_set)
+            }
+            locked_on_top = {
+                n for n, pname in new.on_top.items() if _matches_mechanism_spec(pname, lock_set)
+            }
+            locked_nodes = locked_in_way | locked_on_top
+            if locked_nodes:
+                new.dead.update(locked_on_top)
+                for node in locked_on_top:
+                    new.back[node] = []
+                for node in locked_in_way:
+                    edges = new.back.get(node)
+                    if edges:
+                        new.back[node] = [
+                            e for e in edges if new.kinds[e[2]][0] != 'push'
+                        ]
+                for node, edges in list(new.back.items()):
+                    if not edges:
+                        continue
+                    if any(
+                        p in locked_nodes
+                        and new.kinds[k][0] in ('ride', 'push', 'blocked launch')
+                        for p, _, k in edges
+                    ):
+                        new.back[node] = [
+                            (p, c, k) for p, c, k in edges
+                            if not (
+                                p in locked_nodes
+                                and new.kinds[k][0] in ('ride', 'push', 'blocked launch')
+                            )
+                        ]
+                if new.lifts:
+                    for land, ledges in list(new.lifts.items()):
+                        if any(
+                            foot in locked_nodes and new.kinds[k][0] == 'blocked lift'
+                            for foot, _, k in ledges
+                        ):
+                            new.lifts[land] = [
+                                (foot, lc, lk) for foot, lc, lk in ledges
+                                if not (
+                                    foot in locked_nodes and new.kinds[lk][0] == 'blocked lift'
+                                )
+                            ]
+        return new
+
+    @staticmethod
+    def flight_allowed(ball: str, kind: tuple) -> bool:
+        """Public predicate indicating whether `ball` may traverse edge `kind`."""
+        return _flight_allowed(ball, kind)
 
     def with_momentum(self, *, clearance: int = 0) -> Ways | None:
         """An alternative guide that approaches steep slopes with a run-up."""
@@ -1763,6 +2136,197 @@ class Ways:
             self._kinds[kind] = len(self.kinds)
             self.kinds.append(kind)
         return self._kinds[kind]
+
+    def sector_transitions(
+        self,
+        start_at: Point3,
+        goal_at: Point3,
+        active_exits: Sequence[str],
+        *,
+        switch_balls: frozenset[str],
+        downstream_breaks: dict[str, int],
+        use_join: bool = True,
+        inf_breaks: int = 1 << 20,
+    ) -> dict[tuple[str, str], tuple[int, float]]:
+        """Evaluate `(unknown_breaks, cost)` for `(entry_ball, exit_ball)` across one sector.
+
+        Uses one batched predecessor-free SciPy Dijkstra for exact 0-break costs and cached
+        C-level forward BFS to decide 1-break `_join()` reachability without re-settling or
+        splicing the CSR per pair. Falls back to exact `Guide` on small/non-SciPy terrains
+        or boundary edge cases (foreign switch start, dead start, snapped node mismatch).
+        """
+        unreach: tuple[int, float] = (inf_breaks, math.inf)
+        sec_trans: dict[tuple[str, str], tuple[int, float]] = {
+            (eb, xb): unreach for eb in BALLS for xb in BALLS
+        }
+        if not active_exits:
+            return sec_trans
+
+        def exact_join(entry_ball: str, exit_ball: str) -> tuple[int, float]:
+            joined = Guide(self, goal_at, goal_balls=frozenset({exit_ball}))
+            joined.start_from(start_at, entry_ball)
+            return joined.break_count(start_at, entry_ball, exact=True)
+
+        idx = self._graph_index()
+        v_count = len(idx.id_to_node)
+        if not (_HAS_SCIPY and v_count >= 256):
+            best_brk: dict[str, int] = {b: inf_breaks for b in BALLS}
+            pending: list[tuple[str, str]] = []
+            for exit_ball in active_exits:
+                base_guide = Guide(self, goal_at, goal_balls=frozenset({exit_ball}))
+                d_brk = downstream_breaks[exit_ball]
+                for entry_ball in BALLS:
+                    if entry_ball != exit_ball and exit_ball not in switch_balls:
+                        continue
+                    brk, rem = base_guide.break_count(start_at, entry_ball, exact=True)
+                    if brk < inf_breaks and rem < NOWHERE:
+                        sec_trans[(entry_ball, exit_ball)] = (brk, rem)
+                        tot_b = brk + d_brk
+                        if tot_b < best_brk[entry_ball]:
+                            best_brk[entry_ball] = tot_b
+                    elif use_join:
+                        pending.append((entry_ball, exit_ball))
+            pending.sort(key=lambda pair: (downstream_breaks[pair[1]], pair[0] != pair[1]))
+            for entry_ball, exit_ball in pending:
+                d_brk = downstream_breaks[exit_ball]
+                if d_brk >= inf_breaks or 1 + d_brk > best_brk[entry_ball]:
+                    continue
+                val = exact_join(entry_ball, exit_ball)
+                sec_trans[(entry_ball, exit_ball)] = val
+                if val[0] < inf_breaks and val[0] + d_brk < best_brk[entry_ball]:
+                    best_brk[entry_ball] = val[0] + d_brk
+            return sec_trans
+
+        goal_node = nearest(self.ground, goal_at, 30)
+        foot_pt: Point3 = (start_at[0], start_at[1] - BALL_UP, start_at[2])
+        sn = nearest(self.ground, foot_pt, 3)
+        if goal_node is None or sn is None:
+            return sec_trans
+        node_to_id = idx.node_to_id
+        goal_id = node_to_id.get(goal_node)
+        sn_id = node_to_id.get(sn)
+        if goal_id is None or sn_id is None:
+            return sec_trans
+
+        goal_sw = idx.switch_bidx[goal_id]
+        exit_order: list[str] = []
+        goal_sidxs: list[int] = []
+        for exit_ball in active_exits:
+            xb = _BALL_TO_LEX[exit_ball]
+            if goal_sw < 0 or goal_sw == xb:
+                exit_order.append(exit_ball)
+                goal_sidxs.append(goal_id * 3 + xb)
+        if not goal_sidxs:
+            return sec_trans
+
+        graph, _ = idx.ensure_default_dp_graph(self)
+        dist_mat = _csgraph_dijkstra(
+            graph,
+            directed=True,
+            indices=goal_sidxs,
+            return_predecessors=False,
+        )
+        if dist_mat.ndim == 1:
+            dist_mat = dist_mat[None, :]
+
+        best_brk = {b: inf_breaks for b in BALLS}
+        pending = []
+        exit_row: dict[str, int] = {}
+        for row_i, exit_ball in enumerate(exit_order):
+            exit_row[exit_ball] = row_i
+            dist_row = dist_mat[row_i]
+            d_brk = downstream_breaks[exit_ball]
+            for entry_ball in BALLS:
+                if entry_ball != exit_ball and exit_ball not in switch_balls:
+                    continue
+                rem = float(dist_row[sn_id * 3 + _BALL_TO_LEX[entry_ball]])
+                if math.isfinite(rem) and rem < NOWHERE:
+                    sec_trans[(entry_ball, exit_ball)] = (0, rem)
+                    if d_brk < best_brk[entry_ball]:
+                        best_brk[entry_ball] = d_brk
+                elif use_join:
+                    pending.append((entry_ball, exit_ball))
+
+        if not pending:
+            return sec_trans
+
+        pending.sort(key=lambda pair: (downstream_breaks[pair[1]], pair[0] != pair[1]))
+        origin_node = nearest(self.ground, foot_pt, 5)
+        sn_ok_common = origin_node == sn and sn not in self.dead
+        sw_sn = idx.switch_bidx[sn_id]
+        is_rim_np: np.ndarray | None = None
+        fwd_fin = None
+        near_balls_cache: dict[str, tuple[bool, bool, bool]] = {}
+        goal_rim_cache: dict[str, tuple[tuple[bool, bool, bool], tuple[float, float, float]]] = {}
+        gap_cost = (
+            UNKNOWN_COST[0]
+            + UNKNOWN_COST[1] * math.dist(start_at, goal_at)
+            + UNKNOWN_COST[2] * max(0.0, goal_at[1] - start_at[1])
+        )
+        for entry_ball, exit_ball in pending:
+            d_brk = downstream_breaks[exit_ball]
+            if d_brk >= inf_breaks or 1 + d_brk > best_brk[entry_ball]:
+                continue
+            eb_idx = _BALL_TO_LEX[entry_ball]
+            if not sn_ok_common or (sw_sn >= 0 and sw_sn != eb_idx):
+                val = exact_join(entry_ball, exit_ball)
+                sec_trans[(entry_ball, exit_ball)] = val
+                if val[0] < inf_breaks and val[0] + d_brk < best_brk[entry_ball]:
+                    best_brk[entry_ball] = val[0] + d_brk
+                continue
+            near_b = near_balls_cache.get(entry_ball)
+            if near_b is None:
+                if fwd_fin is None:
+                    fwd_fin = idx.ensure_fwd_fin_csr(self)
+                reached = _csgraph_bfs(
+                    fwd_fin,
+                    sn_id * 3 + eb_idx,
+                    directed=True,
+                    return_predecessors=False,
+                )
+                rem_mod = reached % 3
+                near_b = (
+                    bool(np.any(rem_mod == 0)),
+                    bool(np.any(rem_mod == 1)),
+                    bool(np.any(rem_mod == 2)),
+                )
+                near_balls_cache[entry_ball] = near_b
+            ginfo = goal_rim_cache.get(exit_ball)
+            if ginfo is None:
+                if is_rim_np is None:
+                    is_rim_np = idx.ensure_is_rim(self.rim)
+                d2 = dist_mat[exit_row[exit_ball]].reshape(v_count, 3)
+                fin2 = np.isfinite(d2)
+                m0 = fin2[:, 0] & is_rim_np
+                m1 = fin2[:, 1] & is_rim_np
+                m2 = fin2[:, 2] & is_rim_np
+                h0, h1, h2 = bool(np.any(m0)), bool(np.any(m1)), bool(np.any(m2))
+                ginfo = (
+                    (h0, h1, h2),
+                    (
+                        float(d2[m0, 0].min()) if h0 else math.inf,
+                        float(d2[m1, 1].min()) if h1 else math.inf,
+                        float(d2[m2, 2].min()) if h2 else math.inf,
+                    ),
+                )
+                goal_rim_cache[exit_ball] = ginfo
+            g_has, g_min = ginfo
+            shared_min = min(
+                (g_min[b] for b in range(3) if near_b[b] and g_has[b]),
+                default=math.inf,
+            )
+            if not math.isfinite(shared_min):
+                sec_trans[(entry_ball, exit_ball)] = unreach
+                continue
+            est = gap_cost + shared_min
+            if est >= NOWHERE * 0.5:
+                val = exact_join(entry_ball, exit_ball)
+            else:
+                val = (1, est)
+            sec_trans[(entry_ball, exit_ball)] = val
+            if val[0] < inf_breaks and val[0] + d_brk < best_brk[entry_ball]:
+                best_brk[entry_ball] = val[0] + d_brk
+        return sec_trans
 
     def place(self, node: Node) -> Point3:
         i, j, k = node
@@ -2182,52 +2746,114 @@ class Ways:
         land_switch: str | None,
     ) -> bool:
         """Check damped long-drop arc for solid/floor occlusion and foreign trafo crossings."""
-        dist = math.hypot(x1 - x0, z1 - z0)
-        n_samples = max(6, int(math.ceil(dist / CELL)))
+        if t_air <= 0.0:
+            return True
+        dx = x1 - x0
+        dz = z1 - z0
+        dist = math.hypot(dx, dz)
+        inv_cell = 1.0 / CELL
+        n_samples = int(math.ceil(dist * inv_cell))
+        if n_samples < 6:
+            n_samples = 6
         params = BALL_FLIGHT_PARAMS[ball]
-        xs, ys, zs = damped_arc_points(
-            x0, y0, z0, x1, z1, v0, 0.0, t_air, params,
-            samples=n_samples, thrust_scale=AIR_THRUST_SCALE,
-        )
+        k = params.drag
+        vt = params.gravity / k
+        dt = t_air / (n_samples + 1)
+        kdt = k * dt
+        step_e = math.exp(-kdt) if kdt < 700.0 else 0.0
+        a_step = -math.expm1(-(kdt if kdt < 700.0 else 700.0)) / k
+        if dist > 1e-12:
+            kt_tot = k * t_air
+            a_tot = -math.expm1(-(kt_tot if kt_tot < 700.0 else 700.0)) / k
+            b_tot = (t_air - a_tot) / k
+            inv_d = 1.0 / dist
+            ux = dx * inv_d
+            uz = dz * inv_d
+            ax = -ux if ux < 0.0 else ux
+            az = -uz if uz < 0.0 else uz
+            max_a = params.air_accel * AIR_THRUST_SCALE / (ax if ax >= az else az)
+            if b_tot > 1e-12:
+                a_used = (dist - v0 * a_tot) / b_tot
+                if a_used < 0.0:
+                    a_used = 0.0
+                elif a_used > max_a:
+                    a_used = max_a
+            else:
+                a_used = 0.0
+            a_over_k = a_used / k
+        else:
+            ux = 0.0
+            uz = 0.0
+            a_over_k = 0.0
+
         layers_get = self.ground.layers.get
         spans_get = self.ground.spans.get if self.ground.spans else None
         floor = math.floor
         hi_cap = y0 + OVERHEAD
-        u_cell = (floor(x0 / CELL), floor(z0 / CELL))
-        v_cell = (floor(x1 / CELL), floor(z1 / CELL))
-        for px, py, pz in zip(xs.tolist(), ys.tolist(), zs.tolist()):
-            cell = (floor(px / CELL), floor(pz / CELL))
-            if cell == u_cell or cell == v_cell:
+        clear_th = CLEAR
+        ball_up_clear = BALL_UP + CLEAR
+        u_i = floor(x0 * inv_cell)
+        u_j = floor(z0 * inv_cell)
+        v_i = floor(x1 * inv_cell)
+        v_j = floor(z1 * inv_cell)
+        a_t = 0.0
+        t_cur = 0.0
+        for _ in range(n_samples):
+            t_cur += dt
+            a_t = a_t * step_e + a_step
+            t_minus_a = t_cur - a_t
+            py = y0 - vt * t_minus_a
+            r_m = v0 * a_t + a_over_k * t_minus_a
+            ci = floor((x0 + ux * r_m) * inv_cell)
+            cj = floor((z0 + uz * r_m) * inv_cell)
+            if (ci == u_i and cj == u_j) or (ci == v_i and cj == v_j):
                 continue
+            cell = (ci, cj)
             hs = layers_get(cell)
             if hs:
-                for h in hs:
-                    if py + CLEAR < h < hi_cap:
+                py_c = py + clear_th
+                if len(hs) == 1:
+                    h = hs[0]
+                    if py_c < h < hi_cap:
                         return False
+                else:
+                    for h in hs:
+                        if py_c < h < hi_cap:
+                            return False
             if spans_get is not None:
                 sp = spans_get(cell)
                 if sp:
+                    py_u = py + ball_up_clear
+                    py_t = py + 1.8
                     for under, top in sp:
-                        if under < py + BALL_UP + CLEAR and top > py + 1.8:
+                        if under < py_u and top > py_t:
                             return False
         trafos = self.trafos
         if trafos:
             r = TRAFO_REACH
             r_sq = r * r
-            x_lo = min(x0, x1) - r
-            x_hi = max(x0, x1) + r
-            z_lo = min(z0, z1) - r
-            z_hi = max(z0, z1) + r
-            y_lo = min(y0, y1) + BALL_UP - r
-            y_hi = max(y0, y1) + BALL_UP + r
-            pts_x = [x0, *xs.tolist(), x1]
-            pts_y = [y0 + BALL_UP, *(py + BALL_UP for py in ys.tolist()), y1 + BALL_UP]
-            pts_z = [z0, *zs.tolist(), z1]
+            x_lo = (x0 if x0 < x1 else x1) - r
+            x_hi = (x0 if x0 > x1 else x1) + r
+            z_lo = (z0 if z0 < z1 else z1) - r
+            z_hi = (z0 if z0 > z1 else z1) + r
+            y_lo = (y0 if y0 < y1 else y1) + BALL_UP - r
+            y_hi = (y0 if y0 > y1 else y1) + BALL_UP + r
+            pts_x: list[float] | None = None
+            pts_y: list[float] | None = None
+            pts_z: list[float] | None = None
             last_t = -1.0
             last_kind: str | None = None
             for tx, ty, tz, kind in trafos:
                 if not (x_lo <= tx <= x_hi and z_lo <= tz <= z_hi and y_lo <= ty <= y_hi):
                     continue
+                if pts_x is None:
+                    xs, ys, zs = damped_arc_points(
+                        x0, y0, z0, x1, z1, v0, 0.0, t_air, params,
+                        samples=n_samples, thrust_scale=AIR_THRUST_SCALE,
+                    )
+                    pts_x = [x0, *xs.tolist(), x1]
+                    pts_y = [y0 + BALL_UP, *(py + BALL_UP for py in ys.tolist()), y1 + BALL_UP]
+                    pts_z = [z0, *zs.tolist(), z1]
                 for seg_i in range(len(pts_x) - 1):
                     t_hit = _seg_sphere_param(
                         pts_x[seg_i], pts_y[seg_i], pts_z[seg_i],
@@ -2241,7 +2867,351 @@ class Ways:
                 return False
         return True
 
-    def _long_drop_flights(self):
+    def _update_rim_buckets(
+        self,
+        rim_buckets: dict[tuple[int, int, int, int], tuple[float, int, Node]],
+        nodes,
+        y_min: float,
+    ) -> None:
+        """Populate outward-facing `(bi, bj, hb, face_id)` launch buckets deterministically."""
+        layers = self.ground.layers
+        layers_get = layers.get
+        rcell = LONG_DROP_RIM_CELL
+        min_fall = LONG_DROP_MIN_FALL
+        level_th = LEVEL
+        floor = math.floor
+        abs_ = abs
+        for node in nodes:
+            i_n, j_n, k_n = node
+            h = layers[(i_n, j_n)][k_n]
+            if h - y_min < min_fall:
+                continue
+            hb = floor(h * 0.25)
+            bi = i_n // rcell
+            bj = j_n // rcell
+            # Face 0: +X
+            nhs = layers_get((i_n + 1, j_n))
+            if not nhs or (abs_(nhs[0] - h) > level_th if len(nhs) == 1 else all(abs_(nh - h) > level_th for nh in nhs)):
+                bkey = (bi, bj, hb, 0)
+                prev = rim_buckets.get(bkey)
+                if prev is None or h > prev[0] or (h == prev[0] and (i_n > prev[1] or (i_n == prev[1] and node < prev[2]))):
+                    rim_buckets[bkey] = (h, i_n, node)
+            # Face 1: -X
+            nhs = layers_get((i_n - 1, j_n))
+            if not nhs or (abs_(nhs[0] - h) > level_th if len(nhs) == 1 else all(abs_(nh - h) > level_th for nh in nhs)):
+                bkey = (bi, bj, hb, 1)
+                ext = -i_n
+                prev = rim_buckets.get(bkey)
+                if prev is None or h > prev[0] or (h == prev[0] and (ext > prev[1] or (ext == prev[1] and node < prev[2]))):
+                    rim_buckets[bkey] = (h, ext, node)
+            # Face 2: +Z
+            nhs = layers_get((i_n, j_n + 1))
+            if not nhs or (abs_(nhs[0] - h) > level_th if len(nhs) == 1 else all(abs_(nh - h) > level_th for nh in nhs)):
+                bkey = (bi, bj, hb, 2)
+                prev = rim_buckets.get(bkey)
+                if prev is None or h > prev[0] or (h == prev[0] and (j_n > prev[1] or (j_n == prev[1] and node < prev[2]))):
+                    rim_buckets[bkey] = (h, j_n, node)
+            # Face 3: -Z
+            nhs = layers_get((i_n, j_n - 1))
+            if not nhs or (abs_(nhs[0] - h) > level_th if len(nhs) == 1 else all(abs_(nh - h) > level_th for nh in nhs)):
+                bkey = (bi, bj, hb, 3)
+                ext = -j_n
+                prev = rim_buckets.get(bkey)
+                if prev is None or h > prev[0] or (h == prev[0] and (ext > prev[1] or (ext == prev[1] and node < prev[2]))):
+                    rim_buckets[bkey] = (h, ext, node)
+
+    def _update_land_buckets(
+        self,
+        land_buckets: dict[tuple[int, int, int], tuple[int, float, Node]],
+        cell_items,
+        y_max: float,
+    ) -> None:
+        """Populate `(bi, bj, hb)` landing buckets deterministically (prefer wide, high, smallest node)."""
+        open_k = self._kinds.get(('roll', 'open'), -1)
+        edge_k = self._kinds.get(('roll', 'edge'), -1)
+        narrow_k = self._kinds.get(('roll', 'narrow'), -1)
+        width_get = self.width.get
+        lcell = LONG_DROP_LAND_CELL
+        min_fall = LONG_DROP_MIN_FALL
+        floor = math.floor
+        inv6 = 1.0 / 6.0
+        for (i_n, j_n), hs in cell_items:
+            bi = i_n // lcell
+            bj = j_n // lcell
+            if len(hs) == 1:
+                h = hs[0]
+                if y_max - h < min_fall:
+                    continue
+                node = (i_n, j_n, 0)
+                wk = width_get(node, -1)
+                rank = 0 if wk == open_k else 1 if wk == edge_k else 2 if wk == narrow_k else 3
+                bkey = (bi, bj, floor(h * inv6))
+                prev = land_buckets.get(bkey)
+                if prev is None or rank < prev[0] or (rank == prev[0] and (h > prev[1] or (h == prev[1] and node < prev[2]))):
+                    land_buckets[bkey] = (rank, h, node)
+            else:
+                for k_n, h in enumerate(hs):
+                    if y_max - h < min_fall:
+                        continue
+                    node = (i_n, j_n, k_n)
+                    wk = width_get(node, -1)
+                    rank = 0 if wk == open_k else 1 if wk == edge_k else 2 if wk == narrow_k else 3
+                    bkey = (bi, bj, floor(h * inv6))
+                    prev = land_buckets.get(bkey)
+                    if prev is None or rank < prev[0] or (rank == prev[0] and (h > prev[1] or (h == prev[1] and node < prev[2]))):
+                        land_buckets[bkey] = (rank, h, node)
+
+    def _query_long_drop_pairs(
+        self,
+        rim_x: np.ndarray,
+        rim_y: np.ndarray,
+        rim_z: np.ndarray,
+        land_x: np.ndarray,
+        land_y: np.ndarray,
+        land_z: np.ndarray,
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray] | None:
+        """Return candidate `(u, v, f, r, dx, dz)` arrays surviving exact height/reach bounds."""
+        nr = len(rim_x)
+        nl = len(land_x)
+        if nr == 0 or nl == 0:
+            return None
+        min_reach = float(FLIGHT) * CELL
+        min_reach_sq = min_reach * min_reach
+        cap_dist = float(LONG_FLIGHT_CAP) * CELL
+        min_fall = LONG_DROP_MIN_FALL
+
+        pair_u: list[np.ndarray] = []
+        pair_v: list[np.ndarray] = []
+        pair_f: list[np.ndarray] = []
+        pair_r: list[np.ndarray] = []
+        pair_dx: list[np.ndarray] = []
+        pair_dz: list[np.ndarray] = []
+
+        def filter_and_append(u_loc: np.ndarray, v_loc: np.ndarray) -> None:
+            f_loc = rim_y[u_loc] - land_y[v_loc]
+            ok_f = f_loc >= min_fall
+            if not np.any(ok_f):
+                return
+            if not np.all(ok_f):
+                u_loc = u_loc[ok_f]
+                v_loc = v_loc[ok_f]
+                f_loc = f_loc[ok_f]
+            dx_loc = land_x[v_loc] - rim_x[u_loc]
+            dz_loc = land_z[v_loc] - rim_z[u_loc]
+            r2_loc = dx_loc * dx_loc + dz_loc * dz_loc
+            ok_r = r2_loc > min_reach_sq
+            if not np.any(ok_r):
+                return
+            if not np.all(ok_r):
+                u_loc = u_loc[ok_r]
+                v_loc = v_loc[ok_r]
+                f_loc = f_loc[ok_r]
+                dx_loc = dx_loc[ok_r]
+                dz_loc = dz_loc[ok_r]
+                r2_loc = r2_loc[ok_r]
+            r_loc = np.sqrt(r2_loc)
+            f_sag = f_loc + SAG
+            sqrt_fsag = np.sqrt(f_sag)
+            feas = np.zeros(len(u_loc), dtype=bool)
+            for _, v_lim, inv_k, two_over_g, _, a_diag_over_g in _LONG_DROP_BALL_BOUNDS:
+                a_ub = np.minimum(inv_k, math.sqrt(two_over_g) * sqrt_fsag)
+                feas |= r_loc <= (v_lim * a_ub + a_diag_over_g * f_sag + 1e-5)
+            feas &= r_loc <= cap_dist + 1e-9
+            if not np.any(feas):
+                return
+            pair_u.append(u_loc[feas])
+            pair_v.append(v_loc[feas])
+            pair_f.append(f_loc[feas])
+            pair_r.append(r_loc[feas])
+            pair_dx.append(dx_loc[feas])
+            pair_dz.append(dz_loc[feas])
+
+        if _HAS_SCIPY:
+            ly_ord = np.argsort(land_y, kind='mergesort').astype(np.int32)
+            n_slabs = min(16, max(4, nl // 256)) if (nl >= 256 and nr * nl >= 200_000) else 1
+            step = (nl + n_slabs - 1) // n_slabs
+            chain = itertools.chain.from_iterable
+            for s0 in range(0, nl, step):
+                s_idx = ly_ord[s0 : s0 + step]
+                s_lo = float(land_y[s_idx[0]])
+                act = np.nonzero(rim_y - s_lo >= min_fall)[0]
+                if len(act) == 0:
+                    continue
+                rmax_s = _max_reach_vec(rim_y[act] - s_lo)
+                keep_a = rmax_s > min_reach
+                if not np.any(keep_a):
+                    continue
+                act = act[keep_a]
+                rmax_s = np.minimum(rmax_s[keep_a] + 1e-5, cap_dist)
+                tree = _cKDTree(np.column_stack((land_x[s_idx], land_z[s_idx])))
+                lists = tree.query_ball_point(np.column_stack((rim_x[act], rim_z[act])), rmax_s)
+                lens = np.fromiter((len(c) for c in lists), dtype=np.int32, count=len(lists))
+                total_p = int(lens.sum())
+                if total_p == 0:
+                    continue
+                u_loc = np.repeat(act.astype(np.int32), lens)
+                v_flat = np.fromiter(chain(lists), dtype=np.int32, count=total_p)
+                filter_and_append(u_loc, s_idx[v_flat])
+        else:
+            y_lo = float(land_y.min())
+            rmax_all = _max_reach_vec(rim_y - y_lo)
+            for ui in range(nr):
+                rmax = float(rmax_all[ui])
+                if rmax <= min_reach:
+                    continue
+                d_xz = np.hypot(land_x - rim_x[ui], land_z - rim_z[ui])
+                vi = np.nonzero(d_xz <= rmax)[0].astype(np.int32)
+                if len(vi):
+                    filter_and_append(np.full(len(vi), ui, dtype=np.int32), vi)
+
+        if not pair_u:
+            return None
+        if len(pair_u) == 1:
+            return pair_u[0], pair_v[0], pair_f[0], pair_r[0], pair_dx[0], pair_dz[0]
+        return (
+            np.concatenate(pair_u),
+            np.concatenate(pair_v),
+            np.concatenate(pair_f),
+            np.concatenate(pair_r),
+            np.concatenate(pair_dx),
+            np.concatenate(pair_dz),
+        )
+
+    def _eval_long_drop_subset(
+        self,
+        rim_nodes: list[Node],
+        rim_x: np.ndarray,
+        rim_y: np.ndarray,
+        rim_z: np.ndarray,
+        land_nodes: list[Node],
+        land_x: np.ndarray,
+        land_y: np.ndarray,
+        land_z: np.ndarray,
+        land_zid: np.ndarray,
+        n_zones: int,
+        *,
+        record_top2: list[_LongDropBallTop2] | None = None,
+    ) -> tuple[list[tuple[Node, Node, float, float, float, float, str | None, float]], ...]:
+        """Evaluate damped long-drop pairs and return per-ball emitted records `(Wood, Stone, Paper)`."""
+        out_by_ball: tuple[list, list, list] = ([], [], [])
+        pairs = self._query_long_drop_pairs(rim_x, rim_y, rim_z, land_x, land_y, land_z)
+        if pairs is None:
+            if record_top2 is not None:
+                record_top2.extend((_empty_ball_top2(), _empty_ball_top2(), _empty_ball_top2()))
+            return out_by_ball
+        all_u, all_v, all_f, all_r, all_dx, all_dz = pairs
+        f_sag = all_f + SAG
+        sqrt_fsag = np.sqrt(f_sag)
+        all_gain = hull_gain(all_dx, all_dz)
+        switch_get = self.switch.get
+        n_zones_i64 = np.int64(n_zones)
+        arc_clear = self._long_arc_clear
+        rim_i = np.array([n[0] for n in rim_nodes], dtype=np.int32) if record_top2 is not None else None
+        rim_j = np.array([n[1] for n in rim_nodes], dtype=np.int32) if record_top2 is not None else None
+        land_i = np.array([n[0] for n in land_nodes], dtype=np.int32) if record_top2 is not None else None
+        land_j = np.array([n[1] for n in land_nodes], dtype=np.int32) if record_top2 is not None else None
+
+        for b_idx, (b_name, v_lim, inv_k, two_over_g, a_over_g, _) in enumerate(_LONG_DROP_BALL_BOUNDS):
+            a_ub = np.minimum(inv_k, math.sqrt(two_over_g) * sqrt_fsag)
+            cand_idx = np.nonzero(all_r <= (v_lim * a_ub + a_over_g * all_gain * f_sag + 1e-5))[0]
+            if len(cand_idx) == 0:
+                if record_top2 is not None:
+                    record_top2.append(_empty_ball_top2())
+                continue
+            bp = BALL_FLIGHT_PARAMS[b_name]
+            kb = bp.drag
+            fc = all_f[cand_idx]
+            rc = all_r[cand_idx]
+            gc = all_gain[cand_idx]
+            t_c = fall_time_frames(fc + SAG, 0.0, bp)
+            fin_t = np.isfinite(t_c)
+            t_safe = np.where(fin_t, t_c, 0.0)
+            a_int = -np.expm1(-np.minimum(kb * t_safe, 700.0)) / kb
+            s_disp = (bp.air_accel * AIR_THRUST_SCALE * gc) * (t_safe - a_int) / kb
+            with np.errstate(divide='ignore', invalid='ignore'):
+                v_c = np.where(fin_t & (a_int > 1e-9), np.maximum(0.0, (rc - s_disp) / a_int), np.inf)
+            ok_local = fin_t & (v_c <= TOP_SPEED[b_name] + 1e-9)
+            if not np.any(ok_local):
+                if record_top2 is not None:
+                    record_top2.append(_empty_ball_top2())
+                continue
+            ok_pos = np.nonzero(ok_local)[0]
+            ok_pair = cand_idx[ok_pos]
+            u_ok = all_u[ok_pair]
+            v_ok = all_v[ok_pair]
+            vr_ok = v_c[ok_pos]
+            rv_ok = rc[ok_pos]
+            fv_ok = fc[ok_pos]
+            tv_ok = t_c[ok_pos]
+            zid_ok = land_zid[v_ok]
+            zkey_ok = u_ok.astype(np.int64) * n_zones_i64 + zid_ok.astype(np.int64)
+            order = np.lexsort((v_ok, rv_ok, vr_ok, zkey_ok))
+            zk_s = zkey_ok[order]
+            if len(zk_s) > 2:
+                keep2 = np.ones(len(zk_s), dtype=bool)
+                keep2[2:] = zk_s[2:] != zk_s[:-2]
+                pick = order[keep2]
+                zk_p = zk_s[keep2]
+            else:
+                pick = order
+                zk_p = zk_s
+
+            u_p = u_ok[pick]
+            v_p = v_ok[pick]
+            vr_p = vr_ok[pick]
+            rv_p = rv_ok[pick]
+            fv_p = fv_ok[pick]
+            tv_p = tv_ok[pick]
+            emitted_arr = np.zeros(len(pick), dtype=bool) if record_top2 is not None else None
+            b_out = out_by_ball[b_idx]
+            done_zk = -1
+            for row_i, (zk_v, ui, vi, vr, rv, fv, tv) in enumerate(zip(
+                zk_p.tolist(), u_p.tolist(), v_p.tolist(),
+                vr_p.tolist(), rv_p.tolist(), fv_p.tolist(), tv_p.tolist(),
+            )):
+                if zk_v == done_zk:
+                    continue
+                u_node = rim_nodes[ui]
+                v_node = land_nodes[vi]
+                if arc_clear(
+                    float(rim_x[ui]), float(rim_y[ui]), float(rim_z[ui]),
+                    float(land_x[vi]), float(land_y[vi]), float(land_z[vi]),
+                    vr, tv, b_name, switch_get(v_node),
+                ):
+                    cost = (
+                        (rv if rv >= FLIGHT_TIME_CELLS * tv else FLIGHT_TIME_CELLS * tv)
+                        + FLIGHT_COST
+                        + LONG_DROP_COST
+                        + (SPEED_COST * (vr - EASY) if vr > EASY else 0.0)
+                    )
+                    b_out.append((u_node, v_node, cost, vr, vr, fv, b_name, tv))
+                    done_zk = zk_v
+                    if emitted_arr is not None:
+                        emitted_arr[row_i] = True
+            if record_top2 is not None:
+                assert rim_i is not None and rim_j is not None and land_i is not None and land_j is not None and emitted_arr is not None
+                ui_c = rim_i[u_p]
+                uj_c = rim_j[u_p]
+                vi_c = land_i[v_p]
+                vj_c = land_j[v_p]
+                record_top2.append(_LongDropBallTop2(
+                    u_idx=u_p,
+                    v_idx=v_p,
+                    z_id=zid_ok[pick],
+                    zkey=zk_p,
+                    vr=vr_p,
+                    rv=rv_p,
+                    fv=fv_p,
+                    tv=tv_p,
+                    bi0=np.minimum(ui_c, vi_c) - 1,
+                    bi1=np.maximum(ui_c, vi_c) + 1,
+                    bj0=np.minimum(uj_c, vj_c) - 1,
+                    bj1=np.maximum(uj_c, vj_c) + 1,
+                    emitted=emitted_arr,
+                ))
+        return out_by_ball
+
+    def _long_drop_flights(self, *, save_cache: list[_LongDropCache] | None = None):
         """Emit calibrated damped glide edges beyond `FLIGHT` for tall drops (`fall >= LONG_DROP_MIN_FALL`)."""
         layers = self.ground.layers
         if not self.rim or not layers:
@@ -2254,173 +3224,355 @@ class Ways:
             if hs[-1] > y_max:
                 y_max = hs[-1]
         if y_max - y_min < LONG_DROP_MIN_FALL:
+            if save_cache is not None:
+                ef = np.empty(0, dtype=np.float64)
+                save_cache.append(_LongDropCache(y_min, y_max, {}, [], ef, {}, [], ef, [], None))
             return
 
         # 1) Coarse outward-facing launch representatives from static rim per 6x6x4 bucket
         # (track +X/-X/+Z/-Z open edges separately so a back rim never shadows a front cliff).
         rim_buckets: dict[tuple[int, int, int, int], tuple[float, int, Node]] = {}
-        rcell = LONG_DROP_RIM_CELL
-        layers_get = layers.get
-        for node in sorted(self.rim):
-            i_n, j_n, k_n = node
-            h = layers[(i_n, j_n)][k_n]
-            if h - y_min < LONG_DROP_MIN_FALL:
-                continue
-            hb = math.floor(h / 4.0)
-            bi, bj = i_n // rcell, j_n // rcell
-            for face_id, (di, dj, ext) in enumerate((
-                (1, 0, i_n), (-1, 0, -i_n), (0, 1, j_n), (0, -1, -j_n),
-            )):
-                nhs = layers_get((i_n + di, j_n + dj))
-                if nhs and any(abs(nh - h) <= LEVEL for nh in nhs):
-                    continue
-                bkey = (bi, bj, hb, face_id)
-                prev = rim_buckets.get(bkey)
-                cand = (h, ext, node)
-                if prev is None or (cand[0], cand[1]) > (prev[0], prev[1]):
-                    rim_buckets[bkey] = cand
+        self._update_rim_buckets(rim_buckets, self.rim, y_min)
         if not rim_buckets:
+            if save_cache is not None:
+                ef = np.empty(0, dtype=np.float64)
+                save_cache.append(_LongDropCache(y_min, y_max, rim_buckets, [], ef, {}, [], ef, [], None))
             return
         rim_nodes = sorted({item[2] for item in rim_buckets.values()})
 
         # 2) Coarse landing representatives preferring wide open floors over narrow ridges.
-        open_k = self._kinds.get(('roll', 'open'), -1)
-        edge_k = self._kinds.get(('roll', 'edge'), -1)
-        narrow_k = self._kinds.get(('roll', 'narrow'), -1)
-        width_get = self.width.get
         land_buckets: dict[tuple[int, int, int], tuple[int, float, Node]] = {}
-        lcell = LONG_DROP_LAND_CELL
-        for (i_n, j_n), hs in sorted(layers.items()):
-            for k_n, h in enumerate(hs):
-                if y_max - h < LONG_DROP_MIN_FALL:
-                    continue
-                node = (i_n, j_n, k_n)
-                wk = width_get(node, -1)
-                rank = 0 if wk == open_k else 1 if wk == edge_k else 2 if wk == narrow_k else 3
-                bkey = (i_n // lcell, j_n // lcell, math.floor(h / 6.0))
-                prev = land_buckets.get(bkey)
-                if prev is None or (rank, -h) < (prev[0], prev[1]):
-                    land_buckets[bkey] = (rank, -h, node)
+        self._update_land_buckets(land_buckets, layers.items(), y_max)
         if not land_buckets:
+            if save_cache is not None:
+                rim_y = np.array([layers[n[:2]][n[2]] for n in rim_nodes], dtype=np.float64)
+                ef = np.empty(0, dtype=np.float64)
+                save_cache.append(_LongDropCache(y_min, y_max, rim_buckets, rim_nodes, rim_y, land_buckets, [], ef, [], None))
             return
         land_nodes = [item[2] for _, item in sorted(land_buckets.items())]
+        if not _HAS_SCIPY and len(land_nodes) > 2048:
+            return
         land_x = np.array([(n[0] + 0.5) * CELL for n in land_nodes], dtype=np.float64)
         land_y = np.array([layers[n[:2]][n[2]] for n in land_nodes], dtype=np.float64)
         land_z = np.array([(n[1] + 0.5) * CELL for n in land_nodes], dtype=np.float64)
-        land_zone_i = np.array([n[0] // LONG_DROP_ZONE_CELL for n in land_nodes], dtype=np.int32)
-        land_zone_j = np.array([n[1] // LONG_DROP_ZONE_CELL for n in land_nodes], dtype=np.int32)
-        land_zone_y = np.floor(land_y / float(LONG_DROP_ZONE_CELL)).astype(np.int32)
-
-        if _HAS_SCIPY:
-            tree = _cKDTree(np.column_stack((land_x, land_z)))
-        elif len(land_nodes) > 2048:
-            return
-        else:
-            tree = None
-
-        max_v0 = max(TOP_SPEED.values())
-        paper_params = BALL_FLIGHT_PARAMS['Paper']
-        wood_params = BALL_FLIGHT_PARAMS['Wood']
-        stone_params = BALL_FLIGHT_PARAMS['Stone']
-        pair_u: list[np.ndarray] = []
-        pair_v: list[np.ndarray] = []
+        zcell = LONG_DROP_ZONE_CELL
+        inv_z = 1.0 / float(zcell)
+        floor = math.floor
+        land_zone_tuples = [
+            (n[0] // zcell, n[1] // zcell, floor(y * inv_z))
+            for n, y in zip(land_nodes, land_y.tolist())
+        ]
+        zones = sorted(set(land_zone_tuples))
+        zone_to_id = {z: zid for zid, z in enumerate(zones)}
+        land_zid = np.fromiter(
+            (zone_to_id[z] for z in land_zone_tuples), dtype=np.int32, count=len(land_nodes),
+        )
         rim_x = np.array([(n[0] + 0.5) * CELL for n in rim_nodes], dtype=np.float64)
         rim_y = np.array([layers[n[:2]][n[2]] for n in rim_nodes], dtype=np.float64)
         rim_z = np.array([(n[1] + 0.5) * CELL for n in rim_nodes], dtype=np.float64)
-        min_reach = float(FLIGHT) * CELL
-        for ui in range(len(rim_nodes)):
-            drop_cap = float(rim_y[ui] - y_min)
-            rmax = min(
-                LONG_FLIGHT_CAP * CELL,
-                max(
-                    max_horizontal_reach(drop_cap, max_v0, paper_params, sag=SAG, thrust_scale=AIR_THRUST_SCALE),
-                    max_horizontal_reach(drop_cap, max_v0, wood_params, sag=SAG, thrust_scale=AIR_THRUST_SCALE),
-                    max_horizontal_reach(drop_cap, max_v0, stone_params, sag=SAG, thrust_scale=AIR_THRUST_SCALE),
-                ),
-            )
-            if rmax <= min_reach:
-                continue
-            ux, uy, uz = float(rim_x[ui]), float(rim_y[ui]), float(rim_z[ui])
-            if tree is not None:
-                cands = tree.query_ball_point((ux, uz), rmax)
-                if not cands:
-                    continue
-                vi = np.asarray(cands, dtype=np.int32)
-            else:
-                d_xz = np.hypot(land_x - ux, land_z - uz)
-                vi = np.nonzero(d_xz <= rmax)[0].astype(np.int32)
-                if len(vi) == 0:
-                    continue
-            falls = uy - land_y[vi]
-            if not np.any(falls >= LONG_DROP_MIN_FALL):
-                continue
-            dx_v = land_x[vi] - ux
-            dz_v = land_z[vi] - uz
-            r_v = np.hypot(dx_v, dz_v)
-            keep = (falls >= LONG_DROP_MIN_FALL) & (r_v > min_reach)
-            if not np.any(keep):
-                continue
-            vi_k = vi[keep]
-            pair_u.append(np.full(len(vi_k), ui, dtype=np.int32))
-            pair_v.append(vi_k)
-        if not pair_u:
+
+        top2_list: list[_LongDropBallTop2] | None = [] if save_cache is not None else None
+        out_by_ball = self._eval_long_drop_subset(
+            rim_nodes, rim_x, rim_y, rim_z,
+            land_nodes, land_x, land_y, land_z,
+            land_zid, len(zones),
+            record_top2=top2_list,
+        )
+        if save_cache is not None and top2_list is not None:
+            save_cache.append(_LongDropCache(
+                y_min=y_min,
+                y_max=y_max,
+                rim_buckets=rim_buckets,
+                rim_nodes=rim_nodes,
+                rim_y=rim_y,
+                land_buckets=land_buckets,
+                land_nodes=land_nodes,
+                land_y=land_y,
+                zones=zones,
+                top2_by_ball=(top2_list[0], top2_list[1], top2_list[2]),
+            ))
+        for b_out in out_by_ball:
+            yield from b_out
+
+    def _long_drop_flights_from_base(
+        self,
+        base_ways: Ways,
+        changed_cells: set[tuple[int, int]],
+        min_i: int,
+        max_i: int,
+        min_j: int,
+        max_j: int,
+    ):
+        """Incrementally update long-drop damped glides from static `base_ways._long_drop_cache`."""
+        cache = base_ways._long_drop_cache
+        layers = self.ground.layers
+        base_layers = base_ways.ground.layers
+        if cache is None or not self.rim or not layers:
+            return
+        extreme_touched = False
+        c_ymin, c_ymax = cache.y_min, cache.y_max
+        for c in changed_cells:
+            ohs = base_layers.get(c)
+            if ohs and (ohs[0] <= c_ymin or ohs[-1] >= c_ymax):
+                extreme_touched = True
+                break
+            nhs = layers.get(c)
+            if nhs and (nhs[0] < c_ymin or nhs[-1] > c_ymax):
+                extreme_touched = True
+                break
+        if extreme_touched:
+            y_min = math.inf
+            y_max = -math.inf
+            for hs in layers.values():
+                if hs[0] < y_min:
+                    y_min = hs[0]
+                if hs[-1] > y_max:
+                    y_max = hs[-1]
+            if y_max - y_min < LONG_DROP_MIN_FALL:
+                return
+            if y_min != c_ymin or y_max != c_ymax:
+                yield from self._long_drop_flights()
+                return
+        elif c_ymax - c_ymin < LONG_DROP_MIN_FALL:
             return
 
-        all_u = np.concatenate(pair_u)
-        all_v = np.concatenate(pair_v)
-        all_dx = land_x[all_v] - rim_x[all_u]
-        all_dz = land_z[all_v] - rim_z[all_u]
-        all_r = np.hypot(all_dx, all_dz)
-        all_f = rim_y[all_u] - land_y[all_v]
-        switch_get = self.switch.get
+        if cache.top2_by_ball is None or not cache.rim_nodes or not cache.land_nodes:
+            yield from self._long_drop_flights()
+            return
 
-        for b_name in BALLS:
-            b_params = BALL_FLIGHT_PARAMS[b_name]
-            v_req, t_air = required_launch_speed(
-                all_r, all_f, 0.0, all_dx, all_dz, b_params,
-                sag=SAG, thrust_scale=AIR_THRUST_SCALE,
-            )
-            ok = np.isfinite(t_air) & (v_req <= TOP_SPEED[b_name] + 1e-9)
-            if not np.any(ok):
-                continue
-            ok_idx = np.nonzero(ok)[0]
-            # Keep up to 2 best landing candidates per (launch_rep, coarse_target_zone).
-            by_zone: dict[tuple[int, int, int, int], list[tuple[float, float, int, int, float, float]]] = {}
-            for p_idx in ok_idx.tolist():
-                ui = int(all_u[p_idx])
-                vi = int(all_v[p_idx])
-                zkey = (ui, int(land_zone_i[vi]), int(land_zone_j[vi]), int(land_zone_y[vi]))
-                vr = float(v_req[p_idx])
-                rv = float(all_r[p_idx])
-                entry = (vr, rv, ui, vi, float(all_f[p_idx]), float(t_air[p_idx]))
-                bucket = by_zone.get(zkey)
-                if bucket is None:
-                    by_zone[zkey] = [entry]
-                elif len(bucket) < 2:
-                    bucket.append(entry)
-                    if bucket[1] < bucket[0]:
-                        bucket[0], bucket[1] = bucket[1], bucket[0]
-                elif entry < bucket[1]:
-                    bucket[1] = entry
-                    if bucket[1] < bucket[0]:
-                        bucket[0], bucket[1] = bucket[1], bucket[0]
-            for zkey in sorted(by_zone):
-                for vr, rv, ui, vi, fv, tv in by_zone[zkey]:
-                    u_node = rim_nodes[ui]
-                    v_node = land_nodes[vi]
-                    if self._long_arc_clear(
-                        float(rim_x[ui]), float(rim_y[ui]), float(rim_z[ui]),
-                        float(land_x[vi]), float(land_y[vi]), float(land_z[vi]),
-                        vr, tv, b_name, switch_get(v_node),
-                    ):
-                        cost = (
-                            max(rv, FLIGHT_TIME_CELLS * tv)
-                            + FLIGHT_COST
-                            + LONG_DROP_COST
-                            + SPEED_COST * max(0.0, vr - EASY)
+        # 1) Patch rim buckets within Chebyshev radius 2 of changed_cells.
+        rcell = LONG_DROP_RIM_CELL
+        dirty_rim_bij: set[tuple[int, int]] = set()
+        for ci, cj in changed_cells:
+            b_i0, b_i1 = (ci - 2) // rcell, (ci + 2) // rcell
+            b_j0, b_j1 = (cj - 2) // rcell, (cj + 2) // rcell
+            for bi in range(b_i0, b_i1 + 1):
+                for bj in range(b_j0, b_j1 + 1):
+                    dirty_rim_bij.add((bi, bj))
+        rim_buckets = {
+            k: v for k, v in cache.rim_buckets.items() if (k[0], k[1]) not in dirty_rim_bij
+        }
+        rim_set = self.rim
+        layers_get = layers.get
+        dirty_rim_candidates: list[Node] = []
+        for bi, bj in dirty_rim_bij:
+            i0 = bi * rcell
+            j0 = bj * rcell
+            for i_n in range(i0, i0 + rcell):
+                for j_n in range(j0, j0 + rcell):
+                    hs = layers_get((i_n, j_n))
+                    if hs:
+                        for k_n in range(len(hs)):
+                            nd = (i_n, j_n, k_n)
+                            if nd in rim_set:
+                                dirty_rim_candidates.append(nd)
+        if dirty_rim_candidates:
+            self._update_rim_buckets(rim_buckets, dirty_rim_candidates, c_ymin)
+        if not rim_buckets:
+            return
+        new_rim_set = {item[2] for item in rim_buckets.values()}
+        base_rim_y = cache.rim_y.tolist()
+        base_rim_h = dict(zip(cache.rim_nodes, base_rim_y))
+        dirty_base_ui = np.zeros(len(cache.rim_nodes), dtype=bool)
+        for ui, u_node in enumerate(cache.rim_nodes):
+            if u_node not in new_rim_set or layers[u_node[:2]][u_node[2]] != base_rim_y[ui]:
+                dirty_base_ui[ui] = True
+        added_rim_nodes = sorted(
+            u for u in new_rim_set
+            if u not in base_rim_h or layers[u[:2]][u[2]] != base_rim_h[u]
+        )
+
+        # 2) Patch land buckets within Chebyshev radius 1 of changed_cells.
+        lcell = LONG_DROP_LAND_CELL
+        dirty_land_bij: set[tuple[int, int]] = set()
+        for ci, cj in changed_cells:
+            b_i0, b_i1 = (ci - 1) // lcell, (ci + 1) // lcell
+            b_j0, b_j1 = (cj - 1) // lcell, (cj + 1) // lcell
+            for bi in range(b_i0, b_i1 + 1):
+                for bj in range(b_j0, b_j1 + 1):
+                    dirty_land_bij.add((bi, bj))
+        land_buckets = {
+            k: v for k, v in cache.land_buckets.items() if (k[0], k[1]) not in dirty_land_bij
+        }
+        dirty_land_items: list[tuple[tuple[int, int], list[float]]] = []
+        for bi, bj in dirty_land_bij:
+            i0 = bi * lcell
+            j0 = bj * lcell
+            for i_n in range(i0, i0 + lcell):
+                for j_n in range(j0, j0 + lcell):
+                    hs = layers_get((i_n, j_n))
+                    if hs:
+                        dirty_land_items.append(((i_n, j_n), hs))
+        if dirty_land_items:
+            self._update_land_buckets(land_buckets, dirty_land_items, c_ymax)
+        if not land_buckets:
+            return
+        new_land_nodes = [item[2] for _, item in sorted(land_buckets.items())]
+        if not _HAS_SCIPY and len(new_land_nodes) > 2048:
+            return
+        new_land_set = set(new_land_nodes)
+        base_land_y = cache.land_y.tolist()
+        base_land_h = dict(zip(cache.land_nodes, base_land_y))
+        zcell = LONG_DROP_ZONE_CELL
+        inv_z = 1.0 / float(zcell)
+        floor = math.floor
+        dirty_zone_set: set[tuple[int, int, int]] = set()
+        for v_node, old_y in zip(cache.land_nodes, base_land_y):
+            if v_node not in new_land_set or layers[v_node[:2]][v_node[2]] != old_y:
+                dirty_zone_set.add((v_node[0] // zcell, v_node[1] // zcell, floor(old_y * inv_z)))
+        for v_node in new_land_nodes:
+            new_y = layers[v_node[:2]][v_node[2]]
+            old_y = base_land_h.get(v_node)
+            if old_y is None or old_y != new_y:
+                dirty_zone_set.add((v_node[0] // zcell, v_node[1] // zcell, floor(new_y * inv_z)))
+
+        if (
+            len(added_rim_nodes) * 3 > len(new_rim_set)
+            or len(dirty_zone_set) > max(8, len(cache.zones) // 3)
+        ):
+            yield from self._long_drop_flights()
+            return
+
+        dirty_base_zid = np.fromiter(
+            (z in dirty_zone_set for z in cache.zones), dtype=bool, count=len(cache.zones),
+        )
+
+        # 3) 2D prefix sum over changed_cells for O(1) bbox occlusion checks.
+        span_i = max_i - min_i + 1
+        span_j = max_j - min_j + 1
+        cmark = np.zeros((span_i, span_j), dtype=np.int32)
+        cmark[
+            np.fromiter((c[0] - min_i for c in changed_cells), dtype=np.int32, count=len(changed_cells)),
+            np.fromiter((c[1] - min_j for c in changed_cells), dtype=np.int32, count=len(changed_cells)),
+        ] = 1
+        cs = np.zeros((span_i + 1, span_j + 1), dtype=np.int32)
+        np.cumsum(cmark, axis=0, out=cs[1:, 1:])
+        np.cumsum(cs[1:, 1:], axis=1, out=cs[1:, 1:])
+
+        # 4) Re-evaluate the two small disjoint fresh slices:
+        #    (a) added_rim_nodes x all new_land_nodes
+        #    (b) clean_rim_nodes x new_land_nodes in dirty_zone_set
+        added_out: tuple[list, list, list] = ([], [], [])
+        dzone_out: tuple[list, list, list] = ([], [], [])
+        if added_rim_nodes or dirty_zone_set:
+            nl_y_list = [layers[n[:2]][n[2]] for n in new_land_nodes]
+            nl_zones = [
+                (n[0] // zcell, n[1] // zcell, floor(y * inv_z))
+                for n, y in zip(new_land_nodes, nl_y_list)
+            ]
+            if added_rim_nodes:
+                all_z = sorted(set(nl_zones))
+                z_map = {z: zid for zid, z in enumerate(all_z)}
+                nl_zid = np.fromiter((z_map[z] for z in nl_zones), dtype=np.int32, count=len(new_land_nodes))
+                added_out = self._eval_long_drop_subset(
+                    added_rim_nodes,
+                    np.array([(n[0] + 0.5) * CELL for n in added_rim_nodes], dtype=np.float64),
+                    np.array([layers[n[:2]][n[2]] for n in added_rim_nodes], dtype=np.float64),
+                    np.array([(n[1] + 0.5) * CELL for n in added_rim_nodes], dtype=np.float64),
+                    new_land_nodes,
+                    np.array([(n[0] + 0.5) * CELL for n in new_land_nodes], dtype=np.float64),
+                    np.asarray(nl_y_list, dtype=np.float64),
+                    np.array([(n[1] + 0.5) * CELL for n in new_land_nodes], dtype=np.float64),
+                    nl_zid,
+                    len(all_z),
+                )
+            if dirty_zone_set:
+                dz_indices = [i for i, z in enumerate(nl_zones) if z in dirty_zone_set]
+                if dz_indices:
+                    clean_rim_nodes = [
+                        u for u, dirty in zip(cache.rim_nodes, dirty_base_ui.tolist()) if not dirty
+                    ]
+                    if clean_rim_nodes:
+                        dz_land = [new_land_nodes[i] for i in dz_indices]
+                        dz_zt = [nl_zones[i] for i in dz_indices]
+                        dz_u = sorted(set(dz_zt))
+                        dz_map = {z: zid for zid, z in enumerate(dz_u)}
+                        dz_zid = np.fromiter((dz_map[z] for z in dz_zt), dtype=np.int32, count=len(dz_land))
+                        dzone_out = self._eval_long_drop_subset(
+                            clean_rim_nodes,
+                            np.array([(n[0] + 0.5) * CELL for n in clean_rim_nodes], dtype=np.float64),
+                            np.array([layers[n[:2]][n[2]] for n in clean_rim_nodes], dtype=np.float64),
+                            np.array([(n[1] + 0.5) * CELL for n in clean_rim_nodes], dtype=np.float64),
+                            dz_land,
+                            np.array([(n[0] + 0.5) * CELL for n in dz_land], dtype=np.float64),
+                            np.array([nl_y_list[i] for i in dz_indices], dtype=np.float64),
+                            np.array([(n[1] + 0.5) * CELL for n in dz_land], dtype=np.float64),
+                            dz_zid,
+                            len(dz_u),
                         )
-                        yield (u_node, v_node, cost, vr, vr, fv, b_name, tv)
-                        break
+
+        # 5) Emit per ball in BALLS order so flight_conditions[(u, v)] tie-breaks match scratch.
+        base_rim_nodes = cache.rim_nodes
+        base_land_nodes = cache.land_nodes
+        switch_get = self.switch.get
+        arc_clear = self._long_arc_clear
+        for b_idx, b_name in enumerate(BALLS):
+            t2 = cache.top2_by_ball[b_idx]
+            n_rows = len(t2.u_idx)
+            if n_rows:
+                clean_grp = (~dirty_base_ui[t2.u_idx]) & (~dirty_base_zid[t2.z_id])
+                if np.any(clean_grp):
+                    i0 = np.clip(t2.bi0 - min_i, 0, span_i)
+                    i1 = np.clip(t2.bi1 - min_i + 1, 0, span_i)
+                    j0 = np.clip(t2.bj0 - min_j, 0, span_j)
+                    j1 = np.clip(t2.bj1 - min_j + 1, 0, span_j)
+                    grp_hit = (cs[i1, j1] - cs[i0, j1] - cs[i1, j0] + cs[i0, j0]) > 0
+                    if n_rows > 1:
+                        same_next = t2.zkey[:-1] == t2.zkey[1:]
+                        if np.any(same_next):
+                            pair_hit = grp_hit[:-1] | grp_hit[1:]
+                            grp_hit[:-1] = np.where(same_next, pair_hit, grp_hit[:-1])
+                            grp_hit[1:] = np.where(same_next, pair_hit, grp_hit[1:])
+                    direct = np.nonzero(clean_grp & (~grp_hit) & t2.emitted)[0]
+                    if len(direct):
+                        for ui, vi, vr, rv, fv, tv in zip(
+                            t2.u_idx[direct].tolist(),
+                            t2.v_idx[direct].tolist(),
+                            t2.vr[direct].tolist(),
+                            t2.rv[direct].tolist(),
+                            t2.fv[direct].tolist(),
+                            t2.tv[direct].tolist(),
+                        ):
+                            cost = (
+                                (rv if rv >= FLIGHT_TIME_CELLS * tv else FLIGHT_TIME_CELLS * tv)
+                                + FLIGHT_COST
+                                + LONG_DROP_COST
+                                + (SPEED_COST * (vr - EASY) if vr > EASY else 0.0)
+                            )
+                            yield (base_rim_nodes[ui], base_land_nodes[vi], cost, vr, vr, fv, b_name, tv)
+                    recheck = np.nonzero(clean_grp & grp_hit)[0]
+                    if len(recheck):
+                        done_zk = -1
+                        for zk_v, ui, vi, vr, rv, fv, tv in zip(
+                            t2.zkey[recheck].tolist(),
+                            t2.u_idx[recheck].tolist(),
+                            t2.v_idx[recheck].tolist(),
+                            t2.vr[recheck].tolist(),
+                            t2.rv[recheck].tolist(),
+                            t2.fv[recheck].tolist(),
+                            t2.tv[recheck].tolist(),
+                        ):
+                            if zk_v == done_zk:
+                                continue
+                            u_node = base_rim_nodes[ui]
+                            v_node = base_land_nodes[vi]
+                            if arc_clear(
+                                (u_node[0] + 0.5) * CELL, base_rim_y[ui], (u_node[1] + 0.5) * CELL,
+                                (v_node[0] + 0.5) * CELL, base_land_y[vi], (v_node[1] + 0.5) * CELL,
+                                vr, tv, b_name, switch_get(v_node),
+                            ):
+                                cost = (
+                                    (rv if rv >= FLIGHT_TIME_CELLS * tv else FLIGHT_TIME_CELLS * tv)
+                                    + FLIGHT_COST
+                                    + LONG_DROP_COST
+                                    + (SPEED_COST * (vr - EASY) if vr > EASY else 0.0)
+                                )
+                                yield (u_node, v_node, cost, vr, vr, fv, b_name, tv)
+                                done_zk = zk_v
+            if added_out[b_idx]:
+                yield from added_out[b_idx]
+            if dzone_out[b_idx]:
+                yield from dzone_out[b_idx]
 
     def _lift(
         self, fan: FanField, *,
@@ -2913,6 +4065,9 @@ class _WaysIndex:
     _csr_cache: _CsrData | None = None
     _places_arr_cache: np.ndarray | None = None
     _geo_csr_cache: tuple[np.ndarray, np.ndarray, np.ndarray] | None = None
+    _default_dp_cache: tuple[int, object, np.ndarray] | None = None
+    _fwd_fin_cache: tuple[int, object] | None = None
+    _is_rim_cache: np.ndarray | None = None
 
     def ensure_geo_csr(self) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
         """Cached 1-ball backward CSR (indptr, indices, 3D Euclidean weights) for min_distance."""
@@ -3002,6 +4157,86 @@ class _WaysIndex:
             cached = np.asarray(self.places, dtype=np.float64)
             self._places_arr_cache = cached
         return cached
+
+    def ensure_is_rim(self, rim: set[Node]) -> np.ndarray:
+        cached = self._is_rim_cache
+        if cached is None:
+            v_count = len(self.id_to_node)
+            arr = np.zeros(v_count, dtype=bool)
+            node_to_id = self.node_to_id
+            for rnode in rim:
+                rnid = node_to_id.get(rnode)
+                if rnid is not None:
+                    arr[rnid] = True
+            self._is_rim_cache = arr
+            cached = arr
+        return cached
+
+    def ensure_default_dp_graph(self, ways: Ways) -> tuple[object, np.ndarray]:
+        """Cached static 3-ball backward CSR graph with default Book() and DOUBT weights."""
+        n_kinds = len(ways.kinds)
+        cached = self._default_dp_cache
+        if cached is not None and cached[0] == n_kinds:
+            return cached[1], cached[2]
+        csr = self.ensure_csr()
+        default_book = Book()
+        price = {
+            ball: [
+                (BLOCKED_LAUNCH_COST if kind[0] == 'blocked launch' and ball != 'Stone' else 0.0)
+                + (BLOCKED_LAUNCH_COST if kind[0] == 'blocked lift' else 0.0)
+                + (mechanism_step_penalty(kind[0], kind[1], ball)
+                   if kind[0] in ('ride', 'push') and len(kind) >= 2 else 0.0)
+                + (GRADE_COST if kind[0] == 'grade' and kind[1] > GRADE_LIMITS[ball] else 0.0)
+                + (STONE_CLIMB_COST if ways.momentum and ball == 'Stone'
+                   and kind[0] in ('climb', 'steep roll') else 0.0)
+                + default_book.price(
+                    ball, kind,
+                    _flight_doubt(ball, kind[1], DOUBT) if kind[0] == 'flight' else 0.0,
+                )
+                if _flight_allowed(ball, kind) else math.inf
+                for kind in ways.kinds
+            ]
+            for ball in BALLS
+        }
+        price_flat = np.asarray(
+            (price['Paper'], price['Stone'], price['Wood']), dtype=np.float64,
+        ).T.ravel()
+        pkey = price_flat.tobytes()
+        bw_cache = csr._base_weights_cache
+        if bw_cache is not None and bw_cache[0] == pkey:
+            base_w = bw_cache[1]
+        else:
+            base_w = csr.base_len + price_flat[csr.edge_kb]
+            csr._base_weights_cache = (pkey, base_w)
+        graph = _csr_matrix((base_w, csr.indices, csr.indptr), shape=(csr.size, csr.size), copy=False)
+        self._default_dp_cache = (n_kinds, graph, base_w)
+        return graph, base_w
+
+    def ensure_fwd_fin_csr(self, ways: Ways) -> object:
+        """Cached transposed CSR of finite-weight static 3-ball edges for C-level forward BFS."""
+        n_kinds = len(ways.kinds)
+        cached = self._fwd_fin_cache
+        if cached is not None and cached[0] == n_kinds:
+            return cached[1]
+        _, base_w = self.ensure_default_dp_graph(ways)
+        csr = self.ensure_csr()
+        fin = np.isfinite(base_w)
+        if np.all(fin):
+            bwd_unit = _csr_matrix(
+                (np.ones(len(csr.indices), dtype=np.int8), csr.indices, csr.indptr),
+                shape=(csr.size, csr.size),
+                copy=False,
+            )
+        else:
+            bwd_unit = _csr_matrix(
+                (fin.astype(np.int8), csr.indices.copy(), csr.indptr.copy()),
+                shape=(csr.size, csr.size),
+                copy=False,
+            )
+            bwd_unit.eliminate_zeros()
+        fwd_fin = bwd_unit.T.tocsr()
+        self._fwd_fin_cache = (n_kinds, fwd_fin)
+        return fwd_fin
 
 
 def _guide_sidx(guide: Guide, key: object) -> int:
@@ -3825,11 +5060,8 @@ class Guide:
         places = idx.places
         id_to_node = idx.id_to_node
 
-        is_rim = bytearray(v_count)
-        for rnode in self.ways.rim:
-            rnid = node_to_id.get(rnode)
-            if rnid is not None:
-                is_rim[rnid] = 1
+        is_rim_np = idx.ensure_is_rim(self.ways.rim)
+        is_rim = bytearray(is_rim_np.tobytes())
 
         allowed_kind = [
             [_flight_allowed(ball, kind) for kind in self.ways.kinds]
@@ -3858,7 +5090,6 @@ class Guide:
             self._dist_arr if self._dist_arr is not None else np.asarray(self._dist, dtype=np.float64)
         )
         goal_reach = bytearray(dist_np.tobytes())
-        is_rim_np = np.frombuffer(is_rim, dtype=np.uint8).astype(bool)
         dist_2d = dist_np.reshape(v_count, 3)
         goal_rim: tuple[list[int], list[int], list[int]] = (
             np.nonzero(dist_2d[:, 0] & is_rim_np)[0].tolist(),

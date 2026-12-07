@@ -155,6 +155,61 @@ class GuideDampedAndLongDropTests(unittest.TestCase):
         scr = Ways(t2)
         self.assertEqual(inc.rim, scr.rim)
         self.assertEqual(set(inc.flights), set(scr.flights))
+        self._assert_flight_conditions_close(inc.flight_conditions_ball, scr.flight_conditions_ball)
+
+    def _assert_flight_conditions_close(self, got: dict, want: dict) -> None:
+        self.assertEqual(set(got), set(want))
+        for key, g_val in got.items():
+            w_val = want[key]
+            self.assertAlmostEqual(g_val.speed, w_val.speed, places=11, msg=f'speed {key}')
+            self.assertAlmostEqual(g_val.air_frames, w_val.air_frames, places=11, msg=f'air {key}')
+
+    def test_incremental_long_drop_parity_on_add_remove_raise_and_spans(self) -> None:
+        base_t = _flat_terrain(
+            (0, 8, 0, 8, 120.0),
+            (54, 68, 0, 12, 0.0),
+            (54, 68, 30, 40, 10.0),
+            (0, 8, 30, 38, 110.0),
+            (95, 102, 0, 8, -20.0),
+        )
+        base_w = Ways(base_t)
+        self.assertTrue(any(v[0] >= 54 for _, v in base_w.flights))
+
+        # 1) Add floorless blocking wall span mid-air (x=30..33).
+        wall_spans = {(i, j): [(-10.0, 130.0)] for i in range(30, 33) for j in range(0, 12)}
+        t_wall = Terrain(base_t.layers, base_t.rails, {}, set(), base_t.marks, wall_spans)
+        w_wall_base = Ways(t_wall)
+        inc_wall = Ways(t_wall, base_ways=base_w)
+        self.assertEqual(set(inc_wall.flights), set(w_wall_base.flights))
+        self._assert_flight_conditions_close(inc_wall.flight_conditions_ball, w_wall_base.flight_conditions_ball)
+
+        # 2) Remove wall span (unblock previously occluded candidate!).
+        inc_unblock = Ways(base_t, base_ways=w_wall_base)
+        self.assertEqual(set(inc_unblock.flights), set(base_w.flights))
+        self._assert_flight_conditions_close(inc_unblock.flight_conditions_ball, base_w.flight_conditions_ball)
+
+        # 3) Remove winning landing cells, raise launch edge, and add a new rim cell.
+        layers3 = {c: list(hs) for c, hs in base_t.layers.items()}
+        for i in range(54, 60):
+            for j in range(0, 6):
+                layers3.pop((i, j), None)
+        layers3[(7, 3)] = [118.0]
+        layers3[(8, 34)] = [110.0]
+        t3 = Terrain(layers3, base_t.rails, {}, set(), base_t.marks, base_t.spans)
+        inc3 = Ways(t3, base_ways=base_w)
+        scr3 = Ways(t3)
+        self.assertEqual(inc3.rim, scr3.rim)
+        self.assertEqual(set(inc3.flights), set(scr3.flights))
+        self._assert_flight_conditions_close(inc3.flight_conditions_ball, scr3.flight_conditions_ball)
+
+        # 4) Shift global y_min down -> triggers full fallback and still matches scratch.
+        layers4 = {c: list(hs) for c, hs in base_t.layers.items()}
+        layers4[(98, 4)] = [-40.0]
+        t4 = Terrain(layers4, base_t.rails, {}, set(), base_t.marks, base_t.spans)
+        inc4 = Ways(t4, base_ways=base_w)
+        scr4 = Ways(t4)
+        self.assertEqual(set(inc4.flights), set(scr4.flights))
+        self._assert_flight_conditions_close(inc4.flight_conditions_ball, scr4.flight_conditions_ball)
 
     def test_damped_near_drop_lowers_paper_required_speed(self) -> None:
         # ~34-cell diagonal drop of 20u (within FLIGHT=36): vacuum v ~ 0.70 rejects Paper/Stone
