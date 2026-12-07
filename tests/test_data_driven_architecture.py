@@ -52,6 +52,7 @@ class DataDrivenArchitectureTests(unittest.TestCase):
             [
                 'game_rules',
                 'gltf_rules',
+                'mechanism_rules',
                 'physics_calibration',
                 'piece_catalog',
                 'plan_archetypes',

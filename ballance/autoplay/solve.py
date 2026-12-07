@@ -35,7 +35,7 @@ from ..runtime.run_input import ResolvedRunInput, resolve_run_input, retail_star
 from ..extract import scene as scenes
 from ..extract.scene import SceneObject
 from .book import Book
-from .guide import BALL_UP, BALLS, DOUBT, EASY, GRADE_LIMITS, MOST_RISE, NOWHERE, Guide, Ways, part_kind
+from .guide import BALL_UP, DOUBT, EASY, GRADE_LIMITS, MOST_RISE, NOWHERE, Guide, Ways, part_kind
 from .modules import (
     BridgeSwitch,
     FanField,
@@ -57,6 +57,7 @@ from .objectives import (
     subgoal_satisfied,
 )
 from .pool import PoolSim
+from .regions import INF_BREAKS, SectorBallPlan, plan_level_balls
 from .search import nearest, neighbours
 from .seek import (
     AT_ONCE, EXIT_FRAME_MARGIN, TURN, DropBridge, LowerStack, Node, Objective, PressSwitch,
@@ -232,6 +233,7 @@ def _select_sector_frontier(
     candidates: list[_SectorCandidate],
     width: int,
     next_dir: tuple[float, float] | None = None,
+    ball_rank: dict[str, tuple[int, float]] | None = None,
 ) -> list[_SectorCandidate]:
     """Keep up to width Pareto-diverse frontier states (fastest cumulative frame +
     highest exit velocity aligned with next_dir + distinct ball/pose), closing the rest."""
@@ -246,22 +248,33 @@ def _select_sector_frontier(
             return st.speed
         return st.velocity[0] * next_dir[0] + st.velocity[2] * next_dir[1]
 
-    by_frame = sorted(candidates, key=lambda c: (c.frame, -exit_proj(c)))
+    def b_key(cand: _SectorCandidate) -> tuple[int, float]:
+        if not ball_rank or not cand.final_state.ball:
+            return (0, 0.0)
+        return ball_rank.get(cand.final_state.ball, (INF_BREAKS, math.inf))
+
+    by_frame = sorted(candidates, key=lambda c: (b_key(c)[0], c.frame, -exit_proj(c)))
     if width == 1 or len(by_frame) <= 1:
         kept = by_frame[:1]
         for cand in by_frame[1:]:
             cand.close()
         return kept
 
+    best_breaks = b_key(by_frame[0])[0]
     best_frame = by_frame[0].frame
     limit = best_frame + EXIT_FRAME_MARGIN
-    eligible = [c for c in by_frame if c.frame <= limit]
+    eligible = [
+        c for c in by_frame
+        if c.frame <= limit or (b_key(c)[0] == best_breaks and c.final_state.ball != by_frame[0].final_state.ball and c.frame <= limit + EXIT_FRAME_MARGIN)
+    ]
     kept: list[_SectorCandidate] = [eligible[0]]
     kept_ids = {id(eligible[0])}
 
-    # Prefer distinct ball first, then Pareto-nondominated higher exit velocity / distinct pose.
+    # Prefer distinct ball first (ordered by downstream DP value, then frame),
+    # then Pareto-nondominated higher exit velocity / distinct pose.
     seen_balls = {kept[0].final_state.ball}
-    for cand in eligible[1:]:
+    by_ball = sorted(eligible[1:], key=lambda c: (b_key(c), c.frame, -exit_proj(c)))
+    for cand in by_ball:
         if len(kept) >= width:
             break
         if cand.final_state.ball not in seen_balls:
@@ -523,24 +536,37 @@ class Solver:
         cache[sector] = guide
         return guide
 
-    def _sector_goal_balls(self, sector: int) -> frozenset[str] | None:
-        """Disallow arrival balls that soft-lock the following sector on unavoidable slopes."""
+    def _ball_plan(self) -> SectorBallPlan | None:
+        cached = getattr(self, '_ball_plan_cache', None)
+        if cached is not None:
+            return cached
         goals = getattr(self, 'goals', ())
-        if sector >= len(goals):
+        if not goals:
+            return None
+        if not hasattr(self, '_static_ways'):
+            if 'ground' not in self.__dict__ and not hasattr(self, 'game'):
+                return None
+            self._static_ways = Ways(self.ground, self.fans, self.trafos)
+        plan = plan_level_balls(
+            self._static_ways,
+            self.ground.marks,
+            goals,
+            carryover_gap=CARRYOVER_GAP,
+            join_break_slack=1,
+        )
+        self._ball_plan_cache = plan
+        return plan
+
+    def _sector_goal_balls(self, sector: int) -> frozenset[str] | None:
+        """Disallow arrival balls that soft-lock downstream sectors or overload PE_Balloon."""
+        goals = getattr(self, 'goals', ())
+        if not goals or sector < 1 or sector > len(goals):
             return None
         cache = getattr(self, '_goal_balls_cache', None)
         if cache is not None and sector in cache:
             return cache[sector]
-        cp = self.ground.marks[goals[sector - 1]]
-        checkpoint = (cp[0], cp[1] + BALL_UP, cp[2])
-        next_guide = self._static_guide(sector)
-        costs = {ball: next_guide.remaining(checkpoint, ball) for ball in BALLS}
-        best = min(costs.values())
-        if best >= NOWHERE:
-            allowed = None
-        else:
-            good = frozenset(ball for ball, cost in costs.items() if cost <= best + CARRYOVER_GAP)
-            allowed = good if 0 < len(good) < len(BALLS) else None
+        plan = self._ball_plan()
+        allowed = plan.allowed_exit_balls.get(sector) if plan is not None else None
         if cache is not None:
             cache[sector] = allowed
         return allowed
@@ -884,7 +910,11 @@ class Solver:
                 for cand in frontier:
                     cand.close()
                 total_exits = len(next_frontier)
-                frontier = _select_sector_frontier(next_frontier, keep_k, next_dir=next_dir)
+                plan = None if is_last else self._ball_plan()
+                ball_rank = plan.tail_value.get(sector + 1) if plan is not None else None
+                frontier = _select_sector_frontier(
+                    next_frontier, keep_k, next_dir=next_dir, ball_rank=ball_rank,
+                )
                 next_frontier = []
                 if keep_k > 1 and total_exits > 1:
                     best_f = frontier[0].frame
@@ -1508,7 +1538,7 @@ class Solver:
         for _, _, _, kind_idx in steps:
             kind = guide.ways.kinds[kind_idx]
             name = kind[2][0] if kind[0] == 'grade' else kind[0]
-            if name in ('push', 'ride', 'blocked launch', 'unknown'):
+            if name in ('push', 'ride', 'blocked launch', 'blocked lift', 'unknown'):
                 return False
         return True
 
@@ -1914,7 +1944,7 @@ class Solver:
         for _, _, _, kind_idx in steps:
             kind = guide.ways.kinds[kind_idx]
             name = kind[2][0] if kind[0] == 'grade' else kind[0]
-            if name in ('push', 'ride', 'blocked launch', 'unknown'):
+            if name in ('push', 'ride', 'blocked launch', 'blocked lift', 'unknown'):
                 return mechanisms, stacks
             if name == 'flight' and kind[1] > EASY:
                 return mechanisms, stacks

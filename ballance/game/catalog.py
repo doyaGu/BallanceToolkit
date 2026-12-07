@@ -10,6 +10,37 @@ from ..core.registry import load_spec
 from ..core.types import normalize_ball_kind
 
 _RULES = load_spec('game_rules')
+_MECHANISM_RULES = load_spec('mechanism_rules')
+
+MECHANISM_RIDE_PENALTIES: dict[str, dict[str, float]] = {
+    part: {ball: float(entry['cost']) for ball, entry in per_ball.items()}
+    for part, per_ball in _MECHANISM_RULES['ride_penalties'].items()
+}
+MECHANISM_PUSH_PENALTIES: dict[str, dict[str, float]] = {
+    part: {ball: float(entry['cost']) for ball, entry in per_ball.items()}
+    for part, per_ball in _MECHANISM_RULES['push_penalties'].items()
+}
+FAN_BLOCKER_PREFIXES: tuple[str, ...] = tuple(_MECHANISM_RULES['fan_blocker_prefixes'])
+
+
+def mechanism_step_penalty(action: str, part: str, ball: str) -> float:
+    """Return soft prior penalty for a ball riding or pushing a mechanism part kind."""
+    table = (
+        MECHANISM_RIDE_PENALTIES
+        if action == 'ride'
+        else MECHANISM_PUSH_PENALTIES
+        if action == 'push'
+        else None
+    )
+    if not table:
+        return 0.0
+    direct = table.get(part)
+    if direct is not None:
+        return direct.get(ball, 0.0)
+    for prefix, per_ball in table.items():
+        if part.startswith(prefix):
+            return per_ball.get(ball, 0.0)
+    return 0.0
 
 # The classes the original level files hold.
 LEVEL_CLASSES: set[str] = set(_RULES['level_classes'])

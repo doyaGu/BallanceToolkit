@@ -35,6 +35,7 @@ from __future__ import annotations
 import copy
 import heapq
 import math
+import re
 from bisect import bisect_left
 from collections import defaultdict, deque
 from collections.abc import Iterator
@@ -50,6 +51,13 @@ try:
 except ImportError:  # pragma: no cover - pure-Python fallback
     _HAS_SCIPY = False
 
+from ..game.catalog import FAN_BLOCKER_PREFIXES, mechanism_step_penalty
+from .ballistics import (
+    BALL_FLIGHT_PARAMS,
+    damped_arc_points,
+    max_horizontal_reach,
+    required_launch_speed,
+)
 from .book import Book
 from .modules import SWITCH_BRIDGE, FanField
 from .search import (
@@ -92,7 +100,20 @@ LAUNCH_SLOPE_CELLS = 2  # continuous rising cells right behind a rim to infer la
 MAX_LAUNCH_SLOPE = 0.6  # cap on inferred upward takeoff slope
 ROLLING = 5.0 / 7.0  # of what a ball loses in height, the part that is speed (a solid ball)
 SAG = 1.0  # a ball this far under an edge as it comes to it still gets on
-FLIGHT = 36  # cells: the furthest a flight is followed
+FLIGHT = 36  # cells: the furthest a near-range flight is followed
+DROP_BAND_STEP = 8.0  # emit up to two extra deeper landings per ray separated by this drop
+DEEP_BAND_COST = 18.0  # modest preference for primary landing before trying secondary deep drops
+DAMPED_MIN_FALL = 12.0  # supplement vacuum flights only on deep drops where drag truly diverges
+DAMPED_GLIDE_COST = 24.0  # air-control risk cost so risky glides never undercut flat roads
+AIR_THRUST_SCALE = 0.85  # conservative air-key duty cycle for mid-air steering
+LONG_DROP_MIN_FALL = 15.0  # minimum vertical drop for long-range damped glides beyond FLIGHT
+LONG_FLIGHT_CAP = 220.0  # furthest long-drop glide searched (cells)
+LONG_DROP_RIM_CELL = 6  # coarse launch bucket (cells) for long-drop representatives
+LONG_DROP_LAND_CELL = 6  # coarse landing bucket (cells) for long-drop targets
+LONG_DROP_ZONE_CELL = 24  # keep one best long-drop representative per (launch, ball, zone)
+LONG_DROP_COST = 24.0  # extra prior cost for long-range glides over normal roads
+FLIGHT_TIME_CELLS = 0.45  # equivalent flat-roll cells per airborne frame
+LONG_AIR_FRAMES = 60.0  # flights at least this long airborne keep launch rim and key hold
 RAYS = 16  # the directions flights are followed in
 FLIGHT_COST = 6.0  # a flight, more than its length
 OVERHEAD = 6.0  # ground this much higher than a flight's start is over it, not in its way
@@ -142,10 +163,93 @@ FALLS = (1, 2, 5, 10, 20, 40)  # the bands falls are told apart by
 NOWHERE = 1e6  # the cost from where no way is known, before how far off the goal is
 
 
+_MODUL_ONLY = re.compile(r'^(P_Modul_\d+)(?:_\d+)?$')
+TRAFO_BREAK_PENALTY = 25.0  # prefer unknown links that do not jump across a foreign trafo
+
+
 def part_kind(name: str) -> str:
     """The kind a part is of, from its name: without the placeholder before
     it and the number after it (the plates of a bridge are of one kind)."""
-    return name.split(':')[-1].rstrip('0123456789_')
+    raw = name.split(':')[-1]
+    stripped = raw.rstrip('0123456789_')
+    if stripped == 'P_Modul':
+        match = _MODUL_ONLY.match(raw)
+        if match:
+            return match.group(1)
+    return stripped
+
+
+def _is_fan_blocker(part_name: str | None) -> bool:
+    if not part_name:
+        return False
+    pk = part_kind(part_name)
+    return pk.startswith(FAN_BLOCKER_PREFIXES)
+
+
+def _seg_sphere_param(
+    ax: float, ay: float, az: float,
+    bx: float, by: float, bz: float,
+    cx: float, cy: float, cz: float,
+    r_sq: float,
+) -> float | None:
+    """Return closest parameter t in [0, 1] when 3D segment a->b enters sphere (c, sqrt(r_sq))."""
+    abx, aby, abz = bx - ax, by - ay, bz - az
+    denom = abx * abx + aby * aby + abz * abz
+    if denom <= 1e-12:
+        dx, dy, dz = ax - cx, ay - cy, az - cz
+        return 0.0 if dx * dx + dy * dy + dz * dz < r_sq else None
+    t = ((cx - ax) * abx + (cy - ay) * aby + (cz - az) * abz) / denom
+    if t < 0.0:
+        t = 0.0
+    elif t > 1.0:
+        t = 1.0
+    dx = ax + t * abx - cx
+    dy = ay + t * aby - cy
+    dz = az + t * abz - cz
+    return t if dx * dx + dy * dy + dz * dz < r_sq else None
+
+
+def _flight_trafo_ball(
+    trafos: tuple[tuple[float, float, float, str], ...],
+    x0: float, y0: float, z0: float,
+    x1: float, y1: float, z1: float,
+    arc_lift: float,
+    land_switch: str | None,
+) -> str | None:
+    """If a flight arc enters a trafo sphere (TRAFO_REACH) without ending in one of that
+    kind, return the last trafo's ball so foreign balls cannot preserve identity across it."""
+    if not trafos:
+        return None
+    r = TRAFO_REACH
+    r_sq = r * r
+    x_lo = (x0 if x0 < x1 else x1) - r
+    x_hi = (x0 if x0 > x1 else x1) + r
+    z_lo = (z0 if z0 < z1 else z1) - r
+    z_hi = (z0 if z0 > z1 else z1) + r
+    xm = 0.5 * (x0 + x1)
+    zm = 0.5 * (z0 + z1)
+    c0y = y0 + BALL_UP
+    c1y = y1 + BALL_UP
+    cmy = 0.75 * y0 + 0.25 * y1 + 0.25 * arc_lift + BALL_UP
+    y_lo = min(c0y, cmy, c1y) - r
+    y_hi = max(c0y, cmy, c1y) + r
+    last_t = -1.0
+    last_kind: str | None = None
+    for tx, ty, tz, kind in trafos:
+        if not (x_lo <= tx <= x_hi and z_lo <= tz <= z_hi and y_lo <= ty <= y_hi):
+            continue
+        t2 = _seg_sphere_param(xm, cmy, zm, x1, c1y, z1, tx, ty, tz, r_sq)
+        if t2 is not None and 1.0 + t2 > last_t:
+            last_t = 1.0 + t2
+            last_kind = kind
+            continue
+        t1 = _seg_sphere_param(x0, c0y, z0, xm, cmy, zm, tx, ty, tz, r_sq)
+        if t1 is not None and t1 > last_t:
+            last_t = t1
+            last_kind = kind
+    if last_kind is None or last_kind == land_switch:
+        return None
+    return last_kind
 
 
 def _band(value: float, bands: tuple) -> float:
@@ -154,9 +258,13 @@ def _band(value: float, bands: tuple) -> float:
 
 
 def _flight_allowed(ball: str, kind: tuple) -> bool:
+    if kind[0] != 'flight':
+        return True
+    if len(kind) >= 4 and kind[3] is not None and kind[3] != ball:
+        return False
     # The speed band already discounts speed the ground can supply on the way down.
     margin = BALL_FLIGHT_MARGIN.get(ball, FLIGHT_SPEED_MARGIN)
-    return kind[0] != 'flight' or kind[1] <= TOP_SPEED[ball] + margin + 1e-9
+    return kind[1] <= TOP_SPEED[ball] + margin + 1e-9
 
 
 def _flight_doubt(ball: str, speed: float, scale: float) -> float:
@@ -168,6 +276,7 @@ def _flight_doubt(ball: str, speed: float, scale: float) -> float:
 @dataclass(frozen=True, slots=True)
 class Flight:
     speed: float  # horizontal speed at the edge
+    air_frames: float = 0.0  # calibrated airborne duration (frames) for damped drops
 
 
 @dataclass(frozen=True, slots=True)
@@ -200,8 +309,10 @@ class Ways:
         self.dead: set[Node] = set()  # nodes on parts no longer there
         self.switch: dict[Node, str] = {}
         self.targets: dict[Node, str] = {}
+        trafo_list: list[tuple[float, float, float, str]] = []
         for name, at in (trafos or {}).items():
             kind = name.split('_')[2]
+            trafo_list.append((float(at[0]), float(at[1]), float(at[2]), kind))
             for i in range(math.floor((at[0] - TRAFO_REACH) / CELL),
                            math.floor((at[0] + TRAFO_REACH) / CELL) + 1):
                 for j in range(math.floor((at[2] - TRAFO_REACH) / CELL),
@@ -213,21 +324,26 @@ class Ways:
                             centre(i) - at[0], centre(j) - at[2]
                         ) < TRAFO_TARGET:
                             self.targets[(i, j, k)] = kind
+        self.trafos: tuple[tuple[float, float, float, str], ...] = tuple(trafo_list)
         self.kinds: list[tuple] = []
         self._kinds: dict[tuple, int] = {}
         self.back: dict[Node, list[tuple[Node, float, int]]] = defaultdict(list)
         self.lifts: dict[Node, list[tuple[Node, float, int]]] = defaultdict(list)
         self.lift_conditions: dict[tuple[Node, Node], Lift] = {}
-        self._flight_records: list[tuple[Node, Node, float, float, float, float]] | None = None
+        self._flight_records: list[tuple[Node, Node, float, float, float, float, str | None, float]] | None = None
+        self._long_flight_records: list[tuple[Node, Node, float, float, float, float, str | None, float]] | None = None
+        self._near_flight_count: int = 0
         self._flight_nodes_ij: tuple[np.ndarray, np.ndarray] | None = None
         self._flight_steps_ij: tuple[np.ndarray, np.ndarray] | None = None
         self._flight_edge_ck: list[tuple[float, int]] | None = None
         self._fan_lifts: list[tuple[FanField, list[tuple[Node, Node, float, int, Lift]]]] | None = None
+        self.flight_conditions_ball: dict[tuple[Node, Node, str], Flight] = {}
         layers = ground.layers
         if (
             base_ways is not None
             and not ground.tangents
             and not base_ways.ground.tangents
+            and base_ways.trafos == self.trafos
             and base_ways._flight_records is not None
             and base_ways._flight_nodes_ij is not None
             and base_ways._fan_lifts is not None
@@ -296,32 +412,35 @@ class Ways:
             if self.place(node)[1] - covered.get(part, math.inf) >= TALL_BLOCKER
         }
         save_records = base_ways is None and not self.in_way and not self.on_top and not ground.tangents
-        records: list[tuple[Node, Node, float, float, float, float]] | None = [] if save_records else None
+        records: list[tuple[Node, Node, float, float, float, float, str | None, float]] | None = [] if save_records else None
         edge_ck: list[tuple[float, int]] | None = [] if save_records else None
         flight_iter = (
             self._flights_from_base(base_ways)
-            if base_ways is not None and base_ways._flight_records is not None
+            if base_ways is not None and base_ways.trafos == self.trafos and base_ways._flight_records is not None
             else self._flights()
         )
         for rec in flight_iter:
-            node, step, cost, speed, raw_speed, fall = rec
+            node, step, cost, speed, raw_speed, fall, only_ball, air_frames = rec
             if records is not None:
                 records.append(rec)
-            part = self.in_way.get(node) or self.on_top.get(node)
-            if part in self.blockers:
-                kind = self.kind(('blocked launch', part_kind(part)))
-            else:
-                kind = self.kind(('flight', math.ceil(speed * SPEED_STEP) / SPEED_STEP,
-                                  _band(fall, FALLS)))
+            kind = self._flight_edge_kind(node, speed, fall, only_ball, air_frames)
             if edge_ck is not None:
                 edge_ck.append((cost, kind))
             self.back[step].append((node, cost, kind))
             self.flights.append((node, step))
-            old = self.flight_conditions.get((node, step))
-            if old is None or raw_speed < old.speed:
-                self.flight_conditions[(node, step)] = Flight(raw_speed)
+            self._record_flight_condition(node, step, raw_speed, only_ball, air_frames)
+        self._near_flight_count = len(self.flights)
+        long_records: list[tuple[Node, Node, float, float, float, float, str | None, float]] = (
+            list(self._long_drop_flights()) if not ground.tangents else []
+        )
+        for node, step, cost, speed, raw_speed, fall, only_ball, air_frames in long_records:
+            kind = self._flight_edge_kind(node, speed, fall, only_ball, air_frames)
+            self.back[step].append((node, cost, kind))
+            self.flights.append((node, step))
+            self._record_flight_condition(node, step, raw_speed, only_ball, air_frames)
         if records is not None:
             self._flight_records = records
+            self._long_flight_records = long_records
             self._flight_edge_ck = edge_ck
             self._flight_nodes_ij = (
                 np.array([r[0][0] for r in records], dtype=np.int32),
@@ -379,7 +498,9 @@ class Ways:
             self.back = defaultdict(list, base_ways.back)
             self.rim = set(base_ways.rim)
             self.flights = list(base_ways.flights)
+            self._near_flight_count = base_ways._near_flight_count
             self.flight_conditions = dict(base_ways.flight_conditions)
+            self.flight_conditions_ball = dict(base_ways.flight_conditions_ball)
             self.blockers = set()
             if all(id(f) in base_fan_map for f in fans_list):
                 self.lifts = defaultdict(list, base_ways.lifts)
@@ -547,12 +668,19 @@ class Ways:
         idx_in = np.nonzero(in_box)[0]
         if len(idx_in):
             dirty_f[idx_in] = flight_dirty[fni[idx_in] - min_i, fnj[idx_in] - min_j]
-        base_flights = base_ways.flights
+        base_near_count = base_ways._near_flight_count
+        base_flights = base_ways.flights[:base_near_count]
+        base_long = base_ways._long_flight_records or ()
         dirty_indices = np.nonzero(dirty_f)[0].tolist()
         removed_by_step: dict[Node, set[Node]] = defaultdict(set)
         removed_pairs: set[tuple[Node, Node]] = set()
         for idx in dirty_indices:
             fn, fs = base_flights[idx]
+            removed_pairs.add((fn, fs))
+            if fs[:2] not in step_dirty:
+                removed_by_step[fs].add(fn)
+        for rec in base_long:
+            fn, fs = rec[0], rec[1]
             removed_pairs.add((fn, fs))
             if fs[:2] not in step_dirty:
                 removed_by_step[fs].add(fn)
@@ -602,30 +730,42 @@ class Ways:
         }
         if not dirty_indices:
             self.flights = list(base_flights)
-            self.flight_conditions = dict(base_ways.flight_conditions)
         else:
             self.flights = [f for f, d in zip(base_flights, dirty_f.tolist()) if not d]
-            self.flight_conditions = dict(base_ways.flight_conditions)
+        self.flight_conditions = dict(base_ways.flight_conditions)
+        self.flight_conditions_ball = dict(base_ways.flight_conditions_ball)
+        if removed_pairs:
             for pair in removed_pairs:
                 self.flight_conditions.pop(pair, None)
+            if self.flight_conditions_ball:
+                for pair in removed_pairs:
+                    for b_name in BALLS:
+                        self.flight_conditions_ball.pop((pair[0], pair[1], b_name), None)
 
-        for node, step, cost, speed, raw_speed, fall in self._flights(
+        for node, step, cost, speed, raw_speed, fall, only_ball, air_frames in self._flights(
             dirty_mask=(flight_dirty, min_i, min_j)
         ):
-            part = self.in_way.get(node) or self.on_top.get(node)
-            if part in self.blockers:
-                kind = self.kind(('blocked launch', part_kind(part)))
-            else:
-                kind = self.kind(('flight', math.ceil(speed * SPEED_STEP) / SPEED_STEP,
-                                  _band(fall, FALLS)))
+            kind = self._flight_edge_kind(node, speed, fall, only_ball, air_frames)
             if step not in owned_back:
                 self.back[step] = list(self.back[step])
                 owned_back.add(step)
             self.back[step].append((node, cost, kind))
             self.flights.append((node, step))
-            old = self.flight_conditions.get((node, step))
-            if old is None or raw_speed < old.speed:
-                self.flight_conditions[(node, step)] = Flight(raw_speed)
+            self._record_flight_condition(node, step, raw_speed, only_ball, air_frames)
+        self._near_flight_count = len(self.flights)
+        long_iter = (
+            base_long
+            if not changed_cells and base_ways._long_flight_records is not None
+            else self._long_drop_flights()
+        )
+        for node, step, cost, speed, raw_speed, fall, only_ball, air_frames in long_iter:
+            kind = self._flight_edge_kind(node, speed, fall, only_ball, air_frames)
+            if step not in owned_back:
+                self.back[step] = list(self.back[step])
+                owned_back.add(step)
+            self.back[step].append((node, cost, kind))
+            self.flights.append((node, step))
+            self._record_flight_condition(node, step, raw_speed, only_ball, air_frames)
 
         # 4) Incremental fan lifts.
         for fan in fans_list:
@@ -640,7 +780,7 @@ class Ways:
                 z1 = math.floor((fan.high[2] + BALL_UP) / CELL)
                 lo_i, hi_i = min(fi - LIFT_REACH, x0) - 1, max(fi + LIFT_REACH, x1) + 1
                 lo_j, hi_j = min(fj - LIFT_REACH, z0) - 1, max(fj + LIFT_REACH, z1) + 1
-                fan_dirty = any(lo_i <= ci <= hi_i and lo_j <= cj <= hi_j for ci, cj in changed_cells)
+                fan_dirty = any(lo_i <= ci <= hi_i and lo_j <= cj <= hi_j for ci, cj in dirty_core)
                 if not fan_dirty:
                     for land, foot, cost, kind, lift in fan_recs:
                         self.lifts[land].append((foot, cost, kind))
@@ -1554,9 +1694,33 @@ class Ways:
                         if not (s[0] in nodes and new.kinds[s[2]][0] in ('flight', 'blocked launch'))
                     ]
                 new.flights = [f for f in flights if f[0] not in stopped.get(f[1], ())]
+        lifts_changed = False
+        if self.lifts and gone and any(k[0] == 'blocked lift' for k in self.kinds):
+            lift_k = new.kind(('lift',))
+            updated_lifts: defaultdict[Node, list[tuple[Node, float, int]]] | None = None
+            for land, edges in self.lifts.items():
+                if not any(self.kinds[k][0] == 'blocked lift' for _, _, k in edges):
+                    continue
+                rebuilt = []
+                changed_here = False
+                for foot, lcost, lkind in edges:
+                    if self.kinds[lkind][0] == 'blocked lift':
+                        cur_blocker = new.in_way.get(foot) or new.on_top.get(foot)
+                        if not _is_fan_blocker(cur_blocker):
+                            rebuilt.append((foot, lcost, lift_k))
+                            changed_here = True
+                            continue
+                    rebuilt.append((foot, lcost, lkind))
+                if changed_here:
+                    if updated_lifts is None:
+                        updated_lifts = defaultdict(list, self.lifts)
+                    updated_lifts[land] = rebuilt
+            if updated_lifts is not None:
+                new.lifts = updated_lifts
+                lifts_changed = True
         newly_dead = new.dead - self.dead
         touched_back.update(newly_dead)
-        if self._index is not None:
+        if self._index is not None and not lifts_changed:
             new._delta = (self, newly_dead, touched_back, fresh)
         new.fresh = fresh
         return new
@@ -1874,38 +2038,389 @@ class Ways:
                     (reach[None, :, None] >= 2)
                     & (fall_eff > -0.5) & (speed <= FASTEST + RUN_DOWN) & clear
                 )
-                # in a cell, the highest it can come down on; along a ray, the first two cells
+                # in a cell, the highest it can come down on; along a ray, the first two
+                # cells plus up to two deeper lower-deck bands separated by DROP_BAND_STEP
                 top = np.where(lands, there, -np.inf).max(axis=2)
                 layer = np.where(lands, there, -np.inf).argmax(axis=2)
                 any_ = np.isfinite(top)
-                for _ in range(2):
-                    hit = any_.argmax(axis=1)
-                    a = np.nonzero(any_.any(axis=1))[0]
+                deep_ref = np.full(b_len, -np.inf, dtype=np.float64)
+                for pass_i in range(4):
+                    if pass_i < 2:
+                        mask = any_
+                    else:
+                        mask = any_ & ((ph[:, None] - top) >= (deep_ref[:, None] + DROP_BAND_STEP))
+                    hit = mask.argmax(axis=1)
+                    a = np.nonzero(mask.any(axis=1))[0]
                     if len(a) == 0:
-                        break
+                        if pass_i >= 2:
+                            break
+                        continue
                     c = hit[a]
                     f = ph[a] - top[a, c]
-                    fe = f + lip_slope[a] * reach[c] * CELL
-                    raw_v = reach[c] / np.sqrt(2.0 * (np.maximum(fe, 0.0) + SAG) / GRAVITY)
+                    deep_ref[a] = np.maximum(deep_ref[a], f)
+                    rc = reach[c]
+                    lsl = lip_slope[a]
+                    al_arr = lsl * rc * CELL
+                    fe = f + al_arr
+                    raw_v = rc / np.sqrt(2.0 * (np.maximum(fe, 0.0) + SAG) / GRAVITY)
                     v = np.sqrt(np.maximum(raw_v * raw_v - given[a], 0.0))  # ball must add
-                    cost = reach[c] * CELL + FLIGHT_COST + SPEED_COST * np.maximum(0.0, v - EASY)
+                    band_pen = DEEP_BAND_COST if pass_i >= 2 else 0.0
+                    cost = rc * CELL + FLIGHT_COST + band_pen + SPEED_COST * np.maximum(0.0, v - EASY)
                     r = row[a, c]
                     na = pn[a]
+                    ni_l = i[na].tolist()
+                    nj_l = j[na].tolist()
+                    nk_l = nk[na].tolist()
+                    ti_l = ci[r].tolist()
+                    tj_l = cj[r].tolist()
+                    kk_l = layer[a, c].tolist()
+                    ff_arr = np.maximum(0.0, f)
+                    ff_l = ff_arr.tolist()
                     for ni_v, nj_v, nk_v, ti_v, tj_v, kk_v, cc_v, vv_v, rv_v, ff_v in zip(
-                        i[na].tolist(), j[na].tolist(), nk[na].tolist(),
-                        ci[r].tolist(), cj[r].tolist(), layer[a, c].tolist(),
-                        cost.tolist(), v.tolist(), raw_v.tolist(),
-                        np.maximum(0.0, f).tolist(),
+                        ni_l, nj_l, nk_l, ti_l, tj_l, kk_l,
+                        cost.tolist(), v.tolist(), raw_v.tolist(), ff_l,
                     ):
                         yield (
                             (ni_v, nj_v, nk_v),
                             (ti_v, tj_v, kk_v),
-                            cc_v,
-                            vv_v,
-                            rv_v,
-                            ff_v,
+                            cc_v, vv_v, rv_v, ff_v, None, 0.0,
                         )
+                    # Supplement deep drops (>= DAMPED_MIN_FALL) with calibrated damped per-ball
+                    # speeds only when vacuum exceeds a ball's nominal TOP_SPEED (doubted or
+                    # rejected) so sustained air-control glides unlock real drops without
+                    # undercutting solid roads or short jumps.
+                    min_top = min(TOP_SPEED.values())
+                    d_idx = np.nonzero((f >= DAMPED_MIN_FALL) & (v > min_top))[0]
+                    if len(d_idx):
+                        d_rc = rc[d_idx]
+                        d_f = f[d_idx]
+                        d_lsl = lsl[d_idx]
+                        d_a = a[d_idx]
+                        d_dx = pdx[d_a]
+                        d_dz = pdz[d_a]
+                        d_given = given[d_a]
+                        d_v = v[d_idx]
+                        vac_band = np.ceil(d_v * SPEED_STEP)
+                        for b_name in BALLS:
+                            b_need = d_v > TOP_SPEED[b_name]
+                            if not np.any(b_need):
+                                continue
+                            b_params = BALL_FLIGHT_PARAMS[b_name]
+                            b_raw, b_t = required_launch_speed(
+                                d_rc, d_f, d_lsl, d_dx, d_dz, b_params,
+                                sag=SAG, thrust_scale=AIR_THRUST_SCALE,
+                            )
+                            b_v = np.sqrt(np.maximum(b_raw * b_raw - d_given, 0.0))
+                            b_band = np.ceil(b_v * SPEED_STEP)
+                            b_cap = (TOP_SPEED[b_name] + BALL_FLIGHT_MARGIN.get(b_name, FLIGHT_SPEED_MARGIN)) * SPEED_STEP + 1e-6
+                            better = b_need & np.isfinite(b_t) & (b_band < vac_band) & (b_band <= b_cap)
+                            if not np.any(better):
+                                continue
+                            b_pos = np.nonzero(better)[0]
+                            b_cost = (
+                                np.maximum(d_rc[b_pos] * CELL, FLIGHT_TIME_CELLS * b_t[b_pos])
+                                + FLIGHT_COST
+                                + DAMPED_GLIDE_COST
+                                + band_pen
+                                + SPEED_COST * np.maximum(0.0, b_v[b_pos] - EASY)
+                            )
+                            for loc_k, cc_v, vv_v, rv_v, tt_v in zip(
+                                d_idx[b_pos].tolist(),
+                                b_cost.tolist(), b_v[b_pos].tolist(),
+                                b_raw[b_pos].tolist(), b_t[b_pos].tolist(),
+                            ):
+                                yield (
+                                    (ni_l[loc_k], nj_l[loc_k], nk_l[loc_k]),
+                                    (ti_l[loc_k], tj_l[loc_k], kk_l[loc_k]),
+                                    cc_v, vv_v, rv_v, ff_l[loc_k], b_name, tt_v,
+                                )
                     any_[a, c] = False
+
+    def _flight_edge_kind(
+        self,
+        node: Node,
+        speed: float,
+        fall: float,
+        only_ball: str | None,
+        air_frames: float = 0.0,
+    ) -> int:
+        del air_frames
+        part = self.in_way.get(node) or self.on_top.get(node)
+        if part in self.blockers:
+            return self.kind(('blocked launch', part_kind(part)))
+        sb = math.ceil(speed * SPEED_STEP) / SPEED_STEP
+        fb = _band(fall, FALLS)
+        if only_ball is not None:
+            return self.kind(('flight', sb, fb, only_ball))
+        return self.kind(('flight', sb, fb))
+
+    def _record_flight_condition(
+        self, node: Node, step: Node, raw_speed: float,
+        only_ball: str | None, air_frames: float,
+    ) -> None:
+        if only_ball is not None:
+            bkey = (node, step, only_ball)
+            old_b = self.flight_conditions_ball.get(bkey)
+            if old_b is None or raw_speed < old_b.speed or (
+                raw_speed == old_b.speed and air_frames > old_b.air_frames
+            ):
+                self.flight_conditions_ball[bkey] = Flight(raw_speed, air_frames)
+            old = self.flight_conditions.get((node, step))
+            if old is None:
+                self.flight_conditions[(node, step)] = Flight(raw_speed, air_frames)
+            return
+        old = self.flight_conditions.get((node, step))
+        if old is None or raw_speed < old.speed:
+            self.flight_conditions[(node, step)] = Flight(raw_speed, air_frames)
+
+    def _long_arc_clear(
+        self,
+        x0: float, y0: float, z0: float,
+        x1: float, y1: float, z1: float,
+        v0: float, t_air: float,
+        ball: str,
+        land_switch: str | None,
+    ) -> bool:
+        """Check damped long-drop arc for solid/floor occlusion and foreign trafo crossings."""
+        dist = math.hypot(x1 - x0, z1 - z0)
+        n_samples = max(6, int(math.ceil(dist / CELL)))
+        params = BALL_FLIGHT_PARAMS[ball]
+        xs, ys, zs = damped_arc_points(
+            x0, y0, z0, x1, z1, v0, 0.0, t_air, params,
+            samples=n_samples, thrust_scale=AIR_THRUST_SCALE,
+        )
+        layers_get = self.ground.layers.get
+        spans_get = self.ground.spans.get if self.ground.spans else None
+        floor = math.floor
+        hi_cap = y0 + OVERHEAD
+        u_cell = (floor(x0 / CELL), floor(z0 / CELL))
+        v_cell = (floor(x1 / CELL), floor(z1 / CELL))
+        for px, py, pz in zip(xs.tolist(), ys.tolist(), zs.tolist()):
+            cell = (floor(px / CELL), floor(pz / CELL))
+            if cell == u_cell or cell == v_cell:
+                continue
+            hs = layers_get(cell)
+            if hs:
+                for h in hs:
+                    if py + CLEAR < h < hi_cap:
+                        return False
+            if spans_get is not None:
+                sp = spans_get(cell)
+                if sp:
+                    for under, top in sp:
+                        if under < py + BALL_UP + CLEAR and top > py + 1.8:
+                            return False
+        trafos = self.trafos
+        if trafos:
+            r = TRAFO_REACH
+            r_sq = r * r
+            x_lo = min(x0, x1) - r
+            x_hi = max(x0, x1) + r
+            z_lo = min(z0, z1) - r
+            z_hi = max(z0, z1) + r
+            y_lo = min(y0, y1) + BALL_UP - r
+            y_hi = max(y0, y1) + BALL_UP + r
+            pts_x = [x0, *xs.tolist(), x1]
+            pts_y = [y0 + BALL_UP, *(py + BALL_UP for py in ys.tolist()), y1 + BALL_UP]
+            pts_z = [z0, *zs.tolist(), z1]
+            last_t = -1.0
+            last_kind: str | None = None
+            for tx, ty, tz, kind in trafos:
+                if not (x_lo <= tx <= x_hi and z_lo <= tz <= z_hi and y_lo <= ty <= y_hi):
+                    continue
+                for seg_i in range(len(pts_x) - 1):
+                    t_hit = _seg_sphere_param(
+                        pts_x[seg_i], pts_y[seg_i], pts_z[seg_i],
+                        pts_x[seg_i + 1], pts_y[seg_i + 1], pts_z[seg_i + 1],
+                        tx, ty, tz, r_sq,
+                    )
+                    if t_hit is not None and seg_i + t_hit > last_t:
+                        last_t = seg_i + t_hit
+                        last_kind = kind
+            if last_kind is not None and last_kind != ball and last_kind != land_switch:
+                return False
+        return True
+
+    def _long_drop_flights(self):
+        """Emit calibrated damped glide edges beyond `FLIGHT` for tall drops (`fall >= LONG_DROP_MIN_FALL`)."""
+        layers = self.ground.layers
+        if not self.rim or not layers:
+            return
+        y_min = math.inf
+        y_max = -math.inf
+        for hs in layers.values():
+            if hs[0] < y_min:
+                y_min = hs[0]
+            if hs[-1] > y_max:
+                y_max = hs[-1]
+        if y_max - y_min < LONG_DROP_MIN_FALL:
+            return
+
+        # 1) Coarse outward-facing launch representatives from static rim per 6x6x4 bucket
+        # (track +X/-X/+Z/-Z open edges separately so a back rim never shadows a front cliff).
+        rim_buckets: dict[tuple[int, int, int, int], tuple[float, int, Node]] = {}
+        rcell = LONG_DROP_RIM_CELL
+        layers_get = layers.get
+        for node in sorted(self.rim):
+            i_n, j_n, k_n = node
+            h = layers[(i_n, j_n)][k_n]
+            if h - y_min < LONG_DROP_MIN_FALL:
+                continue
+            hb = math.floor(h / 4.0)
+            bi, bj = i_n // rcell, j_n // rcell
+            for face_id, (di, dj, ext) in enumerate((
+                (1, 0, i_n), (-1, 0, -i_n), (0, 1, j_n), (0, -1, -j_n),
+            )):
+                nhs = layers_get((i_n + di, j_n + dj))
+                if nhs and any(abs(nh - h) <= LEVEL for nh in nhs):
+                    continue
+                bkey = (bi, bj, hb, face_id)
+                prev = rim_buckets.get(bkey)
+                cand = (h, ext, node)
+                if prev is None or (cand[0], cand[1]) > (prev[0], prev[1]):
+                    rim_buckets[bkey] = cand
+        if not rim_buckets:
+            return
+        rim_nodes = sorted({item[2] for item in rim_buckets.values()})
+
+        # 2) Coarse landing representatives preferring wide open floors over narrow ridges.
+        open_k = self._kinds.get(('roll', 'open'), -1)
+        edge_k = self._kinds.get(('roll', 'edge'), -1)
+        narrow_k = self._kinds.get(('roll', 'narrow'), -1)
+        width_get = self.width.get
+        land_buckets: dict[tuple[int, int, int], tuple[int, float, Node]] = {}
+        lcell = LONG_DROP_LAND_CELL
+        for (i_n, j_n), hs in sorted(layers.items()):
+            for k_n, h in enumerate(hs):
+                if y_max - h < LONG_DROP_MIN_FALL:
+                    continue
+                node = (i_n, j_n, k_n)
+                wk = width_get(node, -1)
+                rank = 0 if wk == open_k else 1 if wk == edge_k else 2 if wk == narrow_k else 3
+                bkey = (i_n // lcell, j_n // lcell, math.floor(h / 6.0))
+                prev = land_buckets.get(bkey)
+                if prev is None or (rank, -h) < (prev[0], prev[1]):
+                    land_buckets[bkey] = (rank, -h, node)
+        if not land_buckets:
+            return
+        land_nodes = [item[2] for _, item in sorted(land_buckets.items())]
+        land_x = np.array([(n[0] + 0.5) * CELL for n in land_nodes], dtype=np.float64)
+        land_y = np.array([layers[n[:2]][n[2]] for n in land_nodes], dtype=np.float64)
+        land_z = np.array([(n[1] + 0.5) * CELL for n in land_nodes], dtype=np.float64)
+        land_zone_i = np.array([n[0] // LONG_DROP_ZONE_CELL for n in land_nodes], dtype=np.int32)
+        land_zone_j = np.array([n[1] // LONG_DROP_ZONE_CELL for n in land_nodes], dtype=np.int32)
+        land_zone_y = np.floor(land_y / float(LONG_DROP_ZONE_CELL)).astype(np.int32)
+
+        if _HAS_SCIPY:
+            tree = _cKDTree(np.column_stack((land_x, land_z)))
+        elif len(land_nodes) > 2048:
+            return
+        else:
+            tree = None
+
+        max_v0 = max(TOP_SPEED.values())
+        paper_params = BALL_FLIGHT_PARAMS['Paper']
+        wood_params = BALL_FLIGHT_PARAMS['Wood']
+        stone_params = BALL_FLIGHT_PARAMS['Stone']
+        pair_u: list[np.ndarray] = []
+        pair_v: list[np.ndarray] = []
+        rim_x = np.array([(n[0] + 0.5) * CELL for n in rim_nodes], dtype=np.float64)
+        rim_y = np.array([layers[n[:2]][n[2]] for n in rim_nodes], dtype=np.float64)
+        rim_z = np.array([(n[1] + 0.5) * CELL for n in rim_nodes], dtype=np.float64)
+        min_reach = float(FLIGHT) * CELL
+        for ui in range(len(rim_nodes)):
+            drop_cap = float(rim_y[ui] - y_min)
+            rmax = min(
+                LONG_FLIGHT_CAP * CELL,
+                max(
+                    max_horizontal_reach(drop_cap, max_v0, paper_params, sag=SAG, thrust_scale=AIR_THRUST_SCALE),
+                    max_horizontal_reach(drop_cap, max_v0, wood_params, sag=SAG, thrust_scale=AIR_THRUST_SCALE),
+                    max_horizontal_reach(drop_cap, max_v0, stone_params, sag=SAG, thrust_scale=AIR_THRUST_SCALE),
+                ),
+            )
+            if rmax <= min_reach:
+                continue
+            ux, uy, uz = float(rim_x[ui]), float(rim_y[ui]), float(rim_z[ui])
+            if tree is not None:
+                cands = tree.query_ball_point((ux, uz), rmax)
+                if not cands:
+                    continue
+                vi = np.asarray(cands, dtype=np.int32)
+            else:
+                d_xz = np.hypot(land_x - ux, land_z - uz)
+                vi = np.nonzero(d_xz <= rmax)[0].astype(np.int32)
+                if len(vi) == 0:
+                    continue
+            falls = uy - land_y[vi]
+            if not np.any(falls >= LONG_DROP_MIN_FALL):
+                continue
+            dx_v = land_x[vi] - ux
+            dz_v = land_z[vi] - uz
+            r_v = np.hypot(dx_v, dz_v)
+            keep = (falls >= LONG_DROP_MIN_FALL) & (r_v > min_reach)
+            if not np.any(keep):
+                continue
+            vi_k = vi[keep]
+            pair_u.append(np.full(len(vi_k), ui, dtype=np.int32))
+            pair_v.append(vi_k)
+        if not pair_u:
+            return
+
+        all_u = np.concatenate(pair_u)
+        all_v = np.concatenate(pair_v)
+        all_dx = land_x[all_v] - rim_x[all_u]
+        all_dz = land_z[all_v] - rim_z[all_u]
+        all_r = np.hypot(all_dx, all_dz)
+        all_f = rim_y[all_u] - land_y[all_v]
+        switch_get = self.switch.get
+
+        for b_name in BALLS:
+            b_params = BALL_FLIGHT_PARAMS[b_name]
+            v_req, t_air = required_launch_speed(
+                all_r, all_f, 0.0, all_dx, all_dz, b_params,
+                sag=SAG, thrust_scale=AIR_THRUST_SCALE,
+            )
+            ok = np.isfinite(t_air) & (v_req <= TOP_SPEED[b_name] + 1e-9)
+            if not np.any(ok):
+                continue
+            ok_idx = np.nonzero(ok)[0]
+            # Keep up to 2 best landing candidates per (launch_rep, coarse_target_zone).
+            by_zone: dict[tuple[int, int, int, int], list[tuple[float, float, int, int, float, float]]] = {}
+            for p_idx in ok_idx.tolist():
+                ui = int(all_u[p_idx])
+                vi = int(all_v[p_idx])
+                zkey = (ui, int(land_zone_i[vi]), int(land_zone_j[vi]), int(land_zone_y[vi]))
+                vr = float(v_req[p_idx])
+                rv = float(all_r[p_idx])
+                entry = (vr, rv, ui, vi, float(all_f[p_idx]), float(t_air[p_idx]))
+                bucket = by_zone.get(zkey)
+                if bucket is None:
+                    by_zone[zkey] = [entry]
+                elif len(bucket) < 2:
+                    bucket.append(entry)
+                    if bucket[1] < bucket[0]:
+                        bucket[0], bucket[1] = bucket[1], bucket[0]
+                elif entry < bucket[1]:
+                    bucket[1] = entry
+                    if bucket[1] < bucket[0]:
+                        bucket[0], bucket[1] = bucket[1], bucket[0]
+            for zkey in sorted(by_zone):
+                for vr, rv, ui, vi, fv, tv in by_zone[zkey]:
+                    u_node = rim_nodes[ui]
+                    v_node = land_nodes[vi]
+                    if self._long_arc_clear(
+                        float(rim_x[ui]), float(rim_y[ui]), float(rim_z[ui]),
+                        float(land_x[vi]), float(land_y[vi]), float(land_z[vi]),
+                        vr, tv, b_name, switch_get(v_node),
+                    ):
+                        cost = (
+                            max(rv, FLIGHT_TIME_CELLS * tv)
+                            + FLIGHT_COST
+                            + LONG_DROP_COST
+                            + SPEED_COST * max(0.0, vr - EASY)
+                        )
+                        yield (u_node, v_node, cost, vr, vr, fv, b_name, tv)
+                        break
 
     def _lift(
         self, fan: FanField, *,
@@ -1917,18 +2432,25 @@ class Ways:
         fi, fj = math.floor(x / CELL), math.floor(z / CELL)
         x0, x1 = fan.low[0] - BALL_UP, fan.high[0] + BALL_UP
         z0, z1 = fan.low[2] - BALL_UP, fan.high[2] + BALL_UP
-        feet = [
-            ((i, j, k), h)
-            for i in range(math.floor(x0 / CELL), math.floor(x1 / CELL) + 1)
-            for j in range(math.floor(z0 / CELL), math.floor(z1 / CELL) + 1)
-            if x0 <= centre(i) <= x1 and z0 <= centre(j) <= z1
-            for k, h in enumerate(layers.get((i, j), ()))
-            if fan.low[1] - 2 * BALL_UP <= h <= fan.high[1]
-        ]
+        open_kind = self.kind(('lift',))
+        feet = []
+        for i in range(math.floor(x0 / CELL), math.floor(x1 / CELL) + 1):
+            for j in range(math.floor(z0 / CELL), math.floor(z1 / CELL) + 1):
+                if not (x0 <= centre(i) <= x1 and z0 <= centre(j) <= z1):
+                    continue
+                for k, h in enumerate(layers.get((i, j), ())):
+                    if fan.low[1] - 2 * BALL_UP <= h <= fan.high[1]:
+                        foot = (i, j, k)
+                        blocker = self.in_way.get(foot) or self.on_top.get(foot)
+                        fkind = (
+                            self.kind(('blocked lift', part_kind(blocker)))
+                            if _is_fan_blocker(blocker)
+                            else open_kind
+                        )
+                        feet.append((foot, h, fkind))
         if not feet:
             return
         ceiling = fan.high[1] + LIFT_COAST
-        kind = self.kind(('lift',))
         for di in range(-LIFT_REACH, LIFT_REACH + 1):
             for dj in range(-LIFT_REACH, LIFT_REACH + 1):
                 i, j = fi + di, fj + dj
@@ -1940,11 +2462,11 @@ class Ways:
                         continue
                     land = (i, j, k)
                     lift = Lift(x, z, h + BALL_UP, ceiling)
-                    for foot, height in feet:
+                    for foot, height, fkind in feet:
                         if h - height >= LIFT_RISE:
-                            self.lifts[land].append((foot, cost, kind))
+                            self.lifts[land].append((foot, cost, fkind))
                             if collect is not None:
-                                collect.append((land, foot, cost, kind, lift))
+                                collect.append((land, foot, cost, fkind, lift))
                             edge = (foot, land)
                             old = self.lift_conditions.get(edge)
                             if old is None or cost < LIFT_COST + math.hypot(
@@ -2907,6 +3429,9 @@ class Guide:
         price = {
             ball: [
                 (BLOCKED_LAUNCH_COST if kind[0] == 'blocked launch' and ball != 'Stone' else 0.0)
+                + (BLOCKED_LAUNCH_COST if kind[0] == 'blocked lift' else 0.0)
+                + (mechanism_step_penalty(kind[0], kind[1], ball)
+                   if kind[0] in ('ride', 'push') and len(kind) >= 2 else 0.0)
                 + (GRADE_COST if kind[0] == 'grade' and kind[1] > GRADE_LIMITS[ball] else 0.0)
                 + (STONE_CLIMB_COST if self.ways.momentum and ball == 'Stone'
                    and kind[0] in ('climb', 'steep roll') else 0.0)
@@ -3439,9 +3964,11 @@ class Guide:
         for _ in range(BREAKS):
             if goal_reach[origin_sidx]:
                 break
+            best_score = inf
             best_dist = inf
             best_u = -1
             best_v = -1
+            trafos = self.ways.trafos
             for bidx in _CAME_ALL:  # Wood, Stone, Paper (matches BALLS order)
                 a_nids = near_rim[bidx]
                 if not a_nids:
@@ -3452,6 +3979,7 @@ class Guide:
                 b_nids = goal_rim[bidx]
                 if not a_nids or not b_nids:
                     continue
+                ball_name = _BALL_LEX[bidx]
                 pa = places_arr[a_nids]
                 pb = places_arr[b_nids]
                 if _HAS_SCIPY and len(a_nids) * len(b_nids) > 4096:
@@ -3459,21 +3987,83 @@ class Guide:
                     dists, nn = tree.query(pa)
                     k = int(np.argmin(dists))
                     d = float(dists[k])
-                    if d < best_dist:
-                        best_dist = d
-                        best_u = a_nids[k]
-                        best_v = b_nids[int(nn[k])]
+                    cand_u = a_nids[k]
+                    cand_v = b_nids[int(nn[k])]
                 else:
+                    d = inf
+                    cand_u = -1
+                    cand_v = -1
                     for first in range(0, len(pa), 512):
                         apart = np.linalg.norm(
                             pa[first : first + 512, None, :] - pb[None, :, :], axis=2
                         )
                         k0, k1 = np.unravel_index(int(apart.argmin()), apart.shape)
-                        d = float(apart[k0, k1])
-                        if d < best_dist:
-                            best_dist = d
-                            best_u = a_nids[first + int(k0)]
-                            best_v = b_nids[int(k1)]
+                        dd = float(apart[k0, k1])
+                        if dd < d:
+                            d = dd
+                            cand_u = a_nids[first + int(k0)]
+                            cand_v = b_nids[int(k1)]
+                if cand_u < 0 or d >= best_score:
+                    continue
+                score = d
+                if trafos:
+                    p_u, p_v = places[cand_u], places[cand_v]
+                    sw_v_idx = switch_bidx[cand_v]
+                    sw_v_name = _BALL_LEX[sw_v_idx] if sw_v_idx >= 0 else None
+                    hit_ball = _flight_trafo_ball(
+                        trafos, p_u[0], p_u[1], p_u[2], p_v[0], p_v[1], p_v[2], 0.0, sw_v_name,
+                    )
+                    if hit_ball is not None and hit_ball != ball_name:
+                        score = d + TRAFO_BREAK_PENALTY
+                        # Look for a slightly farther pair that does not cross a foreign trafo.
+                        cap = min(best_score, score)
+                        if _HAS_SCIPY and len(a_nids) * len(b_nids) > 4096:
+                            order = np.argsort(dists)
+                            for oi in order[:64].tolist():
+                                od = float(dists[oi])
+                                if od >= cap:
+                                    break
+                                ou = a_nids[oi]
+                                ov = b_nids[int(nn[oi])]
+                                opu, opv = places[ou], places[ov]
+                                osw = switch_bidx[ov]
+                                ohit = _flight_trafo_ball(
+                                    trafos, opu[0], opu[1], opu[2], opv[0], opv[1], opv[2],
+                                    0.0, _BALL_LEX[osw] if osw >= 0 else None,
+                                )
+                                if ohit is None or ohit == ball_name:
+                                    cand_u, cand_v, d, score = ou, ov, od, od
+                                    break
+                        else:
+                            for first in range(0, len(pa), 512):
+                                apart = np.linalg.norm(
+                                    pa[first : first + 512, None, :] - pb[None, :, :], axis=2
+                                )
+                                mask = apart < cap
+                                if not mask.any():
+                                    continue
+                                ri_m, ci_m = np.nonzero(mask)
+                                vals = apart[ri_m, ci_m]
+                                for idx_m in np.argsort(vals).tolist():
+                                    od = float(vals[idx_m])
+                                    if od >= cap:
+                                        break
+                                    ou = a_nids[first + int(ri_m[idx_m])]
+                                    ov = b_nids[int(ci_m[idx_m])]
+                                    opu, opv = places[ou], places[ov]
+                                    osw = switch_bidx[ov]
+                                    ohit = _flight_trafo_ball(
+                                        trafos, opu[0], opu[1], opu[2], opv[0], opv[1], opv[2],
+                                        0.0, _BALL_LEX[osw] if osw >= 0 else None,
+                                    )
+                                    if ohit is None or ohit == ball_name:
+                                        cand_u, cand_v, d, score, cap = ou, ov, od, od, od
+                                        break
+                if score < best_score:
+                    best_score = score
+                    best_dist = d
+                    best_u = cand_u
+                    best_v = cand_v
             if best_u < 0:
                 break
             u_node, v_node = id_to_node[best_u], id_to_node[best_v]
@@ -3723,13 +4313,54 @@ class Guide:
         steps_l, _, _, _, count = self._trace(at, ball, cells)
         return steps_l[:count]
 
+    def break_count(
+        self, at: Point3, ball: str, *, exact: bool = False,
+    ) -> tuple[int, float]:
+        """Return `(unknown_breaks, remaining_cost)` along the best settled route from `(at, ball)`.
+
+        With `exact=True`, require the ball's grounded node itself (`self.node(at)`) to be
+        reachable rather than snapping up to `OFF_GROUND` cells across gaps or layers.
+        """
+        if self.stale:
+            self._settle()
+        if exact:
+            sn = self.node(at)
+            if sn is None:
+                return (1 << 20, math.inf)
+            rem = self.cost.get((sn, ball), math.inf)
+            if not math.isfinite(rem) or rem >= NOWHERE:
+                return (1 << 20, math.inf)
+            steps_l, _, _, _, count = self._trace(
+                (centre(sn[0]), self.ground.layers[sn[:2]][sn[2]] + BALL_UP, centre(sn[1])),
+                ball,
+                math.inf,
+            )
+            kinds = self.ways.kinds
+            breaks = sum(1 for i in range(count) if kinds[steps_l[i][3]][0] == 'unknown')
+            return (breaks, rem)
+        rem = self.remaining(at, ball)
+        if rem >= NOWHERE:
+            return (1 << 20, math.inf)
+        steps_l, _, _, _, count = self._trace(at, ball, math.inf)
+        kinds = self.ways.kinds
+        breaks = sum(1 for i in range(count) if kinds[steps_l[i][3]][0] == 'unknown')
+        return (breaks, rem)
+
     def condition(self, step: tuple[Node, Node, str, int]) -> Flight | Lift | None:
         """The physical condition for a chosen edge, apart from its cost kind."""
-        start, end, _, kind = step
-        name = self.ways.kinds[kind][0]
-        if name == 'lift':
+        start, end, ball, kind = step
+        k_tuple = self.ways.kinds[kind]
+        name = k_tuple[0]
+        if name in ('lift', 'blocked lift'):
             return self.ways.lift_conditions[(start, end)]
         if name == 'flight':
+            if len(k_tuple) >= 4 and k_tuple[3] is not None:
+                stored_b = self.ways.flight_conditions_ball.get((start, end, k_tuple[3]))
+                if stored_b is not None:
+                    return stored_b
+            stored_ball = self.ways.flight_conditions_ball.get((start, end, ball))
+            if stored_ball is not None and (start, end) not in self.ways.flight_conditions:
+                return stored_ball
             stored = self.ways.flight_conditions.get((start, end))
             if stored is not None:
                 return stored

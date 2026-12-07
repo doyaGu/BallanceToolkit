@@ -48,7 +48,7 @@ from dataclasses import dataclass, field, replace
 
 import numpy as np
 
-from .guide import BALL_UP, EASY, Flight, Guide, Lift, part_kind
+from .guide import BALL_UP, EASY, LONG_AIR_FRAMES, Flight, Guide, Lift, part_kind
 from .modules import BridgeSwitch, Pusher
 from .pool import JobFailed, PoolSim
 from .sim import Sim
@@ -1194,16 +1194,23 @@ class Seeker:
             if cut == 0:
                 return None
             gone = cum_all[cut]
-            if not (careful or rush or aside or stop):
-                for idx_s in range(cut):
-                    if kinds[steps_all[idx_s][3]][0] == 'flight':
-                        cond = cond_fn(steps_all[idx_s])
-                        if isinstance(cond, Flight) and cond.speed >= EASY:
+            air_frames = 0.0
+            for idx_s in range(cut):
+                if kinds[steps_all[idx_s][3]][0] == 'flight':
+                    cond = cond_fn(steps_all[idx_s])
+                    if isinstance(cond, Flight):
+                        if cond.air_frames > air_frames:
+                            air_frames = cond.air_frames
+                        if (
+                            flight is None
+                            and not (careful or rush or aside or stop)
+                            and (cond.speed >= EASY or cond.air_frames >= LONG_AIR_FRAMES)
+                        ):
                             flight = idx_s + 1, cond
-                            break
             way = places_all[: way_steps + 1]
             full_len = step_count
         else:
+            air_frames = 0.0
             steps = guide.steps(state.at, state.ball, cells + TAIL)
             if not steps:
                 return None
@@ -1225,8 +1232,13 @@ class Seeker:
                     # Lookahead ends on the approach until an option takes the lift.
                     break
                 if gone < cells:
-                    if flight is None and isinstance(condition, Flight) and condition.speed >= EASY:
-                        flight = n, condition
+                    if isinstance(condition, Flight):
+                        if condition.air_frames > air_frames:
+                            air_frames = condition.air_frames
+                        if flight is None and (
+                            condition.speed >= EASY or condition.air_frames >= LONG_AIR_FRAMES
+                        ):
+                            flight = n, condition
                     gone += math.dist(way[-1], landing)
                     cut = n
                 way.append(landing)
@@ -1267,7 +1279,7 @@ class Seeker:
             for p in points + ahead:
                 p.precision = True
         speed = (SLOWEST / 2 if careful else SLOWEST) * min(1.0, pace)
-        frames = int(gone / speed) + SPARE
+        frames = max(int(gone / speed), int(math.ceil(air_frames))) + SPARE
         points += ahead
         paced = f'pace={pace:g} ' if pace != 1.0 else ''
         return f'steer {frames} {len(ahead)} {paced}{format_points(points)}', gone
@@ -2906,7 +2918,8 @@ class Seeker:
         if self.objective is not None and self.objective.reached(state):
             return True
         if state.finished:
-            return True
+            allowed = self.base.goal_balls if self.objective is None else None
+            return allowed is None or not state.ball or state.ball in allowed
         if state.checkpoints > self.root.state.checkpoints:
             allowed = self.base.goal_balls if self.objective is None else None
             return allowed is None or not state.ball or state.ball in allowed
@@ -2926,6 +2939,7 @@ class Seeker:
             return []
         on = (state.at[0], state.at[1] - BALL_UP, state.at[2])
         gone, cut = 0.0, 0
+        air_frames = 0.0
         flight = None
         way_end = 1
         for n in range(1, k_end + 1):
@@ -2949,8 +2963,13 @@ class Seeker:
                     return out
                 break
             if gone < cells:
-                if flight is None and isinstance(cond, Flight) and cond.speed >= EASY:
-                    flight = n, cond
+                if isinstance(cond, Flight):
+                    if cond.air_frames > air_frames:
+                        air_frames = cond.air_frames
+                    if flight is None and (
+                        cond.speed >= EASY or cond.air_frames >= LONG_AIR_FRAMES
+                    ):
+                        flight = n, cond
                 gone = full_cum[n]
                 cut = n
             way_end = n + 1
@@ -2963,7 +2982,7 @@ class Seeker:
             and (gone < cells or way_end - 1 == cut or math.dist(seg_way[-1], goal_pt) < 3.0)
         )
         at_end = (cut == way_end - 1)
-        frames = int(gone / SLOWEST) + SPARE
+        frames = max(int(gone / SLOWEST), int(math.ceil(air_frames))) + SPARE
 
         # Compute plain straight (tight=False) once, shared across go, rush, and pace.
         pts_plain = simplify([on] + self.straight(on, seg_way[1 : cut + 1], tight=False))[1:]

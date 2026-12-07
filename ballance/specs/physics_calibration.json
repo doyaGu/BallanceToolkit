@@ -9,6 +9,44 @@
     "gravity_per_frame2": 0.018,
     "max_horiz_speed_per_frame": 0.75
   },
+  "flight_dynamics": {
+    "provenance": "measured",
+    "measurement_method": "Continuous airborne free-fall and held cardinal/diagonal key fits over 29-41 frames in libnmo (--physics ivp --delta 16.666666) on retail Level_03 S2.",
+    "frame_ms": 16.666666,
+    "time_factor": 2.0,
+    "dt_physics_s": 0.03333333333333333,
+    "key_hull": "world_axis_square",
+    "diagonal_key_ratio": 1.4142135623730951,
+    "balls": {
+      "Wood": {
+        "gravity_per_frame2": 0.0223543,
+        "linear_drag_per_frame": 0.0301664,
+        "air_key_accel_per_frame2": 0.0166960,
+        "terminal_fall_speed_per_frame": 0.74103,
+        "air_cruise_speed_1key_per_frame": 0.55346,
+        "diagonal_key_ratio_measured": 1.41384,
+        "max_fit_residual_u": 0.0002
+      },
+      "Stone": {
+        "gravity_per_frame2": 0.0222376,
+        "linear_drag_per_frame": 0.0099709,
+        "air_key_accel_per_frame2": 0.0067565,
+        "terminal_fall_speed_per_frame": 2.23025,
+        "air_cruise_speed_1key_per_frame": 0.67762,
+        "diagonal_key_ratio_measured": 1.41601,
+        "max_fit_residual_u": 0.0003
+      },
+      "Paper": {
+        "gravity_per_frame2": 0.0224851,
+        "linear_drag_per_frame": 0.0505929,
+        "air_key_accel_per_frame2": 0.0241128,
+        "terminal_fall_speed_per_frame": 0.44443,
+        "air_cruise_speed_1key_per_frame": 0.47660,
+        "diagonal_key_ratio_measured": 1.41428,
+        "max_fit_residual_u": 0.0008
+      }
+    }
+  },
   "balls": {
     "Wood": {
       "entry_speed_range_u_per_frame": [0.0, 0.65],
