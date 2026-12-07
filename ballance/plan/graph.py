@@ -20,6 +20,7 @@ from typing import Any
 from ..core.diagnostics import Diagnostic
 from ..core.geometry import HEADINGS
 from ..core.path import number
+from ..game.catalog import finish_balloon_ball_error
 from .archetypes import PLAN_CATALOG
 from .calibration import VALID_BALLS, validate_grade, validate_vertical_primitive
 
@@ -420,6 +421,15 @@ def load_level_graph(source: dict[str, Any] | Path) -> CanonicalGraph:
             if grade_err:
                 raise PlanFailure('invalid_constraint', f'edge {eid!r}: {grade_err}')
 
+        if role in ('main', 'alt_main') and dst_node is not None and dst_node.kind == 'goal':
+            balloon_err = finish_balloon_ball_error(ball)
+            if balloon_err is not None:
+                raise PlanFailure(
+                    'invalid_constraint',
+                    f'edge {eid!r} enters goal {dst!r} with forbidden ball: {balloon_err}',
+                    details={'edge_id': eid, 'goal_id': dst, 'ball': ball},
+                )
+
         edges_by_id[eid] = EdgeSpec(
             edge_id=eid,
             src=src,
@@ -432,6 +442,26 @@ def load_level_graph(source: dict[str, Any] | Path) -> CanonicalGraph:
             surface=surface,
             side=side,
             params=params,
+        )
+
+    trafo_default = PLAN_CATALOG.require_node_kind('trafo').default_ball
+    spine_ball = start_ball
+    for sec_num in sorted({n.sector for n in nodes_by_id.values()}):
+        sec_nodes = sorted(
+            (n for n in nodes_by_id.values() if n.sector == sec_num),
+            key=lambda n: (n.order, n.node_id),
+        )
+        for node in sec_nodes:
+            if node.kind == 'trafo':
+                tball = node.trafo or trafo_default
+                if tball is not None:
+                    spine_ball = tball
+    spine_balloon_err = finish_balloon_ball_error(spine_ball)
+    if spine_balloon_err is not None:
+        raise PlanFailure(
+            'invalid_constraint',
+            f'planned main route reaches finish balloon with forbidden ball: {spine_balloon_err}',
+            details={'ball': spine_ball},
         )
 
     death_zones = dict(raw.get('death_zones') or {'mode': 'layered', 'slab_order': 'first'})

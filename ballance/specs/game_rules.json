@@ -77,6 +77,12 @@
     "Life_Up",
     "Extrapoint"
   ],
+  "finish_balloon": {
+    "preferred_balls": ["Wood"],
+    "allowed_balls": ["Wood", "Paper"],
+    "forbidden_balls": ["Stone"],
+    "reason": "Ball_Stone (mass 10) overloads PE_Balloon's spring-suspended platform (mass 4, 0.5-mass bridge planks) and knocks or launches the finish balloon away."
+  },
   "shadow": {
     "pad": 2.5,
     "vertical_gap": 2.5,

@@ -4,6 +4,11 @@ from __future__ import annotations
 
 from typing import Any, Callable
 
+from ..game.catalog import (
+    FINISH_BALLOON_ALLOWED_BALLS,
+    FINISH_BALLOON_FORBIDDEN_BALLS,
+    FINISH_BALLOON_PREFERRED_BALLS,
+)
 from .catalog import ROOM_CATALOG
 from .primitives import DIR_VEC, OPP_DIR, WALL_T, DirName
 
@@ -412,6 +417,9 @@ def derive_board_semantics(
         'start_tile': board.start_tile,
         'goal_tile': board.goal_tile,
         'start_ball': board.start_ball,
+        'goal_allowed_balls': list(FINISH_BALLOON_ALLOWED_BALLS),
+        'goal_forbidden_balls': list(FINISH_BALLOON_FORBIDDEN_BALLS),
+        'goal_preferred_balls': list(FINISH_BALLOON_PREFERRED_BALLS),
         'tiles': [
             {
                 'entity_id': f'board/tile/{tile.id}',

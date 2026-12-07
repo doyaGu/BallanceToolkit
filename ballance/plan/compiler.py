@@ -750,6 +750,13 @@ def _resolve_loopback_landings(
 
 def _verify_planned_route(route_out: dict[str, Any]) -> None:
     lay = Layout(route_out)
+    balloon_errors = lay.finish_balloon_errors()
+    if balloon_errors:
+        raise PlanFailure(
+            'invalid_constraint',
+            f'planned route failed finish balloon weight check: {balloon_errors[0]}',
+            details={'finish_balloon_errors': balloon_errors},
+        )
     if lay.open_connections:
         raise PlanFailure(
             'invalid_constraint',

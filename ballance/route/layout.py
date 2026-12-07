@@ -10,6 +10,7 @@ checkpoints and the balloon, and the points along the middle of the track.
 from __future__ import annotations
 
 from ..core.geometry import HEADINGS, Heading, Point, across, at, back_of, turn_of
+from ..game.catalog import FINISH_BALLOON_ALLOWED_BALLS, finish_balloon_ball_error
 from ..game.measures import (
     BALLOON_BELOW_ROAD,
     BALLOON_REACH,
@@ -29,6 +30,13 @@ from .ir.model import Part, Sector, Track
 from .ir.ports import prepare_grid
 from .modules import MODULE_FLOORS
 from .templates import expand
+
+
+def _transforms_to_allowed_ball(record: dict) -> bool:
+    ball_out = record.get('ball_out')
+    if ball_out not in FINISH_BALLOON_ALLOWED_BALLS:
+        return False
+    return record.get('what') == 'trafo' or ball_out != record.get('ball_in')
 
 
 def _piece_kind(piece: dict) -> str:
@@ -679,6 +687,38 @@ class Layout:
             'platforms': self.platforms,
             'open_connections': self.open_connections,
         }
+
+    def finish_balloon_errors(self) -> list[str]:
+        """Return blocking errors when the main route or an `alt_main` branch reaches PE_Balloon overweight."""
+        errors: list[str] = []
+        main_error = finish_balloon_ball_error(self.last_ball)
+        if main_error is not None:
+            errors.append(main_error)
+        for br in self.branch_records:
+            if br.get('role') != 'alt_main':
+                continue
+            branch_error = finish_balloon_ball_error(br.get('exit_ball'))
+            if branch_error is None:
+                continue
+            join_sector = br.get('to_sector') or br.get('sector')
+            join_step = br.get('to_step')
+            has_later_lighter_trafo = False
+            if join_sector is not None and join_step is not None:
+                join_key = (int(join_sector), int(join_step))
+                has_later_lighter_trafo = any(
+                    (int(seg['sector']), int(seg['step'])) > join_key
+                    and _transforms_to_allowed_ball(seg)
+                    for seg in self.main_segments
+                ) or any(
+                    rec.get('role') in ('legacy_visit', 'legacy_take')
+                    and (int(rec['sector']), int(rec['from_step'])) >= join_key
+                    and any(_transforms_to_allowed_ball(piece) for piece in rec.get('pieces', ()))
+                    for rec in self.branch_records
+                )
+            if not has_later_lighter_trafo:
+                bid = br.get('branch_id') or 'alt_main'
+                errors.append(f'alt_main branch {bid!r}: {branch_error}')
+        return errors
 
     def warn(self, message: str) -> None:
         self.warnings.append(message)

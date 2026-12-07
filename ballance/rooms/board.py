@@ -30,9 +30,12 @@ from ..core.obj import (
 from ..core.registry import Registry
 from .catalog import ROOM_CATALOG
 from ..game.catalog import (
+    FINISH_BALLOON_ALLOWED_BALLS,
+    FINISH_BALLOON_FORBIDDEN_BALLS,
     LEVEL_GROUPS,
     STONE_FLOOR_GROUPS,
     STOPPER_GROUPS,
+    finish_balloon_ball_error,
 )
 from ..game.materials import load_presets as load_materials
 from ..game.measures import (
@@ -1764,6 +1767,10 @@ def compile_board(
 ) -> dict[str, Any]:
     """Compile a `RoomBoard` (or compatible board) into a verified Virtools v8 `.nmo`
     plus `gameplay_semantics.json` bound by stable entity IDs."""
+    if board.start_ball in FINISH_BALLOON_FORBIDDEN_BALLS and not any(
+        tile.trafo in FINISH_BALLOON_ALLOWED_BALLS for tile in board.tiles.values()
+    ):
+        raise ValueError(finish_balloon_ball_error(board.start_ball))
     max_verts = DEFAULT_MAX_MESH_VERTICES if max_mesh_vertices is None else int(max_mesh_vertices)
     out_dir = out_dir.resolve()
     if out_dir.exists():

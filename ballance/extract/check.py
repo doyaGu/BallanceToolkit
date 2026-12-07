@@ -34,9 +34,13 @@ from ..core.shadow import (
     tris_bleed_upward,
     xz_tri_intersection as _xz_tri_intersection,
 )
+from ..core.types import normalize_ball_kind
 from ..game.catalog import (
     CHECK_RULES,
     ELEMENT_KINDS,
+    FINISH_BALLOON_ALLOWED_BALLS,
+    FINISH_BALLOON_FORBIDDEN_BALLS,
+    FINISH_BALLOON_OVERWEIGHT_REASON,
     LEVEL_CLASSES,
     NAMED_GROUPS,
     RETAIL_TEXTURES,
@@ -964,6 +968,51 @@ def _rule_sectors_and_elements(ctx: LevelCheckContext) -> None:
             'missing_element_groups',
             f'{len(missing_kinds)} element groups are missing (one load-time error each, '
             f'as in the original levels): {", ".join(missing_kinds)}',
+        )
+
+
+@LEVEL_CHECK_RULES.decorator('finish_balloon_ball')
+def _rule_finish_balloon_ball(ctx: LevelCheckContext) -> None:
+    if not ctx.groups.get('PE_Levelende') or ctx.sectors < 1:
+        return
+    trafo_by_sector: dict[int, set[str]] = defaultdict(set)
+    for group, held in ctx.groups.items():
+        match = re.fullmatch(r'Sector_(\d{2})', group)
+        if match is None:
+            continue
+        sec_num = int(match.group(1))
+        if not 1 <= sec_num <= ctx.sectors:
+            continue
+        for member in held:
+            kind = element_kind(member['name'])
+            if kind is not None and kind.startswith('P_Trafo_'):
+                ball = normalize_ball_kind(kind.removeprefix('P_Trafo_'), allow_none=True)
+                if ball is not None:
+                    trafo_by_sector[sec_num].add(ball)
+    forbidden_sectors = [
+        sec
+        for sec, balls in trafo_by_sector.items()
+        if any(ball in FINISH_BALLOON_FORBIDDEN_BALLS for ball in balls)
+    ]
+    if not forbidden_sectors:
+        return
+    last_forbidden = max(forbidden_sectors)
+    has_lighter_recovery = any(
+        ball in FINISH_BALLOON_ALLOWED_BALLS
+        for sec in range(last_forbidden, ctx.sectors + 1)
+        for ball in trafo_by_sector.get(sec, ())
+    )
+    if not has_lighter_recovery:
+        allowed_kinds = ' or '.join(f'P_Trafo_{ball}' for ball in FINISH_BALLOON_ALLOWED_BALLS)
+        forbidden_kinds = '/'.join(f'P_Trafo_{ball}' for ball in FINISH_BALLOON_FORBIDDEN_BALLS)
+        ctx.report.add(
+            'warning',
+            'finish_balloon_stone_risk',
+            f'Sector_{last_forbidden:02d} has {forbidden_kinds} with no {allowed_kinds} in '
+            f'Sector_{last_forbidden:02d}..Sector_{ctx.sectors:02d}; '
+            f'{FINISH_BALLOON_OVERWEIGHT_REASON}',
+            sector=last_forbidden,
+            last_sector=ctx.sectors,
         )
 
 

@@ -16,6 +16,12 @@ from typing import Any
 from ..core import evidence, project
 from ..core.nmo import Nmo
 from ..extract.check import check as level_check
+from ..game.catalog import (
+    FINISH_BALLOON_ALLOWED_BALLS,
+    FINISH_BALLOON_FORBIDDEN_BALLS,
+    FINISH_BALLOON_PREFERRED_BALLS,
+    finish_balloon_ball_error,
+)
 from ..route import motions
 from ..route.assets import Assets
 from ..route.layout import Layout
@@ -75,10 +81,12 @@ def _play_report(result: Play, folder: Path, sector: int) -> dict:
             'envelope_radius': 4,
             'intersecting_frames': near,
         }
+    finish_ball_error = finish_balloon_ball_error(result.finish_ball)
     passed = (
         finish is not None
         and not result.falls
         and not result.departure_falls
+        and finish_ball_error is None
         and (expected is None or len(checkpoints) == expected)
     )
     return {
@@ -86,6 +94,8 @@ def _play_report(result: Play, folder: Path, sector: int) -> dict:
         'sector': sector,
         'requested_frames': result.frames,
         'finished_frame': finish,
+        'finish_ball': result.finish_ball,
+        'finish_ball_error': finish_ball_error,
         'simulated_seconds': round(finish * float(FRAME_MS) / 1000, 3)
         if finish is not None
         else None,
@@ -213,6 +223,32 @@ def _fmt_connections(check: dict[str, Any]) -> tuple[str, list[str]]:
     return f'{check["count"]} joints, {check["transitions"]} authored transitions', []
 
 
+def _gate_finish_balloon(ctx: VerifyContext) -> dict:
+    if ctx.layout is None:
+        return {'status': 'skipped', 'reason': 'No builder route snapshot.'}
+    errors = ctx.layout.finish_balloon_errors()
+    ball = ctx.layout.last_ball
+    return {
+        'status': 'failed' if errors else 'passed',
+        'ball': ball,
+        'preferred': ball in FINISH_BALLOON_PREFERRED_BALLS,
+        'allowed_balls': list(FINISH_BALLOON_ALLOWED_BALLS),
+        'forbidden_balls': list(FINISH_BALLOON_FORBIDDEN_BALLS),
+        'findings': errors,
+    }
+
+
+def _fmt_finish_balloon(check: dict[str, Any]) -> tuple[str, list[str]]:
+    if 'ball' not in check:
+        return default_summary_formatter(check)
+    detail = f'arrival ball {check["ball"]}'
+    if check['findings']:
+        detail += f', {len(check["findings"])} error(s)'
+    elif not check.get('preferred', True):
+        detail += ' (non-wood; allowed)'
+    return detail, [f'  {msg}' for msg in check['findings']]
+
+
 def _gate_scenery(ctx: VerifyContext) -> dict:
     if ctx.layout is None:
         return {'status': 'skipped', 'reason': 'No builder route snapshot.'}
@@ -318,12 +354,18 @@ def _fmt_play(check: dict[str, Any]) -> tuple[str, list[str]]:
     if 'finished_frame' not in check:
         return default_summary_formatter(check)
     departure_falls = check.get('falls_during_departure') or []
-    extra = f', {len(departure_falls)} departure falls' if departure_falls else ''
+    extra_parts = []
+    if check.get('finish_ball'):
+        extra_parts.append(f'ball {check["finish_ball"]}')
+    if departure_falls:
+        extra_parts.append(f'{len(departure_falls)} departure falls')
+    extra = (', ' + ', '.join(extra_parts)) if extra_parts else ''
+    lines = [f'  {check["finish_ball_error"]}'] if check.get('finish_ball_error') else []
     return (
         f'finish {check["finished_frame"]}, {len(check["checkpoints"])} checkpoints, '
         f'{len(check["falls_before_finish"])} falls{extra}, '
         f'{check["missed_rewards"]} rewards not reached',
-        [],
+        lines,
     )
 
 
@@ -434,6 +476,13 @@ def _register_builtin_gates() -> None:
         VerificationGate('level', 'source', _gate_level, _fmt_level, 'Virtools/Ballance NMO static checks'),
         VerificationGate('geometry', 'scene', _gate_geometry, _fmt_geometry, 'Mesh holes and open walls'),
         VerificationGate('connections', 'route', _gate_connections, _fmt_connections, 'Route port seam connections'),
+        VerificationGate(
+            'finish_balloon',
+            'route',
+            _gate_finish_balloon,
+            _fmt_finish_balloon,
+            'Finish balloon ball weight constraint',
+        ),
         VerificationGate('scenery', 'route', _gate_scenery, _fmt_scenery, 'Scenery clearance and attachments'),
         VerificationGate('mechanisms', 'route', _gate_mechanisms, _fmt_mechanisms, 'Mechanism sweep envelopes'),
         VerificationGate('clearance', 'route', _gate_clearance, default_summary_formatter, 'Track spatial clearance'),

@@ -152,9 +152,10 @@ class CatalogTests(unittest.TestCase):
             for name in names:
                 with self.subTest(resource=name):
                     out = Path(tmp) / name
+                    tail = [{'trafo': 'wood'}, {'road': 10}] if name == 'StoneBox' else []
                     route = {
                         'scenery': {'finish_poles': []},
-                        'sectors': [[{'road': 20}, {'resource': name}, {'road': 20}]],
+                        'sectors': [[{'road': 20}, {'resource': name}, {'road': 20}, *tail]],
                     }
                     build(route, out, elements_path, name)
                     self.assertEqual(check(out, game)['status'], 'passed')

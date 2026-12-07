@@ -7,6 +7,7 @@ import re
 from typing import NamedTuple
 
 from ..core.registry import load_spec
+from ..core.types import normalize_ball_kind
 
 _RULES = load_spec('game_rules')
 
@@ -56,6 +57,17 @@ FLOOR_MATERIALS: set[str] = set(_RULES['material_roles']['floor_materials'])
 SCENERY_MATERIALS: list[str] = list(_RULES['material_roles']['scenery_materials'])
 FLAMES_TEXTURE: dict[str, str] = dict(_RULES['material_roles']['flames_texture'])
 GAMEPLAY_MESSAGES: frozenset[str] = frozenset(_RULES['gameplay_messages'])
+FINISH_BALLOON_RULES: dict[str, object] = dict(_RULES['finish_balloon'])
+FINISH_BALLOON_PREFERRED_BALLS: tuple[str, ...] = tuple(
+    _RULES['finish_balloon']['preferred_balls']
+)
+FINISH_BALLOON_ALLOWED_BALLS: tuple[str, ...] = tuple(
+    _RULES['finish_balloon']['allowed_balls']
+)
+FINISH_BALLOON_FORBIDDEN_BALLS: tuple[str, ...] = tuple(
+    _RULES['finish_balloon']['forbidden_balls']
+)
+FINISH_BALLOON_OVERWEIGHT_REASON: str = str(_RULES['finish_balloon']['reason'])
 SHADOW_RULES: dict[str, float] = {k: float(v) for k, v in _RULES['shadow'].items()}
 CHECK_RULES: dict[str, object] = dict(_RULES['check_rules'])
 CAMERA_RULES: dict[str, object] = dict(_RULES['camera'])
@@ -111,6 +123,21 @@ def resolve_collision_groups(collision: str, sound: str, shadow: str | bool) -> 
     if want_shadow:
         groups.append('Shadow')
     return groups
+
+
+def finish_balloon_ball_error(ball: str | None) -> str | None:
+    """Return an error message when `ball` is overweight for `PE_Balloon`."""
+    if not ball:
+        return None
+    kind = normalize_ball_kind(ball, allow_none=True)
+    if kind in FINISH_BALLOON_FORBIDDEN_BALLS:
+        allowed = ' or '.join(name.lower() for name in FINISH_BALLOON_ALLOWED_BALLS)
+        return (
+            f'the ball reaches PE_Balloon as {kind.lower()}: '
+            f'{FINISH_BALLOON_OVERWEIGHT_REASON} '
+            f'Transform back to {allowed} before the finish balloon.'
+        )
+    return None
 
 
 def element_kind(name: str) -> str | None:

@@ -25,6 +25,7 @@ from pathlib import Path
 from ..core.nmo import Nmo
 from ..core.project import object_position, pack
 from ..core import evidence
+from ..core.types import normalize_ball_kind
 from ..route.motions import template_paths
 from ..runtime import BALLS, FRAME_MS, harness, steer_from
 from .ivp import GAMEPLAY_EVENT_RE
@@ -66,6 +67,7 @@ class Play:
     missed: list[tuple[str, list[float], float]] = field(default_factory=list)
     rewards: list[dict] = field(default_factory=list)
     trace: list[tuple[int, tuple[float, float, float]]] = field(default_factory=list)
+    finish_ball: str | None = None
 
     @property
     def finished(self) -> int | None:
@@ -315,6 +317,7 @@ def read_run(folder: Path, frames: int, sector: int = 1) -> Play:
         if not {'frame', 'x', 'y', 'z', 'next'} <= set(reader.fieldnames or []):
             raise ValueError(f'invalid gameplay trace header: {trace_path}')
         rows = list(reader)
+    last_object_name: str | None = None
     for row in rows:
         frame = int(row['frame'])
         if result.finished is not None and frame > result.finished:
@@ -322,6 +325,9 @@ def read_run(folder: Path, frames: int, sector: int = 1) -> Play:
         where, point = tuple(float(row[k]) for k in ('x', 'y', 'z')), int(row['next'])
         if not all(math.isfinite(v) for v in where):
             raise ValueError(f'non-finite ball position at frame {frame}')
+        obj_name = (row.get('object_name') or '').strip()
+        if obj_name:
+            last_object_name = obj_name
         result.trace.append((frame, where))
         if last is not None and math.dist(where, last[1]) < STILL:
             still_from = still_from or last
@@ -352,6 +358,8 @@ def read_run(folder: Path, frames: int, sector: int = 1) -> Play:
         )
     if not result.trace:
         raise RuntimeError(f'gameplay produced an empty trace: {trace_path}')
+    if result.finished is not None and last_object_name:
+        result.finish_ball = normalize_ball_kind(last_object_name, allow_none=True)
     manifest = json.loads((folder / 'manifest.json').read_text(encoding='utf-8'))
     skipped = {f'Sector_{n:02d}' for n in range(1, sector)}
     for obj in manifest['scenes'][0]['objects']:

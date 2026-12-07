@@ -10,8 +10,8 @@ from pathlib import Path
 from ..core import project
 from ..core.obj import MAX_MESH_VERTICES, Box, Mesh
 from ..extract.scene import load_project
+from ..game.catalog import FINISH_BALLOON_PREFERRED_BALLS
 from ..game.materials import load_presets
-from ..game.resources import resource
 from ..kit.pieces import block as _block_extra
 from ..kit.railings import railing
 from . import attachments, motions, scenery, scenery_check
@@ -180,9 +180,13 @@ def _build(
             'level has 0 checkpoints (only 1 sector); original Ballance needs at least '
             'one checkpoint for the ESC pause menu to work'
         )
-    if layout.last_ball not in resource('Balloon')['needs_ball']:
+    balloon_errors = layout.finish_balloon_errors()
+    if balloon_errors:
+        raise ValueError('; '.join(balloon_errors))
+    if layout.last_ball not in FINISH_BALLOON_PREFERRED_BALLS:
         # Every original level turns the ball back to wood before the
-        # balloon; none lets a paper or stone ball reach its bridge.
+        # balloon; paper (mass 0.2) can ride it, while stone (mass 10) is
+        # rejected above because it knocks the balloon away.
         layout.warn(
             f'the ball reaches the balloon as {layout.last_ball.lower()}; '
             'the original levels always turn it back to wood first'
