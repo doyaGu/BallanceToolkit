@@ -22,7 +22,12 @@ from .falls import write_fall_zones
 from .gameplay import compile_contracts
 from .incremental import write as write_sectors
 from .layout import Layout, Sector
-from .manifest import append_objects_to_manifest, build_manifest, level_object
+from .manifest import (
+    append_objects_to_manifest,
+    build_manifest,
+    level_object,
+    prune_unused_floor_materials,
+)
 from .motion_stops import prepare as prepare_motion_stops
 from .props import prepare_assets as prepare_props_assets
 from .resources import describe as describe_resources
@@ -342,6 +347,7 @@ def _build(
     conflicts = clashes(layout, assets)
     for message in conflicts:
         print(f'warning: {message}', file=sys.stderr)
+    prune_unused_floor_materials(manifest, out)
     (out / 'manifest.json').write_text(json.dumps(manifest, indent=2) + '\n', encoding='utf-8')
     (out / 'route_points.json').write_text(json.dumps(layout.points) + '\n', encoding='utf-8')
     (out / 'route_sectors.json').write_text(

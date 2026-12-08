@@ -1302,6 +1302,131 @@ class UnpackRoundTripIntegrationTests(unittest.TestCase):
                     self.assertEqual(list(sc_exp[0].triangles[0].normals), [(0.0, 0.0, 0.0)] * 3)
                     self.assertAlmostEqual(sc_omi[0].triangles[0].normals[0][2], 1.0, places=5)
 
+    @unittest.skipUnless(os.environ.get('NMO_TEST_CLI'), 'requires NMO_TEST_CLI')
+    def test_pack_release_optimize_and_uncompressed_mode(self) -> None:
+        import struct
+        from ballance.core.obj import Mesh
+
+        nmo = Nmo(os.environ['NMO_TEST_CLI'])
+        with tempfile.TemporaryDirectory(prefix='pack-opt-') as tmp:
+            root = Path(tmp)
+            proj = root / 'proj'
+            proj.mkdir()
+
+            # Unshared quad with interleaved materials and unused material slot
+            (proj / 'unshared.obj').write_text(
+                '\n'.join(
+                    [
+                        'usemtl Unused',
+                        'usemtl MatB',
+                        'v 0 0 0', 'vt 0 0', 'vn 0 0 1',
+                        'v 1 0 0', 'vt 1 0', 'vn 0 0 1',
+                        'v 0 1 0', 'vt 0 1', 'vn 0 0 1',
+                        'f 1/1/1 2/2/2 3/3/3',
+                        'usemtl MatA',
+                        'v 1 0 0', 'vt 1 0', 'vn 0 0 1',
+                        'v 1 1 0', 'vt 1 1', 'vn 0 0 1',
+                        'v 0 1 0', 'vt 0 1', 'vn 0 0 1',
+                        'f 4/4/4 5/5/5 6/6/6',
+                        'usemtl MatB',
+                        'v 0 1 0', 'vt 0 1', 'vn 0 0 1',
+                        'v 1 1 0', 'vt 1 1', 'vn 0 0 1',
+                        'v 0 2 0', 'vt 0 2', 'vn 0 0 1',
+                        'f 7/7/7 8/8/8 9/9/9',
+                    ]
+                )
+                + '\n',
+                encoding='utf-8',
+            )
+            # Explicit zero-normal mesh must keep zero_normals_stored=True
+            (proj / 'zero_n.obj').write_text(
+                'usemtl MatA\nv 0 0 0\nv 1 0 0\nv 0 1 0\nvt 0 0\nvn 0 0 0\nf 1/1/1 2/1/1 3/1/1\n',
+                encoding='utf-8',
+            )
+            # Mesh.write groups interleaved faces stably by material
+            m = Mesh()
+            m.triangle('MatB', (0, 0, 1), ((0, 0, 0), (0, 0)), ((1, 0, 0), (1, 0)), ((0, 1, 0), (0, 1)))
+            m.triangle('MatA', (0, 0, 1), ((1, 0, 0), (1, 0)), ((1, 1, 0), (1, 1)), ((0, 1, 0), (0, 1)))
+            m.triangle('MatB', (0, 0, 1), ((0, 1, 0), (0, 1)), ((1, 1, 0), (1, 1)), ((0, 2, 0), (0, 2)))
+            m.write(proj / 'grouped.obj')
+            grouped_usemtls = [
+                ln for ln in (proj / 'grouped.obj').read_text(encoding='utf-8').splitlines()
+                if ln.startswith('usemtl ')
+            ]
+            self.assertEqual(grouped_usemtls, ['usemtl MatB', 'usemtl MatA'])
+
+            manifest = {
+                'version': 1,
+                'document': {'name': 'OptTest', 'kind': 'objects'},
+                'materials': [
+                    {'name': 'Unused', 'diffuse': [1, 1, 1, 1]},
+                    {'name': 'MatA', 'diffuse': [1, 0, 0, 1]},
+                    {'name': 'MatB', 'diffuse': [0, 1, 0, 1]},
+                ],
+                'groups': [
+                    {'name': 'Shadow'},
+                    {'name': 'Phys_FloorStopper'},
+                ],
+                'scenes': [
+                    {
+                        'name': 'OptTest',
+                        'objects': [
+                            {'name': 'Plain1', 'class': 'CK3dObject', 'mesh': {'obj': 'unshared.obj'}, 'transform': {'position': [0, 0, 0]}, 'groups': []},
+                            {'name': 'Plain2', 'class': 'CK3dObject', 'mesh': {'obj': 'unshared.obj'}, 'transform': {'position': [5, 0, 0]}, 'groups': []},
+                            {'name': 'Shadow1', 'class': 'CK3dObject', 'mesh': {'obj': 'unshared.obj'}, 'transform': {'position': [10, 0, 0]}, 'groups': ['Shadow']},
+                            {'name': 'Shadow2', 'class': 'CK3dObject', 'mesh': {'obj': 'unshared.obj'}, 'transform': {'position': [15, 0, 0]}, 'groups': ['Shadow']},
+                            {'name': 'Stopper1', 'class': 'CK3dObject', 'mesh': {'obj': 'unshared.obj'}, 'transform': {'position': [20, 0, 0]}, 'groups': ['Phys_FloorStopper']},
+                            {'name': 'ZeroN', 'class': 'CK3dObject', 'mesh': {'obj': 'zero_n.obj'}, 'transform': {'position': [25, 0, 0]}, 'groups': []},
+                        ],
+                    }
+                ],
+            }
+            (proj / 'manifest.json').write_text(json.dumps(manifest, indent=2), encoding='utf-8')
+
+            opt_nmo = root / 'opt.nmo'
+            opt_raw = root / 'opt_raw.nmo'
+            info9 = project.pack_release(proj, opt_nmo, nmo, compress=9, optimize=True, checker=None)
+            info0 = project.pack_release(proj, opt_raw, nmo, compress=0, optimize=True, checker=None)
+            self.assertTrue(info9['optimized'])
+            self.assertTrue(info0['optimized'])
+
+            # compress=0 must actually leave data uncompressed (write_mode & 0x8 == 0)
+            hdr0 = struct.unpack_from('<8s14I', opt_raw.read_bytes(), 0)
+            self.assertEqual(hdr0[5] & 0x8, 0)
+            self.assertEqual(hdr0[7], hdr0[8])
+
+            # Plain1 & Plain2 share one CKMesh; Shadow1 & Shadow2 stay distinct;
+            # Stopper1 compacted as collider (5 unique positions, uniform UV 0,0);
+            # ZeroN preserves zero_normals_stored=True.
+            ents = {o['name']: field_values(o) for o in nmo.objects(opt_nmo, 'CK3dObject')}
+            self.assertEqual(ents['Plain1']['current_mesh'], ents['Plain2']['current_mesh'])
+            self.assertNotEqual(ents['Shadow1']['current_mesh'], ents['Shadow2']['current_mesh'])
+
+            views = nmo.mesh_views(opt_nmo, include_materials=True)
+            if views is not None:
+                plain_v = views[int(ents['Plain1']['current_mesh'])]
+                self.assertEqual(plain_v.vertex_count, 5)
+                self.assertEqual(plain_v.material_group_count, 2)
+                self.assertFalse(plain_v.zero_normals_stored)
+                fm = plain_v.face_materials
+                switches = sum(1 for a, b in zip(fm, fm[1:]) if a != b)
+                self.assertEqual(switches, 1)
+
+                stopper_v = views[int(ents['Stopper1']['current_mesh'])]
+                self.assertEqual(stopper_v.vertex_count, 5)
+                for _px, _py, _pz, nx, ny, nz, u, v in stopper_v.iter_vertices():
+                    self.assertEqual((nx, ny, nz, u, v), (0.0, 0.0, 0.0, 0.0, 0.0))
+
+                zeron_v = views[int(ents['ZeroN']['current_mesh'])]
+                self.assertTrue(zeron_v.zero_normals_stored)
+
+            # Unpack + optimized repack is strictly idempotent via compare_nmo.
+            unp = root / 'unp'
+            unpack_level(opt_nmo, unp, nmo)
+            rep = root / 'rep.nmo'
+            project.pack_release(unp, rep, nmo, compress=9, optimize=True, checker=None)
+            self.assertEqual(compare_nmo(opt_nmo, rep, nmo).diffs, [])
+
 
 if __name__ == '__main__':
     unittest.main()

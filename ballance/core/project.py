@@ -365,6 +365,22 @@ def _apply_project_extras(folder: Path, raw: Path, stage_dir: Path, nmo: Nmo) ->
     return current
 
 
+OPTIMIZE_KEEP_UNIQUE_GROUPS: tuple[str, ...] = ('Shadow',)
+OPTIMIZE_COLLIDER_GROUPS: tuple[str, ...] = ('Phys_FloorStopper', 'DepthTestCubes')
+
+
+def _optimize_cli_args(
+    keep_unique_groups: tuple[str, ...] = OPTIMIZE_KEEP_UNIQUE_GROUPS,
+    collider_groups: tuple[str, ...] = OPTIMIZE_COLLIDER_GROUPS,
+) -> list[str]:
+    args = ['--optimize']
+    if keep_unique_groups:
+        args.extend(['--keep-unique-groups', ','.join(keep_unique_groups)])
+    if collider_groups:
+        args.extend(['--collider-groups', ','.join(collider_groups)])
+    return args
+
+
 def pack(folder: Path, nmo: Nmo) -> Path:
     """Patch from current inputs, including meshes edited after the manifest."""
     folder = folder.resolve()
@@ -376,11 +392,29 @@ def pack(folder: Path, nmo: Nmo) -> Path:
         with tempfile.TemporaryDirectory(prefix='.nmo-pack-', dir=folder) as tmp:
             stage_dir = Path(tmp)
             raw = stage_dir / 'raw.nmo'
-            nmo.run('patch', 'apply', '--project', str(folder / 'manifest.json'), '-o', str(raw))
+            nmo.run(
+                'patch',
+                'apply',
+                '--project',
+                str(folder / 'manifest.json'),
+                '--compress',
+                '0',
+                '--fast-save',
+                '-o',
+                str(raw),
+            )
             built = _apply_project_extras(folder, raw, stage_dir, nmo)
             shutil.copyfile(built, level)
     else:
-        nmo.run('patch', 'apply', '--project', str(folder / 'manifest.json'), '-o', str(level))
+        nmo.run(
+            'patch',
+            'apply',
+            '--project',
+            str(folder / 'manifest.json'),
+            '--fast-save',
+            '-o',
+            str(level),
+        )
     return level
 
 
@@ -390,11 +424,12 @@ def pack_release(
     nmo: Nmo,
     *,
     compress: int = 9,
+    optimize: bool = False,
     checker: Callable[[Path, Nmo], Any] | None = None,
     strict: bool = False,
     block_codes: tuple[str, ...] | set[str] | list[str] = (),
 ) -> dict:
-    """Pack a built level folder into a validated, optionally compressed .nmo.
+    """Pack a built level folder into a validated, optionally compressed/optimized .nmo.
 
     Writes atomically via a sibling staging directory so an existing release
     file is never overwritten when validation or the level checks fail.  The
@@ -415,27 +450,52 @@ def pack_release(
 
     inspected = inspect(folder) if (folder / BUILD_RECORD).is_file() else {}
     build_id = inspected.get('build_id') if inspected.get('status') == 'passed' else None
+    opt_args = _optimize_cli_args() if optimize else []
     with tempfile.TemporaryDirectory(prefix='.nmo-pack-', dir=output.parent) as tmp:
         stage_dir = Path(tmp)
-        raw = stage_dir / 'raw.nmo'
-        nmo.run('patch', 'apply', '--project', str(folder / 'manifest.json'), '-o', str(raw))
-        built = _apply_project_extras(folder, raw, stage_dir, nmo)
-        if compress > 0:
+        if _has_project_extras(folder):
+            raw = stage_dir / 'raw.nmo'
+            nmo.run(
+                'patch',
+                'apply',
+                '--project',
+                str(folder / 'manifest.json'),
+                '--compress',
+                '0',
+                '--fast-save',
+                '-o',
+                str(raw),
+            )
+            built = _apply_project_extras(folder, raw, stage_dir, nmo)
+            if compress > 0 or optimize:
+                staged = stage_dir / 'packed.nmo'
+                nmo.run(
+                    'convert',
+                    'copy',
+                    '--compress',
+                    str(compress),
+                    '--validate',
+                    *opt_args,
+                    '-o',
+                    str(staged),
+                    str(built),
+                )
+            else:
+                staged = built
+        else:
             staged = stage_dir / 'packed.nmo'
             nmo.run(
-                'convert',
-                'copy',
+                'patch',
+                'apply',
+                '--project',
+                str(folder / 'manifest.json'),
                 '--compress',
                 str(compress),
-                '--validate',
+                *opt_args,
                 '-o',
                 str(staged),
-                str(built),
             )
-            nmo.run('validate', 'all', str(staged))
-        else:
-            nmo.run('validate', 'all', str(built))
-            staged = built
+        nmo.run('validate', 'all', str(staged))
 
         errors = 0
         warnings = 0
@@ -468,6 +528,7 @@ def pack_release(
         'build_id': build_id,
         'size_bytes': output.stat().st_size,
         'compress': compress,
+        'optimized': optimize,
         'checked': checker is not None,
         'errors': errors,
         'warnings': warnings,

@@ -399,12 +399,18 @@ def _is_degenerate(points: list[tuple[float, float, float]]) -> bool:
     return True
 
 
+def _fmt6(value: float) -> str:
+    return '0.000000' if abs(value) < 5e-7 else f'{value:.6f}'
+
+
 def write_faces(faces: list[Face], mtls: list[str], center: tuple, kind: str, out: Path) -> None:
     """Writes faces moved so center is at the origin, as <kind>.obj and .mtl,
-    their coordinates snapped as SNAP says for kind."""
+    their coordinates snapped as SNAP says for kind, deduplicating exact corners
+    and grouping faces stably by material."""
     snap = SNAP.get(kind, ([], [], []))
-    lines = [f'mtllib {kind}.mtl']
-    material = None
+    vert_lines: list[str] = []
+    corners_map: dict[tuple[str, str, str], int] = {}
+    by_material: dict[str | None, list[str]] = {}
     for face_material, corners in faces:
         snapped_pts = [
             tuple(snapped(position[i] - center[i], snap[i]) for i in range(3))
@@ -412,14 +418,28 @@ def write_faces(faces: list[Face], mtls: list[str], center: tuple, kind: str, ou
         ]
         if _is_degenerate(snapped_pts):
             continue
-        if face_material != material:
-            lines.append(f'usemtl {face_material}')
-            material = face_material
+        refs: list[int] = []
         for pt, (_, uv, normal) in zip(snapped_pts, corners):
-            lines.append('v %.6f %.6f %.6f' % pt)
-            lines.append('vt %.6f %.6f' % uv)
-            lines.append('vn %.6f %.6f %.6f' % normal)
-        lines.append('f ' + ' '.join(f'{i}/{i}/{i}' for i in range(-len(corners), 0)))
+            v_line = f'v {_fmt6(pt[0])} {_fmt6(pt[1])} {_fmt6(pt[2])}'
+            vt_line = f'vt {_fmt6(uv[0])} {_fmt6(uv[1])}'
+            vn_line = f'vn {_fmt6(normal[0])} {_fmt6(normal[1])} {_fmt6(normal[2])}'
+            key = (v_line, vt_line, vn_line)
+            idx = corners_map.get(key)
+            if idx is None:
+                vert_lines.append(v_line)
+                vert_lines.append(vt_line)
+                vert_lines.append(vn_line)
+                idx = len(corners_map) + 1
+                corners_map[key] = idx
+            refs.append(idx)
+        by_material.setdefault(face_material, []).append(
+            'f ' + ' '.join(f'{r}/{r}/{r}' for r in refs)
+        )
+    lines = [f'mtllib {kind}.mtl', *vert_lines]
+    for face_material, face_lines in by_material.items():
+        if face_material is not None:
+            lines.append(f'usemtl {face_material}')
+        lines.extend(face_lines)
     blocks, seen = [], set()
     for mtl in mtls:
         for block in mtl.split('newmtl ')[1:]:

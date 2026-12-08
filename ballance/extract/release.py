@@ -19,12 +19,15 @@ def pack_release(
     nmo: Nmo,
     *,
     compress: int = 9,
+    optimize: bool = True,
     check: bool = True,
     strict: bool = False,
     block_codes: tuple[str, ...] | set[str] | list[str] = (),
 ) -> dict:
     """Pack `folder` into `output`, refusing it when the level checks fail.
 
+    Optimizes CKMesh geometry, deduplicates non-Shadow identical meshes, and
+    clusters meshes for zlib by default (`optimize=True`).
     With check=False only the pack's own validation runs, as in
     `core.project.pack_release`; `strict` and `block_codes` need the checks.
     """
@@ -33,6 +36,7 @@ def pack_release(
         output,
         nmo,
         compress=compress,
+        optimize=optimize,
         checker=check_level if check else None,
         strict=strict,
         block_codes=block_codes,

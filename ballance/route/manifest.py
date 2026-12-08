@@ -233,6 +233,41 @@ def build_manifest(
     }
 
 
+def prune_unused_floor_materials(manifest: dict, folder: Path) -> None:
+    """Drop FLOOR_MATERIALS entries not assigned to any face of any object OBJ in `folder`."""
+    scenes = manifest.get('scenes') or ()
+    objects = scenes[0].get('objects', ()) if scenes else ()
+    used: set[str] = set()
+    scanned: set[str] = set()
+    for obj in objects:
+        mat_ref = obj.get('material')
+        if isinstance(mat_ref, str) and mat_ref:
+            used.add(mat_ref)
+        mesh = obj.get('mesh')
+        if not isinstance(mesh, dict):
+            continue
+        obj_rel = mesh.get('obj')
+        if not obj_rel or obj_rel in scanned:
+            continue
+        scanned.add(obj_rel)
+        obj_path = Path(obj_rel)
+        if not obj_path.is_absolute():
+            obj_path = folder / obj_path
+        if not obj_path.is_file():
+            return
+        cur_mat: str | None = None
+        for line in obj_path.read_text(encoding='utf-8', errors='replace').splitlines():
+            if line.startswith('usemtl '):
+                cur_mat = line[7:].strip() or None
+            elif line.startswith('f ') and cur_mat is not None:
+                used.add(cur_mat)
+    manifest['materials'] = [
+        m
+        for m in manifest.get('materials', ())
+        if m.get('name') not in FLOOR_MATERIALS or m.get('name') in used
+    ]
+
+
 def _markers(manifest: Manifest, assets: Assets, layout: Layout) -> None:
     # The turns are Level_03's, whose road runs along +X, turned with the
     # track: the start is turned 90 degrees from it; a reset point's -X looks

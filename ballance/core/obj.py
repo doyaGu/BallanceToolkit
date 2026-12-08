@@ -191,7 +191,22 @@ class Mesh:
         return chunks
 
     def write(self, path: Path) -> None:
-        path.write_text('\n'.join(self.lines) + '\n', encoding='utf-8')
+        verts: list[str] = []
+        by_mat: dict[str | None, list[str]] = {}
+        cur_mat: str | None = None
+        for line in self.lines:
+            if line.startswith('usemtl '):
+                cur_mat = line[7:]
+            elif line.startswith('f '):
+                by_mat.setdefault(cur_mat, []).append(line)
+            else:
+                verts.append(line)
+        out = list(verts)
+        for mat, face_lines in by_mat.items():
+            if mat is not None:
+                out.append(f'usemtl {mat}')
+            out.extend(face_lines)
+        path.write_text('\n'.join(out) + '\n', encoding='utf-8')
 
 
 Box = tuple[float, float, float, float, float, float]  # x0, x1, y0, y1, z0, z1

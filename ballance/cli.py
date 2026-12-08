@@ -220,6 +220,7 @@ def _configure_build(parser: argparse.ArgumentParser) -> None:
     parser.add_argument('--nmo', help='Path to nmo CLI (default: $NMO)')
     parser.add_argument('--pack', type=Path, help='Optional release .nmo output path')
     parser.add_argument('--compress', type=int, default=9)
+    parser.add_argument('--no-optimize', action='store_true', help='Disable mesh/layout optimization when packing')
     parser.add_argument('--strict', action='store_true')
     parser.add_argument('--json', action='store_true')
 
@@ -261,7 +262,12 @@ def _run_build(args: argparse.Namespace) -> int:
     if args.pack is not None:
         pack_nmo = nmo or _resolve_nmo(args.nmo)
         payload['pack'] = release.pack_release(
-            args.out, args.pack, pack_nmo, compress=args.compress, strict=args.strict
+            args.out,
+            args.pack,
+            pack_nmo,
+            compress=args.compress,
+            optimize=not args.no_optimize,
+            strict=args.strict,
         )
     _emit(payload, as_json=args.json, text_lines=[f'built {manifest}'])
     return 0
@@ -358,6 +364,7 @@ def _configure_pack(parser: argparse.ArgumentParser) -> None:
     parser.add_argument('-o', '--out', type=Path, required=True, help='Output .nmo file')
     parser.add_argument('--nmo', help='Path to nmo CLI (default: $NMO)')
     parser.add_argument('--compress', type=int, default=9)
+    parser.add_argument('--no-optimize', action='store_true', help='Disable mesh/layout optimization when packing')
     parser.add_argument('--strict', action='store_true')
     parser.add_argument('--no-check', action='store_true')
     parser.add_argument('--block-code', action='append', default=[])
@@ -370,6 +377,7 @@ def _run_pack(args: argparse.Namespace) -> int:
         args.out,
         _resolve_nmo(args.nmo),
         compress=args.compress,
+        optimize=not args.no_optimize,
         check=not args.no_check,
         strict=args.strict,
         block_codes=tuple(args.block_code),
@@ -585,6 +593,7 @@ def _run_pipeline(args: argparse.Namespace) -> int:
             packed_path,
             nmo or _resolve_nmo(nmo_arg),
             compress=int(pack_cfg.get('compress', 9)),
+            optimize=bool(pack_cfg.get('optimize', True)),
             strict=bool(pack_cfg.get('strict', False)),
             block_codes=tuple(pack_cfg.get('block_codes', ())),
         )

@@ -104,6 +104,26 @@ class BallanceTests(unittest.TestCase):
             tris = read_obj(out / 'Floor_Octagon.obj')
             self.assertEqual(len(tris), 1)
 
+    def test_write_faces_deduplicates_corners_groups_materials_and_normalizes_neg_zero(self):
+        a = ((-0.0, 0.0, 0.0), (0.0, 0.0), (0.0, 1.0, 0.0))
+        b = ((1.0, -1e-9, 0.0), (1.0, 0.0), (0.0, 1.0, 0.0))
+        c = ((0.0, 0.0, 1.0), (0.0, 1.0), (0.0, 1.0, 0.0))
+        d = ((1.0, 0.0, 1.0), (1.0, 1.0), (0.0, 1.0, 0.0))
+        faces = [
+            ('MatA', [a, b, c]),
+            ('MatB', [b, d, c]),
+            ('MatA', [b, d, c]),
+        ]
+        with tempfile.TemporaryDirectory() as folder:
+            out = Path(folder)
+            elements.write_faces(faces, [''], (0.0, 0.0, 0.0), 'Custom_Part', out)
+            text = (out / 'Custom_Part.obj').read_text(encoding='utf-8')
+            self.assertNotIn('-0.000000', text)
+            self.assertEqual(sum(1 for ln in text.splitlines() if ln.startswith('v ')), 4)
+            usemtls = [ln for ln in text.splitlines() if ln.startswith('usemtl ')]
+            self.assertEqual(usemtls, ['usemtl MatA', 'usemtl MatB'])
+            self.assertEqual(len(read_obj(out / 'Custom_Part.obj')), 3)
+
 
 if __name__ == '__main__':
     unittest.main()
