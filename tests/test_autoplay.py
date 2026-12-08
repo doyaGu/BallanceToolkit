@@ -4408,8 +4408,9 @@ class RouteOptimizationTests(unittest.TestCase):
         self.assertEqual(a_short, a_cached)
         self.assertEqual(len(g.steps((1.5, 1 * 0.4 + 2.0, 7.5), 'Wood', 12.0)), len(s_mid))
 
-    def test_deferred_bodies_decode_and_settle_limit_parity(self):
+    def test_deferred_bodies_decode_and_settle_fallback(self):
         import json
+        from ballance.autoplay import guide as gmod
         from ballance.autoplay.pool import _decode_reply_defer_bodies
         from ballance.runtime.control import non_ball_bodies_key, read_state
 
@@ -4469,7 +4470,38 @@ class RouteOptimizationTests(unittest.TestCase):
         w_dec = _decode_reply_defer_bodies(weird)
         self.assertEqual(w_dec['state']['bodies'], [[1, 'Weird]]Name', 0, 0, 0]])
 
-        # 2) Guide._settle_scipy() with sparse hard_by_bidx & WIDE limit matches unlimited Dijkstra.
+        # 2) Pure-Python Guide._settle() fallback handles hard place penalties and WIDE cutoff.
+        layers = {(i, j): [0.0] for i in range(25) for j in range(15)}
+        ways = Ways(Terrain(layers, set(), {}, set(), {}, {}))
+        orig_scipy = gmod._HAS_SCIPY
+        try:
+            gmod._HAS_SCIPY = False
+            g = Guide(ways, (22.5, 0.0, 7.5))
+            g.start_from((2.5, 2.0, 7.5), 'Wood')
+            c_init = g.remaining((2.5, 2.0, 7.5), 'Wood')
+            self.assertTrue(math.isfinite(c_init))
+            self.assertFalse(math.isfinite(g._last_origin_cost))
+            for x in range(6, 16):
+                g.places[(g.spot((x, 7, 0)), 'Wood')] = [0, 5]
+            g.stale = True
+            c_limited = g.remaining((2.5, 2.0, 7.5), 'Wood')
+            self.assertGreater(c_limited, c_init)
+            # Compare against unlimited pure-Python settle (no origin WIDE cutoff).
+            g.origin = None
+            g.stale = True
+            c_unlim = g.remaining((2.5, 2.0, 7.5), 'Wood')
+            self.assertAlmostEqual(c_limited, c_unlim, places=6)
+        finally:
+            gmod._HAS_SCIPY = orig_scipy
+
+    def test_settle_scipy_limit_parity(self):
+        from ballance.autoplay import guide as gmod
+
+        if not gmod._HAS_SCIPY:
+            self.skipTest('requires scipy')
+
+        # Guide._settle_scipy() with sparse hard_by_bidx & WIDE limit matches unlimited Dijkstra
+        # and the pure-Python fallback.
         layers = {(i, j): [0.0] for i in range(25) for j in range(15)}
         ways = Ways(Terrain(layers, set(), {}, set(), {}, {}))
         g = Guide(ways, (22.5, 0.0, 7.5))
@@ -4482,11 +4514,20 @@ class RouteOptimizationTests(unittest.TestCase):
         g.stale = True
         c_limited = g.remaining((2.5, 2.0, 7.5), 'Wood')
         self.assertGreater(c_limited, c_init)
-        # Compare against unlimited settle.
+        # Compare against unlimited SciPy settle.
         g._last_origin_cost = math.inf
         g.stale = True
         c_unlim = g.remaining((2.5, 2.0, 7.5), 'Wood')
         self.assertAlmostEqual(c_limited, c_unlim, places=6)
+        # Compare against pure-Python fallback.
+        orig_scipy = gmod._HAS_SCIPY
+        try:
+            gmod._HAS_SCIPY = False
+            g.stale = True
+            c_py = g.remaining((2.5, 2.0, 7.5), 'Wood')
+        finally:
+            gmod._HAS_SCIPY = orig_scipy
+        self.assertAlmostEqual(c_limited, c_py, places=6)
 
 
 if __name__ == '__main__':
