@@ -366,7 +366,7 @@ def _apply_project_extras(folder: Path, raw: Path, stage_dir: Path, nmo: Nmo) ->
 
 
 OPTIMIZE_KEEP_UNIQUE_GROUPS: tuple[str, ...] = ('Shadow',)
-OPTIMIZE_COLLIDER_GROUPS: tuple[str, ...] = ('Phys_FloorStopper', 'DepthTestCubes')
+OPTIMIZE_COLLIDER_GROUPS: tuple[str, ...] = ('DepthTestCubes',)
 
 
 def _optimize_cli_args(

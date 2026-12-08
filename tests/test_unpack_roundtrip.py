@@ -1365,6 +1365,7 @@ class UnpackRoundTripIntegrationTests(unittest.TestCase):
                 ],
                 'groups': [
                     {'name': 'Shadow'},
+                    {'name': 'DepthTestCubes'},
                     {'name': 'Phys_FloorStopper'},
                 ],
                 'scenes': [
@@ -1375,7 +1376,8 @@ class UnpackRoundTripIntegrationTests(unittest.TestCase):
                             {'name': 'Plain2', 'class': 'CK3dObject', 'mesh': {'obj': 'unshared.obj'}, 'transform': {'position': [5, 0, 0]}, 'groups': []},
                             {'name': 'Shadow1', 'class': 'CK3dObject', 'mesh': {'obj': 'unshared.obj'}, 'transform': {'position': [10, 0, 0]}, 'groups': ['Shadow']},
                             {'name': 'Shadow2', 'class': 'CK3dObject', 'mesh': {'obj': 'unshared.obj'}, 'transform': {'position': [15, 0, 0]}, 'groups': ['Shadow']},
-                            {'name': 'Stopper1', 'class': 'CK3dObject', 'mesh': {'obj': 'unshared.obj'}, 'transform': {'position': [20, 0, 0]}, 'groups': ['Phys_FloorStopper']},
+                            {'name': 'Collider1', 'class': 'CK3dObject', 'mesh': {'obj': 'unshared.obj'}, 'transform': {'position': [20, 0, 0]}, 'groups': ['DepthTestCubes']},
+                            {'name': 'Stopper1', 'class': 'CK3dObject', 'mesh': {'obj': 'unshared.obj'}, 'transform': {'position': [22, 0, 0]}, 'groups': ['Phys_FloorStopper']},
                             {'name': 'ZeroN', 'class': 'CK3dObject', 'mesh': {'obj': 'zero_n.obj'}, 'transform': {'position': [25, 0, 0]}, 'groups': []},
                         ],
                     }
@@ -1395,11 +1397,14 @@ class UnpackRoundTripIntegrationTests(unittest.TestCase):
             self.assertEqual(hdr0[5] & 0x8, 0)
             self.assertEqual(hdr0[7], hdr0[8])
 
-            # Plain1 & Plain2 share one CKMesh; Shadow1 & Shadow2 stay distinct;
-            # Stopper1 compacted as collider (5 unique positions, uniform UV 0,0);
+            # Plain1, Plain2, and visible Stopper1 share one non-collider CKMesh (keeping UVs);
+            # Shadow1 & Shadow2 stay distinct;
+            # Collider1 (DepthTestCubes) is compacted as collider (5 unique positions, uniform UV 0,0);
             # ZeroN preserves zero_normals_stored=True.
             ents = {o['name']: field_values(o) for o in nmo.objects(opt_nmo, 'CK3dObject')}
             self.assertEqual(ents['Plain1']['current_mesh'], ents['Plain2']['current_mesh'])
+            self.assertEqual(ents['Plain1']['current_mesh'], ents['Stopper1']['current_mesh'])
+            self.assertNotEqual(ents['Plain1']['current_mesh'], ents['Collider1']['current_mesh'])
             self.assertNotEqual(ents['Shadow1']['current_mesh'], ents['Shadow2']['current_mesh'])
 
             views = nmo.mesh_views(opt_nmo, include_materials=True)
@@ -1413,8 +1418,13 @@ class UnpackRoundTripIntegrationTests(unittest.TestCase):
                 self.assertEqual(switches, 1)
 
                 stopper_v = views[int(ents['Stopper1']['current_mesh'])]
-                self.assertEqual(stopper_v.vertex_count, 5)
-                for _px, _py, _pz, nx, ny, nz, u, v in stopper_v.iter_vertices():
+                self.assertTrue(
+                    any((u, v) != (0.0, 0.0) for _px, _py, _pz, _nx, _ny, _nz, u, v in stopper_v.iter_vertices())
+                )
+
+                collider_v = views[int(ents['Collider1']['current_mesh'])]
+                self.assertEqual(collider_v.vertex_count, 5)
+                for _px, _py, _pz, nx, ny, nz, u, v in collider_v.iter_vertices():
                     self.assertEqual((nx, ny, nz, u, v), (0.0, 0.0, 0.0, 0.0, 0.0))
 
                 zeron_v = views[int(ents['ZeroN']['current_mesh'])]
@@ -1461,12 +1471,12 @@ class UnpackRoundTripIntegrationTests(unittest.TestCase):
                 'patch', 'apply', '--project', str(proj / 'manifest.json'),
                 '-o', str(root / 'opt_out.nmo'), '--compress', '9',
                 '--optimize', '--keep-unique-groups', 'Shadow',
-                '--collider-groups', 'Phys_FloorStopper',
+                '--collider-groups', 'DepthTestCubes',
             )
             ostats = opt_json['optimize_stats']
             self.assertGreater(ostats['vertices_before'], ostats['vertices_after'])
             self.assertGreater(ostats['material_switches_before'], ostats['material_switches_after'])
-            self.assertEqual(ostats['meshes_deduplicated'], 1)
+            self.assertEqual(ostats['meshes_deduplicated'], 2)
 
             # convert copy --optimize emits a concise text summary line.
             conv_txt = subprocess.run(
