@@ -227,9 +227,9 @@ def _mesh_view_indexed(
     n_verts = len(positions)
     tri_count = len(indices) // 3
 
-    # Match `nmo mesh export` (`nmo_mesh_build_vertex_normals`): rebuild smooth
-    # vertex normals from faces when the file omitted them (all zero).
-    if all_zero_normals:
+    # Match `nmo mesh export` (`nmo_mesh_normals_are_derived`): rebuild smooth
+    # vertex normals from faces only when the file omitted them, keeping explicit zeros.
+    if all_zero_normals and not view.zero_normals_stored:
         acc_x = [0.0] * n_verts
         acc_y = [0.0] * n_verts
         acc_z = [0.0] * n_verts

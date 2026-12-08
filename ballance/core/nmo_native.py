@@ -75,6 +75,17 @@ c_void_p = ctypes.c_void_p
 POINTER = ctypes.POINTER
 
 
+def parse_bool_field(value: Any) -> bool:
+    """Parse a reflected libnmo CKPGUID_BOOL field value (bool, int, or string)."""
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, int):
+        return value != 0
+    if isinstance(value, str):
+        return value.strip().lower() in ('true', '1')
+    return False
+
+
 @dataclass(frozen=True, slots=True)
 class NativeMeshView:
     """Owned binary snapshot of one CKMesh copied directly from libnmo memory.
@@ -94,6 +105,7 @@ class NativeMeshView:
     indices_bytes: bytes
     face_materials: tuple[int, ...] | None = None
     material_ids: tuple[int, ...] | None = None
+    zero_normals_stored: bool = False
 
     @property
     def prelit(self) -> bool:
@@ -1063,6 +1075,20 @@ class NativeNmo:
                 material_ids = tuple(mat_buf)
             else:
                 material_ids = ()
+        zero_normals_stored = False
+        if (
+            vcount > 0
+            and vertices_bytes
+            and all(
+                nx == 0.0 and ny == 0.0 and nz == 0.0
+                for _, _, _, nx, ny, nz, _, _ in struct.iter_unpack('<8f', vertices_bytes)
+            )
+        ):
+            obj_doc = self._object_json(entry, mesh_id)
+            for fld in obj_doc.get('fields', ()):
+                if fld.get('name') == 'zero_normals_stored':
+                    zero_normals_stored = parse_bool_field(fld.get('value'))
+                    break
         return NativeMeshView(
             id=mesh_id,
             name=name,
@@ -1074,6 +1100,7 @@ class NativeNmo:
             indices_bytes=indices_bytes,
             face_materials=face_materials,
             material_ids=material_ids,
+            zero_normals_stored=zero_normals_stored,
         )
 
     def mesh_view(

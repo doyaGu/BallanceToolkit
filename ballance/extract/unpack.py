@@ -19,6 +19,7 @@ from pathlib import Path
 from typing import Any
 
 from ..core.nmo import NativeMeshView, Nmo, compose_matrix, field_values, matrix_of, parse_floats
+from ..core.nmo_native import parse_bool_field
 from ..core.obj import decimal
 from ..core.project import digest, write_json
 from ..core.script_graphs import DATA_ARRAYS_FILE, SCRIPT_GRAPHS_FILE, ObjectAnchorTable
@@ -214,8 +215,9 @@ def _extract_mesh_payload(
     list[int],
     list[int],
     list[tuple[float, float, float]] | None,
+    bool,
 ]:
-    """Return (positions, normals, uvs, indices, face_mat_indices, mat_slot_ids, vertex_rgb_or_none)."""
+    """Return (positions, normals, uvs, indices, face_mat_indices, mat_slot_ids, vertex_rgb_or_none, zero_normals_stored)."""
     if isinstance(mesh, NativeMeshView):
         positions: list[tuple[float, float, float]] = []
         normals: list[tuple[float, float, float]] = []
@@ -232,7 +234,16 @@ def _extract_mesh_payload(
             if vertex_colors_override is not None
             else None
         )
-        return positions, normals, uvs, indices, face_mats, mat_ids, vertex_rgb
+        return (
+            positions,
+            normals,
+            uvs,
+            indices,
+            face_mats,
+            mat_ids,
+            vertex_rgb,
+            bool(mesh.zero_normals_stored),
+        )
 
     fields = {f['name']: f for f in mesh.get('fields', [])}
     verts_raw = fields.get('vertices', {}).get('items') or []
@@ -274,7 +285,8 @@ def _extract_mesh_payload(
 
     vcolors_raw = fields.get('vertex_colors', {}).get('items') or []
     vertex_rgb = _parse_vertex_rgb(vcolors_raw, len(positions))
-    return positions, normals, uvs, indices, face_mats, mat_ids, vertex_rgb
+    zero_normals_stored = parse_bool_field(fields.get('zero_normals_stored', {}).get('value'))
+    return positions, normals, uvs, indices, face_mats, mat_ids, vertex_rgb, zero_normals_stored
 
 
 def _write_mesh_obj(
@@ -289,7 +301,16 @@ def _write_mesh_obj(
 
     Returns False if the mesh has no valid triangles.
     """
-    positions, normals, uvs, indices, face_mats, mat_slot_ids, vertex_rgb = _extract_mesh_payload(
+    (
+        positions,
+        normals,
+        uvs,
+        indices,
+        face_mats,
+        mat_slot_ids,
+        vertex_rgb,
+        zero_normals_stored,
+    ) = _extract_mesh_payload(
         mesh,
         exported_obj=exported_obj,
         vertex_colors_override=vertex_colors_override,
@@ -300,6 +321,7 @@ def _write_mesh_obj(
         return False
 
     all_zero_normals = all(nx == 0.0 and ny == 0.0 and nz == 0.0 for nx, ny, nz in normals)
+    omit_normals = all_zero_normals and not zero_normals_stored
     slot_names: list[str | None] = [
         material_name_by_id.get(mid) if mid else None for mid in mat_slot_ids
     ]
@@ -345,12 +367,12 @@ def _write_mesh_obj(
     for u, v in uvs:
         lines.append(f'vt {decimal(u)} {decimal(v)}')
 
-    if not all_zero_normals:
+    if not omit_normals:
         for nx, ny, nz in normals:
             lines.append(f'vn {decimal(nx)} {decimal(ny)} {decimal(nz)}')
 
     def _emit_faces(tris: list[tuple[int, int, int]]) -> None:
-        if all_zero_normals:
+        if omit_normals:
             for a, b, c in tris:
                 lines.append(f'f {a}/{a} {b}/{b} {c}/{c}')
         else:

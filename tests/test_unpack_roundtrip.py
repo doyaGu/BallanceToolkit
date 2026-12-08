@@ -1179,6 +1179,129 @@ class UnpackRoundTripIntegrationTests(unittest.TestCase):
             self.assertEqual(res_cmp.returncode, 0, res_cmp.stdout + res_cmp.stderr)
             self.assertIn('MATCH', res_cmp.stdout)
 
+    def test_zero_normals_stored_unit_native_view_scene_and_obj(self) -> None:
+        import struct
+        from ballance.core.nmo_native import NativeMeshView, parse_bool_field
+        from ballance.extract.scene import _mesh_view_indexed
+        from ballance.extract.unpack import _write_mesh_obj
+
+        self.assertTrue(parse_bool_field(True))
+        self.assertTrue(parse_bool_field('true'))
+        self.assertTrue(parse_bool_field(1))
+        self.assertFalse(parse_bool_field(False))
+        self.assertFalse(parse_bool_field('false'))
+        self.assertFalse(parse_bool_field(0))
+        self.assertFalse(parse_bool_field(None))
+
+        vbytes = b''.join(
+            struct.pack('<8f', px, py, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
+            for px, py in ((0.0, 0.0), (1.0, 0.0), (0.0, 1.0))
+        )
+        ibytes = struct.pack('<3H', 0, 1, 2)
+        omitted_view = NativeMeshView(
+            id=1, name='Omitted', flags=0x0A, vertex_count=3, face_count=1,
+            material_group_count=0, vertices_bytes=vbytes, indices_bytes=ibytes,
+            face_materials=(0,), material_ids=(), zero_normals_stored=False,
+        )
+        explicit_view = NativeMeshView(
+            id=2, name='ExplicitZero', flags=0x0A, vertex_count=3, face_count=1,
+            material_group_count=0, vertices_bytes=vbytes, indices_bytes=ibytes,
+            face_materials=(0,), material_ids=(), zero_normals_stored=True,
+        )
+        _, omitted_nrms, _, _ = _mesh_view_indexed(omitted_view, {})
+        _, explicit_nrms, _, _ = _mesh_view_indexed(explicit_view, {})
+        self.assertAlmostEqual(omitted_nrms[0][2], 1.0, places=5)
+        self.assertEqual(explicit_nrms, [(0.0, 0.0, 0.0)] * 3)
+
+        with tempfile.TemporaryDirectory(prefix='zero-nrm-unit-') as tmp:
+            root = Path(tmp)
+            p_omit = root / 'omit.obj'
+            p_zero = root / 'zero.obj'
+            self.assertTrue(_write_mesh_obj(omitted_view, p_omit, {}))
+            self.assertTrue(_write_mesh_obj(explicit_view, p_zero, {}))
+            self.assertNotIn('vn ', p_omit.read_text(encoding='utf-8'))
+            self.assertIn('f 1/1 2/2 3/3', p_omit.read_text(encoding='utf-8'))
+            zero_txt = p_zero.read_text(encoding='utf-8')
+            self.assertIn('vn 0 0 0', zero_txt)
+            self.assertIn('f 1/1/1 2/2/2 3/3/3', zero_txt)
+
+    @unittest.skipUnless(os.environ.get('NMO_TEST_CLI'), 'requires NMO_TEST_CLI')
+    def test_zero_normals_stored_roundtrip_native_and_cli(self) -> None:
+        from ballance.core.nmo_native import parse_bool_field
+        from ballance.extract.scene import load as load_scene
+
+        nmo_cli = os.environ['NMO_TEST_CLI']
+        with tempfile.TemporaryDirectory(prefix='zero-nrm-rt-') as tmp:
+            root = Path(tmp)
+            explicit_src = root / 'src_explicit'
+            omitted_src = root / 'src_omitted'
+            explicit_src.mkdir()
+            omitted_src.mkdir()
+            manifest = {
+                'version': 1,
+                'document': {'name': 'ZeroNrm', 'kind': 'objects'},
+                'scenes': [
+                    {
+                        'name': 'ZeroNrm',
+                        'objects': [
+                            {'name': 'Tri', 'class': 'CK3dObject', 'mesh': {'obj': 'tri.obj'}}
+                        ],
+                    }
+                ],
+            }
+            (explicit_src / 'manifest.json').write_text(json.dumps(manifest), encoding='utf-8')
+            (omitted_src / 'manifest.json').write_text(json.dumps(manifest), encoding='utf-8')
+            (explicit_src / 'tri.obj').write_text(
+                'v 0 0 0\nv 1 0 0\nv 0 1 0\nvt 0 0\nvn 0 0 0\nf 1/1/1 2/1/1 3/1/1\n',
+                encoding='utf-8',
+            )
+            (omitted_src / 'tri.obj').write_text(
+                'v 0 0 0\nv 1 0 0\nv 0 1 0\nvt 0 0\nf 1/1 2/1 3/1\n',
+                encoding='utf-8',
+            )
+            nmo_default = Nmo(nmo_cli)
+            explicit_nmo = root / 'explicit.nmo'
+            omitted_nmo = root / 'omitted.nmo'
+            project.pack_release(explicit_src, explicit_nmo, nmo_default, compress=0, checker=None)
+            project.pack_release(omitted_src, omitted_nmo, nmo_default, compress=0, checker=None)
+
+            for label, mode_nmo in (
+                ('default', Nmo(nmo_cli)),
+                ('cli', Nmo(nmo_cli, use_native=False)),
+            ):
+                with self.subTest(mode=label):
+                    unp_exp = root / f'unp_exp_{label}'
+                    unp_omi = root / f'unp_omi_{label}'
+                    unpack_level(explicit_nmo, unp_exp, mode_nmo)
+                    unpack_level(omitted_nmo, unp_omi, mode_nmo)
+                    exp_obj = (unp_exp / 'meshes' / 'Tri.obj').read_text(encoding='utf-8')
+                    omi_obj = (unp_omi / 'meshes' / 'Tri.obj').read_text(encoding='utf-8')
+                    self.assertIn('vn 0 0 0', exp_obj)
+                    self.assertNotIn('vn ', omi_obj)
+
+                    rep_exp = root / f'rep_exp_{label}.nmo'
+                    rep_omi = root / f'rep_omi_{label}.nmo'
+                    project.pack_release(unp_exp, rep_exp, mode_nmo, compress=0, checker=None)
+                    project.pack_release(unp_omi, rep_omi, mode_nmo, compress=0, checker=None)
+
+                    exp_mesh = mode_nmo.objects(rep_exp, 'CKMesh')[0]
+                    omi_mesh = mode_nmo.objects(rep_omi, 'CKMesh')[0]
+                    self.assertTrue(parse_bool_field(field_values(exp_mesh).get('zero_normals_stored')))
+                    self.assertFalse(parse_bool_field(field_values(omi_mesh).get('zero_normals_stored')))
+
+                    self.assertEqual(compare_nmo(explicit_nmo, rep_exp, mode_nmo).diffs, [])
+                    self.assertEqual(compare_nmo(omitted_nmo, rep_omi, mode_nmo).diffs, [])
+                    cross = compare_nmo(explicit_nmo, omitted_nmo, mode_nmo)
+                    self.assertTrue(
+                        any('zero_normals_stored' in d.message for d in cross.diffs),
+                        cross.diffs,
+                    )
+
+                    sc_exp = load_scene(explicit_nmo, mode_nmo)
+                    sc_omi = load_scene(omitted_nmo, mode_nmo)
+                    self.assertEqual(list(sc_exp[0].triangles[0].normals), [(0.0, 0.0, 0.0)] * 3)
+                    self.assertAlmostEqual(sc_omi[0].triangles[0].normals[0][2], 1.0, places=5)
+
 
 if __name__ == '__main__':
     unittest.main()

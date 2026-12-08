@@ -30,6 +30,7 @@ from ..core.nmo import (
     matrix_of,
     parse_floats as _parse_floats,
 )
+from ..core.nmo_native import parse_bool_field
 from ..core.script_graphs import ObjectAnchorTable
 from ..extract.unpack_scripts import extract_data_array
 
@@ -236,8 +237,9 @@ def _unpack_mesh_for_signature(
     Any,
     list[str],
     int,
+    bool,
 ]:
-    """Unpack local positions, quantized corners, indices, face materials, slots, and vertex count."""
+    """Unpack local positions, quantized corners, indices, face materials, slots, vertex count, and zero_normals_stored."""
     local_pos: list[tuple[float, float, float]] = []
     corners: list[tuple[float, float, float, float, float, float, float, float]] = []
     mat_slot_names: list[str] = []
@@ -268,6 +270,7 @@ def _unpack_mesh_for_signature(
             mesh.face_materials or (),
             mat_slot_names,
             mesh.vertex_count,
+            bool(mesh.zero_normals_stored),
         )
 
     fields = {f['name']: f for f in mesh.get('fields', [])}
@@ -306,7 +309,16 @@ def _unpack_mesh_for_signature(
         int({f['name']: f.get('value') for f in face.get('fields', [])}.get('material_group_idx') or 0)
         for face in faces_raw
     ]
-    return local_pos, corners, indices, face_mat_indices, mat_slot_names, len(verts_raw)
+    zero_normals_stored = parse_bool_field(fields.get('zero_normals_stored', {}).get('value'))
+    return (
+        local_pos,
+        corners,
+        indices,
+        face_mat_indices,
+        mat_slot_names,
+        len(verts_raw),
+        zero_normals_stored,
+    )
 
 
 def _local_mesh_signature(
@@ -320,6 +332,7 @@ def _local_mesh_signature(
         face_mat_indices,
         mat_slot_names,
         vertex_count,
+        zero_normals_stored,
     ) = _unpack_mesh_for_signature(mesh, obj_by_id)
 
     tri_count = len(indices) // 3
@@ -369,6 +382,7 @@ def _local_mesh_signature(
         'material_slots': mat_slot_names,
         'local_bbox': _bbox(local_pos),
         'triangle_soup_sha256': hasher.hexdigest(),
+        'zero_normals_stored': zero_normals_stored,
     }
     return local_sig, local_pos
 
@@ -963,6 +977,16 @@ def compare_snapshots(
                             f'(local_bbox={rmesh["local_bbox"]} vs {cmesh["local_bbox"]})',
                             rmesh['triangle_soup_sha256'][:16],
                             cmesh['triangle_soup_sha256'][:16],
+                        )
+                    )
+                elif bool(rmesh.get('zero_normals_stored')) != bool(cmesh.get('zero_normals_stored')):
+                    report.diffs.append(
+                        DiffItem(
+                            'mesh',
+                            subj,
+                            f'zero_normals_stored differs ({rmesh.get("zero_normals_stored")} vs {cmesh.get("zero_normals_stored")})',
+                            rmesh.get('zero_normals_stored'),
+                            cmesh.get('zero_normals_stored'),
                         )
                     )
                 elif not _bboxes_close(rmesh['world_bbox'], cmesh['world_bbox'], bbox_tol):
