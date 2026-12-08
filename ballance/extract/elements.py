@@ -432,13 +432,15 @@ def write_faces(faces: list[Face], mtls: list[str], center: tuple, kind: str, ou
                 idx = len(corners_map) + 1
                 corners_map[key] = idx
             refs.append(idx)
-        by_material.setdefault(face_material, []).append(
+        by_material.setdefault(face_material or None, []).append(
             'f ' + ' '.join(f'{r}/{r}/{r}' for r in refs)
         )
     lines = [f'mtllib {kind}.mtl', *vert_lines]
+    unassigned = by_material.pop(None, None)
+    if unassigned:
+        lines.extend(unassigned)
     for face_material, face_lines in by_material.items():
-        if face_material is not None:
-            lines.append(f'usemtl {face_material}')
+        lines.append(f'usemtl {face_material}')
         lines.extend(face_lines)
     blocks, seen = [], set()
     for mtl in mtls:

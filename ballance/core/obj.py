@@ -196,15 +196,17 @@ class Mesh:
         cur_mat: str | None = None
         for line in self.lines:
             if line.startswith('usemtl '):
-                cur_mat = line[7:]
+                cur_mat = line[7:].strip() or None
             elif line.startswith('f '):
                 by_mat.setdefault(cur_mat, []).append(line)
             else:
                 verts.append(line)
         out = list(verts)
+        unassigned = by_mat.pop(None, None)
+        if unassigned:
+            out.extend(unassigned)
         for mat, face_lines in by_mat.items():
-            if mat is not None:
-                out.append(f'usemtl {mat}')
+            out.append(f'usemtl {mat}')
             out.extend(face_lines)
         path.write_text('\n'.join(out) + '\n', encoding='utf-8')
 

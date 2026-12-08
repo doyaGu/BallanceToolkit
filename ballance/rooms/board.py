@@ -67,6 +67,7 @@ from ..route.manifest import (
     Manifest,
     add_underside,
     mesh_materials,
+    prune_unused_floor_materials,
 )
 from ..route.modules import MODULE_FLOORS
 from .primitives import (
@@ -1717,6 +1718,7 @@ def _assemble_and_pack_board(
         'groups': groups_json,
         'scenes': [{'name': board.name, 'objects': manifest.objects}],
     }
+    prune_unused_floor_materials(manifest_doc, out_dir)
     (out_dir / 'manifest.json').write_text(json.dumps(manifest_doc, indent=2) + '\n', encoding='utf-8')
 
     semantics = derive_board_semantics(board, native_bindings=native_bindings)

@@ -354,13 +354,10 @@ def _local_mesh_signature(
             mat_name = default_mat
         used_materials.add(mat_name)
         ca, cb, cc = corners[ia], corners[ib], corners[ic]
-        # Cyclic-only rotation preserves triangle winding order while normalizing vertex order.
-        if ca <= cb and ca <= cc:
-            canonical_tris.append((mat_name, ca, cb, cc))
-        elif cb <= cc:
-            canonical_tris.append((mat_name, cb, cc, ca))
-        else:
-            canonical_tris.append((mat_name, cc, ca, cb))
+        # Lexicographically smallest cyclic permutation preserves triangle winding
+        # order, including degenerate repeated-vertex triangles like (A, B, A).
+        r0, r1, r2 = min((ca, cb, cc), (cb, cc, ca), (cc, ca, cb))
+        canonical_tris.append((mat_name, r0, r1, r2))
 
     canonical_tris.sort()
     hasher = hashlib.sha256()

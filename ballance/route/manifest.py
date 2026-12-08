@@ -235,32 +235,45 @@ def build_manifest(
 
 def prune_unused_floor_materials(manifest: dict, folder: Path) -> None:
     """Drop FLOOR_MATERIALS entries not assigned to any face of any object OBJ in `folder`."""
-    scenes = manifest.get('scenes') or ()
-    objects = scenes[0].get('objects', ()) if scenes else ()
     used: set[str] = set()
     scanned: set[str] = set()
-    for obj in objects:
-        mat_ref = obj.get('material')
-        if isinstance(mat_ref, str) and mat_ref:
-            used.add(mat_ref)
-        mesh = obj.get('mesh')
-        if not isinstance(mesh, dict):
-            continue
-        obj_rel = mesh.get('obj')
-        if not obj_rel or obj_rel in scanned:
-            continue
-        scanned.add(obj_rel)
-        obj_path = Path(obj_rel)
-        if not obj_path.is_absolute():
-            obj_path = folder / obj_path
-        if not obj_path.is_file():
-            return
-        cur_mat: str | None = None
-        for line in obj_path.read_text(encoding='utf-8', errors='replace').splitlines():
-            if line.startswith('usemtl '):
-                cur_mat = line[7:].strip() or None
-            elif line.startswith('f ') and cur_mat is not None:
-                used.add(cur_mat)
+    for scene in manifest.get('scenes') or ():
+        for obj in scene.get('objects') or ():
+            mat_ref = obj.get('material')
+            if isinstance(mat_ref, str) and mat_ref:
+                used.add(mat_ref)
+            mat_map = obj.get('materials')
+            if isinstance(mat_map, dict):
+                for k, v in mat_map.items():
+                    if isinstance(k, str) and k:
+                        used.add(k)
+                    if isinstance(v, str) and v:
+                        used.add(v)
+            elif isinstance(mat_map, list):
+                for item in mat_map:
+                    if isinstance(item, str) and item:
+                        used.add(item)
+            mesh = obj.get('mesh')
+            if not isinstance(mesh, dict):
+                continue
+            mesh_mat = mesh.get('material')
+            if isinstance(mesh_mat, str) and mesh_mat:
+                used.add(mesh_mat)
+            obj_rel = mesh.get('obj')
+            if not obj_rel or obj_rel in scanned:
+                continue
+            scanned.add(obj_rel)
+            obj_path = Path(obj_rel)
+            if not obj_path.is_absolute():
+                obj_path = folder / obj_path
+            if not obj_path.is_file():
+                return
+            cur_mat: str | None = None
+            for line in obj_path.read_text(encoding='utf-8', errors='replace').splitlines():
+                if line.startswith('usemtl '):
+                    cur_mat = line[7:].strip() or None
+                elif line.startswith('f ') and cur_mat is not None:
+                    used.add(cur_mat)
     manifest['materials'] = [
         m
         for m in manifest.get('materials', ())

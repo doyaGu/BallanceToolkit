@@ -1427,6 +1427,136 @@ class UnpackRoundTripIntegrationTests(unittest.TestCase):
             project.pack_release(unp, rep, nmo, compress=9, optimize=True, checker=None)
             self.assertEqual(compare_nmo(opt_nmo, rep, nmo).diffs, [])
 
+            # CLI validation: optimize sub-options require --optimize; invalid --compress rejected.
+            import subprocess
+            cli = os.environ['NMO_TEST_CLI']
+            bad_conv = subprocess.run(
+                [cli, 'convert', 'copy', str(opt_nmo), '-o', str(root / 'bad.nmo'), '--normal-tol', '0.001'],
+                capture_output=True, text=True, check=False,
+            )
+            self.assertNotEqual(bad_conv.returncode, 0)
+            self.assertIn('--optimize', bad_conv.stderr)
+
+            bad_comp = subprocess.run(
+                [cli, 'convert', 'copy', str(opt_nmo), '-o', str(root / 'bad_c.nmo'), '--compress', '99'],
+                capture_output=True, text=True, check=False,
+            )
+            self.assertNotEqual(bad_comp.returncode, 0)
+
+            bad_patch = subprocess.run(
+                [cli, 'patch', 'apply', '--project', str(proj / 'manifest.json'), '-o', str(root / 'bad_p.nmo'), '--normal-tol', '0.001'],
+                capture_output=True, text=True, check=False,
+            )
+            self.assertNotEqual(bad_patch.returncode, 0)
+            self.assertIn('--optimize', bad_patch.stderr)
+
+            # patch apply --project --optimize -f json emits optimize_stats; non-optimize omits it.
+            plain_json = nmo.data(
+                'patch', 'apply', '--project', str(proj / 'manifest.json'),
+                '-o', str(root / 'plain_out.nmo'), '--compress', '9',
+            )
+            self.assertNotIn('optimize_stats', plain_json)
+
+            opt_json = nmo.data(
+                'patch', 'apply', '--project', str(proj / 'manifest.json'),
+                '-o', str(root / 'opt_out.nmo'), '--compress', '9',
+                '--optimize', '--keep-unique-groups', 'Shadow',
+                '--collider-groups', 'Phys_FloorStopper',
+            )
+            ostats = opt_json['optimize_stats']
+            self.assertGreater(ostats['vertices_before'], ostats['vertices_after'])
+            self.assertGreater(ostats['material_switches_before'], ostats['material_switches_after'])
+            self.assertEqual(ostats['meshes_deduplicated'], 1)
+
+            # convert copy --optimize emits a concise text summary line.
+            conv_txt = subprocess.run(
+                [cli, 'convert', 'copy', str(root / 'plain_out.nmo'), '-o', str(root / 'conv_out.nmo'), '--optimize'],
+                capture_output=True, text=True, check=True,
+            )
+            self.assertIn('Optimized:', conv_txt.stdout)
+
+    def test_compare_degenerate_cyclic_rotation_and_material_pruning(self) -> None:
+        from ballance.core.obj import Mesh
+        from ballance.extract.elements import write_faces
+        from ballance.game.catalog import FLAMES_TEXTURE
+        from ballance.route.manifest import prune_unused_floor_materials
+        from ballance.verify.compare import _local_mesh_signature
+
+        def _fake_mesh(indices: list[int]) -> dict:
+            return {
+                'fields': [
+                    {
+                        'name': 'vertices',
+                        'items': [
+                            {'fields': [{'name': 'position', 'value': '0 0 0'}, {'name': 'normal', 'value': '0 0 1'}, {'name': 'uv', 'value': '0 0'}]},
+                            {'fields': [{'name': 'position', 'value': '1 0 0'}, {'name': 'normal', 'value': '0 0 1'}, {'name': 'uv', 'value': '1 0'}]},
+                        ],
+                    },
+                    {'name': 'faces', 'items': [{'fields': [{'name': 'material_group_idx', 'value': '0'}]}]},
+                    {'name': 'face_vertex_indices', 'items': indices},
+                    {'name': 'material_groups', 'items': []},
+                    {'name': 'zero_normals_stored', 'value': 'false'},
+                ]
+            }
+
+        sig_aba, _ = _local_mesh_signature(_fake_mesh([0, 1, 0]), {})
+        sig_baa, _ = _local_mesh_signature(_fake_mesh([1, 0, 0]), {})
+        sig_aab, _ = _local_mesh_signature(_fake_mesh([0, 0, 1]), {})
+        self.assertEqual(sig_aba['triangle_soup_sha256'], sig_aab['triangle_soup_sha256'])
+        self.assertEqual(sig_baa['triangle_soup_sha256'], sig_aab['triangle_soup_sha256'])
+
+        with tempfile.TemporaryDirectory(prefix='prune-mat-') as tmp:
+            root = Path(tmp)
+            (root / 'road.obj').write_text(
+                'usemtl Floor_Top_Profile\n'
+                'usemtl Floor_Top_Flat\n'
+                'v 0 0 0\nv 1 0 0\nv 0 0 1\n'
+                'f 1 2 3\n',
+                encoding='utf-8',
+            )
+            doc = {
+                'materials': [
+                    {'name': 'Floor_Top_Flat'},
+                    {'name': 'Floor_Top_Border'},
+                    {'name': 'Floor_Top_Profile'},
+                    {'name': 'Floor_Side'},
+                    dict(FLAMES_TEXTURE),
+                ],
+                'scenes': [
+                    {'name': 'S1', 'objects': [{'name': 'Road', 'mesh': {'obj': 'road.obj'}}]},
+                    {'name': 'S2', 'objects': [{'name': 'SideRef', 'materials': {'slot0': 'Floor_Side'}}]},
+                ],
+            }
+            prune_unused_floor_materials(doc, root)
+            kept = [m['name'] for m in doc['materials']]
+            self.assertEqual(kept, ['Floor_Top_Flat', 'Floor_Side', FLAMES_TEXTURE['name']])
+
+            # Unassigned / empty-string material faces precede any usemtl line without bare `usemtl `.
+            tri_a = [((0.0, 0.0, 0.0), (0.0, 0.0), (0.0, 1.0, 0.0)),
+                     ((1.0, 0.0, 0.0), (1.0, 0.0), (0.0, 1.0, 0.0)),
+                     ((0.0, 0.0, 1.0), (0.0, 1.0), (0.0, 1.0, 0.0))]
+            tri_b = [((2.0, 0.0, 0.0), (0.0, 0.0), (0.0, 1.0, 0.0)),
+                     ((3.0, 0.0, 0.0), (1.0, 0.0), (0.0, 1.0, 0.0)),
+                     ((2.0, 0.0, 1.0), (0.0, 1.0), (0.0, 1.0, 0.0))]
+            write_faces([('MatA', tri_a), ('', tri_b)], [], (0.0, 0.0, 0.0), 'elem', root)
+            elem_lines = (root / 'elem.obj').read_text(encoding='utf-8').splitlines()
+            self.assertNotIn('usemtl ', elem_lines)
+            first_f = next(i for i, ln in enumerate(elem_lines) if ln.startswith('f '))
+            first_usemtl = elem_lines.index('usemtl MatA')
+            self.assertLess(first_f, first_usemtl)
+
+            m = Mesh()
+            m.triangle('MatA', (0, 1, 0), ((0, 0, 0), (0, 0)), ((1, 0, 0), (1, 0)), ((0, 0, 1), (0, 1)))
+            m.lines.append('usemtl ')
+            m.lines.append('f 1/1/1 2/2/2 3/3/3')
+            m.write(root / 'mesh_unassigned.obj')
+            mesh_lines = (root / 'mesh_unassigned.obj').read_text(encoding='utf-8').splitlines()
+            self.assertNotIn('usemtl ', mesh_lines)
+            self.assertLess(
+                next(i for i, ln in enumerate(mesh_lines) if ln.startswith('f ')),
+                mesh_lines.index('usemtl MatA'),
+            )
+
 
 if __name__ == '__main__':
     unittest.main()
