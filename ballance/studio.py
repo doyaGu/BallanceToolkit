@@ -6,14 +6,18 @@ watching a project for changes, and the tool scripts run as `ballance <command>`
 
 from __future__ import annotations
 
+import difflib
 import os
 import shutil
 import sys
+import tempfile
 import types
 from dataclasses import dataclass
 from pathlib import Path
 
 from .core import config
+from .core.nmo import Nmo
+from .extract.summary import textures as level_textures
 
 
 @dataclass(frozen=True)
@@ -260,3 +264,223 @@ def changed(before: dict[str, tuple[int, int]], after: dict[str, tuple[int, int]
     return sorted(
         path for path in before.keys() | after.keys() if before.get(path) != after.get(path)
     )
+
+
+# --- textures ------------------------------------------------------------
+
+
+def export_textures(level: Path, nmo: Nmo, out: Path, game: Path | None) -> list[dict]:
+    """Every texture of a level as a PNG in out: images inside the file and, from
+    the game's Textures folder, the ones it names."""
+    from PIL import Image
+
+    out.mkdir(parents=True, exist_ok=True)
+    written = []
+    found = level_textures(level, nmo, game)
+    for texture in found:
+        target = out / f'{texture["name"]}.png'
+        target.unlink(missing_ok=True)
+        source = None
+        if texture['embedded']:
+            with tempfile.TemporaryDirectory(dir=out) as tmp:
+                nmo.run(
+                    'texture',
+                    'extract',
+                    '--out-dir',
+                    tmp,
+                    '--id',
+                    str(texture['id']),
+                    '--format',
+                    'png',
+                    str(level),
+                )
+                images = list(Path(tmp).glob('*.png'))
+                if images:
+                    os.replace(images[0], target)
+        elif texture['file'] and game is not None:
+            source = game / 'Textures' / Path(texture['file'].replace('\\', '/')).name
+            if not source.is_file():
+                matches = [
+                    p
+                    for p in (game / 'Textures').iterdir()
+                    if p.name.lower() == source.name.lower()
+                ]
+                source = matches[0] if matches else None
+            if source is not None:
+                with Image.open(source) as image:
+                    image.save(target)
+        written.append(
+            {
+                'name': texture['name'],
+                'png': str(target) if target.is_file() else None,
+                'from': 'file' if texture['embedded'] else (str(source) if source else None),
+            }
+        )
+    return written
+
+
+def replace_textures(level: Path, nmo: Nmo, images: dict[str, Path], out: Path) -> Path:
+    """A copy of the level with those textures' images replaced (and stored in the file)."""
+    names = {t['name'] for t in nmo.data('texture', 'list', str(level))['textures']}
+    unknown = sorted(set(images) - names)
+    if unknown:
+        raise ValueError(f'no texture named {", ".join(unknown)} in {level.name}')
+    for name, image in images.items():
+        if not image.is_file():
+            raise FileNotFoundError(f'{image} does not exist')
+    out.parent.mkdir(parents=True, exist_ok=True)
+    staging = out.with_name(f'.{out.name}.partial')
+    shutil.copyfile(level, staging)
+    try:
+        for name, image in images.items():
+            step = staging.with_name(staging.name + '.next')
+            nmo.run(
+                'texture',
+                'replace',
+                '--name',
+                name,
+                '--file',
+                str(image),
+                str(staging),
+                '-o',
+                str(step),
+            )
+            os.replace(step, staging)
+        nmo.run('validate', 'all', str(staging))
+        os.replace(staging, out)
+    finally:
+        for leftover in (staging, staging.with_name(staging.name + '.next')):
+            leftover.unlink(missing_ok=True)
+    nmo.invalidate(out)
+    return out
+
+
+# --- quick edits ----------------------------------------------------------
+
+EDIT_OPS = ('rename', 'move', 'delete', 'sector')
+
+
+def _object_id(objects: list[dict], ref: str) -> int:
+    """An object named ref (or '#<id>'), refusing a name several objects share."""
+    if ref.startswith('#') and ref[1:].isdigit():
+        wanted = int(ref[1:])
+        if not any(obj['id'] == wanted for obj in objects):
+            raise ValueError(f'no object #{wanted}')
+        return wanted
+    matches = [obj for obj in objects if obj['name'] == ref]
+    if not matches:
+        close = difflib.get_close_matches(ref, [obj['name'] for obj in objects], n=3)
+        hint = f'; did you mean {", ".join(close)}?' if close else ''
+        raise ValueError(f'no object named {ref!r}{hint}')
+    if len(matches) > 1:
+        ids = ', '.join(f'#{obj["id"]} ({obj["class_name"]})' for obj in matches)
+        raise ValueError(f'{len(matches)} objects are named {ref!r}: {ids}; name one as #<id>')
+    return matches[0]['id']
+
+
+def _pair(op: str, value: str) -> tuple[str, str]:
+    name, sep, rest = value.partition('=')
+    if not sep or not name or not rest:
+        raise ValueError(f'--{op} takes NAME=VALUE, not {value!r}')
+    return name, rest
+
+
+def edit_level(level: Path, nmo: Nmo, ops: list[tuple[str, str]], out: Path) -> list[str]:
+    """Apply the edits in order to a copy of the level, check it, and write it to out.
+
+    rename OLD=NEW, move NAME=X,Y,Z, delete NAME, sector NAME=N (move an
+    element into sector N's group, out of any other sector's).
+    """
+    if not ops:
+        raise ValueError('no edits given')
+    out.parent.mkdir(parents=True, exist_ok=True)
+    staging = out.with_name(f'.{out.name}.partial')
+    step = staging.with_name(staging.name + '.next')
+    shutil.copyfile(level, staging)
+    done: list[str] = []
+    try:
+        for op, value in ops:
+            objects = nmo.data('object', 'list', str(staging))['objects']
+            if op == 'rename':
+                old, new = _pair(op, value)
+                nmo.run(
+                    'object',
+                    'rename',
+                    str(_object_id(objects, old)),
+                    new,
+                    str(staging),
+                    '-o',
+                    str(step),
+                )
+                done.append(f'renamed {old} to {new}')
+            elif op == 'move':
+                name, where = _pair(op, value)
+                try:
+                    x, y, z = (float(part) for part in where.split(','))
+                except ValueError:
+                    raise ValueError(f'--move takes NAME=X,Y,Z, not {value!r}') from None
+                ident = _object_id(objects, name)
+                nmo.run(
+                    'entity',
+                    'set-position',
+                    '--id',
+                    str(ident),
+                    f'{x:g}',
+                    f'{y:g}',
+                    f'{z:g}',
+                    str(staging),
+                    '-o',
+                    str(step),
+                )
+                done.append(f'moved {name} to ({x:g}, {y:g}, {z:g})')
+            elif op == 'delete':
+                nmo.run(
+                    'object',
+                    'delete',
+                    str(_object_id(objects, value)),
+                    str(staging),
+                    '-o',
+                    str(step),
+                )
+                done.append(f'deleted {value}')
+            elif op == 'sector':
+                name, number = _pair(op, value)
+                if not number.isdigit() or int(number) < 1:
+                    raise ValueError(f'--sector takes NAME=N with N a sector number, not {value!r}')
+                ident = str(_object_id(objects, name))
+                target = f'Sector_{int(number):02d}'
+                for group, members in nmo.groups(staging).items():
+                    if (
+                        group.startswith('Sector_')
+                        and group != target
+                        and any(str(member['id']) == ident for member in members)
+                    ):
+                        nmo.run(
+                            'group', 'remove', '--name', group, ident, str(staging), '-o', str(step)
+                        )
+                        os.replace(step, staging)
+                        nmo.invalidate(staging)
+                nmo.run(
+                    'group',
+                    'add',
+                    '--name',
+                    target,
+                    '--create',
+                    ident,
+                    str(staging),
+                    '-o',
+                    str(step),
+                )
+                done.append(f'put {name} in sector {int(number)}')
+            else:
+                raise ValueError(f'unknown edit {op!r}; edits: {", ".join(EDIT_OPS)}')
+            os.replace(step, staging)
+            nmo.invalidate(staging)
+        nmo.run('validate', 'all', str(staging))
+        os.replace(staging, out)
+    finally:
+        staging.unlink(missing_ok=True)
+        step.unlink(missing_ok=True)
+        nmo.invalidate(staging)
+    nmo.invalidate(out)
+    return done

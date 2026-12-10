@@ -14,6 +14,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from ballance import cli, studio
 from ballance.core import config
+from ballance.core.nmo import Nmo
+from ballance.extract.summary import level_summary
 from ballance.route.adapters.dispatch import piece_kind_error
 from ballance.route.ir.specs import PIECE_CATALOG
 from ballance.route.schema import route_schema
@@ -198,6 +200,202 @@ class SchemaTests(unittest.TestCase):
             written = json.loads((project / cli.SCHEMA_PATH).read_text(encoding='utf-8'))
             self.assertEqual(written, route_schema())
             self.assertEqual((project / '.gitignore').read_text(encoding='utf-8'), 'build/\n')
+
+
+class _FakeNmo:
+    """Groups and texture records of a made-up level."""
+
+    def __init__(self, groups: dict[str, list[str]], textures: list[dict]) -> None:
+        self._groups = {
+            name: [{'id': i, 'name': member} for i, member in enumerate(members)]
+            for name, members in groups.items()
+        }
+        self._textures = textures
+
+    def groups(self, path):
+        return self._groups
+
+    def data(self, *args):
+        if args[:2] == ('texture', 'list'):
+            return {'textures': self._textures}
+        if args[:2] == ('texture', 'show'):
+            texture = next(t for t in self._textures if str(t['id']) == args[2])
+            return {'slot_filenames': [texture['file']]}
+        if args[:2] == ('file', 'info'):
+            return {'object_count': 9}
+        raise AssertionError(args)
+
+
+class SummaryTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.level = self.root / 'level.nmo'
+        self.level.write_bytes(b'x' * 2048)
+        (self.root / 'game' / 'Textures').mkdir(parents=True)
+        (self.root / 'game' / 'Textures' / 'Floor_Side.bmp').write_bytes(b'')
+
+    def tearDown(self) -> None:
+        self.tmp.cleanup()
+
+    def _summary(self, **changes):
+        groups = {
+            'Sector_01': ['P_Extra_Point_01', 'P_Box_01'],
+            'Sector_02': ['P_Trafo_Stone_01'],
+            'P_Extra_Point': ['P_Extra_Point_01'],
+            'P_Box': ['P_Box_01', 'P_Box_02'],
+            'P_Trafo_Stone': ['P_Trafo_Stone_01'],
+            'PS_Levelstart': ['PS_FourFlames_01'],
+            'PE_Levelende': ['PE_Balloon_01'],
+            'PC_Checkpoints': ['PC_TwoFlames_01'],
+            'PR_Resetpoints': ['PR_Resetpoint_01', 'PR_Resetpoint_02'],
+            'Phys_Floors': ['A01_Floor_01'],
+        }
+        groups.update(changes)
+        textures = [
+            {'id': 1, 'name': 'Floor_Side', 'is_external': True, 'file': 'Floor_Side.bmp'},
+            {'id': 2, 'name': 'Mine', 'is_external': True, 'file': 'textures\\Mine.bmp'},
+            {
+                'id': 3,
+                'name': 'Inside',
+                'is_external': False,
+                'width': 8,
+                'height': 8,
+                'file': None,
+            },
+        ]
+        return level_summary(self.level, _FakeNmo(groups, textures), game=self.root / 'game')
+
+    def test_sectors_markers_and_the_mistakes_the_game_keeps_quiet_about(self) -> None:
+        summary = self._summary()
+        self.assertEqual(
+            [s['holds'] for s in summary['sectors']],
+            [
+                {'box': 1, 'extra point': 1},
+                {'to stone': 1},
+            ],
+        )
+        self.assertEqual(
+            summary['markers'],
+            {
+                'start': 1,
+                'checkpoints': 1,
+                'reset_points': 2,
+                'balloon': 1,
+            },
+        )
+        self.assertEqual(summary['textures']['embedded'], 1)
+        self.assertEqual(summary['textures']['missing_in_game'], ['textures\\Mine.bmp'])
+        problems = summary['problems']
+        self.assertEqual(len(problems), 2, problems)
+        self.assertIn('1 elements in no sector', problems[0])
+        self.assertIn('P_Box_02', problems[0])
+        self.assertIn('Mine.bmp', problems[1])
+
+    def test_marker_counts_must_fit_the_sectors(self) -> None:
+        problems = self._summary(
+            PC_Checkpoints=[],
+            PR_Resetpoints=['PR_Resetpoint_01'],
+            P_Box=['P_Box_01'],
+            Sector_03=['P_Extra_Point_01'],
+        )['problems']
+        self.assertIn('0 checkpoints for 3 sectors (one between each two)', problems)
+        self.assertIn('1 reset points for 3 sectors (one each)', problems)
+
+
+class EditArgumentTests(unittest.TestCase):
+    def test_edits_keep_the_order_given(self) -> None:
+        parser = cli.build_parser()
+        args = parser.parse_args(
+            [
+                'edit',
+                '3',
+                '-o',
+                'x.nmo',
+                '--move',
+                'A=1,2,3',
+                '--rename',
+                'A=B',
+                '--delete',
+                'C',
+                '--sector',
+                'B=2',
+            ]
+        )
+        self.assertEqual(
+            args.ops, [('move', 'A=1,2,3'), ('rename', 'A=B'), ('delete', 'C'), ('sector', 'B=2')]
+        )
+
+    def test_object_references_name_one_object(self) -> None:
+        objects = [
+            {'id': 1, 'name': 'P_Box_01', 'class_name': 'CK3dObject'},
+            {'id': 2, 'name': 'Twin', 'class_name': 'CK3dObject'},
+            {'id': 3, 'name': 'Twin', 'class_name': 'CKMesh'},
+        ]
+        self.assertEqual(studio._object_id(objects, 'P_Box_01'), 1)
+        self.assertEqual(studio._object_id(objects, '#3'), 3)
+        with self.assertRaisesRegex(ValueError, 'did you mean P_Box_01'):
+            studio._object_id(objects, 'P_Bx_01')
+        with self.assertRaisesRegex(ValueError, '2 objects are named'):
+            studio._object_id(objects, 'Twin')
+
+
+def _live() -> tuple[Path, Path] | None:
+    cli_path, game = os.environ.get('NMO_TEST_CLI'), os.environ.get('BALLANCE_GAME_DIR')
+    if not cli_path or not game:
+        return None
+    return Path(cli_path), Path(game)
+
+
+@unittest.skipUnless(_live(), 'Set NMO_TEST_CLI and BALLANCE_GAME_DIR for live level tools')
+class LiveLevelToolTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.cli_path, self.game = _live()
+        self.nmo = Nmo(str(self.cli_path))
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.level = self.game / '3D Entities' / 'Level' / 'Level_03.NMO'
+
+    def tearDown(self) -> None:
+        self.tmp.cleanup()
+
+    def test_an_original_level_has_no_problems(self) -> None:
+        summary = level_summary(self.level, self.nmo, game=self.game)
+        self.assertEqual(summary['problems'], [])
+        self.assertEqual(len(summary['sectors']), 5)
+
+    def test_edits_land_in_order_and_a_lost_checkpoint_is_a_problem(self) -> None:
+        out = self.root / 'edited.nmo'
+        done = studio.edit_level(
+            self.level,
+            self.nmo,
+            [
+                ('rename', 'P_Box_01=P_Box_99'),
+                ('move', 'P_Box_99=1,2,3'),
+                ('sector', 'P_Extra_Life_01=5'),
+                ('delete', 'PC_TwoFlames_02'),
+            ],
+            out,
+        )
+        self.assertEqual(len(done), 4)
+        shown = self.nmo.data('entity', 'show', '--name', 'P_Box_99', str(out))
+        self.assertEqual(shown['position'], [1.0, 2.0, 3.0])
+        summary = level_summary(out, self.nmo, game=self.game)
+        self.assertEqual(summary['sectors'][4]['holds'].get('extra life'), 2)
+        self.assertIn('3 checkpoints for 5 sectors (one between each two)', summary['problems'])
+
+    def test_a_replaced_texture_exports_as_the_image_given(self) -> None:
+        from PIL import Image
+
+        image = self.root / 'red.png'
+        Image.new('RGB', (16, 16), (255, 0, 0)).save(image)
+        out = studio.replace_textures(
+            self.level, self.nmo, {'Floor_Side': image}, self.root / 'r.nmo'
+        )
+        exported = studio.export_textures(out, self.nmo, self.root / 'png', self.game)
+        self.assertTrue(all(item['png'] for item in exported))
+        with Image.open(self.root / 'png' / 'Floor_Side.png') as png:
+            self.assertEqual(png.convert('RGB').getpixel((3, 3)), (255, 0, 0))
 
 
 if __name__ == '__main__':

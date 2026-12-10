@@ -30,6 +30,7 @@ from . import studio
 from .core import config, evidence, project
 from .extract import release
 from .extract.resources import cached_elements
+from .extract.summary import level_summary, summary_lines, textures as level_textures
 from .extract.unpack import unpack_level
 from .core.nmo import Nmo
 from .core.nmo_native import discover_data_dir, discover_library
@@ -57,7 +58,7 @@ from .runtime import (
     resolve_backend,
     resolve_run_input,
 )
-from .runtime.run_input import check_output_paths
+from .runtime.run_input import check_output_paths, retail_start_ball
 from .verify.anti_cheese import fuzz_anti_cheese
 from .verify.camera_occlusion import analyze_camera_occlusion, hotspot_points
 from .verify.compare import compare_nmo
@@ -2088,6 +2089,149 @@ def _run_dev(args: argparse.Namespace) -> int:
             player.terminate()
 
 
+def _level_file(text: str, game: Path | None) -> tuple[Path, int | None]:
+    """A LEVEL argument as a level file: an original's number, a .nmo, or a project folder."""
+    if text.isdigit():
+        if game is None:
+            raise ValueError(
+                f'level {text} is an original level: set the game with --game or '
+                '`ballance config set game /path/to/Ballance`'
+            )
+        path = studio.level_slot(game, int(text))
+        original = path.with_name(path.name + '.orig')
+        return (original if original.is_file() else path), int(text)
+    path = Path(text)
+    if not path.exists():
+        raise FileNotFoundError(f'{path} does not exist')
+    return _packed_level(path), None
+
+
+def _add_level_arguments(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        'level', help='An original level number (1-13), a .nmo file or a project folder'
+    )
+    parser.add_argument('--game', type=Path, help='Ballance installation (default: your settings)')
+    parser.add_argument('--nmo', help='Path to nmo CLI (default: your settings)')
+
+
+def _configure_info(parser: argparse.ArgumentParser) -> None:
+    _add_level_arguments(parser)
+    parser.add_argument('--json', action='store_true')
+
+
+def _run_info(args: argparse.Namespace) -> int:
+    game = _resolve_game(str(args.game) if args.game else None)
+    path, original = _level_file(args.level, game)
+    summary = level_summary(path, _resolve_nmo(args.nmo), game=game)
+    start = retail_start_ball(original) if original is not None else None
+    summary['start_ball'] = start
+    _emit(summary, as_json=args.json, text_lines=summary_lines(summary, start))
+    return 0
+
+
+def _configure_textures(parser: argparse.ArgumentParser) -> None:
+    _add_level_arguments(parser)
+    parser.add_argument(
+        '--export', type=Path, metavar='DIR', help='Write every texture as a PNG here'
+    )
+    parser.add_argument(
+        '--set', action='append', default=[], metavar='NAME=IMAGE',
+        help='Replace a texture with an image (repeatable); needs -o',
+    )
+    parser.add_argument(
+        '-o', '--out', type=Path, help='Where the level with replaced textures goes'
+    )
+    parser.add_argument('--json', action='store_true')
+
+
+def _run_textures(args: argparse.Namespace) -> int:
+    game = _resolve_game(str(args.game) if args.game else None)
+    path, _original = _level_file(args.level, game)
+    nmo = _resolve_nmo(args.nmo)
+    if args.set:
+        if args.out is None:
+            raise ValueError('--set writes a new level: name it with -o')
+        if args.out.resolve() == path.resolve():
+            raise ValueError('-o must differ from the level read')
+        images: dict[str, Path] = {}
+        for item in args.set:
+            name, sep, image = item.partition('=')
+            if not sep or not name or not image:
+                raise ValueError(f'--set takes NAME=IMAGE, not {item!r}')
+            images[name] = Path(image)
+        written = studio.replace_textures(path, nmo, images, args.out)
+        _emit(
+            {'out': str(written), 'replaced': sorted(images)},
+            as_json=args.json,
+            text_lines=[f'wrote {written} with {len(images)} textures replaced'],
+        )
+        return 0
+    if args.export is not None:
+        exported = studio.export_textures(path, nmo, args.export, game)
+        missing = [item['name'] for item in exported if item['png'] is None]
+        lines = [f'wrote {len(exported) - len(missing)} textures to {args.export}']
+        if missing:
+            lines.append(
+                f'  not found (no game folder, or the game lacks them): {", ".join(missing)}'
+            )
+        _emit(exported, as_json=args.json, text_lines=lines)
+        return 0
+    found = level_textures(path, nmo, game)
+    width = max((len(t['name']) for t in found), default=4)
+    lines = []
+    for t in found:
+        if t['embedded']:
+            where = f"in the file, {t['width']}x{t['height']}"
+        else:
+            where = t['file'] or '?'
+            if t['in_game'] is False:
+                where += '  MISSING from the game'
+        lines.append(f"{t['name']:{width}s}  {where}")
+    _emit(found, as_json=args.json, text_lines=lines or ['no textures'])
+    return 0
+
+
+class _EditAction(argparse.Action):
+    """Keeps every edit flag in one list, in the order given."""
+
+    def __call__(self, parser, namespace, values, option_string=None):
+        ops = list(getattr(namespace, 'ops', None) or [])
+        ops.append((self.dest, values))
+        namespace.ops = ops
+
+
+def _configure_edit(parser: argparse.ArgumentParser) -> None:
+    _add_level_arguments(parser)
+    parser.set_defaults(ops=[])
+    edits = parser.add_argument_group('edits, applied in the order given (each repeatable)')
+    edits.add_argument('--rename', action=_EditAction, metavar='OLD=NEW', help='Rename an object')
+    edits.add_argument('--move', action=_EditAction, metavar='NAME=X,Y,Z', help='Move an object')
+    edits.add_argument('--delete', action=_EditAction, metavar='NAME', help='Delete an object')
+    edits.add_argument(
+        '--sector', action=_EditAction, metavar='NAME=N',
+        help="Put an element in sector N's group (out of any other sector's)",
+    )
+    parser.add_argument('-o', '--out', type=Path, required=True, help='Where the edited level goes')
+    parser.add_argument('--json', action='store_true')
+
+
+def _run_edit(args: argparse.Namespace) -> int:
+    game = _resolve_game(str(args.game) if args.game else None)
+    path, _original = _level_file(args.level, game)
+    if args.out.resolve() == path.resolve():
+        raise ValueError('-o must differ from the level read; the original is kept as it is')
+    nmo = _resolve_nmo(args.nmo)
+    before = set(level_summary(path, nmo, game=game)['problems'])
+    done = studio.edit_level(path, nmo, args.ops, args.out)
+    after = level_summary(args.out, nmo, game=game)['problems']
+    new = [problem for problem in after if problem not in before]
+    lines = [*done, f'wrote {args.out}']
+    lines.extend(f'  new problem: {problem}' for problem in new)
+    payload = {'out': str(args.out), 'done': done, 'new_problems': new}
+    _emit(payload, as_json=args.json, text_lines=lines)
+    return 0
+
+
 for _cmd in (
     CliCommand(
         'new', 'Make a level project: a starter route and the pipeline that builds it',
@@ -2100,6 +2244,18 @@ for _cmd in (
     CliCommand(
         'install', 'Put a packed level into the game, as a custom map or over an original',
         _configure_install, _run_install,
+    ),
+    CliCommand(
+        'info', 'Summarize any level: sectors, elements, markers, textures and problems',
+        _configure_info, _run_info,
+    ),
+    CliCommand(
+        'textures', "List a level's textures, export them as PNGs, or replace some",
+        _configure_textures, _run_textures,
+    ),
+    CliCommand(
+        'edit', 'Rename, move or delete objects, or move elements between sectors, in any level',
+        _configure_edit, _run_edit,
     ),
     CliCommand(
         'config', 'Show or save settings: the nmo CLI, the game, the game meshes',
@@ -2147,6 +2303,7 @@ start here:
   ballance new my-level        make a level project
   ballance dev [--play]        rebuild on every save (inside the project)
   ballance install <level>     put a packed level into the game
+  ballance info <level>        what any level holds, and what is wrong with it
 
 `ballance <command> -h` explains each command."""
 
