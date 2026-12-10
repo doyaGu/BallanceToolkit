@@ -103,13 +103,14 @@ class SettingsTests(unittest.TestCase):
         self.tmp.cleanup()
 
     def test_project_file_beats_user_file_and_environment_beats_both(self) -> None:
-        config.write(self.root / 'user.toml', {'nmo': '/user/nmo', 'game': '/user/game'})
+        user_nmo = str((self.root / 'user' / 'nmo').resolve())  # absolute on every platform
+        config.write(self.root / 'user.toml', {'nmo': user_nmo, 'game': '/user/game'})
         project = self.root / 'level'
         (project / 'deep').mkdir(parents=True)
         (project / config.PROJECT_FILE).write_text('game = "../Ballance"\n', encoding='utf-8')
 
         values = config.resolved(project / 'deep')
-        self.assertEqual(values['nmo'], (str(Path('/user/nmo').resolve()), 'user'))
+        self.assertEqual(values['nmo'], (user_nmo, 'user'))
         self.assertEqual(values['game'], (str((self.root / 'Ballance').resolve()), 'project'))
 
         config.apply(project / 'deep')
@@ -237,7 +238,8 @@ class CommandTests(unittest.TestCase):
             'review',
             base,
         )
-        self.assertIn('pack     build/x.nmo (4 KB, 0 errors, 1 warnings)', lines)
+        shown = str(Path('build', 'x.nmo'))
+        self.assertIn(f'pack     {shown} (4 KB, 0 errors, 1 warnings)', lines)
         self.assertIn('         warning W1: odd', lines)
         self.assertIn('         review: camera needs a look', lines)
         self.assertEqual(lines[-1], 'pipeline: review')

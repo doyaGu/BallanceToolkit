@@ -942,8 +942,10 @@ def _pipeline_manifest(path: Path) -> Path:
 
 
 def _shown(path: str | Path, base: Path) -> str:
+    """path relative to base where it is inside it: both resolved, since on
+    Windows only a resolved path carries its drive."""
     try:
-        return str(Path(path).resolve().relative_to(base))
+        return str(Path(path).resolve().relative_to(Path(base).resolve()))
     except ValueError:
         return str(path)
 
