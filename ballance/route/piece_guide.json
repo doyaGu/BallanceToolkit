@@ -713,6 +713,72 @@
       ]
     },
     {
+      "id": "module:P_Modul_37",
+      "kind": "module",
+      "title": "Switch",
+      "group": "mechanisms",
+      "summary": "Level_05's switch: a stone ball rolled onto its target tips a plank down over the gap, and the ball on the road crosses on it. The stone comes down a branch from an area earlier in the sector, and the ball waits at the gap until the plank is down.",
+      "fields": {
+        "module": "\"P_Modul_37\"",
+        "side": "\"left\" or \"right\": where the target stands",
+        "name": "names the switch; a branch with \"to\": NAME and \"push\": true brings it the stone"
+      },
+      "balls": "Any ball crosses; the stone that tips the plank waits beside the area the push branch leaves from.",
+      "example": [
+        {
+          "module": "P_Modul_37",
+          "side": "right",
+          "name": "SW"
+        }
+      ],
+      "before": [
+        {
+          "road": 10
+        },
+        {
+          "area": [
+            15,
+            15
+          ],
+          "exit": "left",
+          "branches": [
+            {
+              "side": "straight",
+              "to": "SW",
+              "push": true,
+              "route": [
+                {
+                  "rail": 20,
+                  "drop": 6.5
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "road": 10
+        },
+        {
+          "turn": "right"
+        },
+        {
+          "road": 45,
+          "drop": 8
+        },
+        {
+          "turn": "right"
+        },
+        {
+          "road": 7.5
+        }
+      ],
+      "after": [
+        {
+          "road": 10
+        }
+      ]
+    },
+    {
       "id": "module:P_Modul_41",
       "kind": "module",
       "title": "Slabs",
