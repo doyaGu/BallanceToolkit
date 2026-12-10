@@ -627,7 +627,7 @@
       "fields": {
         "module": "\"P_Modul_25\""
       },
-      "balls": "Wood and stone.",
+      "balls": "Wood and stone. A paper ball can't push the plank over.",
       "example": [
         {
           "module": "P_Modul_25"

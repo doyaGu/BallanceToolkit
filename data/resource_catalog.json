@@ -935,10 +935,10 @@
       ],
       "ports": {},
       "needs_ball": [
-        "Paper",
         "Stone",
         "Wood"
       ],
+      "ball_warning": "can't push {kind}'s plank over; a wood or stone ball does",
       "placement": {
         "module": "P_Modul_25",
         "parameters": [
