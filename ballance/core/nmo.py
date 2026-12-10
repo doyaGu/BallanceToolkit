@@ -301,6 +301,18 @@ class Nmo:
         return True
 
 
+def has_view(nmo: Nmo) -> bool:
+    """Whether the nmo CLI can open a window (a build with -DNMO_VIEWER=ON)."""
+    try:
+        result = subprocess.run(
+            [nmo.executable, 'behavior', 'run', '--window', os.devnull + '.nmo'],
+            capture_output=True, text=True, timeout=10,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    return 'NMO_VIEWER' not in result.stdout + result.stderr
+
+
 def add_nmo_argument(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         '--nmo',

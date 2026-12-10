@@ -6,9 +6,12 @@ watching a project for changes, and the tool scripts run as `ballance <command>`
 
 from __future__ import annotations
 
+import contextlib
 import difflib
 import os
 import shutil
+import signal
+import subprocess
 import sys
 import tempfile
 import types
@@ -484,3 +487,34 @@ def edit_level(level: Path, nmo: Nmo, ops: list[tuple[str, str]], out: Path) -> 
         nmo.invalidate(staging)
     nmo.invalidate(out)
     return done
+
+
+# --- the play window that `dev --play` keeps open -------------------------
+
+
+def start_player(command: list[str]) -> subprocess.Popen:
+    """Start a play window in a process group of its own, so stop_player can
+    close the nmo window that `ballance play` starts as well as `play` itself."""
+    if os.name == 'nt':
+        return subprocess.Popen(command, creationflags=subprocess.CREATE_NEW_PROCESS_GROUP)
+    return subprocess.Popen(command, start_new_session=True)
+
+
+def stop_player(player: subprocess.Popen | None, timeout: float = 5.0) -> None:
+    """Close a play window started by start_player, with everything it started."""
+    if player is None or player.poll() is not None:
+        return
+    if os.name == 'nt':
+        subprocess.run(
+            ['taskkill', '/T', '/F', '/PID', str(player.pid)], capture_output=True, check=False
+        )
+    else:
+        with contextlib.suppress(ProcessLookupError):
+            os.killpg(player.pid, signal.SIGTERM)
+    try:
+        player.wait(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        if os.name != 'nt':
+            with contextlib.suppress(ProcessLookupError):
+                os.killpg(player.pid, signal.SIGKILL)
+        player.wait(timeout=timeout)

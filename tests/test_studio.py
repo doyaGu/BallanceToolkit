@@ -5,6 +5,7 @@ import json
 import os
 import sys
 import tempfile
+import time
 import unittest
 from contextlib import redirect_stdout
 from pathlib import Path
@@ -396,6 +397,38 @@ class LiveLevelToolTests(unittest.TestCase):
         self.assertTrue(all(item['png'] for item in exported))
         with Image.open(self.root / 'png' / 'Floor_Side.png') as png:
             self.assertEqual(png.convert('RGB').getpixel((3, 3)), (255, 0, 0))
+
+
+class PlayerTests(unittest.TestCase):
+    @unittest.skipIf(os.name == 'nt', 'POSIX process groups')
+    def test_stopping_a_player_closes_what_it_started(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            pid_file = Path(tmp) / 'child.pid'
+            # like `ballance play`: a parent whose child (the nmo window) outlives a plain terminate
+            script = (
+                'import subprocess, sys, time\n'
+                "child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])\n"
+                f'open({str(pid_file)!r}, "w").write(str(child.pid))\n'
+                'time.sleep(60)\n'
+            )
+            player = studio.start_player([sys.executable, '-c', script])
+            for _ in range(100):
+                if pid_file.is_file() and pid_file.read_text():
+                    break
+                time.sleep(0.05)
+            child = int(pid_file.read_text())
+            studio.stop_player(player)
+            self.assertIsNotNone(player.poll())
+            for _ in range(100):
+                try:
+                    os.kill(child, 0)
+                except ProcessLookupError:
+                    break
+                time.sleep(0.05)
+            else:
+                os.kill(child, 9)
+                self.fail('the window process outlived stop_player')
+        studio.stop_player(None)  # nothing to stop
 
 
 if __name__ == '__main__':

@@ -15,6 +15,7 @@ import io
 import json
 import os
 import shutil
+import signal
 import sys
 import tempfile
 import subprocess
@@ -32,7 +33,7 @@ from .extract import release
 from .extract.resources import cached_elements
 from .extract.summary import level_summary, summary_lines, textures as level_textures
 from .extract.unpack import unpack_level
-from .core.nmo import Nmo
+from .core.nmo import Nmo, has_view
 from .core.nmo_native import discover_data_dir, discover_library
 from .core.registry import Registry
 from .extract.check import LEVEL_CHECK_RULES, check as level_check
@@ -1199,6 +1200,7 @@ def _run_doctor(args: argparse.Namespace) -> int:
     native_lib = discover_library(exe_resolved or nmo.executable) if nmo_ok else None
     data_dir = discover_data_dir(exe_resolved or nmo.executable)
     pool_ok = supports_checkpoint_pool(nmo) if nmo_ok else False
+    view_ok = has_view(nmo) if nmo_ok else False
 
     game = _resolve_game(str(args.game) if args.game else None)
     game_ok = bool(game and (game / '3D Entities' / 'Gameplay.nmo').is_file())
@@ -1230,6 +1232,11 @@ def _run_doctor(args: argparse.Namespace) -> int:
         hints.append('Build libnmo with -DNMO_BUILD_SHARED=ON so the in-process native bridge activates (10x faster verify/load).')
     if nmo_ok and not pool_ok:
         hints.append('Build a checkpoints-enabled nmo (-DNMO_ENABLE_CHECKPOINTS=ON) to unlock multi-worker solve/fuzz pools.')
+    if nmo_ok and not view_ok:
+        hints.append(
+            'Build libnmo with -DNMO_VIEWER=ON (needs SDL3) for `ballance play` and'
+            ' `ballance dev --play` windows.'
+        )
     if not game_ok:
         hints.append(
             "Point at the game (the folder holding '3D Entities') for play, previews and the "
@@ -1253,6 +1260,7 @@ def _run_doctor(args: argparse.Namespace) -> int:
         'nmo_cli': {'ok': nmo_ok, 'path': exe_resolved},
         'nmo_native_bridge': {'ok': native_lib is not None, 'library': str(native_lib) if native_lib else None},
         'checkpoint_pool': {'ok': pool_ok},
+        'play_window': {'ok': view_ok},
         'nmo_data_dir': {'ok': data_dir is not None, 'path': str(data_dir) if data_dir else None},
         'game_dir': {'ok': game_ok, 'path': str(game) if game else None},
         'elements_dir': {'ok': elem_ok, 'path': str(elem_path) if elem_path else None},
@@ -1265,6 +1273,7 @@ def _run_doctor(args: argparse.Namespace) -> int:
         f'  nmo CLI:        {"OK" if nmo_ok else "MISSING"} ({exe_resolved or nmo.executable})',
         f'  native bridge:  {"OK" if native_lib else "CLI fallback"} ({native_lib or "no shared libnmo"})',
         f'  checkpoint pool:{"OK" if pool_ok else "OFF (fork fallback)"}',
+        f'  play window:    {"OK" if view_ok else "OFF (no NMO_VIEWER)"}',
         f'  data dir:       {"OK" if data_dir else "MISSING"} ({data_dir or "unset"})',
         f'  game dir:       {"OK" if game_ok else "UNSET"} ({game or "unset"})',
         f'  elements dir:   {"OK" if elem_ok else "UNSET"} ({elem_path or "unset"})',
@@ -2042,6 +2051,10 @@ def _configure_dev(parser: argparse.ArgumentParser) -> None:
     parser.add_argument('--game', type=Path, help='Ballance installation (default: your settings)')
 
 
+def _interrupt(_signum, _frame) -> None:
+    raise KeyboardInterrupt
+
+
 def _run_dev(args: argparse.Namespace) -> int:
     manifest = _pipeline_manifest(args.project).resolve()
     base = manifest.parent
@@ -2049,6 +2062,15 @@ def _run_dev(args: argparse.Namespace) -> int:
     out_dir = (base / spec.get('out', 'build')).resolve()
     run_args = argparse.Namespace(manifest=manifest, nmo=args.nmo, game=args.game, json=False)
     player: subprocess.Popen | None = None
+    if args.play:
+        nmo = _resolve_nmo(args.nmo)
+        if not has_view(nmo):
+            raise ValueError(
+                f'{nmo.executable} cannot open a window: build libnmo with -DNMO_VIEWER=ON'
+                ' (needs SDL3) and point at it with `ballance config set nmo ...`'
+            )
+        if _resolve_game(str(args.game) if args.game else None) is None:
+            raise ValueError('--play needs the game: `ballance config set game /path/to/Ballance`')
 
     def build() -> bool:
         shown = _shown(manifest, Path.cwd().resolve())
@@ -2062,15 +2084,14 @@ def _run_dev(args: argparse.Namespace) -> int:
         print(f'  built in {time.monotonic() - started:.1f} s', flush=True)
         return True
 
-    def play() -> subprocess.Popen | None:
-        if player is not None and player.poll() is None:
-            player.terminate()
-            with contextlib.suppress(subprocess.TimeoutExpired):
-                player.wait(timeout=5)
+    def play() -> subprocess.Popen:
+        studio.stop_player(player)
         command = [sys.executable, '-m', 'ballance', 'play', str(out_dir / 'project')]
         if args.game:
             command += ['--game', str(args.game)]
-        return subprocess.Popen(command)
+        if args.nmo:
+            command += ['--nmo', str(args.nmo)]
+        return studio.start_player(command)
 
     seen = studio.snapshot(base, (out_dir,))
     if build() and args.play:
@@ -2078,6 +2099,7 @@ def _run_dev(args: argparse.Namespace) -> int:
     if args.once:
         return 0
     print(f'watching {base} for changes (Ctrl+C to stop)', flush=True)
+    previous = signal.signal(signal.SIGTERM, _interrupt) if hasattr(signal, 'SIGTERM') else None
     try:
         while True:
             time.sleep(args.interval)
@@ -2094,8 +2116,9 @@ def _run_dev(args: argparse.Namespace) -> int:
     except KeyboardInterrupt:
         return 0
     finally:
-        if player is not None and player.poll() is None:
-            player.terminate()
+        studio.stop_player(player)
+        if previous is not None:
+            signal.signal(signal.SIGTERM, previous)
 
 
 def _level_file(text: str, game: Path | None) -> tuple[Path, int | None]:
