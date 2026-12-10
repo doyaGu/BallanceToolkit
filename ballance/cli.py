@@ -20,6 +20,7 @@ import sys
 import tempfile
 import subprocess
 import time
+import webbrowser
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable
@@ -2049,6 +2050,31 @@ def _configure_dev(parser: argparse.ArgumentParser) -> None:
     )
     parser.add_argument('--nmo', help='Path to nmo CLI (default: your settings)')
     parser.add_argument('--game', type=Path, help='Ballance installation (default: your settings)')
+    parser.add_argument(
+        '--no-serve', dest='serve', action='store_false',
+        help='Serve no live preview page',
+    )
+    parser.add_argument(
+        '--port', type=int, default=8765,
+        help='Port of the live preview page (default: 8765, else a free one)',
+    )
+    parser.add_argument(
+        '--open', action='store_true', help='Open the live preview page in a browser'
+    )
+
+
+class _Tee(io.TextIOBase):
+    """Writes to a stream and keeps what was written."""
+
+    def __init__(self, stream) -> None:
+        self.stream, self.kept = stream, io.StringIO()
+
+    def write(self, text: str) -> int:
+        self.kept.write(text)
+        return self.stream.write(text)
+
+    def flush(self) -> None:
+        self.stream.flush()
 
 
 def _interrupt(_signum, _frame) -> None:
@@ -2062,6 +2088,24 @@ def _run_dev(args: argparse.Namespace) -> int:
     out_dir = (base / spec.get('out', 'build')).resolve()
     run_args = argparse.Namespace(manifest=manifest, nmo=args.nmo, game=args.game, json=False)
     player: subprocess.Popen | None = None
+    live = server = None
+    if args.serve and not args.once:
+        from . import live as live_preview
+
+        planned = out_dir / 'planned_route.json'
+        route = (base / spec['route']).resolve() if spec.get('route') else planned
+        previews = out_dir / (spec.get('preview') or {}).get('out', 'preview')
+        live = live_preview.LivePreview(
+            route,
+            out_dir / 'project',
+            previews,
+            _resolve_game(str(args.game) if args.game else None),
+            name=str(spec.get('name') or base.name),
+        )
+        server, address = live_preview.serve(live, args.port)
+        print(f'live preview: {address}', flush=True)
+        if args.open:
+            webbrowser.open(address)
     if args.play:
         nmo = _resolve_nmo(args.nmo)
         if not has_view(nmo):
@@ -2076,12 +2120,24 @@ def _run_dev(args: argparse.Namespace) -> int:
         shown = _shown(manifest, Path.cwd().resolve())
         print(f'[{time.strftime("%H:%M:%S")}] building {shown}', flush=True)
         started = time.monotonic()
+        if live is not None:
+            live.building()
+        tee = _Tee(sys.stdout)
         try:
-            _run_pipeline(run_args)
+            with contextlib.redirect_stdout(tee):
+                _run_pipeline(run_args)
         except Exception as exc:  # a broken edit: report it and keep watching
             print(f'error: {exc}', file=sys.stderr, flush=True)
+            if live is not None:
+                live.failed(str(exc))
             return False
         print(f'  built in {time.monotonic() - started:.1f} s', flush=True)
+        if live is not None:
+            try:
+                live.built(tee.kept.getvalue().splitlines())
+            except Exception as exc:  # the level built; only its picture did not
+                print(f'warning: live preview: {exc}', file=sys.stderr, flush=True)
+                live.failed(f'the level built, but its preview could not be drawn: {exc}')
         return True
 
     def play() -> subprocess.Popen:
@@ -2117,6 +2173,8 @@ def _run_dev(args: argparse.Namespace) -> int:
         return 0
     finally:
         studio.stop_player(player)
+        if server is not None:
+            server.shutdown()
         if previous is not None:
             signal.signal(signal.SIGTERM, previous)
 
@@ -2223,6 +2281,66 @@ def _run_textures(args: argparse.Namespace) -> int:
     return 0
 
 
+def _configure_pieces(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        'name', nargs='?',
+        help='A piece to describe: its kind, module or title (e.g. road, P_Modul_03, lift)',
+    )
+    parser.add_argument(
+        '--gallery', type=Path, metavar='DIR',
+        help='Build every example, draw it and write DIR/index.html',
+    )
+    parser.add_argument(
+        '--open', action='store_true', help='Open the gallery page when it is written'
+    )
+    parser.add_argument('--game', type=Path, default=None, help='Ballance folder (default: saved)')
+    parser.add_argument('--elements', type=Path, default=None, help='Game meshes (default: cached)')
+    parser.add_argument('--nmo', default=None, help='nmo CLI (default: saved)')
+    parser.add_argument('--json', action='store_true')
+
+
+def _run_pieces(args: argparse.Namespace) -> int:
+    from . import gallery
+    from .route import guide
+
+    if args.gallery is not None:
+        game = _resolve_game(str(args.game) if args.game else None)
+        nmo = None
+        with contextlib.suppress(Exception):
+            nmo = _resolve_nmo(args.nmo)
+        elements = _resolve_elements(args.elements, game, nmo)
+        if elements is None:
+            print(
+                'warning: no game meshes: markers and elements are drawn as boxes', file=sys.stderr
+            )
+        print(f'building {len(guide.entries())} examples into {args.gallery}', file=sys.stderr)
+        records = gallery.build_gallery(
+            args.gallery, elements, game, log=lambda line: print(line, file=sys.stderr)
+        )
+        page = (args.gallery / 'index.html').resolve()
+        failed = [record for record in records if record['error']]
+        lines = [f'wrote {page}  ({len(records) - len(failed)} drawn, {len(failed)} failed)']
+        _emit({'page': str(page), 'pieces': records}, as_json=args.json, text_lines=lines)
+        if args.open:
+            webbrowser.open(page.as_uri())
+        return 1 if failed else 0
+    if args.name:
+        entry = guide.find(args.name)
+        _emit(entry, as_json=args.json, text_lines=guide.entry_lines(entry))
+        return 0
+    lines: list[str] = []
+    for group, members in guide.grouped():
+        lines.append(f'{group}:')
+        for entry in members:
+            name = gallery.piece_name(entry)
+            lines.append(f'  {name:<14} {entry["title"]:<15} {entry["summary"]}')
+    lines.append(
+        '`ballance pieces NAME` shows one; `ballance pieces --gallery DIR --open` draws them all.'
+    )
+    _emit(list(guide.entries()), as_json=args.json, text_lines=lines)
+    return 0
+
+
 class _EditAction(argparse.Action):
     """Keeps every edit flag in one list, in the order given."""
 
@@ -2284,6 +2402,10 @@ for _cmd in (
     CliCommand(
         'textures', "List a level's textures, export them as PNGs, or replace some",
         _configure_textures, _run_textures,
+    ),
+    CliCommand(
+        'pieces', 'Every piece a route can lay, with an example; --gallery draws them all',
+        _configure_pieces, _run_pieces,
     ),
     CliCommand(
         'edit', 'Rename, move or delete objects, or move elements between sectors, in any level',

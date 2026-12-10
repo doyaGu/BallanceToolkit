@@ -1,0 +1,1227 @@
+{
+  "schema_version": 1,
+  "about": "What each route piece is, its fields and a small example that builds. `ballance pieces` reads it; `ballance pieces --gallery DIR` builds every example and draws it. Each example is laid as `before`, then `example`, then `after`, after a 10-long road from the start.",
+  "entries": [
+    {
+      "id": "road",
+      "kind": "road",
+      "title": "Road",
+      "group": "floors",
+      "summary": "A straight floor on the 2.5 grid, narrow or wide, level or coming down.",
+      "fields": {
+        "road": "Length (a multiple of 2.5)",
+        "width": "\"narrow\" (default) or \"wide\"",
+        "drop": "How far it comes down over its length (negative climbs)",
+        "railings": "\"left\", \"right\" or \"both\": railings along those sides"
+      },
+      "example": [
+        {
+          "road": 30,
+          "drop": 5,
+          "railings": "both"
+        }
+      ]
+    },
+    {
+      "id": "area",
+      "kind": "area",
+      "title": "Area",
+      "group": "floors",
+      "summary": "A square or oblong floor, entered at one side's middle and left straight on or from a side. Areas hold fans, branches and blocks.",
+      "fields": {
+        "area": "[along, across]",
+        "exit": "\"straight\" (default), \"left\" or \"right\"",
+        "railings": "true: a railing round each corner (15 across at least)",
+        "blocks": "[[along, right, height], ...]: 5-square blocks standing inside it",
+        "branches": "Side routes leaving a free side: \"visit\" spurs, \"to\" loops, \"push\" rails",
+        "rise": "With a P_Modul_18 fan among its elements: how high the fan lifts a paper ball onto the next piece"
+      },
+      "example": [
+        {
+          "area": [
+            25,
+            25
+          ],
+          "exit": "left",
+          "railings": true,
+          "elements": [
+            {
+              "kind": "P_Extra_Point",
+              "at": [
+                12.5,
+                5
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "turn",
+      "kind": "turn",
+      "title": "Turn",
+      "group": "floors",
+      "summary": "A square corner as wide as the road.",
+      "fields": {
+        "turn": "\"left\" or \"right\"",
+        "railing": "true: a railing round a narrow road's outer corner"
+      },
+      "example": [
+        {
+          "turn": "right",
+          "railing": true
+        }
+      ]
+    },
+    {
+      "id": "trafo",
+      "kind": "trafo",
+      "title": "Ball changer",
+      "group": "floors",
+      "summary": "A ball changer on its pad on a narrow road. The originals turn the ball back to wood before the balloon.",
+      "fields": {
+        "trafo": "\"paper\", \"stone\" or \"wood\""
+      },
+      "example": [
+        {
+          "trafo": "stone"
+        }
+      ],
+      "after": [
+        {
+          "road": 10
+        },
+        {
+          "trafo": "wood"
+        }
+      ]
+    },
+    {
+      "id": "node",
+      "kind": "node",
+      "title": "Node",
+      "group": "floors",
+      "summary": "Level_05's octagon, which a branch leaves by a side, or its diamond, which catches a ball a rail drops.",
+      "fields": {
+        "node": "\"octagon\" or \"diamond\"",
+        "exit": "An octagon's way out: \"straight\", \"left\" or \"right\"",
+        "branches": "An octagon's branch, as an area's"
+      },
+      "example": [
+        {
+          "node": "octagon",
+          "exit": "straight",
+          "branches": [
+            {
+              "side": "left",
+              "visit": true,
+              "route": [
+                {
+                  "road": 15
+                },
+                {
+                  "area": [
+                    15,
+                    15
+                  ],
+                  "elements": [
+                    {
+                      "kind": "P_Extra_Point",
+                      "at": [
+                        7.5,
+                        0
+                      ]
+                    }
+                  ]
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "plank",
+      "kind": "plank",
+      "title": "Arched plank",
+      "group": "wood",
+      "summary": "Level_03's arched wood plank over a gap 10 long, with funnels to and from a narrow road.",
+      "fields": {
+        "plank": "true"
+      },
+      "example": [
+        {
+          "plank": true
+        }
+      ]
+    },
+    {
+      "id": "walkway",
+      "kind": "walkway",
+      "title": "Walkway",
+      "group": "wood",
+      "summary": "Level_08's wavy wood walkway, 70.32 long; Level_11's, 130.09 long, with \"long\".",
+      "fields": {
+        "walkway": "true",
+        "long": "true: Level_11's longer walkway"
+      },
+      "example": [
+        {
+          "walkway": true
+        }
+      ]
+    },
+    {
+      "id": "twist",
+      "kind": "twist",
+      "title": "Twist",
+      "group": "wood",
+      "summary": "Level_07's wood chute, 58.66 long, that turns the ball once round.",
+      "fields": {
+        "twist": "true"
+      },
+      "example": [
+        {
+          "twist": true
+        }
+      ]
+    },
+    {
+      "id": "jump",
+      "kind": "jump",
+      "title": "Jump",
+      "group": "wood",
+      "summary": "Level_09's wooden slope that throws the ball 14.29 over a gap into an area 25 lower.",
+      "fields": {
+        "jump": "true"
+      },
+      "balls": "Wood and stone. A paper ball falls short.",
+      "example": [
+        {
+          "jump": true
+        }
+      ]
+    },
+    {
+      "id": "spiral",
+      "kind": "spiral",
+      "title": "Spiral",
+      "group": "wood",
+      "summary": "Level_01's wood spiral off a wide road: it climbs 80 twice round stone pads and comes out on a wide road.",
+      "fields": {
+        "spiral": "true"
+      },
+      "balls": "Wood and paper. A stone ball can't climb it.",
+      "before": [
+        {
+          "road": 15,
+          "width": "wide"
+        }
+      ],
+      "example": [
+        {
+          "spiral": true
+        }
+      ],
+      "after": [
+        {
+          "road": 15,
+          "width": "wide"
+        }
+      ]
+    },
+    {
+      "id": "rail",
+      "kind": "rail",
+      "title": "Rail",
+      "group": "rails",
+      "summary": "A straight pair of tubes, level, coming down, humped or dipped.",
+      "fields": {
+        "rail": "Length",
+        "drop": "How far it comes down",
+        "hump": "Rises this much over its middle (or dips, below 0)",
+        "railings": "true: across a gap between narrow roads, railed either side"
+      },
+      "example": [
+        {
+          "rail": 30,
+          "drop": 3
+        }
+      ]
+    },
+    {
+      "id": "rail_turn",
+      "kind": "rail_turn",
+      "title": "Rail bend",
+      "group": "rails",
+      "summary": "The originals' rail bend, ending 10 along and 10 aside; with \"hairpin\", two bends turn the rail back on itself.",
+      "fields": {
+        "rail_turn": "\"left\" or \"right\"",
+        "drop": "How far it comes down along the bend",
+        "hairpin": "true: turn back, the way back 17.5 aside"
+      },
+      "before": [
+        {
+          "rail": 10
+        }
+      ],
+      "example": [
+        {
+          "rail_turn": "left",
+          "drop": 1
+        }
+      ],
+      "after": [
+        {
+          "rail": 10
+        }
+      ]
+    },
+    {
+      "id": "fall",
+      "kind": "fall",
+      "title": "Fall",
+      "group": "rails",
+      "summary": "The rail ends in the air and the ball drops into the area after it.",
+      "fields": {
+        "fall": "How far the ball falls (at most 15)",
+        "split": "true: the tubes part and the ball drops between them"
+      },
+      "before": [
+        {
+          "rail": 15
+        }
+      ],
+      "example": [
+        {
+          "fall": 5
+        }
+      ],
+      "after": [
+        {
+          "area": [
+            15,
+            15
+          ]
+        }
+      ]
+    },
+    {
+      "id": "fan",
+      "kind": "fan",
+      "title": "Fan block",
+      "group": "rails",
+      "summary": "The rail ends in a fan's housing; the fan lifts a paper ball onto the next piece.",
+      "fields": {
+        "fan": "How high it lifts (at most 16)"
+      },
+      "balls": "Paper only.",
+      "before": [
+        {
+          "trafo": "paper"
+        },
+        {
+          "road": 10
+        },
+        {
+          "rail": 15
+        }
+      ],
+      "example": [
+        {
+          "fan": 10
+        }
+      ],
+      "after": [
+        {
+          "road": 10
+        },
+        {
+          "trafo": "wood"
+        }
+      ]
+    },
+    {
+      "id": "cradle",
+      "kind": "cradle",
+      "title": "Cradle",
+      "group": "rails",
+      "summary": "Level_01's rail bending down into a cradle on a block; a wood ball waiting on the rail is pushed in first.",
+      "fields": {
+        "cradle": "true"
+      },
+      "before": [
+        {
+          "rail": 20
+        }
+      ],
+      "example": [
+        {
+          "cradle": true
+        }
+      ]
+    },
+    {
+      "id": "tower",
+      "kind": "tower",
+      "title": "Fan tower",
+      "group": "rails",
+      "summary": "Level_04's fan tower: a fan blows a paper ball up its shaft and three channels wind it back down, out to the left.",
+      "fields": {
+        "tower": "true"
+      },
+      "balls": "Paper only.",
+      "before": [
+        {
+          "trafo": "paper"
+        },
+        {
+          "road": 10
+        },
+        {
+          "rail": 10
+        }
+      ],
+      "example": [
+        {
+          "tower": true
+        }
+      ],
+      "after": [
+        {
+          "road": 10
+        },
+        {
+          "trafo": "wood"
+        }
+      ]
+    },
+    {
+      "id": "beam",
+      "kind": "beam",
+      "title": "Beam",
+      "group": "rails",
+      "summary": "Level_12's single tube the ball balances along on top of, going on from a rail and back onto one.",
+      "fields": {
+        "beam": "Length",
+        "drop": "How far it comes down",
+        "hump": "Rises this much over its middle (or dips)",
+        "sack": "true (with a hump): a sack swings under the crest",
+        "point": "true (with a hump): an extra point floats over it"
+      },
+      "before": [
+        {
+          "rail": 15
+        }
+      ],
+      "example": [
+        {
+          "beam": 44
+        }
+      ],
+      "after": [
+        {
+          "rail": 15
+        }
+      ]
+    },
+    {
+      "id": "beam_turn",
+      "kind": "beam_turn",
+      "title": "Beam turn",
+      "group": "rails",
+      "summary": "Level_12's half circle of rail from a beam's end onto a beam heading back, 8 aside.",
+      "fields": {
+        "beam_turn": "\"left\" or \"right\"",
+        "gap": "How far apart the two beams are (8 to 80)"
+      },
+      "before": [
+        {
+          "rail": 15
+        },
+        {
+          "beam": 40
+        }
+      ],
+      "example": [
+        {
+          "beam_turn": "left"
+        }
+      ],
+      "after": [
+        {
+          "beam": 40
+        },
+        {
+          "rail": 15
+        },
+        {
+          "rail_turn": "right"
+        },
+        {
+          "rail": 10
+        }
+      ]
+    },
+    {
+      "id": "log",
+      "kind": "log",
+      "title": "Half log",
+      "group": "rails",
+      "summary": "Level_12's half log that a rail's fall drops the ball onto; logs can cross one under another, or climb with fans as Level_06's do. A fall from its end drops the ball into an area.",
+      "fields": {
+        "log": "Length (a whole number of 50s)",
+        "turn": "\"left\" or \"right\": a log crossing below the last",
+        "drop": "How far below the last log a crossing one is",
+        "climb": "true: Level_06's logs climbing with fans (paper ball)"
+      },
+      "before": [
+        {
+          "rail": 15
+        },
+        {
+          "fall": 6
+        }
+      ],
+      "example": [
+        {
+          "log": 100
+        }
+      ],
+      "after": [
+        {
+          "fall": 10
+        },
+        {
+          "area": [
+            20,
+            20
+          ]
+        }
+      ]
+    },
+    {
+      "id": "trough",
+      "kind": "trough",
+      "title": "Trough",
+      "group": "rails",
+      "summary": "Level_04's wooden U trough that a fall drops the ball into; the ball can hop into one beside it.",
+      "fields": {
+        "trough": "Length (a whole number of 50s)",
+        "hop": "\"left\" or \"right\": a trough beside the last that the ball swings into",
+        "holes": "true: Level_04's trough with five holes, 350 long"
+      },
+      "before": [
+        {
+          "rail": 15
+        },
+        {
+          "fall": 5
+        }
+      ],
+      "example": [
+        {
+          "trough": 100
+        }
+      ],
+      "after": [
+        {
+          "log": 50
+        },
+        {
+          "fall": 5
+        },
+        {
+          "area": [
+            15,
+            15
+          ]
+        }
+      ]
+    },
+    {
+      "id": "module:P_Modul_01",
+      "kind": "module",
+      "title": "Pushers",
+      "group": "mechanisms",
+      "summary": "Two pushers on Level_01's plaza: the ball drops beside the corridor, pushes each frame aside and comes back up.",
+      "fields": {
+        "module": "\"P_Modul_01\""
+      },
+      "example": [
+        {
+          "module": "P_Modul_01"
+        }
+      ]
+    },
+    {
+      "id": "module:P_Modul_03",
+      "kind": "module",
+      "title": "Lift",
+      "group": "mechanisms",
+      "summary": "Level_07's lift: the ball pushes its seven walls off, then rides the floor up 17.64.",
+      "fields": {
+        "module": "\"P_Modul_03\""
+      },
+      "balls": "Wood only, as in the originals.",
+      "example": [
+        {
+          "module": "P_Modul_03"
+        }
+      ]
+    },
+    {
+      "id": "module:P_Modul_08",
+      "kind": "module",
+      "title": "Swing",
+      "group": "mechanisms",
+      "summary": "Level_09's seat hung over a gap 15 long, which the ball rides across.",
+      "fields": {
+        "module": "\"P_Modul_08\""
+      },
+      "balls": "Wood and paper. A stone ball falls off.",
+      "example": [
+        {
+          "module": "P_Modul_08"
+        }
+      ]
+    },
+    {
+      "id": "module:P_Modul_17",
+      "kind": "module",
+      "title": "Rotating arm",
+      "group": "mechanisms",
+      "summary": "Level_03's arm: the ball turns it on an upper road and its other end knocks a drawbridge across the gap.",
+      "fields": {
+        "module": "\"P_Modul_17\""
+      },
+      "balls": "Wood and stone. A paper ball can't turn the arm.",
+      "example": [
+        {
+          "module": "P_Modul_17"
+        }
+      ]
+    },
+    {
+      "id": "module:P_Modul_19",
+      "kind": "module",
+      "title": "Flaps",
+      "group": "mechanisms",
+      "summary": "Level_09's flaps on an axle across two roads: the ball pushes the upright one over and crosses.",
+      "fields": {
+        "module": "\"P_Modul_19\""
+      },
+      "balls": "Wood and stone. A paper ball can't push the flap over.",
+      "example": [
+        {
+          "module": "P_Modul_19"
+        }
+      ]
+    },
+    {
+      "id": "module:P_Modul_25",
+      "kind": "module",
+      "title": "Drawbridge",
+      "group": "mechanisms",
+      "summary": "An upright plank the ball pushes over a gap 10 long, as Level_03's.",
+      "fields": {
+        "module": "\"P_Modul_25\""
+      },
+      "balls": "Wood and stone.",
+      "example": [
+        {
+          "module": "P_Modul_25"
+        }
+      ]
+    },
+    {
+      "id": "module:P_Modul_26",
+      "kind": "module",
+      "title": "Sacks",
+      "group": "mechanisms",
+      "summary": "Sacks swinging over a flat road, 15 apart, as levels 8 to 13 hang them.",
+      "fields": {
+        "module": "\"P_Modul_26\"",
+        "count": "How many sacks (1 to 4)"
+      },
+      "example": [
+        {
+          "module": "P_Modul_26",
+          "count": 2
+        }
+      ]
+    },
+    {
+      "id": "module:P_Modul_29",
+      "kind": "module",
+      "title": "Hung plates",
+      "group": "mechanisms",
+      "summary": "Nine plates hung like a rope bridge over a gap 15.33 long, as Level_03's.",
+      "fields": {
+        "module": "\"P_Modul_29\""
+      },
+      "balls": "Wood and paper. A stone ball falls through.",
+      "example": [
+        {
+          "module": "P_Modul_29"
+        }
+      ]
+    },
+    {
+      "id": "module:P_Modul_30",
+      "kind": "module",
+      "title": "Seesaw",
+      "group": "mechanisms",
+      "summary": "A seesaw over a gap 14.8 long, resting on a lip at either end, as Level_03's.",
+      "fields": {
+        "module": "\"P_Modul_30\""
+      },
+      "example": [
+        {
+          "module": "P_Modul_30"
+        }
+      ]
+    },
+    {
+      "id": "module:P_Modul_34",
+      "kind": "module",
+      "title": "Stone on a box",
+      "group": "mechanisms",
+      "summary": "Level_01's plaza: a stone ball pushes a box out so the stone drops flush into a gap, then crosses. With \"maze\", Level_10's maze of three.",
+      "fields": {
+        "module": "\"P_Modul_34\"",
+        "maze": "true: Level_10's maze of three"
+      },
+      "balls": "Needs a stone ball (it has a stone changer on its walkway).",
+      "example": [
+        {
+          "module": "P_Modul_34"
+        }
+      ],
+      "after": [
+        {
+          "road": 15,
+          "width": "wide",
+          "drop": -3.9
+        },
+        {
+          "road": 10
+        },
+        {
+          "trafo": "wood"
+        }
+      ]
+    },
+    {
+      "id": "module:P_Modul_41",
+      "kind": "module",
+      "title": "Slabs",
+      "group": "mechanisms",
+      "summary": "A row of slabs on axles across the track, as levels 7 to 11 lay them.",
+      "fields": {
+        "module": "\"P_Modul_41\"",
+        "count": "How many slabs (2 to 8)"
+      },
+      "balls": "Paper only: a wood or stone ball tips them and falls.",
+      "before": [
+        {
+          "trafo": "paper"
+        },
+        {
+          "road": 10
+        }
+      ],
+      "example": [
+        {
+          "module": "P_Modul_41",
+          "count": 4
+        }
+      ],
+      "after": [
+        {
+          "road": 10
+        },
+        {
+          "trafo": "wood"
+        }
+      ]
+    },
+    {
+      "id": "rail_path",
+      "kind": "rail_path",
+      "title": "Free rail",
+      "group": "free-form",
+      "summary": "A rail along lines, Bezier curves and arcs off the grid, banked, with any gauge.",
+      "fields": {
+        "rail_path.segments": "[{\"line\": [f, r, u]}, {\"bezier\": [c1, c2, end]}, {\"arc\": {\"radius\", \"angle\", \"rise\"}}], in local [forward, right, up]",
+        "rail_path.bank": "Roll in degrees, constant or [[fraction, degrees], ...]",
+        "rail_path.gauge": "Distance between the tubes' middles",
+        "rail_path.ribs": "{\"spacing\", \"depth\"}: decorative ribs under it"
+      },
+      "example": [
+        {
+          "rail_path": {
+            "segments": [
+              {
+                "line": [
+                  10,
+                  0,
+                  0
+                ]
+              },
+              {
+                "arc": {
+                  "radius": 25,
+                  "angle": -90,
+                  "rise": -3
+                }
+              }
+            ],
+            "ribs": {
+              "spacing": 24,
+              "depth": 3
+            }
+          }
+        }
+      ],
+      "after": [
+        {
+          "rail": 5
+        }
+      ]
+    },
+    {
+      "id": "beam_path",
+      "kind": "beam_path",
+      "title": "Free beam",
+      "group": "free-form",
+      "summary": "A single tube along free curves, laid as a beam is.",
+      "fields": {
+        "beam_path.segments": "As a free rail's",
+        "beam_path.bank": "Roll in degrees"
+      },
+      "before": [
+        {
+          "rail": 15
+        }
+      ],
+      "example": [
+        {
+          "beam_path": {
+            "segments": [
+              {
+                "line": [
+                  30,
+                  0,
+                  -5
+                ]
+              }
+            ]
+          }
+        }
+      ],
+      "after": [
+        {
+          "rail": 15
+        }
+      ]
+    },
+    {
+      "id": "floor_path",
+      "kind": "floor_path",
+      "title": "Free floor",
+      "group": "free-form",
+      "summary": "A floor along free curves whose width can change along it.",
+      "fields": {
+        "floor_path.segments": "As a free rail's",
+        "floor_path.width": "A width, or [[fraction, width], ...]",
+        "floor_path.bank": "Roll in degrees"
+      },
+      "example": [
+        {
+          "floor_path": {
+            "segments": [
+              {
+                "line": [
+                  50,
+                  0,
+                  -8
+                ]
+              }
+            ],
+            "width": [
+              [
+                0,
+                5
+              ],
+              [
+                0.3,
+                3
+              ],
+              [
+                0.7,
+                3
+              ],
+              [
+                1,
+                5
+              ]
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "id": "floor_polygon",
+      "kind": "floor_polygon",
+      "title": "Floor polygon",
+      "group": "free-form",
+      "summary": "A platform of any outline, with holes, entered and left through chosen edges, level or inclined.",
+      "fields": {
+        "floor_polygon.outline": "[[forward, right], ...] corners",
+        "floor_polygon.entry": "{\"edge\": n}: the edge the track comes in by (n counts from the first corner)",
+        "floor_polygon.exit": "{\"edge\": n}: the edge it leaves by",
+        "floor_polygon.holes": "Outlines cut out of it",
+        "floor_polygon.supports": "[[forward, right], ...]: pillars under it",
+        "floor_polygon.path": "[[forward, right], ...]: the way the autopilot takes across it",
+        "floor_polygon.slope": "Incline along the way through"
+      },
+      "example": [
+        {
+          "floor_polygon": {
+            "outline": [
+              [
+                0,
+                -8
+              ],
+              [
+                0,
+                8
+              ],
+              [
+                4,
+                12
+              ],
+              [
+                20,
+                12
+              ],
+              [
+                24,
+                8
+              ],
+              [
+                24,
+                -8
+              ],
+              [
+                20,
+                -12
+              ],
+              [
+                4,
+                -12
+              ]
+            ],
+            "entry": {
+              "edge": 0
+            },
+            "exit": {
+              "edge": 4
+            },
+            "supports": [
+              [
+                12,
+                0
+              ]
+            ],
+            "path": [
+              [
+                5,
+                9
+              ],
+              [
+                19,
+                9
+              ]
+            ]
+          },
+          "elements": [
+            {
+              "kind": "P_Extra_Point",
+              "at": [
+                12,
+                9
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "connector",
+      "kind": "connector",
+      "title": "Connector",
+      "group": "free-form",
+      "summary": "A piece the builder shapes itself to join where the track is to where it must go, changing section on the way.",
+      "fields": {
+        "connector.length": "How long it is",
+        "connector.to": "The section it ends in: {\"width\", \"depth\"} or {\"kind\": \"floor\"|\"rail\"}",
+        "connector.endpoint": "Where it must end: a point or another piece's port"
+      },
+      "example": [
+        {
+          "connector": {
+            "length": 20,
+            "to": {
+              "width": 8,
+              "depth": 3
+            }
+          }
+        }
+      ],
+      "after": [
+        {
+          "connector": {
+            "length": 20,
+            "to": {
+              "width": 5,
+              "depth": 5
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": "helix",
+      "kind": "helix",
+      "title": "Helix",
+      "group": "vertical",
+      "summary": "A rail or floor winding round and up (or down) a given number of turns.",
+      "fields": {
+        "helix.radius": "Radius",
+        "helix.turns": "How many times round",
+        "helix.rise": "How far it climbs (negative comes down)",
+        "helix.direction": "\"left\" or \"right\"",
+        "helix.surface": "\"rail\" or \"floor\""
+      },
+      "before": [
+        {
+          "rail": 5
+        }
+      ],
+      "example": [
+        {
+          "helix": {
+            "radius": 18,
+            "turns": 1,
+            "rise": -12,
+            "direction": "right",
+            "surface": "rail"
+          }
+        }
+      ],
+      "after": [
+        {
+          "rail": 10
+        },
+        {
+          "road": 25
+        }
+      ]
+    },
+    {
+      "id": "switchback",
+      "kind": "switchback",
+      "title": "Switchback",
+      "group": "vertical",
+      "summary": "Roads zigzagging up (or down) a slope, turning back at each end.",
+      "fields": {
+        "switchback.legs": "How many legs",
+        "switchback.leg_length": "Each leg's length",
+        "switchback.leg_rise": "How far each leg climbs",
+        "switchback.turn": "Which way the first turn goes",
+        "switchback.gap": "Space between legs",
+        "switchback.width": "\"narrow\" or \"wide\""
+      },
+      "example": [
+        {
+          "switchback": {
+            "legs": 3,
+            "leg_length": 25,
+            "leg_rise": 7,
+            "turn": "right",
+            "gap": 5,
+            "width": "narrow"
+          }
+        }
+      ],
+      "after": [
+        {
+          "road": 15
+        }
+      ]
+    },
+    {
+      "id": "drop_shaft",
+      "kind": "drop_shaft",
+      "title": "Drop shaft",
+      "group": "vertical",
+      "summary": "The floor ends at a lip and the ball drops onto a landing below, left straight or from a side.",
+      "fields": {
+        "drop_shaft.drop": "How far the ball drops",
+        "drop_shaft.lip": "Length of the lip it rolls off",
+        "drop_shaft.landing": "[along, across] of the landing",
+        "drop_shaft.landing_radius": "Where on the landing it must come down",
+        "exit": "\"straight\", \"left\" or \"right\""
+      },
+      "before": [
+        {
+          "area": [
+            20,
+            20
+          ]
+        }
+      ],
+      "example": [
+        {
+          "drop_shaft": {
+            "drop": 12,
+            "lip": 5,
+            "gap": 0,
+            "landing": [
+              15,
+              15
+            ],
+            "landing_radius": 4.5
+          },
+          "exit": "right"
+        }
+      ],
+      "after": [
+        {
+          "road": 15
+        }
+      ]
+    },
+    {
+      "id": "fan_shaft",
+      "kind": "fan_shaft",
+      "title": "Fan shaft",
+      "group": "vertical",
+      "summary": "An area with a fan in it that blows a paper ball up a shaft to the next piece.",
+      "fields": {
+        "fan_shaft.area": "[along, across]",
+        "fan_shaft.rise": "How high the fan lifts",
+        "fan_shaft.fan_at": "[along, right] of the fan",
+        "exit": "\"straight\", \"left\" or \"right\""
+      },
+      "balls": "Paper only.",
+      "before": [
+        {
+          "trafo": "paper"
+        },
+        {
+          "road": 10
+        }
+      ],
+      "example": [
+        {
+          "fan_shaft": {
+            "area": [
+              15,
+              15
+            ],
+            "rise": 12,
+            "fan_at": [
+              7.5,
+              0
+            ]
+          },
+          "exit": "straight"
+        }
+      ],
+      "after": [
+        {
+          "road": 10
+        },
+        {
+          "trafo": "wood"
+        }
+      ]
+    },
+    {
+      "id": "room",
+      "kind": "room",
+      "title": "Room",
+      "group": "puzzles",
+      "summary": "A grid room of tiles joined by links (openings, push openings), with stoppers and boxes for push puzzles.",
+      "fields": {
+        "room.tile_size": "Size of a tile",
+        "room.tiles": "[{\"id\", \"gx\", \"gz\"}, ...]",
+        "room.entry_tile": "The tile the track enters",
+        "room.exit_tile": "The tile it leaves",
+        "room.exit_dir": "Heading out: \"+x\", \"-x\", \"+z\" or \"-z\"",
+        "room.links": "[{\"u\", \"v\", \"dir\", \"kind\"}, ...] between tiles",
+        "room.stoppers": "[{\"tile\", \"side\"}]",
+        "room.boxes": "[{\"tile\"}]: boxes to push"
+      },
+      "example": [
+        {
+          "room": {
+            "tile_size": 7.5,
+            "entry_tile": "entry",
+            "exit_tile": "exit",
+            "exit_dir": "+x",
+            "tiles": [
+              {
+                "id": "entry",
+                "gx": 0,
+                "gz": 0
+              },
+              {
+                "id": "mid",
+                "gx": 1,
+                "gz": 0
+              },
+              {
+                "id": "exit",
+                "gx": 2,
+                "gz": 0
+              }
+            ],
+            "links": [
+              {
+                "id": "a",
+                "u": "entry",
+                "v": "mid",
+                "dir": "+x",
+                "kind": "push_opening"
+              },
+              {
+                "id": "b",
+                "u": "mid",
+                "v": "exit",
+                "dir": "+x",
+                "kind": "push_opening"
+              }
+            ],
+            "stoppers": [
+              {
+                "id": "s",
+                "tile": "mid",
+                "side": "-z"
+              }
+            ],
+            "boxes": [
+              {
+                "id": "box",
+                "tile": "mid"
+              }
+            ]
+          }
+        }
+      ]
+    }
+  ]
+}
