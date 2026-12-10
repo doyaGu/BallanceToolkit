@@ -22,6 +22,68 @@ from ballance.route.ir.specs import PIECE_CATALOG
 from ballance.route.schema import route_schema
 
 
+class CompareTests(unittest.TestCase):
+    """compare's field-by-field diffs read as what a map maker did."""
+
+    def changes(self):
+        from ballance.verify.compare import DiffItem
+
+        moved = ([1.0, 2.0, 3.0], [4.0, 6.0, 3.0])
+        diffs = [
+            DiffItem('group', 'Sector_02', 'members differ', [('P_Box_02', 'CK3dObject')], []),
+            DiffItem('group', 'P_Box', 'members differ', [('P_Box_02', 'CK3dObject')], []),
+            DiffItem('entity', 'P_Box_02', 'missing entity in candidate (count=1)', 1, 0),
+            DiffItem('transform', 'P_Box_01', 'world_matrix differs', *moved),
+            DiffItem('mesh', 'P_Box_01', 'world_bbox differs', None, None),
+            DiffItem('transform', 'P_Wheel', 'world_matrix differs', [0, 0, 0], [0, 0, 0]),
+            DiffItem(
+                'group', 'Sector_01', 'members differ', [('A', 'CK3dObject')], [('B', 'CK3dObject')]
+            ),
+            DiffItem('entity', 'A', 'missing entity in candidate (count=1)', 1, 0),
+            DiffItem('entity', 'B', 'extra entity in candidate (count=1)', 0, 1),
+            DiffItem('group', 'Sector_03', 'members differ', [('P_Fan', 'CK3dObject')], []),
+            DiffItem('group', 'Sector_04', 'members differ', [], [('P_Fan', 'CK3dObject')]),
+            DiffItem('visibility', 'P_Lamp', 'visibility differs (True vs False)', True, False),
+            DiffItem('material', 'Rail', 'material parameters or texture differ', {}, {}),
+            DiffItem('group', 'P_Modul_37', 'extra group in candidate (1 members)', None, 1),
+            DiffItem('checkpoint', 'PC_Checkpoints', 'marker list differs', ['C1'], ['C1', 'C2']),
+        ]
+        return studio.describe_changes(diffs, {'A': [5, 0, 5]}, {'B': [5, 0, 5]})
+
+    def test_each_object_says_what_happened_to_it(self) -> None:
+        found = {item['name']: item['changes'] for item in self.changes()['objects']}
+        self.assertEqual(found['P_Box_02'], {'removed': 'was in sector 2, P_Box'})
+        self.assertEqual(found['P_Box_01'], {'moved': '(1, 2, 3) to (4, 6, 3), 5 units'})
+        self.assertEqual(found['P_Wheel'], {'turned': 'turned or scaled in place'})
+        self.assertEqual(found['B'], {'renamed': 'was A'})  # same place, same groups
+        self.assertNotIn('A', found)
+        self.assertEqual(found['P_Fan'], {'regrouped': 'out of sector 3, into sector 4'})
+        self.assertEqual(found['P_Lamp'], {'hidden': ''})
+
+    def test_groups_materials_and_markers_are_summed_up(self) -> None:
+        changes = self.changes()
+        self.assertEqual(changes['groups'], {'added': ['P_Modul_37']})
+        self.assertEqual(changes['materials'], {'changed': ['Rail']})
+        self.assertEqual(changes['other'], ['PC_Checkpoints: 1 to 2 markers, adds C2'])
+        self.assertEqual(
+            studio.change_tally(changes),
+            '1 removed, 1 renamed, 1 moved, 1 turned, 1 hidden, 1 regrouped',
+        )
+        lines = studio.change_lines(changes)
+        self.assertTrue(lines[0].startswith('  removed   P_Box_02'))
+        self.assertIn('  groups added: P_Modul_37', lines)
+
+    def test_a_rename_needs_the_same_place(self) -> None:
+        from ballance.verify.compare import DiffItem
+
+        diffs = [
+            DiffItem('entity', 'A', 'missing entity in candidate (count=1)', 1, 0),
+            DiffItem('entity', 'B', 'extra entity in candidate (count=1)', 0, 1),
+        ]
+        found = studio.describe_changes(diffs, {'A': [0, 0, 0]}, {'B': [9, 0, 0]})['objects']
+        self.assertEqual(sorted(next(iter(i['changes'])) for i in found), ['added', 'removed'])
+
+
 class SettingsTests(unittest.TestCase):
     def setUp(self) -> None:
         self.tmp = tempfile.TemporaryDirectory()
@@ -32,6 +94,7 @@ class SettingsTests(unittest.TestCase):
         self.env.start()
         for setting in config.SETTINGS:
             os.environ.pop(setting.env, None)
+        os.environ.pop('BALLANCE_GAME_DIR', None)  # the game's other name, read by --game too
         config._applied.clear()
 
     def tearDown(self) -> None:
@@ -384,6 +447,19 @@ class LiveLevelToolTests(unittest.TestCase):
         summary = level_summary(out, self.nmo, game=self.game)
         self.assertEqual(summary['sectors'][4]['holds'].get('extra life'), 2)
         self.assertIn('3 checkpoints for 5 sectors (one between each two)', summary['problems'])
+
+        said = io.StringIO()
+        with redirect_stdout(said):
+            code = cli.main(
+                ['compare', str(self.level), str(out), '--nmo', str(self.cli_path), '--json']
+            )
+        self.assertEqual(code, 1)
+        objects = json.loads(said.getvalue())['changes']['objects']
+        found = {item['name']: item['changes'] for item in objects}
+        self.assertEqual(set(found['P_Box_99']), {'added'})  # renamed and moved: a new box
+        self.assertEqual(set(found['P_Box_01']), {'removed'})
+        self.assertEqual(found['P_Extra_Life_01'], {'regrouped': 'out of sector 1, into sector 5'})
+        self.assertEqual(set(found['PC_TwoFlames_02']), {'removed'})
 
     def test_a_replaced_texture_exports_as_the_image_given(self) -> None:
         from PIL import Image

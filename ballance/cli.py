@@ -63,7 +63,7 @@ from .runtime import (
 from .runtime.run_input import check_output_paths, retail_start_ball
 from .verify.anti_cheese import fuzz_anti_cheese
 from .verify.camera_occlusion import analyze_camera_occlusion, hotspot_points
-from .verify.compare import compare_nmo
+from .verify.compare import compare_nmo, compare_snapshots, snapshot_nmo
 from .verify.gates import VERIFICATION_GATES
 from .verify.report import summary as verify_summary, verify as verify_level, write as write_report
 from .verify.semantic_solver import (
@@ -491,19 +491,51 @@ def _run_verify(args: argparse.Namespace) -> int:
 
 
 def _configure_compare(parser: argparse.ArgumentParser) -> None:
-    parser.add_argument('expected', type=Path, help='Reference .nmo file')
-    parser.add_argument('actual', type=Path, help='Candidate .nmo file')
-    parser.add_argument('--nmo', help='Path to nmo CLI (default: $NMO)')
+    parser.add_argument(
+        'expected', help='The level compared from: an original number, a .nmo or a project folder'
+    )
+    parser.add_argument('actual', help='The level compared to, written the same ways')
+    parser.add_argument('--game', type=Path, help='Ballance installation (default: your settings)')
+    parser.add_argument('--nmo', help='Path to nmo CLI (default: your settings)')
+    parser.add_argument(
+        '--raw', action='store_true', help='List every field that differs, not what changed'
+    )
     parser.add_argument('--json', action='store_true')
 
 
 def _run_compare(args: argparse.Namespace) -> int:
-    report = compare_nmo(args.expected, args.actual, _resolve_nmo(args.nmo))
-    payload = report.to_dict()
-    lines = [
-        f'compare: {"MATCH" if report.equal else "DIFF"} ({len(report.diffs)} diff(s))',
-        *[f'  [{d.category}] {d.subject}: {d.message}' for d in report.diffs[:30]],
-    ]
+    game = None
+    if args.expected.isdigit() or args.actual.isdigit():
+        game = _resolve_game(str(args.game) if args.game else None)
+    expected, _ = _level_file(args.expected, game)
+    actual, _ = _level_file(args.actual, game)
+    nmo = _resolve_nmo(args.nmo)
+    before, after = snapshot_nmo(expected, nmo), snapshot_nmo(actual, nmo)
+    report = compare_snapshots(
+        before, after, reference_label=str(expected), candidate_label=str(actual)
+    )
+
+    def places(snapshot: dict) -> dict:
+        return {name: found[0].get('position') for name, found in snapshot['entities'].items()}
+
+    changes = studio.describe_changes(report.diffs, places(before), places(after))
+    payload = {**report.to_dict(), 'changes': changes}
+    head = f'{expected.name} and {actual.name}'
+    if report.equal:
+        lines = [f'compare: MATCH, {head} hold the same level']
+    elif args.raw:
+        lines = [
+            f'compare: DIFF, {len(report.diffs)} differences between {head}',
+            *[f'  [{d.category}] {d.subject}: {d.message}' for d in report.diffs],
+        ]
+    else:
+        count = len(changes['objects'])
+        tally = studio.change_tally(changes)
+        lines = [
+            f'compare: DIFF, {head}: {count} object{"s" if count != 1 else ""} changed'
+            + (f' ({tally})' if tally else ''),
+            *studio.change_lines(changes),
+        ]
     _emit(payload, as_json=args.json, text_lines=lines)
     return 0 if report.equal else 1
 
@@ -2441,7 +2473,10 @@ for _cmd in (
     CliCommand('pack', 'Atomically pack and check a project folder into .nmo', _configure_pack, _run_pack),
     CliCommand('check', 'Run static Virtools/Ballance checks on an .nmo file', _configure_check, _run_check),
     CliCommand('verify', 'Run declarative verification gates on a level', _configure_verify, _run_verify),
-    CliCommand('compare', 'Structurally compare two .nmo level files', _configure_compare, _run_compare),
+    CliCommand(
+        'compare', 'What changed between two levels, object by object', _configure_compare,
+        _run_compare,
+    ),
     CliCommand('camera', 'Run 4-way camera occlusion, continuity, lookahead, and 2x2 POV diagnostics', _configure_camera, _run_camera),
     CliCommand('solve', 'Solve a level or project and independently replay the resulting route', _configure_solve, _run_solve),
     CliCommand('refine', 'Frame-by-frame refine an already-verified route JSON or .ctl file with fresh-world replay', _configure_refine, _run_refine),

@@ -9,6 +9,7 @@ from __future__ import annotations
 import contextlib
 import difflib
 import os
+import re
 import shutil
 import signal
 import subprocess
@@ -490,6 +491,197 @@ def edit_level(level: Path, nmo: Nmo, ops: list[tuple[str, str]], out: Path) -> 
 
 
 # --- the play window that `dev --play` keeps open -------------------------
+
+
+INSTANCE = re.compile(r'^(.*)\[\d+\]$')
+SECTOR_GROUP = re.compile(r'^Sector_(\d+)$')
+CHANGE_ORDER = (
+    'added', 'removed', 'renamed', 'moved', 'turned', 'reshaped', 'shown', 'hidden', 'regrouped'
+)
+
+
+def _vector(value: object) -> tuple[float, float, float] | None:
+    if isinstance(value, (list, tuple)) and len(value) == 3:
+        try:
+            return (float(value[0]), float(value[1]), float(value[2]))
+        except (TypeError, ValueError):
+            return None
+    return None
+
+
+def _number(value: float) -> str:
+    return f'{value:.2f}'.rstrip('0').rstrip('.')
+
+
+def _point(p: tuple[float, float, float]) -> str:
+    return '(' + ', '.join(_number(v) for v in p) + ')'
+
+
+def _groups_text(names: list[str]) -> str:
+    sectors = sorted(int(m[1]) for n in names if (m := SECTOR_GROUP.match(n)))
+    others = sorted(n for n in names if not SECTOR_GROUP.match(n))
+    parts = [f'sector {n}' for n in sectors] + others
+    return ', '.join(parts)
+
+
+def describe_changes(
+    diffs: list,
+    before: dict[str, object] | None = None,
+    after: dict[str, object] | None = None,
+) -> dict:
+    """compare_nmo's field-by-field diffs, gathered by object into what a map
+    maker did: objects added, removed, renamed, moved, turned, reshaped, shown,
+    hidden or put in other groups, materials changed, and what else differs.
+    before and after give each object's position in the two levels: an object
+    removed and one added at the same place in the same groups were renamed."""
+    objects: dict[str, dict] = {}
+
+    def entry(subject: str) -> dict:
+        found = INSTANCE.match(subject)
+        name = found.group(1) if found else subject
+        return objects.setdefault(name, {'name': name, 'changes': {}, 'joined': [], 'left': []})
+
+    materials: dict[str, list[str]] = {'added': [], 'removed': [], 'changed': []}
+    groups: dict[str, list[str]] = {'added': [], 'removed': []}
+    other: list[str] = []
+    for diff in diffs:
+        kind, subject, message = diff.category, diff.subject, diff.message
+        if kind == 'entity' and message.startswith(('extra', 'missing')):
+            entry(subject)['changes']['added' if message.startswith('extra') else 'removed'] = ''
+        elif kind in ('marker', 'checkpoint') and message.startswith('marker list'):
+            was, now = list(diff.reference or ()), list(diff.candidate or ())
+            gone = [n for n in was if n not in now]
+            new = [n for n in now if n not in was]
+            text = f'{subject}: {len(was)} to {len(now)} markers'
+            if new:
+                text += ', adds ' + ', '.join(new)
+            if gone:
+                text += ', drops ' + ', '.join(gone)
+            other.append(text)
+        elif kind in ('marker', 'checkpoint') and message.startswith('visibility'):
+            entry(subject)['changes']['shown' if diff.candidate else 'hidden'] = ''
+        elif kind == 'transform' or (
+            kind in ('marker', 'checkpoint') and message.startswith('world transform')
+        ):
+            was, now = _vector(diff.reference), _vector(diff.candidate)  # positions
+            if was and now and max(abs(a - b) for a, b in zip(was, now)) > 1e-3:
+                distance = sum((a - b) ** 2 for a, b in zip(was, now)) ** 0.5
+                entry(subject)['changes']['moved'] = (
+                    f'{_point(was)} to {_point(now)}, {_number(distance)} units'
+                )
+            else:
+                entry(subject)['changes']['turned'] = 'turned or scaled in place'
+        elif kind == 'mesh':
+            if 'world_bbox' in message:
+                continue  # follows from a move or a new shape, said by those
+            detail = ''
+            if 'triangle_count' in message:
+                detail = f'{diff.reference} to {diff.candidate} triangles'
+            elif 'materials' in message:
+                detail = 'other materials'
+            entry(subject)['changes'].setdefault('reshaped', detail)
+        elif kind == 'visibility':
+            entry(subject)['changes']['shown' if diff.candidate else 'hidden'] = ''
+        elif kind == 'group' and message.startswith('members differ'):
+            for name, _class in diff.reference or ():
+                entry(name)['left'].append(subject)
+            for name, _class in diff.candidate or ():
+                entry(name)['joined'].append(subject)
+        elif kind == 'group' and message.startswith(('extra', 'missing')):
+            groups['added' if message.startswith('extra') else 'removed'].append(subject)
+        elif kind == 'group':
+            other.append(f'group {subject}: {message}')
+        elif kind == 'material':
+            key = 'changed'
+            if message.startswith(('extra', 'missing')):
+                key = 'added' if message.startswith('extra') else 'removed'
+            materials[key].append(subject)
+        else:
+            other.append(f'{kind} {subject}: {message}')
+
+    _pair_renames(objects, before or {}, after or {})
+    changed = []
+    for item in objects.values():
+        changes = item['changes']
+        if 'added' in changes:
+            changes['added'] = f'in {_groups_text(item["joined"])}' if item['joined'] else ''
+        elif 'removed' in changes:
+            changes['removed'] = f'was in {_groups_text(item["left"])}' if item['left'] else ''
+        elif item['joined'] or item['left']:
+            moves = []
+            if item['left']:
+                moves.append(f'out of {_groups_text(item["left"])}')
+            if item['joined']:
+                moves.append(f'into {_groups_text(item["joined"])}')
+            changes['regrouped'] = ', '.join(moves)
+        if changes:
+            changed.append({'name': item['name'], 'changes': changes})
+    changed.sort(key=lambda c: (min(CHANGE_ORDER.index(k) for k in c['changes']), c['name']))
+    return {
+        'objects': changed,
+        'groups': {key: sorted(names) for key, names in groups.items() if names},
+        'materials': {key: sorted(names) for key, names in materials.items() if names},
+        'other': other,
+    }
+
+
+def _pair_renames(objects: dict[str, dict], before: dict, after: dict) -> None:
+    removed = [o for o in objects.values() if 'removed' in o['changes']]
+    added = [o for o in objects.values() if 'added' in o['changes']]
+    for old in removed:
+        at = _vector(before.get(old['name']))
+        if at is None:
+            continue
+        same = [
+            new
+            for new in added
+            if 'added' in new['changes']
+            and sorted(new['joined']) == sorted(old['left'])
+            and (there := _vector(after.get(new['name']))) is not None
+            and max(abs(a - b) for a, b in zip(at, there)) <= 1e-3
+        ]
+        if len(same) != 1:
+            continue
+        new = same[0]
+        new['changes'] = {'renamed': f'was {old["name"]}'}
+        new['joined'] = []
+        old['changes'] = {}
+        old['left'] = []
+
+
+def change_tally(changes: dict) -> str:
+    """How many objects each kind of change touched, as "3 moved, 1 removed"."""
+    counts = {verb: 0 for verb in CHANGE_ORDER}
+    for item in changes['objects']:
+        for verb in item['changes']:
+            counts[verb] += 1
+    return ', '.join(f'{n} {verb}' for verb, n in counts.items() if n)
+
+
+def change_lines(changes: dict, limit: int = 60) -> list[str]:
+    """The changes as text, one object a line, the verb first."""
+    lines: list[str] = []
+    rows = [
+        (verb, item['name'], detail)
+        for item in changes['objects']
+        for verb, detail in sorted(
+            item['changes'].items(), key=lambda kv: CHANGE_ORDER.index(kv[0])
+        )
+    ]
+    width = max((len(name) for _, name, _ in rows[:limit]), default=0)
+    for verb, name, detail in rows[:limit]:
+        lines.append(f'  {verb:9} {name:{width}}  {detail}'.rstrip())
+    if len(rows) > limit:
+        lines.append(f'  ... and {len(rows) - limit} more (--raw lists every difference)')
+    for what in ('groups', 'materials'):
+        for key, names in changes.get(what, {}).items():
+            shown = ', '.join(names[:8]) + (f' and {len(names) - 8} more' if len(names) > 8 else '')
+            lines.append(f'  {what} {key}: {shown}')
+    for text in changes['other'][:20]:
+        lines.append(f'  also: {text}')
+    if len(changes['other']) > 20:
+        lines.append(f'  ... and {len(changes["other"]) - 20} more (--raw lists every difference)')
+    return lines
 
 
 def start_player(command: list[str]) -> subprocess.Popen:
