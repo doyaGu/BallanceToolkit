@@ -84,7 +84,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     add_nmo_argument(parser)
     add_game_argument(parser)
-    parser.add_argument('--output', type=Path, required=True, help='full search and job trace JSON')
+    parser.add_argument('-o', '--out', '--output', dest='output', type=Path, required=True, help='full search and job trace JSON')
     parser.add_argument(
         '--level', type=level_source, default=1,
         help='An original level number (1..13), a .nmo file or a level project folder',

@@ -17,7 +17,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('source', type=Path)
     parser.add_argument('shortcuts', type=Path)
-    parser.add_argument('--out', type=Path, required=True)
+    parser.add_argument('-o', '--out', type=Path, required=True)
     parser.add_argument('--game', type=Path, default=os.environ.get('BALLANCE'))
     add_nmo_argument(parser)
     args = parser.parse_args()

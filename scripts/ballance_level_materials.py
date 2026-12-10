@@ -30,7 +30,7 @@ def main() -> int:
         description="Extract Ballance's level materials as project manifest materials."
     )
     parser.add_argument('game', help="Ballance installation folder (holds '3D Entities')")
-    parser.add_argument('-o', '--output', required=True, help='JSON file to write')
+    parser.add_argument('-o', '--out', '--output', dest='output', required=True, help='JSON file to write')
     add_nmo_argument(parser)
     args = parser.parse_args()
 

@@ -36,7 +36,7 @@ def main() -> int:
     parser.add_argument(
         'plan', nargs='?', help='The plan, in JSON (default: checkpoints, then the balloon)'
     )
-    parser.add_argument('-o', '--output', help='Where to write the points (default: print)')
+    parser.add_argument('-o', '--out', '--output', dest='output', help='Where to write the points (default: print)')
     add_nmo_argument(parser)
     args = parser.parse_args()
 

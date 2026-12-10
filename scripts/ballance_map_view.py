@@ -64,7 +64,7 @@ from ballance.view.sheet import around, frame, panels, sheet  # noqa: E402
 def main() -> int:
     parser = argparse.ArgumentParser(description='Draw a Ballance level from any side.')
     parser.add_argument('source', help='Level_NN.NMO, or a folder with manifest.json')
-    parser.add_argument('-o', '--output', required=True, help='PNG to write')
+    parser.add_argument('-o', '--out', '--output', dest='output', required=True, help='PNG to write')
     parser.add_argument('--box', nargs=4, type=float, metavar=('X0', 'X1', 'Z0', 'Z1'))
     parser.add_argument(
         '--around',

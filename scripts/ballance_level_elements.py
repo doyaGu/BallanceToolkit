@@ -32,7 +32,7 @@ def main() -> int:
         description="Export Ballance's level element meshes as OBJ files."
     )
     parser.add_argument('game', help="Ballance installation folder (holds '3D Entities')")
-    parser.add_argument('-o', '--output', required=True, help='Folder for <Kind>.obj files')
+    parser.add_argument('-o', '--out', '--output', dest='output', required=True, help='Folder for <Kind>.obj files')
     parser.add_argument(
         '--resources',
         nargs='+',

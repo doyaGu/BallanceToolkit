@@ -16,7 +16,7 @@ from ballance.core.config import add_game_argument  # noqa: E402
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     add_game_argument(parser)
-    parser.add_argument('--out', type=Path, required=True)
+    parser.add_argument('-o', '--out', type=Path, required=True)
     parser.add_argument('--resources', nargs='+', choices=PROBES, default=list(PROBES))
     parser.add_argument('--frames', type=int, default=1600)
     parser.add_argument(

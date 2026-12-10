@@ -17,7 +17,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('source', type=Path)
     parser.add_argument('suite', type=Path)
-    parser.add_argument('--out', type=Path, required=True)
+    parser.add_argument('-o', '--out', type=Path, required=True)
     parser.add_argument('--game', type=Path, default=os.environ.get('BALLANCE'))
     parser.add_argument('--scenario', help='Replay only this scenario ID')
     add_nmo_argument(parser)
