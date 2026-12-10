@@ -9,7 +9,7 @@ import sys
 from pathlib import Path
 
 from ..core import project
-from ..core.obj import MAX_MESH_VERTICES, Box, Mesh
+from ..core.obj import MAX_MESH_VERTICES, Box, Mesh, drop_derivable_normals
 from ..extract.scene import load_project
 from ..game.catalog import FINISH_BALLOON_PREFERRED_BALLS
 from ..game.materials import load_presets
@@ -368,6 +368,7 @@ def _build(
         print(f'warning: {message}', file=sys.stderr)
     write_warnings(out, layout, conflicts)
     prune_unused_floor_materials(manifest, out)
+    derive_normals(out, manifest, assets.copied)
     (out / 'manifest.json').write_text(json.dumps(manifest, indent=2) + '\n', encoding='utf-8')
     (out / 'route_points.json').write_text(json.dumps(layout.points) + '\n', encoding='utf-8')
     (out / 'route_sectors.json').write_text(
@@ -404,4 +405,46 @@ def _build(
     return 0
 
 
-__all__ = ['build', 'split_sector_floors', 'write_sector']
+def derive_normals(out: Path, manifest: dict, keep: set[str]) -> list[str]:
+    """Leave out the normals the game rebuilds alike from the meshes this
+    build drew (see drop_derivable_normals), so the level stores less. The
+    game's own meshes in keep and the meshes of objects a script names stay
+    as they are. Returns the OBJs it changed."""
+    objects = manifest['scenes'][0]['objects']
+    owners = {obj['name']: obj for obj in objects}
+    targets: set[str] = set()
+
+    def named(node) -> None:  # every object a script document names
+        if isinstance(node, str):
+            if node in owners:
+                targets.add(node)
+        elif isinstance(node, dict):
+            for value in node.values():
+                named(value)
+        elif isinstance(node, list):
+            for value in node:
+                named(value)
+
+    for doc in ('scripts.json', 'script_graphs.json'):
+        if (out / doc).is_file():
+            named(json.loads((out / doc).read_text(encoding='utf-8')))
+    for name in list(targets):
+        of = owners.get(name, {}).get('mesh', {}).get('of')
+        if of:
+            targets.add(of)
+    skip = set(keep) | {
+        obj['mesh']['obj']
+        for obj in objects
+        if obj['name'] in targets and 'obj' in obj.get('mesh', {})
+    }
+    changed = []
+    for obj in objects:
+        mesh = obj.get('mesh', {}).get('obj')
+        if not mesh or mesh in skip or mesh in changed or not (out / mesh).is_file():
+            continue
+        if drop_derivable_normals(out / mesh):
+            changed.append(mesh)
+    return changed
+
+
+__all__ = ['build', 'derive_normals', 'split_sector_floors', 'write_sector']

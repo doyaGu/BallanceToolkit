@@ -211,6 +211,81 @@ class Mesh:
         path.write_text('\n'.join(out) + '\n', encoding='utf-8')
 
 
+# How far a stored normal may sit from the one CK's BuildNormals makes for
+# the OBJ to leave it out: well under what lighting shows.
+DERIVED_NORMAL_TOLERANCE = 5e-4
+
+
+def drop_derivable_normals(path: Path, tolerance: float = DERIVED_NORMAL_TOLERANCE) -> bool:
+    """Leave the vn lines out of an OBJ whose normals CK's BuildNormals rebuilds
+    within tolerance, so its CKMesh stores none and the game builds them when it
+    loads the level. Only for OBJs laid out as Mesh writes them (triangles, one
+    vn for each v, every corner r/r/r): the vertices, their order and the faces
+    stay as they are, so a script sees the same mesh. Returns whether it
+    rewrote the file."""
+    import numpy as np
+
+    lines = path.read_text(encoding='utf-8').splitlines()
+    points: list[list[float]] = []
+    normals: list[list[float]] = []
+    corners: list[int] = []
+    for line in lines:
+        t = line.split()
+        if not t:
+            continue
+        if t[0] == 'v':
+            points.append([float(x) for x in t[1:4]])
+        elif t[0] == 'vn':
+            normals.append([float(x) for x in t[1:4]])
+        elif t[0] == 'f':
+            if len(t) != 4:
+                return False
+            for word in t[1:]:
+                parts = word.split('/')
+                if len(parts) != 3 or parts[0] != parts[2] or parts[1] not in ('', parts[0]):
+                    return False
+                corners.append(int(parts[0]) - 1)
+        elif t[0] in ('l', 'p'):
+            return False
+    if not corners or not normals or len(normals) != len(points):
+        return False
+    index = np.asarray(corners, dtype=np.int64).reshape(-1, 3)
+    if index.min() < 0 or index.max() >= len(points):
+        return False
+    stored = np.asarray(normals, dtype=np.float32)
+    if not np.all(np.isfinite(stored)) or not np.any(stored):
+        return False  # all-zero normals are kept on purpose
+    # BuildNormals: unit face normals in double from float32 corners, summed
+    # in float32 at each vertex, then made unit again.
+    p = np.asarray(points, dtype=np.float32).astype(np.float64)
+    face = np.cross(p[index[:, 1]] - p[index[:, 0]], p[index[:, 2]] - p[index[:, 0]])
+    length = np.linalg.norm(face, axis=1)
+    usable = np.isfinite(length) & (length > 0.0)
+    face_unit = (face[usable] / length[usable, None]).astype(np.float32)
+    summed = np.zeros((len(points), 3), dtype=np.float32)
+    for k in range(3):
+        np.add.at(summed, index[usable, k], face_unit)
+    total = summed.astype(np.float64)
+    size = np.linalg.norm(total, axis=1)
+    rebuilt = np.zeros_like(total)
+    ok = np.isfinite(size) & (size > 0.0)
+    rebuilt[ok] = total[ok] / size[ok, None]
+    if not np.all(np.abs(stored - rebuilt.astype(np.float32)) <= tolerance):
+        return False
+    out = []
+    for line in lines:
+        if line.startswith('vn '):
+            continue
+        if line.startswith('f '):
+            line = 'f ' + ' '.join(
+                word.split('/')[0] + ('/' + word.split('/')[1] if word.split('/')[1] else '')
+                for word in line[2:].split()
+            )
+        out.append(line)
+    path.write_text('\n'.join(out) + '\n', encoding='utf-8')
+    return True
+
+
 Box = tuple[float, float, float, float, float, float]  # x0, x1, y0, y1, z0, z1
 CornerKey = tuple[str, str, str]
 FaceRecord = tuple[str | None, list[CornerKey], list[Vec3]]

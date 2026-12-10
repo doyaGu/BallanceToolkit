@@ -69,6 +69,8 @@ class Assets:
         self.out = out
         self.game = elements is not None
         self.resource_records = {}
+        # the game's own meshes, copied as they are
+        self.copied: set[str] = set()
         if elements is not None:
             path = elements / INDEX
             if not path.is_file():
@@ -114,6 +116,8 @@ class Assets:
                 )
             if source.is_file():
                 shutil.copyfile(source, self.out / source.name)
+                if suffix == '.obj':
+                    self.copied.add(source.name)
         self.meshes[kind] = f'{kind}.obj'
 
     @classmethod
@@ -124,6 +128,7 @@ class Assets:
         result = cls.__new__(cls)
         result.out = folder
         result.game = (folder / 'Pillar.obj').is_file()
+        result.copied = set()
         record = folder / 'resources.json'
         result.resource_records = (
             {

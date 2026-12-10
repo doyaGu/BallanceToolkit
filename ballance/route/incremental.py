@@ -13,6 +13,7 @@ import shutil
 from pathlib import Path
 
 from ..core import project
+from ..core.obj import drop_derivable_normals
 
 
 def _chunk_key(stem: str, index: int, name: str) -> tuple[int, str]:
@@ -164,6 +165,11 @@ def write(layout, route, out, elements, previous, writer, shadow_contexts=None):
             + list(sector.rib_files or ([f'ribs{index}.obj'] if (out / f'ribs{index}.obj').is_file() else []))
             + list(sector.railing_files or ([f'railings{index}.obj'] if (out / f'railings{index}.obj').is_file() else []))
         )
+        if index in rebuilt:
+            # before the cache records them, so a reused sector matches
+            for name in written:
+                if (out / name).is_file():
+                    drop_derivable_normals(out / name)
         records.append(
             (
                 str(index),
