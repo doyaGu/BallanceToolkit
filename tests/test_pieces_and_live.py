@@ -13,10 +13,12 @@ from pathlib import Path
 from ballance import cli
 from ballance.core.jsonlines import pointer_lines, pointer_value
 from ballance.live import LivePreview, error_place, serve
+from ballance.trial import clock, in_seconds, piece_name, summarize, trial_lines
 from ballance.route import guide
 from ballance.route.build import build
 from ballance.route.ir.specs import PIECE_CATALOG
 from ballance.extract.scene import load_project
+from ballance.verify.play import Play, Stall
 from ballance.view.web3d import TextureFolder, web_scene
 
 
@@ -122,9 +124,73 @@ class LivePreviewTests(unittest.TestCase):
                     self.assertEqual(len(reply.read()), meta['triangles'] * 3 * 8 * 4)
                 with urllib.request.urlopen(address + 'view3d.js') as reply:
                     self.assertIn(b'class View3D', reply.read())
+                with urllib.request.urlopen(address + 'path.json') as reply:
+                    self.assertEqual(json.load(reply), {'points': [], 'sectors': []})
             finally:
                 server.shutdown()
                 server.server_close()
+
+
+class TestRunTests(unittest.TestCase):
+    def test_a_run_is_told_by_sector_with_its_trouble_spots(self) -> None:
+        trace = [(frame, (float(frame), 0.0, 0.0)) for frame in range(360, 1401, 10)]
+        result = Play(
+            events=[(700, 'Checkpoint reached'), (900, 'Ball Off'), (1400, 'Level_Finish')],
+            stalls=[Stall(500, 650, (5.0, 0.0, 0.0), 3, '400 frames')],
+            missed=[('P_Extra_Point_01', [1.0, 2.0, 3.0], 9.25)],
+            trace=trace,
+            finish_ball='Wood',
+        )
+        summary, path = summarize(result, 1)
+        self.assertTrue(summary['finished'])
+        self.assertEqual(summary['frames'], 1040)
+        self.assertEqual(summary['time'], clock(1040))
+        self.assertEqual([s['frames'] for s in summary['sectors']], [340, 700])
+        self.assertEqual(summary['falls'][0]['sector'], 2)
+        self.assertEqual(summary['falls'][0]['at'], [900.0, 0.0, 0.0])
+        self.assertEqual(summary['stalls'][0]['seconds'], 2.5)
+        self.assertEqual(summary['stalls'][0]['waits'], '6.7 s')
+        self.assertEqual(summary['missed'][0]['near'], 9.2)
+        self.assertEqual(len(path['points']), len(path['sectors']))
+        self.assertEqual(path['points'][-1], [1400.0, 0.0, 0.0])
+        self.assertEqual((path['sectors'][0], path['sectors'][-1]), (1, 2))
+
+    def test_a_trial_reads_as_lines(self) -> None:
+        trial = {
+            'finished': False,
+            'sector': 2,
+            'time': None,
+            'seconds': 3.5,
+            'ball': None,
+            'sectors': [{'sector': 2, 'time': '0:20.0'}],
+            'falls': [
+                {
+                    'time': '0:25.0',
+                    'sector': 3,
+                    'piece': {'name': "sector 3's piece 4", 'kind': 'beam'},
+                }
+            ],
+            'stalls': [],
+            'missed': [],
+        }
+        self.assertEqual(
+            trial_lines(trial),
+            [
+                'trial: did not finish from sector 2 (fell once) (the run took 3.5 s)',
+                '  sector 2   0:20.0',
+                "  fell at 0:25.0 in sector 3, near sector 3's piece 4 (beam)",
+            ],
+        )
+        self.assertEqual(piece_name('/sectors/1/4'), "sector 2's piece 5")
+        self.assertEqual(
+            piece_name('/sectors/3/7/branches/0/route/1'), "sector 4's piece 8, branch 1, piece 2"
+        )
+        self.assertEqual(piece_name('/start'), '/start')
+
+    def test_times_read_as_the_games_clock(self) -> None:
+        self.assertEqual(clock(0), '0:00.0')
+        self.assertEqual(clock(3600 + 30), '1:00.5')
+        self.assertEqual(in_seconds('waiting 120 frames'), 'waiting 2.0 s')
 
 
 class BuildWarningTests(unittest.TestCase):

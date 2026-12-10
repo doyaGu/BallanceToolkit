@@ -47,6 +47,22 @@ void main() {
   vec3 colour = t.rgb * lit + specular * shine * .35;
   o = vec4(mix(background, colour, fade), alpha);
 }`;
+  // The ball's path from a test run: round dots, each its sector's colour.
+  const PATH_VS = `#version 300 es
+in vec3 p; in vec3 c;
+uniform mat4 m; uniform float size;
+out vec3 colour;
+void main() { gl_Position = m * vec4(p, 1.); gl_PointSize = size; colour = c; }`;
+  const PATH_FS = `#version 300 es
+precision mediump float;
+in vec3 colour;
+out vec4 o;
+void main() {
+  vec2 d = gl_PointCoord - .5;
+  float r = dot(d, d);
+  if (r > .25) discard;
+  o = vec4(mix(colour, vec3(1.), r > .16 ? .0 : .25), 1.);
+}`;
   const FOV = 40 * Math.PI / 180;
   const BACKGROUND = [0.106, 0.133, 0.188];
 
@@ -67,12 +83,22 @@ void main() {
         if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(s));
         return s;
       };
-      const program = gl.createProgram();
-      gl.attachShader(program, shader(gl.VERTEX_SHADER, VS));
-      gl.attachShader(program, shader(gl.FRAGMENT_SHADER, FS));
-      gl.linkProgram(program);
-      if (!gl.getProgramParameter(program, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(program));
+      const link = (vs, fs) => {
+        const program = gl.createProgram();
+        gl.attachShader(program, shader(gl.VERTEX_SHADER, vs));
+        gl.attachShader(program, shader(gl.FRAGMENT_SHADER, fs));
+        gl.linkProgram(program);
+        if (!gl.getProgramParameter(program, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(program));
+        return program;
+      };
+      const program = link(VS, FS);
       this.program = program;
+      this.pathProgram = link(PATH_VS, PATH_FS);
+      this.pathU = {m: gl.getUniformLocation(this.pathProgram, 'm'), size: gl.getUniformLocation(this.pathProgram, 'size')};
+      this.pathAttrs = ['p', 'c'].map(k => gl.getAttribLocation(this.pathProgram, k));
+      this.pathVao = gl.createVertexArray();
+      this.pathBuffers = [gl.createBuffer(), gl.createBuffer()];
+      this.pathCount = 0;
       this.u = Object.fromEntries(['m', 'tex', 'hasTex', 'environment', 'diffuse', 'emissive', 'specular',
         'power', 'eye', 'view', 'fade', 'cut', 'background']
         .map(k => [k, gl.getUniformLocation(program, k)]));
@@ -126,6 +152,21 @@ void main() {
         this.redraw();
       };
       image.src = url;
+    }
+
+    /* Shows a path: points as x, y, z triples and colours as r, g, b in 0..1, one a point. */
+    setPath(points, colours) {
+      const gl = this.gl;
+      gl.bindVertexArray(this.pathVao);
+      [points, colours].forEach((data, i) => {
+        gl.bindBuffer(gl.ARRAY_BUFFER, this.pathBuffers[i]);
+        gl.bufferData(gl.ARRAY_BUFFER, data, gl.STATIC_DRAW);
+        gl.enableVertexAttribArray(this.pathAttrs[i]);
+        gl.vertexAttribPointer(this.pathAttrs[i], 3, gl.FLOAT, false, 0, 0);
+      });
+      gl.bindVertexArray(null);
+      this.pathCount = points.length / 3;
+      this.redraw();
     }
 
     /* Frames the whole level from the usual three-quarter view. */
@@ -260,6 +301,15 @@ void main() {
         gl.disable(gl.BLEND);
         gl.depthMask(true);
         pass(false);
+        if (this.pathCount) {
+          gl.useProgram(this.pathProgram);
+          gl.bindVertexArray(this.pathVao);
+          gl.uniformMatrix4fv(this.pathU.m, false, matrix);
+          gl.uniform1f(this.pathU.size, 5 * (window.devicePixelRatio || 1));
+          gl.drawArrays(gl.POINTS, 0, this.pathCount);
+          gl.useProgram(this.program);
+          gl.bindVertexArray(this.vao);
+        }
         gl.enable(gl.BLEND);
         gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
         gl.depthMask(false);

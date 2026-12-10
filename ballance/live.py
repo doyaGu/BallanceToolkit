@@ -23,6 +23,7 @@ from urllib.parse import urlparse
 from .core.jsonlines import pointer_lines, pointer_value
 from .extract.scene import load as load_scene
 from .gallery import SCENERY, piece_places
+from .trial import last_trial
 from .view.web3d import TextureFolder, WebScene, web_scene
 
 MARKER_RISE = 1.0  # markers float this far over the track
@@ -74,6 +75,7 @@ class LivePreview:
             'lines': [],
             'error': None,
             'scene': 0,
+            'trial': None,
         }
 
     @property
@@ -118,7 +120,16 @@ class LivePreview:
             pieces=pieces,
             warnings=warnings,
             scene=self.state['scene'] + 1,
+            trial=None,
         )
+
+    def tried(self) -> None:
+        """Shows the trial last run on the build (ballance.trial), with the ball's
+        path; the path itself is served apart, at /path.json."""
+        trial = last_trial(self.project)
+        if trial is not None:
+            trial = {key: value for key, value in trial.items() if key != 'path'}
+        self._publish(trial=trial)
 
     def _warnings(self, pieces: list[dict[str, Any]]) -> list[dict[str, Any]]:
         """The build's warnings, each with the piece it is about, if any."""
@@ -212,6 +223,10 @@ def serve(preview: LivePreview, port: int) -> tuple[socketserver.TCPServer, str]
                 self._send(body, 'application/json; charset=utf-8')
             elif path == '/view3d.js':
                 self._send((HERE / 'view3d.js').read_bytes(), 'text/javascript; charset=utf-8')
+            elif path == '/path.json':
+                trial = last_trial(preview.project) or {}
+                found = trial.get('path') or {'points': [], 'sectors': []}
+                self._send(json.dumps(found).encode('utf-8'), 'application/json')
             elif path in ('/scene.json', '/scene.bin') and preview.scene is not None:
                 scene = preview.scene
                 if path == '/scene.json':

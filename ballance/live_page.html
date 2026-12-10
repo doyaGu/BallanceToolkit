@@ -83,6 +83,28 @@ aside h2 { margin: 0 0 6px; font-size: 16px; font-weight: 650; }
 #warnings li { margin: 4px 0; overflow-wrap: anywhere; }
 #warnings li button { all: unset; cursor: pointer; color: var(--focus); text-decoration: underline; }
 #warnings li button:focus-visible { outline: 2px solid var(--focus); }
+.result { margin: 12px 0 0; }
+.result strong.finished { color: var(--passed); }
+.result strong.unfinished, .result strong.failed { color: var(--failed); }
+.times { margin-top: 6px; font-size: 14px; border-collapse: collapse; width: auto; }
+.times td { padding: 1px 16px 1px 0; }
+.troubles { list-style: none; margin: 8px 0 0; padding: 0; }
+.troubles button { all: unset; box-sizing: border-box; display: block; width: 100%; padding: 3px 6px;
+  border-radius: 4px; cursor: pointer; font-size: 14px; }
+.troubles button:hover { background: var(--paper); }
+.troubles button:focus-visible { outline: 2px solid var(--focus); }
+.kind { font-weight: 600; }
+.kind.fall { color: var(--failed); }
+.kind.stall { color: var(--review); }
+.kind.missed { color: var(--s4); }
+.trouble { position: absolute; left: 0; top: 0; transform: translate(var(--x), var(--y)) translate(-50%, -50%);
+  width: 20px; height: 20px; padding: 0; border: 2px solid #fff; border-radius: 4px; color: #fff;
+  font: 700 12px/16px system-ui, sans-serif; text-align: center; cursor: pointer; pointer-events: auto; }
+.trouble.fall { background: var(--failed); }
+.trouble.stall { background: var(--review); }
+.trouble.missed { background: var(--s4); border-radius: 50%; }
+.trouble[hidden] { display: none; }
+.trouble[aria-current="true"] { box-shadow: 0 0 0 3px #fff; z-index: 4; }
 a { color: var(--focus); }
 a:hover { text-decoration-thickness: 2px; }
 .where { color: var(--ink-soft); font-size: 14px; overflow-wrap: anywhere; }
@@ -135,6 +157,10 @@ td { padding: 0; }
       <h2 id="warnings-title"></h2>
       <ol id="warning-list"></ol>
     </section>
+    <section id="trial" aria-labelledby="trial-title">
+      <h2 id="trial-title">Trial run</h2>
+      <div id="run-result" aria-live="polite"></div>
+    </section>
     <section id="piece">
       <h2>Pieces</h2>
       <p class="note">Pick a number on the level or in the list to see the piece and open it in your editor.
@@ -159,6 +185,88 @@ const esc = s => String(s).replace(/[&<>"]/g, c => ({'&': '&amp;', '<': '&lt;', 
 const colour = sector => `var(--s${((sector || 1) - 1) % SECTORS + 1})`;
 const clock = new Intl.DateTimeFormat(undefined, {hour: '2-digit', minute: '2-digit', second: '2-digit'});
 const markers = new Map();  // pointer -> button
+let pathKey = '', troubles = [], chosenTrouble = null;
+
+function sectorRGB(sector) {
+  const value = getComputedStyle(document.documentElement).getPropertyValue(`--s${((sector || 1) - 1) % SECTORS + 1}`).trim();
+  const n = parseInt(value.slice(1), 16);
+  return [(n >> 16 & 255) / 255, (n >> 8 & 255) / 255, (n & 255) / 255];
+}
+
+function troubleList(run) {
+  const found = [];
+  for (const f of run.falls || []) found.push({kind: 'fall', glyph: '!', at: f.at, sector: f.sector, piece: f.piece,
+    title: `Fell at ${f.time}`, text: `in sector ${f.sector}`});
+  for (const s of run.stalls || []) found.push({kind: 'stall', glyph: '…', at: s.at, sector: s.sector, piece: s.piece,
+    title: `Stood still ${s.seconds} s at ${s.time}`, text: s.waits ? `waiting ${s.waits}` : `in sector ${s.sector}`});
+  for (const m of run.missed || []) found.push({kind: 'missed', glyph: '★', at: m.at, sector: null, piece: m.piece,
+    title: `Passed ${m.name} by`, text: `${m.near} units away`});
+  return found.map((t, i) => ({...t, id: i}));
+}
+
+function renderRun() {
+  const run = state.trial;
+  troubles = run ? troubleList(run) : [];
+  let html;
+  if (!run) {
+    html = '<p class="note">No trial of this build. <code>ballance dev --try</code> has the autopilot play '
+      + 'each build through and shows here where the ball fell or stopped; <code>ballance try</code> runs one.</p>';
+  } else {
+    const from = run.sector > 1 ? ` from sector ${run.sector}` : '';
+    html = run.finished
+      ? `<p class="result"><strong class="finished">Finished in ${run.time}</strong>${from}`
+        + `${run.ball ? `, as ${esc(run.ball.toLowerCase())}` : ''}.</p>`
+      : `<p class="result"><strong class="unfinished">Did not finish</strong>${from}: `
+        + `${run.falls.length ? `fell ${run.falls.length === 1 ? 'once' : run.falls.length + ' times'}` : 'never reached the balloon'}.</p>`;
+    if (run.sectors.length) {
+      html += '<table class="times"><tbody>' + run.sectors.map(s =>
+        `<tr><td>Sector ${s.sector}</td><td>${s.time}</td></tr>`).join('') + '</tbody></table>';
+    }
+    if (troubles.length) {
+      html += '<ul class="troubles">' + troubles.map(t =>
+        `<li><button type="button" data-trouble="${t.id}"${chosenTrouble === t.id ? ' aria-current="true"' : ''}>`
+        + `<span class="kind ${t.kind}">${esc(t.title)}</span> ${esc(t.text)}`
+        + (t.piece ? `, near ${esc(t.piece.name)} (${esc(t.piece.kind)})` : '') + '</button></li>').join('') + '</ul>';
+    } else {
+      html += '<p class="note">No falls, no long stops and every reward taken.</p>';
+    }
+  }
+  $('run-result').innerHTML = html;
+  makeTroubleMarkers();
+  const key = run ? JSON.stringify([run.frames, run.sector, run.seconds]) : '';
+  if (key !== pathKey) loadPath(key);
+}
+
+async function loadPath(key) {
+  pathKey = key;
+  if (!view) return;
+  const path = key ? await fetch('/path.json', {cache: 'no-store'}).then(r => r.json()) : {points: [], sectors: []};
+  view.setPath(new Float32Array(path.points.flat()), new Float32Array(path.sectors.flatMap(sectorRGB)));
+}
+
+function makeTroubleMarkers() {
+  const layer = $('markers');
+  layer.querySelectorAll('.trouble').forEach(m => m.remove());
+  for (const t of troubles) {
+    const m = document.createElement('button');
+    m.type = 'button';
+    m.className = `trouble ${t.kind}`;
+    m.textContent = t.glyph;
+    m.dataset.trouble = t.id;
+    m.setAttribute('aria-label', `${t.title}, ${t.text}`);
+    if (chosenTrouble === t.id) m.setAttribute('aria-current', 'true');
+    m.onclick = () => chooseTrouble(t.id);
+    layer.appendChild(m);
+  }
+  if (view) view.redraw();
+}
+
+function chooseTrouble(id) {
+  chosenTrouble = id;
+  const t = troubles[id];
+  renderRun();
+  if (t && view) { view.setSector(t.sector); view.lookAt(t.at, 45); }
+}
 
 function openLink(line, text) {
   if (!state.route) return '';
@@ -195,6 +303,7 @@ function render() {
     + '</li>').join('');
 
   makeMarkers();
+  renderRun();
   drawList();
   $('log').textContent = (state.lines || []).join('\n') || 'Nothing built yet.';
   showPiece();
@@ -210,6 +319,7 @@ async function loadScene(version) {
     ]);
     if (!view) view = new View3D($('canvas'), placeMarkers);
     view.load(meta, data, key => `/texture/${key}.png`);
+    if (pathKey) loadPath(pathKey);
     $('empty').hidden = true;
   } catch (e) {
     $('empty').hidden = false;
@@ -253,6 +363,13 @@ function placeMarkers(v) {
     m.style.setProperty('--y', at[1].toFixed(1) + 'px');
     m.classList.toggle('other', v.sector !== null && p.sector !== v.sector);
     placed.push(at);
+  }
+  for (const t of troubles) {
+    const m = document.querySelector(`.trouble[data-trouble="${t.id}"]`);
+    if (!m) continue;
+    const at = v.project(t.at);
+    m.hidden = !at;
+    if (at) { m.style.setProperty('--x', at[0].toFixed(1) + 'px'); m.style.setProperty('--y', at[1].toFixed(1) + 'px'); }
   }
   let close = 0;
   for (let i = 0; i < placed.length; i++) {
@@ -305,6 +422,7 @@ function showPiece() {
 $('warning-list').onclick = e => { const b = e.target.closest('button'); if (b) select(b.dataset.pointer, true); };
 $('list').onclick = e => { const b = e.target.closest('.row'); if (b) select(b.dataset.pointer, true); };
 $('fit').onclick = () => view && view.fit();
+$('run-result').onclick = e => { const b = e.target.closest('button[data-trouble]'); if (b) chooseTrouble(+b.dataset.trouble); };
 $('top').onclick = () => view && view.top();
 document.addEventListener('keydown', e => { if (e.key === 'Escape' && selected) select(null, false); });
 

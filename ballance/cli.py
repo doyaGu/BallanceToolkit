@@ -2105,6 +2105,47 @@ def _configure_dev(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         '--open', action='store_true', help='Open the live preview page in a browser'
     )
+    parser.add_argument(
+        '--try', dest='trial', action='store_true',
+        help='Have the autopilot play each build through and say how it went (as `ballance try`)',
+    )
+
+
+def _configure_try(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        'level', nargs='?', type=Path, default=Path('.'),
+        help="A project folder, or the folder a level was built in (default: here)",
+    )
+    parser.add_argument('--sector', type=int, default=1, help='Start at this sector')
+    parser.add_argument('--nmo', help='Path to nmo CLI (default: your settings)')
+    parser.add_argument('--game', type=Path, help='Ballance installation (default: your settings)')
+    parser.add_argument('--json', action='store_true', help='Print the trial as JSON')
+
+
+def _built_level(path: Path) -> Path:
+    """The folder a project's level is built in, or path itself when it is one."""
+    if (path / 'route_points.json').is_file():
+        return path
+    manifest = _pipeline_manifest(path).resolve()
+    spec = json.loads(manifest.read_text(encoding='utf-8'))
+    return (manifest.parent / spec.get('out', 'build') / 'project').resolve()
+
+
+def _run_try(args: argparse.Namespace) -> int:
+    from . import trial
+
+    project = _built_level(args.level)
+    nmo = _resolve_nmo(args.nmo).executable
+    game = _resolve_game(str(args.game) if args.game else None)
+    reason = trial.unavailable(project, nmo, game)
+    if reason:
+        raise ValueError(reason)
+    found = trial.run_trial(project, nmo, game, args.sector)
+    if args.json:
+        print(json.dumps({key: value for key, value in found.items() if key != 'path'}, indent=2))
+    else:
+        print('\n'.join(trial.trial_lines(found)))
+    return 0 if found['finished'] else 1
 
 
 class _Tee(io.TextIOBase):
@@ -2180,7 +2221,29 @@ def _run_dev(args: argparse.Namespace) -> int:
             except Exception as exc:  # the level built; only its picture did not
                 print(f'warning: live preview: {exc}', file=sys.stderr, flush=True)
                 live.failed(f'the level built, but its preview could not be drawn: {exc}')
+        if args.trial:
+            try_build()
         return True
+
+    def try_build() -> None:
+        from . import trial
+
+        project = out_dir / 'project'
+        nmo = _resolve_nmo(args.nmo).executable
+        game = _resolve_game(str(args.game) if args.game else None)
+        reason = trial.unavailable(project, nmo, game)
+        if reason:
+            print(f'trial: {reason}', flush=True)
+            return
+        print('trial: the autopilot is playing it through...', flush=True)
+        try:
+            found = trial.run_trial(project, nmo, game)
+        except (RuntimeError, ValueError, OSError) as exc:
+            print(f'trial: the run stopped: {exc}', file=sys.stderr, flush=True)
+            return
+        print('\n'.join(trial.trial_lines(found)), flush=True)
+        if live is not None:
+            live.tried()
 
     def play() -> subprocess.Popen:
         studio.stop_player(player)
@@ -2432,6 +2495,10 @@ for _cmd in (
     CliCommand(
         'dev', 'Rebuild a project on every save, with previews and optionally a play window',
         _configure_dev, _run_dev,
+    ),
+    CliCommand(
+        'try', 'Have the autopilot play a built level through and say where it went wrong',
+        _configure_try, _run_try,
     ),
     CliCommand(
         'install', 'Put a packed level into the game, as a custom map or over an original',
