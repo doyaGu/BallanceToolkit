@@ -127,8 +127,8 @@ Two more boundaries sit outside the package:
 
 ## Requirements
 
-- Python 3.10 or newer with NumPy and Pillow (`pip install -e .`; `.[learn]`
-  adds PyTorch for the autoplay learner).
+- Python 3.11 or newer with NumPy and Pillow. `.[learn]` adds PyTorch for the
+  autoplay learner.
 - A libnmo build. The `nmo` CLI is required. A shared build
   (`-DNMO_BUILD_SHARED=ON`) adds the in-process bridge and is much faster.
   Native play needs a build with IVP physics, and the search pool needs
@@ -136,16 +136,77 @@ Two more boundaries sit outside the package:
 - The Ballance game files, for anything that plays levels or extracts from
   them.
 
-Point the tools at libnmo with `NMO` (the CLI). They find the library and the
-Virtools tables beside it; `NMO_LIBRARY`, `NMO_DATA_DIR` and `LIBNMO_ROOT`
-override that. `python3 -m ballance doctor` reports what it found.
+## Quick start
 
 ```sh
-export NMO=/path/to/libnmo-build/cli/nmo BALLANCE=/path/to/Ballance
-python3 -m ballance doctor
-python3 -m ballance --help
+pip install -e .                                  # installs the `ballance` command
+ballance config set nmo /path/to/libnmo-build/cli/nmo
+ballance config set game /path/to/Ballance
+ballance doctor --fix                             # checks everything, extracts the game meshes once
+ballance completion                               # how to turn on Tab completion (zsh, bash)
+
+ballance new my-level                             # route.json + pipeline.json
+cd my-level
+ballance dev --try                                # rebuilds on every save, plays each build through
+ballance install build/my-level.nmo               # into the mod loader's maps (or --slot N)
 ```
 
+`ballance dev` rebuilds the level, packs `build/<name>.nmo`, checks it and
+renders previews each time a project file changes, and keeps watching when an
+edit breaks the build. It serves a live preview at `http://127.0.0.1:8765/`
+(`--open` opens it, `--no-serve` leaves it out): the level in 3D, lit and
+textured as the game draws it, with every piece numbered and coloured by
+sector. Drag to turn it, right-drag to pan, scroll to zoom. Picking a piece
+shows its JSON and opens `route.json` at its line; a failed build shows its
+error and the line of the piece it names, and each warning links to the
+piece it is about. `route.json` points at a JSON Schema in `.ballance/`,
+so editors such as VS Code complete piece kinds and their fields. A route
+error names the sector and piece, and a misspelled kind names the one it
+probably meant.
+
+`ballance try` has the autopilot play a built level through without a
+window, about ten seconds for a seven-sector level, and prints the time to
+each checkpoint and to the balloon and where the ball fell, stood still or
+passed a reward by, each with the piece it was nearest (`--sector N` starts
+later, `--json` prints it whole; it exits 1 when the level was not
+finished). `ballance dev --try` does it after every build, and the live
+preview draws the ball's path and marks those places on the level.
+
+`ballance pieces` lists every piece a route can lay, `ballance pieces lift`
+describes one with its fields and an example, and
+`ballance pieces --gallery pieces/ --open` builds every example and draws it
+on one page, to browse and copy from; each opens in 3D as well.
+
+Settings are looked up in this order: a command's flag (`--nmo`, `--game`,
+`--elements`), then the environment (`NMO`, `BALLANCE`,
+`BALLANCE_ELEMENTS_DIR`), then `ballance.toml` in the project or a folder
+above it, then your settings file (`ballance config path`). `ballance config`
+shows each value and where it came from. The library and the Virtools tables
+are found beside the CLI; `NMO_LIBRARY`, `NMO_DATA_DIR` and `LIBNMO_ROOT`
+override that. `BALLANCE_DEBUG=1` shows the traceback behind an error.
+
+Any level, original or custom, can be looked at and changed without a
+project. `LEVEL` is an original's number, a `.nmo` file or a project folder:
+
+```sh
+ballance info 3                                   # sectors, what each holds, markers, textures, problems
+ballance textures LEVEL --export pngs/            # every texture as a PNG
+ballance textures LEVEL --set Floor_Side=me.png -o out.nmo
+ballance edit LEVEL -o out.nmo --rename P_Box_01=P_Box_09 --move P_Box_09=10,0,4 --sector P_Box_09=2
+ballance compare 3 out.nmo                        # what changed, object by object (--raw: every field)
+```
+
+`info` reports what the game itself would not: elements in no sector (the
+game never brings them in), marker counts that do not fit the sectors, and
+textures that name files the game lacks. `edit` applies its edits in order
+to a copy and names any problem the edits introduced.
+
+Every tool is a `ballance` subcommand. `ballance --help` lists them, and
+`ballance <command> -h` explains one. Besides building, checking and solving,
+the toolkit includes `play`, `seek`, `analyze`, `view`, `elements` and
+`resources`. Scripts under `scripts/` still run on their own.
+
+[docs/map-making.md](docs/map-making.md) walks through making a first level.
 See [docs/ballance-level-builder.md](docs/ballance-level-builder.md) for
 building a level, and [editor/README.md](editor/README.md) for the editor.
 
