@@ -77,6 +77,10 @@ class Layout:
         self.sector_starts: list[dict] = []
         self.points: list[list[float]] = [list(self.start)]
         self.warnings: list[str] = []
+        # the JSON pointer of each warning's piece (None when it names none), in step
+        self.warning_pointers: list[str | None] = []
+        self.laying: str | None = None  # the pointer of the piece being laid
+        self.piece_pointers: dict[tuple[int, int], str] = {}  # (sector, number) -> pointer
         self.floors: Floors | None = None  # the grid the track is on
         self.parts: list[Part] = []  # what each piece laid, in turn
         self.connections = []
@@ -164,6 +168,7 @@ class Layout:
                         f'sector {index}, piece {number} '
                         f'[{piece.origin.entity_id} at {piece.origin.pointer}]: {error}'
                     ) from error
+                self.piece_pointers[(index, number)] = piece.origin.pointer
                 what = _piece_kind(piece)
                 claimed = self._claim(index, what, sector, track)
                 claimed.index, claimed.origin = number, piece.origin
@@ -722,6 +727,7 @@ class Layout:
 
     def warn(self, message: str) -> None:
         self.warnings.append(message)
+        self.warning_pointers.append(self.laying)
 
     @staticmethod
     def open(floors: Floors, p: Point, d: Heading, width: float = NARROW) -> None:

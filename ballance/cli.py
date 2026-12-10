@@ -635,7 +635,16 @@ def _run_pipeline(args: argparse.Namespace) -> int:
         nmo=nmo,
         quiet_stdout=True,
     )
-    stages['build'] = {'manifest': str(manifest_path), 'dir': str(build_dir)}
+    warnings_file = build_dir / 'build_warnings.json'
+    stages['build'] = {
+        'manifest': str(manifest_path),
+        'dir': str(build_dir),
+        'warnings': (
+            len(json.loads(warnings_file.read_text(encoding='utf-8')))
+            if warnings_file.is_file()
+            else 0
+        ),
+    }
 
     packed_path: Path | None = None
     if spec.get('pack'):
@@ -908,6 +917,9 @@ def _pipeline_lines(stages: dict[str, Any], status: str, base: Path) -> list[str
     for name, stage in stages.items():
         if name == 'build':
             detail = _shown(stage['dir'], base)
+            if stage.get('warnings'):
+                count = stage['warnings']
+                detail += f" ({count} warning{'s' if count != 1 else ''}, printed above)"
         elif name == 'pack':
             detail = (
                 f"{_shown(stage['output'], base)} ({stage['size_bytes'] // 1024} KB, "

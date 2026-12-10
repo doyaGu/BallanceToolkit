@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import json
+import re
 import sys
 from pathlib import Path
 
@@ -123,6 +124,24 @@ def write_sector(
         for path in sector.railings:
             railing(mesh, path)
         sector.railing_files = _write_chunked([mesh], 'railings', index, out)
+
+
+NAMES_A_PIECE = re.compile(r"sector (\d+)'s piece (\d+)")
+WARNINGS_FILE = 'build_warnings.json'
+
+
+def write_warnings(out: Path, layout: Layout, conflicts: list[str]) -> None:
+    """The build's warnings with the JSON pointer of the piece each is about,
+    for previews to put them on the map."""
+    found = [
+        {'message': message, 'pointer': pointer}
+        for message, pointer in zip(layout.warnings, layout.warning_pointers)
+    ]
+    for message in conflicts:
+        named = NAMES_A_PIECE.search(message)
+        key = (int(named.group(1)), int(named.group(2))) if named else None
+        found.append({'message': message, 'pointer': layout.piece_pointers.get(key)})
+    (out / WARNINGS_FILE).write_text(json.dumps(found, indent=2) + '\n', encoding='utf-8')
 
 
 def build(
@@ -347,6 +366,7 @@ def _build(
     conflicts = clashes(layout, assets)
     for message in conflicts:
         print(f'warning: {message}', file=sys.stderr)
+    write_warnings(out, layout, conflicts)
     prune_unused_floor_materials(manifest, out)
     (out / 'manifest.json').write_text(json.dumps(manifest, indent=2) + '\n', encoding='utf-8')
     (out / 'route_points.json').write_text(json.dumps(layout.points) + '\n', encoding='utf-8')

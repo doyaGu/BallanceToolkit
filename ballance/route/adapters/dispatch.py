@@ -59,10 +59,17 @@ def piece_kind_error(piece: dict, kinds: list[str]) -> str:
 
 
 def lay_piece(layout: Any, sector: int, part: Sector, piece: dict, track: Track) -> None:
-    context = placement.begin(layout, part, piece, track)
-    _lay_piece(layout, sector, part, piece, track)
-    track.slope = ports.grid_slope(piece) if track.free_port is None else track.free_port.slope
-    placement.finish(layout, piece, track, context)
+    # warnings raised while it is laid belong to this piece (see Layout.warn)
+    outer = getattr(layout, 'laying', None)
+    origin = getattr(piece, 'origin', None)
+    layout.laying = getattr(origin, 'pointer', None) or outer
+    try:
+        context = placement.begin(layout, part, piece, track)
+        _lay_piece(layout, sector, part, piece, track)
+        track.slope = ports.grid_slope(piece) if track.free_port is None else track.free_port.slope
+        placement.finish(layout, piece, track, context)
+    finally:
+        layout.laying = outer
 
 
 def _lay_piece(layout: Any, sector: int, part: Sector, piece: dict, track: Track) -> None:
