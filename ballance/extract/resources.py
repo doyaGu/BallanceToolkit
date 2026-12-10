@@ -126,27 +126,64 @@ def export_elements(levels: elements.Levels, out: Path) -> dict[str, str]:
     return found
 
 
+def stale_resources(folder: Path) -> list[str]:
+    """The resources whose description changed since folder was extracted."""
+    try:
+        records = json.loads((folder / INDEX).read_text(encoding='utf-8'))['resources']
+    except (OSError, ValueError, KeyError, TypeError):
+        return ['the index']
+    described = catalog()
+    return sorted(
+        name
+        for name, record in records.items()
+        if name in described
+        and isinstance(record, dict)
+        and record.get('description_sha256') != identity(described[name])
+    )
+
+
 def cached_elements(game: Path, nmo, log=print) -> Path:
-    """The game's element meshes, extracted into the cache the first time they are needed."""
+    """The game's element meshes, extracted into the cache the first time they
+    are needed, and again when this toolkit describes some of them differently."""
     folder = game_cache_dir(game, 'elements')
+    stale: list[str] = []
     if (folder / INDEX).is_file():
-        return folder
+        stale = stale_resources(folder)
+        if not stale:
+            return folder
     levels = elements.Levels(game, nmo)
     if not levels.files:
         raise FileNotFoundError(f"no Level_*.NMO under {game / '3D Entities' / 'Level'}")
-    log(f'extracting the game meshes once into {folder}')
+    replaced = sorted(
+        path.name for path in levels.files if path.with_name(path.name + '.orig').is_file()
+    )
+    if stale and replaced:
+        # the meshes come from the original levels, and these are custom ones now
+        raise RuntimeError(
+            f'the cached game meshes are out of date ({", ".join(stale)} changed), but '
+            f'{", ".join(replaced)} {"is" if len(replaced) == 1 else "are"} replaced by a custom '
+            'level: `ballance install --restore N` puts the original back, then build again'
+        )
+    if stale:
+        log(f'extracting the game meshes again into {folder} ({", ".join(stale)} changed)')
+    else:
+        log(f'extracting the game meshes once into {folder}')
     folder.parent.mkdir(parents=True, exist_ok=True)
     staging = Path(tempfile.mkdtemp(prefix='.elements-', dir=folder.parent))
+    retired = folder.with_name(f'{staging.name}-old')
     try:
         export_elements(levels, staging)
         if not (staging / INDEX).is_file():
             raise RuntimeError(f'extracting the game meshes from {game} wrote no {INDEX}')
+        if stale:
+            folder.rename(retired)
         try:
             staging.rename(folder)
         except OSError:
             if not (folder / INDEX).is_file():  # another run finished first otherwise
                 raise
     finally:
-        if staging.exists():
-            shutil.rmtree(staging, ignore_errors=True)
+        for leftover in (staging, retired):
+            if leftover.exists():
+                shutil.rmtree(leftover, ignore_errors=True)
     return folder
