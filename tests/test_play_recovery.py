@@ -31,7 +31,7 @@ class RecoveryTests(unittest.TestCase):
             path, log = Path(tmp) / 'physics.csv', Path(tmp) / 'run.log'
 
             def write(missing=None, respawn=True, gap=False):
-                with path.open('w', newline='') as f:
+                with path.open('w', newline='', encoding='utf-8') as f:
                     w = csv.writer(f)
                     w.writerow(['frame', 'id', 'name', *[f'm{k}' for k in range(16)]])
                     for frame in range(21, 51):
@@ -65,7 +65,9 @@ class RecoveryTests(unittest.TestCase):
                                 ]
                             )
 
-            log.write_text('[20]  Send Message#12 sends "Ball Off" to All_Gameplay#22\n')
+            log.write_text(
+                '[20]  Send Message#12 sends "Ball Off" to All_Gameplay#22\n', encoding='utf-8'
+            )
             write()
             r = plates(path, log, trace, instance, recipe, [0, 0, 0], 'Stone')
             self.assertEqual(r['status'], 'passed')
@@ -83,7 +85,7 @@ class RecoveryTests(unittest.TestCase):
                 plates(path, log, trace, instance, recipe, [0, 0, 0], 'Stone')['status'], 'failed'
             )
             write()
-            log.write_text('')
+            log.write_text('', encoding='utf-8')
             self.assertEqual(
                 plates(path, log, trace, instance, recipe, [0, 0, 0], 'Stone')['status'], 'failed'
             )

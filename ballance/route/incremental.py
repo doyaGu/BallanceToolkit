@@ -87,11 +87,11 @@ def write(layout, route, out, elements, previous, writer, shadow_contexts=None):
     reason = 'No matching, intact sector cache.'
     if previous is not None:
         try:
-            record = json.loads((previous / 'build_info.json').read_text())
+            record = json.loads((previous / 'build_info.json').read_text(encoding='utf-8'))
             if record['files'].get('sector_cache.json') == project.digest(
                 previous / 'sector_cache.json'
             ):
-                cache = json.loads((previous / 'sector_cache.json').read_text())
+                cache = json.loads((previous / 'sector_cache.json').read_text(encoding='utf-8'))
         except (OSError, ValueError, KeyError):
             pass
     records, reused, rebuilt = [], [], []

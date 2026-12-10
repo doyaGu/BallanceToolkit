@@ -26,7 +26,7 @@ class MaterialTests(unittest.TestCase):
                         ]
                     }
                 )
-            )
+            , encoding='utf-8')
             materials = Materials(root)
             entry = materials.catalog(project)[0]
             self.assertFalse(entry['texture_missing'])
@@ -48,7 +48,7 @@ class MaterialTests(unittest.TestCase):
                         ]
                     }
                 )
-            )
+            , encoding='utf-8')
             materials = Materials(root)
             self.assertTrue(all(v['texture_missing'] for v in materials.catalog(root)))
             with self.assertRaises(ValueError):

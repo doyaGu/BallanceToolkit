@@ -239,7 +239,15 @@ def render_headless_shot(
                 BALLS,
             ]
         cmd.append(str(base))
-        res = subprocess.run(cmd, cwd=game, capture_output=True, text=True, check=False)
+        res = subprocess.run(
+            cmd,
+            cwd=game,
+            capture_output=True,
+            text=True,
+            check=False,
+            encoding='utf-8',
+            errors='replace',
+        )
         if res.returncode != 0:
             raise RuntimeError(
                 f'headless render failed (rc={res.returncode}): {res.stderr.strip()}'
@@ -356,7 +364,9 @@ def evaluate_shadow_differential(
     subj = np.asarray(subject_rgb, dtype=np.float32)
     ref = np.asarray(shadow_off_rgb, dtype=np.float32)
     if subj.shape != ref.shape or subj.ndim != 3 or subj.shape[2] < 3:
-        raise ValueError(f'Expected matching (H, W, 3+) RGB arrays, got {subj.shape} vs {ref.shape}')
+        raise ValueError(
+            f'Expected matching (H, W, 3+) RGB arrays, got {subj.shape} vs {ref.shape}'
+        )
 
     delta = np.abs(subj[:, :, :3] - ref[:, :, :3]).max(axis=2)
     disjoint_upper = upper_mask & (~lower_mask)
@@ -430,7 +440,11 @@ def _save_diff_sheet(
     sheet = Image.new('RGB', (w * 3 + 16, h + 24), (16, 16, 20))
     draw = ImageDraw.Draw(sheet)
     for idx, (title, panel) in enumerate(
-        (('Subject (Shadow On)', panel_a), ('Reference (Shadow Off)', panel_b), ('Diff x4 + ROIs', panel_c))
+        (
+            ('Subject (Shadow On)', panel_a),
+            ('Reference (Shadow Off)', panel_b),
+            ('Diff x4 + ROIs', panel_c),
+        )
     ):
         ox = idx * (w + 8)
         draw.text((ox + 6, 4), title, fill=(230, 230, 230))

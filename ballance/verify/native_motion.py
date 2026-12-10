@@ -145,7 +145,7 @@ def probe(name, game, out, nmo, frames=1600, *, recovery=False):
         str(out / 'physics.csv'),
         str(base),
     ]
-    with (out / 'runtime.log').open('w') as log:
+    with (out / 'runtime.log').open('w', encoding='utf-8') as log:
         subprocess.run(
             command,
             cwd=game,
@@ -154,7 +154,7 @@ def probe(name, game, out, nmo, frames=1600, *, recovery=False):
             timeout=max(120, frames // 15 + 60),
             check=True,
         )
-    with (out / 'steer.csv').open() as stream:
+    with (out / 'steer.csv').open(encoding='utf-8') as stream:
         first_pose = next(csv.DictReader(stream), None)
     spawn_observed = bool(
         first_pose

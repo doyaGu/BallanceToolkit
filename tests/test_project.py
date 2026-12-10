@@ -21,10 +21,10 @@ class ProjectTests(unittest.TestCase):
             folder = Path(tmp) / 'level'
             build(self.route, folder, None, 'Before')
             before = {p: project.digest(folder / p) for p in project.inputs(folder)}
-            (folder / 'validation.json').write_text('{"status":"passed"}')
+            (folder / 'validation.json').write_text('{"status":"passed"}', encoding='utf-8')
 
             def fail(sector, index, staged):
-                (staged / 'sector1.obj').write_text('incomplete')
+                (staged / 'sector1.obj').write_text('incomplete', encoding='utf-8')
                 raise OSError('injected write failure')
 
             with patch('ballance.route.build.write_sector', side_effect=fail):
@@ -33,7 +33,8 @@ class ProjectTests(unittest.TestCase):
             self.assertEqual({p: project.digest(folder / p) for p in before}, before)
             self.assertEqual(project.inspect(folder)['status'], 'failed')
             self.assertEqual(
-                json.loads((folder / 'validation.json').read_text())['status'], 'superseded'
+                json.loads((folder / 'validation.json').read_text(encoding='utf-8'))['status'],
+                'superseded',
             )
             self.assertFalse(list(Path(tmp).glob('.level.build-*')))
             build(self.route, folder, None, 'Recovered')
@@ -44,7 +45,7 @@ class ProjectTests(unittest.TestCase):
             folder = Path(tmp) / 'level'
             build(self.route, folder, None, 'Before')
             (folder / 'panorama.png').write_bytes(b'previous picture')
-            (folder / 'steer.csv').write_text('previous trajectory')
+            (folder / 'steer.csv').write_text('previous trajectory', encoding='utf-8')
             previous_id = project.inspect(folder)['build_id']
             build(self.route, folder, None, 'After')
             self.assertFalse((folder / 'panorama.png').exists())
@@ -52,7 +53,10 @@ class ProjectTests(unittest.TestCase):
             history = next((folder / '.history').glob('*/panorama.png')).parent
             self.assertEqual((history / 'panorama.png').read_bytes(), b'previous picture')
             self.assertEqual(
-                json.loads((history / project.BUILD_RECORD).read_text())['build_id'], previous_id
+                json.loads((history / project.BUILD_RECORD).read_text(encoding='utf-8'))[
+                    'build_id'
+                ],
+                previous_id,
             )
             # A further rebuild retains flat history, including the oldest image.
             build(self.route, folder, None, 'Third')
@@ -63,7 +67,7 @@ class ProjectTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             folder = Path(tmp) / 'level'
             build(self.route, folder, None, 'Before')
-            (folder / 'keep.txt').write_text('previous generation')
+            (folder / 'keep.txt').write_text('previous generation', encoding='utf-8')
             before = (folder / 'manifest.json').read_bytes()
             history = sorted(p.name for p in (folder / '.history').iterdir())
             rename = Path.rename
@@ -77,7 +81,9 @@ class ProjectTests(unittest.TestCase):
                 with self.assertRaisesRegex(OSError, 'publish'):
                     build(self.route, folder, None, 'After')
             self.assertEqual((folder / 'manifest.json').read_bytes(), before)
-            self.assertEqual((folder / 'keep.txt').read_text(), 'previous generation')
+            self.assertEqual(
+                (folder / 'keep.txt').read_text(encoding='utf-8'), 'previous generation'
+            )
             self.assertEqual(sorted(p.name for p in (folder / '.history').iterdir()), history)
             self.assertEqual(project.inspect(folder)['status'], 'failed')
 
@@ -100,13 +106,14 @@ class ProjectTests(unittest.TestCase):
             folder, source = Path(tmp) / 'level', Path(tmp) / 'source.json'
             build(self.route, folder, None, 'Before')
             before = (folder / 'sector1.obj').read_bytes()
-            (folder / 'validation.json').write_text('{"status":"passed"}')
-            source.write_text('{invalid JSON')
+            (folder / 'validation.json').write_text('{"status":"passed"}', encoding='utf-8')
+            source.write_text('{invalid JSON', encoding='utf-8')
             with self.assertRaises(ValueError):
                 build(source, folder, None, 'After')
             self.assertEqual((folder / 'sector1.obj').read_bytes(), before)
             self.assertEqual(
-                json.loads((folder / 'validation.json').read_text())['status'], 'superseded'
+                json.loads((folder / 'validation.json').read_text(encoding='utf-8'))['status'],
+                'superseded',
             )
 
     def test_failed_rollback_retains_recovery_files(self):
@@ -158,9 +165,9 @@ class ProjectTests(unittest.TestCase):
             folder = Path(tmp) / 'level'
             build(self.route, folder, None, 'Probe')
             path = folder / project.BUILD_RECORD
-            record = json.loads(path.read_text())
+            record = json.loads(path.read_text(encoding='utf-8'))
             record['warnings'] = ['changed']
-            path.write_text(json.dumps(record))
+            path.write_text(json.dumps(record), encoding='utf-8')
             self.assertIn(project.BUILD_RECORD, project.inspect(folder)['changed'])
             self.assertEqual(evidence.inspect(folder / 'missing.png')['status'], 'unavailable')
 

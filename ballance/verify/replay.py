@@ -21,7 +21,7 @@ BALL_NAMES = ('Ball_Wood', 'Ball_Stone', 'Ball_Paper')
 def read_inputs(path):
     """Keep the reference controller's actual keys, with absolute frame indices."""
     result = {}
-    with path.open(newline='') as stream:
+    with path.open(newline='', encoding='utf-8') as stream:
         for row in csv.DictReader(stream):
             frame = int(row['frame'])
             if frame in result or any(row[key] not in ('0', '1') for key in KEYS):
@@ -66,7 +66,7 @@ def run_control(command, folder, game, inputs, snapshots):
     requested = set(snapshots)
     observations = []
     deadline = time.monotonic() + 180
-    with (folder / 'runtime.log').open('w') as log:
+    with (folder / 'runtime.log').open('w', encoding='utf-8') as log:
         process = subprocess.Popen(
             command,
             cwd=game,
@@ -197,14 +197,16 @@ def run_control(command, folder, game, inputs, snapshots):
                 process.communicate()
             if reader_thread is not None:
                 reader_thread.join(timeout=1.0)
-    (folder / 'observations.json').write_text(json.dumps(observations, indent=2) + '\n')
+    (folder / 'observations.json').write_text(
+        json.dumps(observations, indent=2) + '\n', encoding='utf-8'
+    )
 
 
 def ball_trace(folder):
     """Convert after-step physics poses to the next frame's pre-input ball trace."""
     with (
-        (folder / 'physics.csv').open(newline='') as stream,
-        (folder / 'steer.csv').open('w', newline='') as target,
+        (folder / 'physics.csv').open(newline='', encoding='utf-8') as stream,
+        (folder / 'steer.csv').open('w', newline='', encoding='utf-8') as target,
     ):
         writer = csv.writer(target)
         writer.writerow(['frame', 'x', 'y', 'z', 'object_id', 'object_name'])
@@ -221,13 +223,13 @@ def ball_trace(folder):
 
 def death_frames(folder, first):
     frames = set()
-    for line in (folder / 'runtime.log').read_text(errors='replace').splitlines():
+    for line in (folder / 'runtime.log').read_text(errors='replace', encoding='utf-8').splitlines():
         match = SENT.match(line)
         if match and match[2] == 'Ball Off':
             frames.add(int(match[1]))
     observations = folder / 'observations.json'
     if observations.exists():
-        for state in json.loads(observations.read_text()):
+        for state in json.loads(observations.read_text(encoding='utf-8')):
             if state['gameplay']['deaths']:
                 frames.add(state['gameplay']['death_frame'])
     return sorted(frame for frame in frames if frame >= first)

@@ -43,7 +43,7 @@ class ReplayTests(unittest.TestCase):
     def test_death_snapshots_cut_off_landing_success_after_a_retry(self):
         with tempfile.TemporaryDirectory() as temporary:
             folder = Path(temporary)
-            (folder / 'runtime.log').write_text('')
+            (folder / 'runtime.log').write_text('', encoding='utf-8')
             (folder / 'observations.json').write_text(
                 json.dumps(
                     [
@@ -51,8 +51,8 @@ class ReplayTests(unittest.TestCase):
                         {'frame': 450, 'gameplay': {'deaths': 2, 'death_frame': 390}},
                     ]
                 )
-            )
-            with (folder / 'steer.csv').open('w', newline='') as stream:
+            , encoding='utf-8')
+            with (folder / 'steer.csv').open('w', newline='', encoding='utf-8') as stream:
                 writer = csv.writer(stream)
                 writer.writerow(['frame', 'x', 'y', 'z', 'object_id', 'object_name'])
                 for frame in range(370, 450):
@@ -77,7 +77,7 @@ class ReplayTests(unittest.TestCase):
     def test_physics_ball_trace_preserves_identity_gaps_and_frame_boundary(self):
         with tempfile.TemporaryDirectory() as temporary:
             folder = Path(temporary)
-            with (folder / 'physics.csv').open('w', newline='') as stream:
+            with (folder / 'physics.csv').open('w', newline='', encoding='utf-8') as stream:
                 writer = csv.writer(stream)
                 writer.writerow(['frame', 'id', 'name', *[f'm{k}' for k in range(16)]])
                 for frame, name in (
@@ -87,7 +87,7 @@ class ReplayTests(unittest.TestCase):
                 ):
                     writer.writerow([frame, 7, name, *([0] * 12), 1, 2, 3, 1])
             ball_trace(folder)
-            with (folder / 'steer.csv').open() as stream:
+            with (folder / 'steer.csv').open(encoding='utf-8') as stream:
                 rows = list(csv.DictReader(stream))
             self.assertEqual([r['frame'] for r in rows], ['11', '13'])
             self.assertEqual([r['object_name'] for r in rows], ['Ball_Wood', 'Ball_Paper'])

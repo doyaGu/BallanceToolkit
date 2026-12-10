@@ -55,7 +55,7 @@ class AssemblyMotionTests(unittest.TestCase):
             path = Path(tmp) / 'trace.csv'
 
             def write(second):
-                with path.open('w', newline='') as f:
+                with path.open('w', newline='', encoding='utf-8') as f:
                     w = csv.writer(f)
                     w.writerow(['frame', 'id', 'name', *[f'm{k}' for k in range(16)]])
                     w.writerow([1, 42, body, *matrix])
@@ -85,7 +85,7 @@ class AssemblyMotionTests(unittest.TestCase):
         matrix[12:15] = place(matrix[12:15], (30, 20, 50), 0)
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / 'trace.csv'
-            with path.open('w', newline='') as f:
+            with path.open('w', newline='', encoding='utf-8') as f:
                 w = csv.writer(f)
                 w.writerow(['frame', 'id', 'name', *[f'm{k}' for k in range(16)]])
                 w.writerow([1, 42, name, *matrix])

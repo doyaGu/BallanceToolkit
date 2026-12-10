@@ -188,11 +188,11 @@ def run_shortcuts(source, specification, out, nmo, game):
         or resource_check(source, game)['status'] == 'failed'
     ):
         raise ValueError('shortcut source or native resources are stale; rebuild first')
-    layout = Layout(json.loads((source / 'route.json').read_text()))
-    cuts = compile_shortcuts(json.loads(specification.read_text()), layout)
+    layout = Layout(json.loads((source / 'route.json').read_text(encoding='utf-8')))
+    cuts = compile_shortcuts(json.loads(specification.read_text(encoding='utf-8')), layout)
     level = project.pack(source, nmo)
     base = base_for(source, nmo, 1)
-    contracts = json.loads((source / 'gameplay_contracts.json').read_text())
+    contracts = json.loads((source / 'gameplay_contracts.json').read_text(encoding='utf-8'))
     dependencies = [
         specification,
         Path(nmo.executable),
@@ -258,7 +258,7 @@ def run_shortcuts(source, specification, out, nmo, game):
                 'harness_sha256': project.digest(base),
             },
         )
-        with (folder / 'run.log').open('w') as log:
+        with (folder / 'run.log').open('w', encoding='utf-8') as log:
             subprocess.run(
                 command, cwd=game, stdout=log, stderr=subprocess.STDOUT, check=True, timeout=240
             )

@@ -14,7 +14,7 @@ from ballance.route.build import build
 
 
 def read(path):
-    return json.loads(path.read_text())
+    return json.loads(path.read_text(encoding='utf-8'))
 
 
 ROUTE = {
@@ -51,10 +51,10 @@ class IncrementalTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             out = Path(tmp) / 'level'
             build(ROUTE, out, None, 'Test')
-            (out / 'sector2.obj').write_text('broken')
+            (out / 'sector2.obj').write_text('broken', encoding='utf-8')
             build(ROUTE, out, None, 'Test', incremental=True)
             self.assertEqual(read(out / 'rebuild.json')['rebuilt_sectors'], [2])
-            self.assertIn('v ', (out / 'sector2.obj').read_text())
+            self.assertIn('v ', (out / 'sector2.obj').read_text(encoding='utf-8'))
             tools = project.tools_identity()
             with patch(
                 'ballance.core.project.tools_identity', return_value=tools | {'new': 'version'}

@@ -27,7 +27,7 @@ def runtime_inventory(nmo, template):
             path = next(folder.glob(f'*_{mesh_id}.obj'))
             points = [
                 tuple(map(float, line.split()[1:4]))
-                for line in path.read_text().splitlines()
+                for line in path.read_text(encoding='utf-8').splitlines()
                 if line.startswith('v ')
             ]
             bodies.append(
@@ -50,7 +50,7 @@ def export_resources(levels, out, names=None):
     out.mkdir(parents=True, exist_ok=True)
     existing = out / INDEX
     records = (
-        json.loads(existing.read_text())
+        json.loads(existing.read_text(encoding='utf-8'))
         if existing.is_file()
         else {'schema_version': 1, 'resources': {}}
     )

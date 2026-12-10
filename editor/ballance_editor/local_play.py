@@ -63,7 +63,7 @@ class LocalPlay:
                 if path.exists():
                     heights.extend(
                         (entry['box'] if isinstance(entry, dict) else entry)[2]
-                        for entry in json.loads(path.read_text())[key]
+                        for entry in json.loads(path.read_text(encoding='utf-8'))[key]
                     )
             self.minimum_y = min(heights, default=0) - 32
             self.bounds_revision = self.session.revision()
@@ -152,14 +152,14 @@ class LocalPlay:
         folder = self.session.current
         if not all((folder / name).exists() for name in ('manifest.json', 'route_sectors.json')):
             return []
-        manifest = json.loads((folder / 'manifest.json').read_text())
+        manifest = json.loads((folder / 'manifest.json').read_text(encoding='utf-8'))
         markers = {
             o['name']: o['transform']['position']
             for scene in manifest['scenes']
             for o in scene['objects']
             if o['name'].startswith('PR_Resetpoint_')
         }
-        sectors = json.loads((folder / 'route_sectors.json').read_text())
+        sectors = json.loads((folder / 'route_sectors.json').read_text(encoding='utf-8'))
         return [
             {
                 'sector': i,
@@ -263,9 +263,9 @@ class LocalPlay:
             item = next(
                 (
                     i
-                    for i in json.loads((session.current / 'resources.json').read_text())[
-                        'instances'
-                    ]
+                    for i in json.loads(
+                        (session.current / 'resources.json').read_text(encoding='utf-8')
+                    )['instances']
                     if i['id'] == identifier
                 ),
                 None,

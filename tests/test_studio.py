@@ -489,10 +489,10 @@ class PlayerTests(unittest.TestCase):
             )
             player = studio.start_player([sys.executable, '-c', script])
             for _ in range(100):
-                if pid_file.is_file() and pid_file.read_text():
+                if pid_file.is_file() and pid_file.read_text(encoding='utf-8'):
                     break
                 time.sleep(0.05)
-            child = int(pid_file.read_text())
+            child = int(pid_file.read_text(encoding='utf-8'))
             studio.stop_player(player)
             self.assertIsNotNone(player.poll())
             for _ in range(100):

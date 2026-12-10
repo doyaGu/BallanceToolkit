@@ -167,7 +167,7 @@ def _attach_simple_script(
             [nmo_exe, 'patch', 'apply', str(plan_path)],
             capture_output=True,
             text=True,
-        )
+         encoding='utf-8', errors='replace')
         if res.returncode != 0:
             raise RuntimeError(f'nmo patch apply failed: {res.stderr or res.stdout}')
 

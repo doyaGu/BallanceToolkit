@@ -379,7 +379,7 @@ def run_case(source, level, folder, case, nmo, game, checkpoint, keys=None):
         },
     )
     if keys is None:
-        with (folder / 'runtime.log').open('w') as log:
+        with (folder / 'runtime.log').open('w', encoding='utf-8') as log:
             subprocess.run(
                 command, cwd=game, stdout=log, stderr=subprocess.STDOUT, check=True, timeout=180
             )
@@ -413,14 +413,14 @@ def run_suite(source, specification, out, nmo, game, selected=None):
         or resource_check(source, game)['status'] == 'failed'
     ):
         raise ValueError('scenario source or native resources are stale; rebuild first')
-    layout = Layout(json.loads((source / 'route.json').read_text()))
-    cases = compile_scenarios(json.loads(specification.read_text()), layout)
+    layout = Layout(json.loads((source / 'route.json').read_text(encoding='utf-8')))
+    cases = compile_scenarios(json.loads(specification.read_text(encoding='utf-8')), layout)
     if selected is not None:
         cases = [case for case in cases if case['id'] == selected]
         if not cases:
             raise ValueError(f'unknown scenario: {selected}')
     level = project.pack(source, nmo)
-    manifest = json.loads((source / 'manifest.json').read_text())
+    manifest = json.loads((source / 'manifest.json').read_text(encoding='utf-8'))
     markers = {
         obj['name']: project.object_position(obj)
         for scene in manifest['scenes']

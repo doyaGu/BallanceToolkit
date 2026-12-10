@@ -66,7 +66,7 @@ def plates(physics, log, trace, instance, recipe, reset_position, ball, deadline
         if run >= 30 and result['restored_frame'] is None:
             result['restored_frame'] = frame - 29
 
-    with physics.open(newline='') as stream:
+    with physics.open(newline='', encoding='utf-8') as stream:
         for row in csv.DictReader(stream):
             frame = int(row['frame'])
             if not death < frame <= death + deadline:

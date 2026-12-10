@@ -72,7 +72,7 @@ def check(folder, game=None):
     if any(i.get('runtime_variant') for i in record['instances']) and not runtime.is_file():
         findings.append({'kind': 'missing native dynamics bundle'})
     if runtime.is_file():
-        config = json.loads(runtime.read_text())
+        config = json.loads(runtime.read_text(encoding='utf-8'))
         for name, sha in config['files'].items():
             p = Path(folder) / name
             if not p.is_file() or digest(p) != sha:

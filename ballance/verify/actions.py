@@ -61,7 +61,7 @@ def hinge_degrees(matrix, reference, axis):
 class ActionTrace:
     def __init__(self, folder, actions):
         self.ball = []
-        with (folder / 'steer.csv').open(newline='') as stream:
+        with (folder / 'steer.csv').open(newline='', encoding='utf-8') as stream:
             previous = -1
             for row in csv.DictReader(stream):
                 frame = int(row['frame'])
@@ -96,7 +96,7 @@ class ActionTrace:
         if not rotations:
             return
         previous = -1
-        with (folder / 'physics.csv').open(newline='') as stream:
+        with (folder / 'physics.csv').open(newline='', encoding='utf-8') as stream:
             for row in csv.DictReader(stream):
                 frame = int(row['frame'])
                 if frame < previous:

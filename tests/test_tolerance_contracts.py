@@ -277,7 +277,9 @@ class ToleranceEvidenceTests(unittest.TestCase):
                 position = [40, 2, 0]
             rows.append((frame, position, 8 if identity_break and frame >= 390 else 7, 'Ball_Wood'))
         write_ball_trace(self.folder, rows)
-        (self.folder / 'runtime.log').write_text(message(death, 'Ball Off') if death else '')
+        (self.folder / 'runtime.log').write_text(
+            message(death, 'Ball Off') if death else '', encoding='utf-8'
+        )
         project.write_json(
             self.folder / 'observations.json',
             [{'frame': 370, 'entities': [], 'gameplay': {'deaths': 0}}],
@@ -365,8 +367,10 @@ class ToleranceRunnerTests(unittest.TestCase):
                         folder,
                         [(first + i, positions[min(i, 2)], 7, 'Ball_Wood') for i in range(40)],
                     )
-                    (folder / 'physics.csv').write_text('changed' if changed and keys else 'same')
-                    (folder / 'runtime.log').write_text('')
+                    (folder / 'physics.csv').write_text(
+                        'changed' if changed and keys else 'same', encoding='utf-8'
+                    )
+                    (folder / 'runtime.log').write_text('', encoding='utf-8')
                     project.write_json(folder / 'input.json', {'synthetic': True})
                     project.write_json(folder / 'keys.json', keys)
                     project.write_json(
@@ -392,7 +396,7 @@ class ToleranceRunnerTests(unittest.TestCase):
                 self.assertEqual(sample['outcome'], 'invalid' if changed else 'success')
                 for name in ('tolerance.json', 'tolerance.csv', 'probe-000/validation.json'):
                     self.assertEqual(evidence.inspect(runtime.out / name)['status'], 'current')
-                with (runtime.out / 'tolerance.csv').open() as stream:
+                with (runtime.out / 'tolerance.csv').open(encoding='utf-8') as stream:
                     rows = list(csv.DictReader(stream))
                 self.assertEqual(rows[0]['outcome'], sample['outcome'])
 
@@ -404,7 +408,7 @@ class ToleranceRunnerTests(unittest.TestCase):
             report = runtime.out / 'tolerance.json'
             project.write_json(report, {'status': 'passed'})
             sidecar = Path(str(report) + '.evidence.json')
-            sidecar.write_text('{}')
+            sidecar.write_text('{}', encoding='utf-8')
 
             def failed_reference(source, level, folder, *args):
                 folder.mkdir()
@@ -420,7 +424,7 @@ class ToleranceRunnerTests(unittest.TestCase):
                         runtime.game,
                     )
                 self.assertEqual(execute.call_count, 1)
-            self.assertEqual(json.loads(report.read_text())['status'], 'failed')
+            self.assertEqual(json.loads(report.read_text(encoding='utf-8'))['status'], 'failed')
             self.assertFalse(sidecar.exists())
 
 

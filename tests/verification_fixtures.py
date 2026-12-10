@@ -14,7 +14,7 @@ from ballance.runtime import harness
 
 def write_ball_trace(folder, rows):
     """Rows contain frame, world position and runtime identity, plus fixed keys."""
-    with (folder / 'steer.csv').open('w', newline='') as stream:
+    with (folder / 'steer.csv').open('w', newline='', encoding='utf-8') as stream:
         writer = csv.writer(stream)
         writer.writerow(
             [

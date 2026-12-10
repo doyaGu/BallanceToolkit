@@ -32,7 +32,7 @@ class GameplayTests(unittest.TestCase):
         spec = compile_contracts(course, Layout(course))
         with tempfile.TemporaryDirectory() as tmp:
             folder = Path(tmp)
-            with (folder / 'steer.csv').open('w') as f:
+            with (folder / 'steer.csv').open('w', encoding='utf-8') as f:
                 writer = csv.writer(f)
                 writer.writerow(['frame', 'x', 'y', 'z', 'object_id', 'object_name'])
                 for frame, ball, point in rows:
@@ -42,7 +42,7 @@ class GameplayTests(unittest.TestCase):
                     f'[{frame}] Send Message#12 sends "{name}" to {target}'
                     for frame, name, target in events
                 )
-            )
+            , encoding='utf-8')
             return inspect(folder, spec, sector=sector)
 
     def test_wrong_ball_missing_passage_and_early_finish_fail(self):
@@ -115,8 +115,8 @@ class GameplayTests(unittest.TestCase):
     def test_unobserved_ball_identity_cannot_pass(self):
         with tempfile.TemporaryDirectory() as tmp:
             folder = Path(tmp)
-            (folder / 'run.log').write_text('')
-            (folder / 'steer.csv').write_text('frame,x,y,z\n380,0,0,0\n')
+            (folder / 'run.log').write_text('', encoding='utf-8')
+            (folder / 'steer.csv').write_text('frame,x,y,z\n380,0,0,0\n', encoding='utf-8')
             with self.assertRaisesRegex(ValueError, 'actual object identity'):
                 inspect(folder, compile_contracts(self.course(), Layout(self.course())))
 
@@ -140,7 +140,7 @@ class GameplayTests(unittest.TestCase):
                 folder, 1600, Nmo(os.environ['NMO_TEST_CLI']), Path(os.environ['BALLANCE'])
             )
             self.assertIsNotNone(result.finished)
-            spec = json.loads((folder / 'gameplay_contracts.json').read_text())
+            spec = json.loads((folder / 'gameplay_contracts.json').read_text(encoding='utf-8'))
             report = inspect(folder, spec, finish=result.finished)
             self.assertEqual(report['status'], 'failed')
             self.assertEqual(report['contracts'][0]['violation']['object_name'], 'Ball_Wood')

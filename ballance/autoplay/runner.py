@@ -124,7 +124,7 @@ class Runner:
                 [self.nmo.executable, 'entity', 'set-position', '--name', name_,
                  f'{x:.3f}', f'{y:.3f}', f'{z:.3f}', str(level), '-o', str(moved)],
                 capture_output=True, text=True, env=env, check=False,
-            )
+             encoding='utf-8', errors='replace')
             if result.returncode != 0:
                 raise RuntimeError(f'moving {name_}: {(result.stderr or result.stdout).strip()}')
             moved.replace(level)

@@ -473,6 +473,8 @@ def supports_checkpoint_pool(nmo: Nmo, *, timeout: float = 5.0) -> bool:
                 cwd=td,
                 capture_output=True,
                 text=True,
+                encoding='utf-8',
+                errors='replace',
                 timeout=timeout,
                 check=False,
             )

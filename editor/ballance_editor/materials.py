@@ -14,7 +14,10 @@ class Materials:
         self.pngs = {}
 
     def catalog(self, folder, extra=()):
-        values = [*json.loads((folder / 'manifest.json').read_text())['materials'], *extra]
+        values = [
+            *json.loads((folder / 'manifest.json').read_text(encoding='utf-8'))['materials'],
+            *extra,
+        ]
         files = (
             {p.name.casefold(): p for p in self.folder.iterdir() if p.is_file()}
             if self.folder and self.folder.is_dir()

@@ -318,7 +318,91 @@ def bash_script(found: list[Command]) -> str:
     return '\n'.join(lines)
 
 
-SHELLS = {'zsh': zsh_script, 'bash': bash_script}
+def _ps(text: str) -> str:
+    """A PowerShell single-quoted string."""
+    return "'" + text.replace("'", "''") + "'"
+
+
+def _ps_value(value: str | list[str]) -> str:
+    """A value kind as one string, words as 'words:a b c': PowerShell would
+    flatten an array of one array."""
+    return _ps(_words(value))
+
+
+def powershell_script(found: list[Command]) -> str:
+    """PowerShell 5.1 and 7: a native argument completer.  Where it offers
+    nothing PowerShell completes file names itself."""
+    lines = [
+        '# Written by `ballance completion powershell`; write it again after updating the toolkit.',
+        '$BallanceCommands = [ordered]@{',
+    ]
+    for command in found:
+        vals = '; '.join(f'{_ps(o)} = {_ps_value(v)}' for o, v in command.values.items())
+        kinds = ', '.join(_ps_value(kind) for kind in command.positionals)
+        options = ', '.join(_ps(o) for o in command.options)
+        lines.append(
+            f'  {_ps(command.name)} = @{{ Help = {_ps(command.help)}; '
+            f'Options = @({options}); Values = @{{{vals}}}; Kinds = @({kinds}) }}'
+        )
+    lines += [
+        '}',
+        '',
+        'function Get-BallanceValue($Kind, $Word) {',
+        "  if ($Kind -like 'words:*') {",
+        '    return $Kind.Substring(6) -split \' \' | Where-Object { $_ -like "$Word*" }',
+        '  }',
+        "  if ($Kind -eq 'level') {",
+        '    $numbers = 1..13 | ForEach-Object { "$_" } | Where-Object { $_ -like "$Word*" }',
+        '    $paths = Get-ChildItem -Path "$Word*" -ErrorAction SilentlyContinue |',
+        '      ForEach-Object { Resolve-Path -Relative $_.FullName }',
+        '    return @($numbers) + @($paths)',
+        '  }',
+        "  if ($Kind -eq 'files') {",
+        '    return Get-ChildItem -Path "$Word*" -ErrorAction SilentlyContinue |',
+        '      ForEach-Object { Resolve-Path -Relative $_.FullName }',
+        '  }',
+        '  return @()',
+        '}',
+        '',
+        'function Get-BallanceCompletion([string[]]$Words, [string]$Word) {',
+        '  # Words: what is typed after `ballance`, the word being completed last',
+        '  if ($Words.Count -le 1) {',
+        '    return $BallanceCommands.Keys | Where-Object { $_ -like "$Word*" }',
+        '  }',
+        '  $command = $BallanceCommands[$Words[0]]',
+        '  if ($null -eq $command) { return @() }',
+        '  $previous = $Words[$Words.Count - 2]',
+        "  if ($previous -like '-*' -and $command.Values.Contains($previous)) {",
+        '    return Get-BallanceValue $command.Values[$previous] $Word',
+        '  }',
+        "  if ($Word -like '-*') {",
+        '    return $command.Options | Where-Object { $_ -like "$Word*" }',
+        '  }',
+        '  $n = 0',
+        '  for ($i = 1; $i -lt $Words.Count - 1; $i++) {',
+        "    if ($Words[$i] -like '-*') {",
+        '      if ($command.Values.Contains($Words[$i])) { $i++ }',
+        '    } else { $n++ }',
+        '  }',
+        '  if ($n -lt $command.Kinds.Count) { return Get-BallanceValue $command.Kinds[$n] $Word }',
+        '  return @()',
+        '}',
+        '',
+        'Register-ArgumentCompleter -Native -CommandName ballance, ballance.exe -ScriptBlock {',
+        '  param($wordToComplete, $commandAst, $cursorPosition)',
+        '  $words = @($commandAst.CommandElements | Select-Object -Skip 1 |',
+        '    Where-Object { $_.Extent.EndOffset -le $cursorPosition } | ForEach-Object { "$_" })',
+        "  if ($wordToComplete -eq '') { $words += '' }",
+        '  Get-BallanceCompletion $words $wordToComplete | ForEach-Object {',
+        "    [System.Management.Automation.CompletionResult]::new($_, $_, 'ParameterValue', $_)",
+        '  }',
+        '}',
+        '',
+    ]
+    return '\n'.join(lines)
+
+
+SHELLS = {'zsh': zsh_script, 'bash': bash_script, 'powershell': powershell_script}
 
 INSTALL = {
     'zsh': (
@@ -328,5 +412,9 @@ INSTALL = {
     'bash': (
         'ballance completion bash > ~/.ballance-completion.bash\n'
         '# and in ~/.bashrc:  source ~/.ballance-completion.bash'
+    ),
+    'powershell': (
+        'ballance completion powershell > $HOME\\ballance-completion.ps1\n'
+        '# and in your profile (notepad $PROFILE):  . $HOME\\ballance-completion.ps1'
     ),
 }

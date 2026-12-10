@@ -248,7 +248,7 @@ def verify_visual_schedules(
         capture_output=True,
         text=True,
         check=False,
-    )
+     encoding='utf-8', errors='replace')
     if proc.returncode != 0:
         raise RuntimeError(
             f'visual script verification failed (exit {proc.returncode}):\n'

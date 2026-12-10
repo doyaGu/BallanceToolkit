@@ -23,7 +23,7 @@ SCOPE = (
 
 
 def catalog():
-    return json.loads(CATALOG.read_text())['recipes']
+    return json.loads(CATALOG.read_text(encoding='utf-8'))['recipes']
 
 
 def instances(layout):

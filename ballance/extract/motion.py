@@ -36,7 +36,7 @@ def measure(game, nmo):
                 mesh = next(folder.glob(f'*_{f["current_mesh"]}.obj'))
                 vertices = [
                     tuple(map(float, line.split()[1:4]))
-                    for line in mesh.read_text().splitlines()
+                    for line in mesh.read_text(encoding='utf-8').splitlines()
                     if line.startswith('v ')
                 ]
                 matrix = matrix_of(f['world_matrix'])
@@ -63,7 +63,7 @@ def measure(game, nmo):
                     vertices = sorted(
                         set(
                             tuple(map(float, line.split()[1:4]))
-                            for line in mesh.read_text().splitlines()
+                            for line in mesh.read_text(encoding='utf-8').splitlines()
                             if line.startswith('v ')
                         )
                     )

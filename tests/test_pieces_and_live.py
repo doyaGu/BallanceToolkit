@@ -105,7 +105,9 @@ class LivePreviewTests(unittest.TestCase):
                     low[0] - 1 <= x <= high[0] + 1 and low[2] - 1 <= z <= high[2] + 1, piece
                 )
             area = next(p for p in state['pieces'] if p['kind'] == 'area')
-            self.assertEqual(area['line'], pointer_lines(route_file.read_text())['/sectors/0/1'])
+            self.assertEqual(
+                area['line'], pointer_lines(route_file.read_text(encoding='utf-8'))['/sectors/0/1']
+            )
             self.assertIn('"area"', area['json'])
 
             live.failed('sector 1, piece 2 [x at /sectors/0/1]: broken')

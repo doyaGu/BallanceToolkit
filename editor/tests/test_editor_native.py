@@ -45,15 +45,15 @@ class NativePreviewTests(unittest.TestCase):
                 },
                 'evidence': {'parameters': {'frame_ms': '16.667'}},
             }
-            (root / 'full-validation.json').write_text(json.dumps(report))
+            (root / 'full-validation.json').write_text(json.dumps(report), encoding='utf-8')
             rows = ['frame,id,name,' + ','.join('m' + str(i) for i in range(16))]
             for f in [1, 2, 3, 20, 21, 22]:
                 rows.append(f'{f},5,bridge,' + ','.join(map(str, frame([f, 0, 0], 0))))
-            (root / 'physics.csv').write_text('\n'.join(rows))
+            (root / 'physics.csv').write_text('\n'.join(rows), encoding='utf-8')
             report['checks']['mechanism_motion']['trace_sha256'] = sha256(
                 (root / 'physics.csv').read_bytes()
             ).hexdigest()
-            (root / 'full-validation.json').write_text(json.dumps(report))
+            (root / 'full-validation.json').write_text(json.dumps(report), encoding='utf-8')
             with patch(
                 'ballance_editor.native.evidence.inspect', return_value={'status': 'current'}
             ):
@@ -61,7 +61,9 @@ class NativePreviewTests(unittest.TestCase):
                 t = result['tracks']['a/bridge']
                 self.assertEqual([x[0] for x in t['samples']], [1, 3, 20, 22])
                 self.assertEqual(t['active_ranges'], [[1, 3], [20, 22]])
-                (root / 'physics.csv').write_text((root / 'physics.csv').read_text() + '\n')
+                (root / 'physics.csv').write_text(
+                    (root / 'physics.csv').read_text(encoding='utf-8') + '\n', encoding='utf-8'
+                )
                 self.assertFalse(p.motion(root)['available'])
             with patch('ballance_editor.native.evidence.inspect', return_value={'status': 'stale'}):
                 self.assertFalse(p.motion(root)['available'])
@@ -88,7 +90,8 @@ class NativePreviewTests(unittest.TestCase):
             (root / 'resources.json').write_text(
                 json.dumps(
                     {'resources': {'Drawbridge': {'description': spec}}, 'instances': [instance]}
-                )
+                ),
+                encoding='utf-8',
             )
             preview = NativePreview(
                 Path(os.environ['BALLANCE']), Nmo(os.environ['NMO_TEST_CLI']), root / 'cache'
@@ -244,12 +247,18 @@ class LocalPlayPipeTests(unittest.TestCase):
                 }
 
             play._read = Mock(
-                return_value={'frame': 0, 'gameplay': {'deaths': 0, 'finished': False}, 'entities': []}
+                return_value={
+                    'frame': 0,
+                    'gameplay': {'deaths': 0, 'finished': False},
+                    'entities': [],
+                }
             )
             play._step = fake_step
             play._write_probe_record = Mock()
             with (
-                patch('ballance_editor.local_play.subprocess.Popen', return_value=FakeLocalProcess([])),
+                patch(
+                    'ballance_editor.local_play.subprocess.Popen', return_value=FakeLocalProcess([])
+                ),
                 patch('ballance_editor.local_play.project.digest', return_value='deadbeef'),
             ):
                 result = play.start(None, [0.0, 5.0, 0.0], 'Wood', sector=1)

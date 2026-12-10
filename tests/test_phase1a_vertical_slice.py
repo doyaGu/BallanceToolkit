@@ -146,7 +146,7 @@ def _run_ivp_push_probe(
             stderr=subprocess.STDOUT,
             text=True,
             check=False,
-        )
+         encoding='utf-8', errors='replace')
         if proc.returncode != 0:
             raise RuntimeError(f'IVP run failed (rc={proc.returncode}):\n{proc.stdout[-1500:]}')
 

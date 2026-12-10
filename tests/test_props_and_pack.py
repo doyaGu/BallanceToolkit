@@ -432,7 +432,7 @@ class PackReleaseTests(unittest.TestCase):
                 capture_output=True,
                 text=True,
                 check=False,
-            )
+             encoding='utf-8', errors='replace')
             self.assertNotEqual(res_strict.returncode, 0)
             self.assertFalse(packed.exists())
 
@@ -455,7 +455,7 @@ class PackReleaseTests(unittest.TestCase):
                 capture_output=True,
                 text=True,
                 check=False,
-            )
+             encoding='utf-8', errors='replace')
             self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
             self.assertTrue(packed.is_file())
 
@@ -477,7 +477,7 @@ class PackReleaseTests(unittest.TestCase):
                 capture_output=True,
                 text=True,
                 check=False,
-            )
+             encoding='utf-8', errors='replace')
             self.assertEqual(res_raw.returncode, 0, res_raw.stdout + res_raw.stderr)
             info = json.loads(res_raw.stdout)
             self.assertEqual(info['errors'], 0)

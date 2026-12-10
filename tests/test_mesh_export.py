@@ -17,7 +17,9 @@ class MeshExportTests(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.path = Path(self.tmp.name)
-        (self.path / 'mesh.obj').write_text('v 0 0 0\nv 1 0 0\nv 0 0 1\nusemtl Stone\nf 1 2 3\n')
+        (self.path / 'mesh.obj').write_text(
+            'v 0 0 0\nv 1 0 0\nv 0 0 1\nusemtl Stone\nf 1 2 3\n', encoding='utf-8'
+        )
         manifest = {
             'version': 1,
             'document': {'name': 'Test'},
@@ -32,7 +34,7 @@ class MeshExportTests(unittest.TestCase):
                 }
             ],
         }
-        (self.path / 'manifest.json').write_text(json.dumps(manifest))
+        (self.path / 'manifest.json').write_text(json.dumps(manifest), encoding='utf-8')
         self.source = self.path / 'test.nmo'
         self.run_nmo('patch', 'apply', '--project', self.path / 'manifest.json', '-o', self.source)
         data = json.loads(self.run_nmo('-f', 'json', 'mesh', 'list', self.source).stdout)

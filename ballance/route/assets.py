@@ -128,7 +128,9 @@ class Assets:
         result.resource_records = (
             {
                 name: item['native']
-                for name, item in json.loads(record.read_text())['resources'].items()
+                for name, item in json.loads(record.read_text(encoding='utf-8'))[
+                    'resources'
+                ].items()
                 if item['native'] is not None
             }
             if record.is_file()

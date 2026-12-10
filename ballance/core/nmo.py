@@ -102,7 +102,13 @@ class Nmo:
             native.invalidate(path)
 
     def run(self, *args: str) -> str:
-        result = subprocess.run([self.executable, *args], capture_output=True, text=True)
+        result = subprocess.run(
+            [self.executable, *args],
+            capture_output=True,
+            text=True,
+            encoding='utf-8',
+            errors='replace',
+        )
         if result.returncode != 0:
             raise RuntimeError(f'nmo {" ".join(args[:2])} failed: {result.stderr.strip()}')
         if self._native is not None:
@@ -306,7 +312,11 @@ def has_view(nmo: Nmo) -> bool:
     try:
         result = subprocess.run(
             [nmo.executable, 'behavior', 'run', '--window', os.devnull + '.nmo'],
-            capture_output=True, text=True, timeout=10,
+            capture_output=True,
+            text=True,
+            timeout=10,
+            encoding='utf-8',
+            errors='replace',
         )
     except (OSError, subprocess.TimeoutExpired):
         return False
@@ -390,10 +400,22 @@ def compose_matrix(
     sx0, sy0, sz0 = (float(v) for v in scale)
     px, py, pz = (float(v) for v in position)
     return [
-        sx0 * r00, sx0 * r01, sx0 * r02, 0.0,
-        sy0 * r10, sy0 * r11, sy0 * r12, 0.0,
-        sz0 * r20, sz0 * r21, sz0 * r22, 0.0,
-        px, py, pz, 1.0,
+        sx0 * r00,
+        sx0 * r01,
+        sx0 * r02,
+        0.0,
+        sy0 * r10,
+        sy0 * r11,
+        sy0 * r12,
+        0.0,
+        sz0 * r20,
+        sz0 * r21,
+        sz0 * r22,
+        0.0,
+        px,
+        py,
+        pz,
+        1.0,
     ]
 
 

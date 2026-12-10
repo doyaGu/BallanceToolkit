@@ -25,7 +25,7 @@ class IndependenceTests(unittest.TestCase):
                 cwd=tmp,
                 capture_output=True,
                 text=True,
-            )
+             encoding='utf-8', errors='replace')
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertIn('--elements', result.stdout)
             self.assertIn('--toolchain', result.stdout)
@@ -91,5 +91,5 @@ assert {p.name: project.digest(p) for p in Path('rebuilt').glob('*.obj')} == bef
                 env=os.environ | {'PYTHONPATH': str(toolkit)},
                 capture_output=True,
                 text=True,
-            )
+             encoding='utf-8', errors='replace')
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)

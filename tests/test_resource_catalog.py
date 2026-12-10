@@ -159,7 +159,7 @@ class CatalogTests(unittest.TestCase):
                     }
                     build(route, out, elements_path, name)
                     self.assertEqual(check(out, game)['status'], 'passed')
-                    record = json.loads((out / 'resources.json').read_text())
+                    record = json.loads((out / 'resources.json').read_text(encoding='utf-8'))
                     self.assertEqual(record['unbound_native_objects'], [])
                     motion = check_motion(Layout(route), Assets.existing(out), game)
                     self.assertNotEqual(motion['status'], 'failed')
@@ -190,7 +190,7 @@ class CatalogTests(unittest.TestCase):
                             )
                         )
                     record['unbound_native_objects'] = ['injected_orphan']
-                    (out / 'resources.json').write_text(json.dumps(record))
+                    (out / 'resources.json').write_text(json.dumps(record), encoding='utf-8')
                     self.assertEqual(check(out, game)['status'], 'failed')
 
 

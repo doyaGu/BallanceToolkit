@@ -125,14 +125,16 @@ def compiled(view, folder):
     path = folder / 'spatial_constraints.json'
     if not path.is_file():
         return view
-    spatial = json.loads(path.read_text())
+    spatial = json.loads(path.read_text(encoding='utf-8'))
     parents = {e['id']: e for e in view['entities']}
     view['mechanisms'] = spatial['mechanisms']
     append_mechanisms(view, parents)
     view['volumes'] = spatial['occupancy']
     objects = {
         o['name']: o
-        for o in json.loads((folder / 'manifest.json').read_text())['scenes'][0]['objects']
+        for o in json.loads((folder / 'manifest.json').read_text(encoding='utf-8'))['scenes'][0][
+            'objects'
+        ]
     }
     from ballance.route.clashes import placed_box
 
@@ -186,7 +188,7 @@ def compiled(view, folder):
         view['entities'].append(rule)
         if item:
             item['edit_targets']['rule'] = rule['edit_targets']['rule']
-    zones = json.loads((folder / 'death_zones.json').read_text())
+    zones = json.loads((folder / 'death_zones.json').read_text(encoding='utf-8'))
     view['volumes'] += [
         {
             'owner': 'editor/settings/death_zones',

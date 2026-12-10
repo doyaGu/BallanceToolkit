@@ -172,6 +172,39 @@ def set_setting(key: str, value: str | None, *, project: bool) -> Path:
 # --- installing a level into the game ------------------------------------
 
 
+def is_game(folder: Path) -> bool:
+    """Whether folder holds a Ballance installation."""
+    return (folder / '3D Entities' / 'Gameplay.nmo').is_file()
+
+
+def game_candidates() -> list[Path]:
+    """Where Ballance is usually installed on this platform, most likely first:
+    Program Files and drive roots on Windows, a Wine prefix elsewhere, and a
+    Ballance folder in the home folder everywhere."""
+    home = Path.home()
+    found: list[Path] = []
+    if sys.platform == 'win32':
+        for variable in ('ProgramFiles(x86)', 'ProgramFiles', 'ProgramW6432'):
+            if os.environ.get(variable):
+                found.append(Path(os.environ[variable]) / 'Ballance')
+        drive = Path(os.environ.get('SystemDrive', 'C:') + '\\')
+        found += [drive / 'Ballance', drive / 'Games' / 'Ballance']
+    else:
+        prefix = Path(os.environ.get('WINEPREFIX') or home / '.wine') / 'drive_c'
+        found += [
+            prefix / 'Program Files (x86)' / 'Ballance',
+            prefix / 'Program Files' / 'Ballance',
+            prefix / 'Ballance',
+        ]
+    found += [home / 'Ballance', home / 'Games' / 'Ballance']
+    return found
+
+
+def find_game() -> Path | None:
+    """The first usual install folder that holds the game, if any."""
+    return next((folder for folder in game_candidates() if is_game(folder)), None)
+
+
 def level_slot(game: Path, slot: int) -> Path:
     if not 1 <= slot <= 13:
         raise ValueError(f'level slot must be 1..13, not {slot}')

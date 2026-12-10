@@ -124,7 +124,7 @@ def _push_box_east_in_ivp(nmo_exe: Path, game_dir: Path, nmo_file: Path) -> tupl
             stderr=subprocess.STDOUT,
             text=True,
             check=False,
-        )
+         encoding='utf-8', errors='replace')
         if proc.returncode != 0:
             raise RuntimeError(f'IVP run failed (rc={proc.returncode}):\n{proc.stdout[-1500:]}')
 
@@ -459,7 +459,7 @@ class RoomBoardLiveCompileAndIvpTests(unittest.TestCase):
                 stderr=subprocess.STDOUT,
                 text=True,
                 check=False,
-            )
+             encoding='utf-8', errors='replace')
             self.assertEqual(proc.returncode, 0, proc.stdout[-1500:])
             self.assertIn(
                 'sends "Ball Off"',

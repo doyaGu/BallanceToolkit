@@ -326,5 +326,5 @@ def write_fall_zones(
     (out / 'death_zones.json').write_text(
         json.dumps({'policy': 'legacy' if policy is None else policy, 'boxes': boxes}, indent=2)
         + '\n'
-    )
+    , encoding='utf-8')
     return meshes

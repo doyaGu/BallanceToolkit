@@ -467,6 +467,6 @@ class Session:
             if not isinstance(handoff, int) or not 1 <= handoff <= 100000:
                 raise ValueError('Invalid handoff frame')
             command += ['--handoff-frame', str(handoff)]
-        with (self.root / 'native-preview.log').open('w') as log:
+        with (self.root / 'native-preview.log').open('w', encoding='utf-8') as log:
             self.native = subprocess.Popen(command, stdout=log, stderr=subprocess.STDOUT)
         return {'status': 'launched', 'sector': sector, 'pid': self.native.pid}

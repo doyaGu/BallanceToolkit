@@ -59,14 +59,14 @@ class ResourceTests(unittest.TestCase):
             'instances': [],
             'scope': 'fixture',
         }
-        (out / 'resources.json').write_text(json.dumps(record))
+        (out / 'resources.json').write_text(json.dumps(record), encoding='utf-8')
         return out, game, native
 
     def test_changed_export_or_description_requires_refresh(self):
         with tempfile.TemporaryDirectory() as tmp:
             out, game, native = self.fixture(Path(tmp))
             self.assertEqual(check(out, game)['status'], 'passed')
-            (out / 'PE_Balloon.mtl').write_text('different material')
+            (out / 'PE_Balloon.mtl').write_text('different material', encoding='utf-8')
             self.assertEqual(check(out, game)['status'], 'failed')
             with self.assertRaisesRegex(ValueError, 'asset changed'):
                 check_export(out, 'Balloon', native)
@@ -109,7 +109,7 @@ class ResourceTests(unittest.TestCase):
             source = root / 'source.nmo'
             source.write_bytes(b'level')
             artifact = root / 'report.json'
-            artifact.write_text('{}')
+            artifact.write_text('{}', encoding='utf-8')
             record = evidence.capture(source, 'resource-test', {}, dependency_paths(out, game))
             evidence.attach(artifact, record)
             self.assertEqual(evidence.inspect(artifact)['status'], 'current')
@@ -150,7 +150,7 @@ class ResourceTests(unittest.TestCase):
                 out = Path(tmp)
                 build(route, out, None, 'Frames')
                 layout = Layout(route)
-                record = json.loads((out / 'resources.json').read_text())
+                record = json.loads((out / 'resources.json').read_text(encoding='utf-8'))
                 tower = next(p for p in layout.parts if p.what == 'tower')
                 frame = next(i for i in record['instances'] if i['resource'] == 'FanTower')
                 exit = frame['ports']['exit']
@@ -190,7 +190,7 @@ class ResourceTests(unittest.TestCase):
             self.assertEqual(
                 set(found), {p['name'] for spec in catalog().values() for p in spec['parts']}
             )
-            record = json.loads((out / INDEX).read_text())
+            record = json.loads((out / INDEX).read_text(encoding='utf-8'))
             for name, item in record['resources'].items():
                 check_export(out, name, item)
                 # Start/checkpoint flame templates have no mesh-bearing entities.
@@ -320,7 +320,7 @@ class ResourceTests(unittest.TestCase):
             }
             build(route, out, elements, 'Resource Assemblies')
             self.assertEqual(check(out, game)['status'], 'passed')
-            record = json.loads((out / 'resources.json').read_text())
+            record = json.loads((out / 'resources.json').read_text(encoding='utf-8'))
             bridge = next(i for i in record['instances'] if i['resource'] == 'Drawbridge')
             self.assertEqual(bridge['variant'], 'standalone')
             self.assertEqual(len(bridge['components']), 3)

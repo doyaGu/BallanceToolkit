@@ -173,13 +173,15 @@ class FreeformPhysicsTests(unittest.TestCase):
                 build(course, folder, Path(os.environ['BALLANCE_ELEMENTS']), 'Fall Probe'), 0
             )
             # Leave the middle of a real floor at right angles to its edge.
-            (folder / 'route_points.json').write_text(json.dumps([[0, 0], [30, 0], [30, 80]]))
+            (folder / 'route_points.json').write_text(
+                json.dumps([[0, 0], [30, 0], [30, 80]]), encoding='utf-8'
+            )
             result = play(
                 folder, 1600, Nmo(os.environ['NMO_TEST_CLI']), Path(os.environ['BALLANCE'])
             )
             self.assertTrue(result.falls)
             self.assertLess(result.falls[0] - STEER_FROM, 600)
-            with (folder / 'steer.csv').open() as stream:
+            with (folder / 'steer.csv').open(encoding='utf-8') as stream:
                 trace = {int(row['frame']): row for row in csv.DictReader(stream)}
             height = float(trace[result.falls[0]]['y'])
             self.assertLess(height, -12)

@@ -561,7 +561,14 @@ def write(
     env['NMO_DATA_DIR'] = str(resolved_data)
 
     def run(*args: str) -> str:
-        result = subprocess.run([nmo.executable, *args], capture_output=True, text=True, env=env)
+        result = subprocess.run(
+            [nmo.executable, *args],
+            capture_output=True,
+            text=True,
+            env=env,
+            encoding='utf-8',
+            errors='replace',
+        )
         if result.returncode != 0:
             raise RuntimeError(
                 f'nmo {" ".join(args[:2])} failed: {(result.stderr or result.stdout).strip()}'
@@ -733,7 +740,8 @@ def write(
                         'output': str(work / 'shaped.cmo'),
                         'operations': shape.ops,
                     }
-                )
+                ),
+                encoding='utf-8',
             )
             run('patch', 'apply', str(work / 'shape.json'))
             scripted = work / 'shaped.cmo'

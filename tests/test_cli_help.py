@@ -94,11 +94,17 @@ class CompletionTests(unittest.TestCase):
             't ballance try --sector ""\nt ballance completion ""\n'
         )
         done = subprocess.run(
-            ['/bin/bash', '-c', probe], input=script, capture_output=True, text=True, check=True
+            ['/bin/bash', '-c', probe],
+            input=script,
+            capture_output=True,
+            text=True,
+            check=True,
+            encoding='utf-8',
+            errors='replace',
         )
         self.assertEqual(
             done.stdout.splitlines(),
-            ['rail rail_turn rail_path', 'game', '--sector', '', 'zsh bash'],
+            ['rail rail_turn rail_path', 'game', '--sector', '', 'zsh bash powershell'],
         )
 
     @unittest.skipUnless(shutil.which('zsh'), 'no zsh')
@@ -113,11 +119,48 @@ class CompletionTests(unittest.TestCase):
             "t ballance config set ''\nt ballance try --nmo ''\nt ballance completion ''\n"
         )
         done = subprocess.run(
-            ['zsh', '-f', '-c', probe], input=script, capture_output=True, text=True, check=True
+            ['zsh', '-f', '-c', probe],
+            input=script,
+            capture_output=True,
+            text=True,
+            check=True,
+            encoding='utf-8',
+            errors='replace',
         )
         self.assertEqual(
             [line.strip() for line in done.stdout.splitlines()],
-            ['nmo game elements', '<files>', 'zsh bash'],
+            ['nmo game elements', '<files>', 'zsh bash powershell'],
+        )
+
+    @unittest.skipUnless(shutil.which('pwsh') or shutil.which('powershell'), 'no PowerShell')
+    def test_the_powershell_script_completes_in_powershell(self) -> None:
+        script = completion.powershell_script(self.found)
+        probe = (
+            '$ErrorActionPreference = "Stop"\n'
+            + script
+            + '\n(Get-BallanceCompletion @("pieces", "ra") "ra") -join " "'
+            + '\n(Get-BallanceCompletion @("config", "set", "ga") "ga") -join " "'
+            + '\n(Get-BallanceCompletion @("try", "--sec") "--sec") -join " "'
+            + '\n(Get-BallanceCompletion @("try", "--sector", "") "") -join " "'
+            + '\n(Get-BallanceCompletion @("completion", "") "") -join " "'
+            + '\n(Get-BallanceCompletion @("ins") "ins") -join " "\n'
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            file = Path(tmp) / 'probe.ps1'
+            file.write_text(probe, encoding='utf-8')
+            shell = shutil.which('pwsh') or shutil.which('powershell')
+            done = subprocess.run(
+                [shell, '-NoProfile', '-NonInteractive', '-File', str(file)],
+                capture_output=True,
+                text=True,
+                encoding='utf-8',
+                errors='replace',
+                check=True,
+                cwd=tmp,
+            )
+        self.assertEqual(
+            [line.strip() for line in done.stdout.splitlines()],
+            ['rail rail_turn rail_path', 'game', '--sector', '', 'zsh bash powershell', 'install'],
         )
 
     def test_the_command_prints_the_script_or_how_to_install_it(self) -> None:

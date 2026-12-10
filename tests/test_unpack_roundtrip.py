@@ -1140,7 +1140,7 @@ class UnpackRoundTripIntegrationTests(unittest.TestCase):
                     '-o', str(proj), '--verify-roundtrip', '--json', '--nmo', nmo_cli,
                 ],
                 capture_output=True, text=True, check=False,
-            )
+             encoding='utf-8', errors='replace')
             self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
             payload = json.loads(res.stdout)
             self.assertTrue(payload['roundtrip']['equal'])
@@ -1153,7 +1153,7 @@ class UnpackRoundTripIntegrationTests(unittest.TestCase):
                     '-o', str(proj), '--nmo', nmo_cli,
                 ],
                 capture_output=True, text=True, check=False,
-            )
+             encoding='utf-8', errors='replace')
             self.assertNotEqual(res_dup.returncode, 0)
 
             # With --overwrite it succeeds
@@ -1163,7 +1163,7 @@ class UnpackRoundTripIntegrationTests(unittest.TestCase):
                     '-o', str(proj), '--overwrite', '--nmo', nmo_cli,
                 ],
                 capture_output=True, text=True, check=False,
-            )
+             encoding='utf-8', errors='replace')
             self.assertEqual(res_ow.returncode, 0, res_ow.stdout + res_ow.stderr)
 
             # Verify CLI compare works end-to-end (both MATCH and DIFF)
@@ -1175,7 +1175,7 @@ class UnpackRoundTripIntegrationTests(unittest.TestCase):
                     str(orig), str(repacked), '--nmo', nmo_cli,
                 ],
                 capture_output=True, text=True, check=False,
-            )
+             encoding='utf-8', errors='replace')
             self.assertEqual(res_cmp.returncode, 0, res_cmp.stdout + res_cmp.stderr)
             self.assertIn('MATCH', res_cmp.stdout)
 
@@ -1443,20 +1443,20 @@ class UnpackRoundTripIntegrationTests(unittest.TestCase):
             bad_conv = subprocess.run(
                 [cli, 'convert', 'copy', str(opt_nmo), '-o', str(root / 'bad.nmo'), '--normal-tol', '0.001'],
                 capture_output=True, text=True, check=False,
-            )
+             encoding='utf-8', errors='replace')
             self.assertNotEqual(bad_conv.returncode, 0)
             self.assertIn('--optimize', bad_conv.stderr)
 
             bad_comp = subprocess.run(
                 [cli, 'convert', 'copy', str(opt_nmo), '-o', str(root / 'bad_c.nmo'), '--compress', '99'],
                 capture_output=True, text=True, check=False,
-            )
+             encoding='utf-8', errors='replace')
             self.assertNotEqual(bad_comp.returncode, 0)
 
             bad_patch = subprocess.run(
                 [cli, 'patch', 'apply', '--project', str(proj / 'manifest.json'), '-o', str(root / 'bad_p.nmo'), '--normal-tol', '0.001'],
                 capture_output=True, text=True, check=False,
-            )
+             encoding='utf-8', errors='replace')
             self.assertNotEqual(bad_patch.returncode, 0)
             self.assertIn('--optimize', bad_patch.stderr)
 
@@ -1482,7 +1482,7 @@ class UnpackRoundTripIntegrationTests(unittest.TestCase):
             conv_txt = subprocess.run(
                 [cli, 'convert', 'copy', str(root / 'plain_out.nmo'), '-o', str(root / 'conv_out.nmo'), '--optimize'],
                 capture_output=True, text=True, check=True,
-            )
+             encoding='utf-8', errors='replace')
             self.assertIn('Optimized:', conv_txt.stdout)
 
     def test_compare_degenerate_cyclic_rotation_and_material_pruning(self) -> None:

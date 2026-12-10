@@ -82,7 +82,7 @@ class AttachmentTests(unittest.TestCase):
             write_sector(sector, i, folder)
         manifest = build_manifest([], assets, layout, 'Attachment', lamps, poles)
         attachments.bind_objects(layout, manifest)
-        (folder / 'manifest.json').write_text(json.dumps(manifest))
+        (folder / 'manifest.json').write_text(json.dumps(manifest), encoding='utf-8')
         return json.loads(json.dumps(manifest))
 
     def test_parent_contact_is_checked_even_if_no_rail_is_nearby(self):
@@ -97,7 +97,7 @@ class AttachmentTests(unittest.TestCase):
                 o for o in manifest['scenes'][0]['objects'] if o['name'] == 'Floor_Columns_01'
             )
             target['transform']['position'][0] -= 12.5
-            (folder / 'manifest.json').write_text(json.dumps(manifest))
+            (folder / 'manifest.json').write_text(json.dumps(manifest), encoding='utf-8')
             findings = check(load_project(folder), layout, layout.scenery_bindings)
             self.assertTrue(
                 any(
@@ -114,7 +114,9 @@ class AttachmentTests(unittest.TestCase):
             lamps, layout.pillars, poles, _ = scenery.fit(layout, assets, [], [])
             self._export(folder, layout, assets, lamps, poles)
             # Keep the same broad footprint but remove the supporting top.
-            (folder / 'sector1.obj').write_text('v 0 100 0\nv 1 100 0\nv 0 100 1\nf 1 2 3\n')
+            (folder / 'sector1.obj').write_text(
+                'v 0 100 0\nv 1 100 0\nv 0 100 1\nf 1 2 3\n', encoding='utf-8'
+            )
             findings = check(load_project(folder), layout, layout.scenery_bindings)
             self.assertTrue(
                 any(
@@ -135,7 +137,7 @@ class AttachmentTests(unittest.TestCase):
             target = next(o for o in manifest['scenes'][0]['objects'] if o['name'] == 'Tower_01')
             target['transform']['position'] = list(target['transform']['position'])
             target['transform']['position'][0] += 5
-            (folder / 'manifest.json').write_text(json.dumps(manifest))
+            (folder / 'manifest.json').write_text(json.dumps(manifest), encoding='utf-8')
             findings = check(load_project(folder), layout, layout.scenery_bindings)
             self.assertTrue(any('share their attachment' in f.get('rule', '') for f in findings))
 
@@ -181,7 +183,7 @@ class AttachmentTests(unittest.TestCase):
             obj = next(o for o in manifest['scenes'][0]['objects'] if o['name'] == 'Stick_01')
             obj['transform']['position'] = list(obj['transform']['position'])
             obj['transform']['position'][2] += 2
-            (folder / 'manifest.json').write_text(json.dumps(manifest))
+            (folder / 'manifest.json').write_text(json.dumps(manifest), encoding='utf-8')
             findings = check(load_project(folder), layout, layout.scenery_bindings)
             self.assertTrue(any('symmetric' in f.get('rule', '') for f in findings))
             with self.assertRaisesRegex(ValueError, 'symmetric'):

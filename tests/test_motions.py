@@ -206,7 +206,7 @@ class MotionTests(unittest.TestCase):
         m[14] += 50
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / 'trace.csv'
-            with path.open('w', newline='') as stream:
+            with path.open('w', newline='', encoding='utf-8') as stream:
                 writer = csv.writer(stream)
                 writer.writerow(['frame', 'id', 'name', *[f'm{k}' for k in range(16)]])
                 writer.writerow([1, 42, name, *m])
@@ -222,7 +222,7 @@ class MotionTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / 'trace.csv'
             self.assertEqual(inspect(path, fixture())['status'], 'unavailable')
-            path.write_text('frame,x,y,z\n')
+            path.write_text('frame,x,y,z\n', encoding='utf-8')
             with self.assertRaisesRegex(ValueError, 'header'):
                 inspect(path, fixture())
 

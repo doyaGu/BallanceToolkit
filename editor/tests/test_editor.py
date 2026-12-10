@@ -84,10 +84,10 @@ class EditorTests(unittest.TestCase):
             piece['id'] = 'new'
             with self.assertRaisesRegex(ValueError, 'ID'):
                 session.preview('route/id/joint', piece, session.revision())
-            session.source.write_text('{"sectors": []}')
+            session.source.write_text('{"sectors": []}', encoding='utf-8')
             with self.assertRaisesRegex(ValueError, 'externally'):
                 session.save(session.revision())
-            self.assertEqual(session.source.read_text(), '{"sectors": []}')
+            self.assertEqual(session.source.read_text(encoding='utf-8'), '{"sectors": []}')
 
 
 if __name__ == '__main__':

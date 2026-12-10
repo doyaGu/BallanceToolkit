@@ -63,7 +63,7 @@ class ActionTests(unittest.TestCase):
     def write_trace(
         self, folder, angles, *, death=False, respawn=True, missing=(), body='Modul17_Dreharme'
     ):
-        with (folder / 'steer.csv').open('w', newline='') as stream:
+        with (folder / 'steer.csv').open('w', newline='', encoding='utf-8') as stream:
             writer = csv.writer(stream)
             writer.writerow(['frame', 'x', 'y', 'z', 'object_id', 'object_name'])
             for frame in range(370, 600):
@@ -71,7 +71,7 @@ class ActionTests(unittest.TestCase):
                     self.checkpoint if death and respawn and 480 <= frame < 510 else self.spawn
                 )
                 writer.writerow([frame, *position, 9, 'Ball_Wood'])
-        with (folder / 'physics.csv').open('w', newline='') as stream:
+        with (folder / 'physics.csv').open('w', newline='', encoding='utf-8') as stream:
             writer = csv.writer(stream)
             writer.writerow(['frame', 'id', 'name', *[f'm{k}' for k in range(16)]])
             for frame in range(370, 600):
@@ -88,7 +88,7 @@ class ActionTests(unittest.TestCase):
                 writer.writerow([frame, 77, body, *matrix])
         (folder / 'runtime.log').write_text(
             '[450] Send Message#1 sends "Ball Off" to All_Gameplay#2\n' if death else ''
-        )
+        , encoding='utf-8')
 
     def test_completion_requires_sustained_rotation_in_the_requested_direction(self):
         for angle, duration, passed in ((60, 10, True), (-60, 10, False), (60, 2, False)):
@@ -168,8 +168,8 @@ class ActionTests(unittest.TestCase):
             far = copy.deepcopy(self.action)
             far['reference'][12] += 100
             self.assertEqual(ActionTrace(folder, [far]).inspect(far, 370, 599)['samples'], 0)
-            text = (folder / 'steer.csv').read_text().replace('370,', '370,nan,', 1)
-            (folder / 'steer.csv').write_text(text)
+            text = (folder / 'steer.csv').read_text(encoding='utf-8').replace('370,', '370,nan,', 1)
+            (folder / 'steer.csv').write_text(text, encoding='utf-8')
             with self.assertRaises((ValueError, TypeError)):
                 ActionTrace(folder, [self.action])
 
@@ -181,7 +181,7 @@ class ActionTests(unittest.TestCase):
                 self.write_trace(
                     folder, lambda f: 60 if 400 <= f < 450 or f >= 530 else 0, death=True
                 )
-                with (folder / 'steer.csv').open(newline='') as stream:
+                with (folder / 'steer.csv').open(newline='', encoding='utf-8') as stream:
                     rows = list(csv.DictReader(stream))
                 for row in rows:
                     frame = int(row['frame'])
@@ -189,7 +189,7 @@ class ActionTests(unittest.TestCase):
                         row['object_name'] = (
                             respawn_ball if 480 <= frame < 510 else 'Ball_Paper'
                         )
-                with (folder / 'steer.csv').open('w', newline='') as stream:
+                with (folder / 'steer.csv').open('w', newline='', encoding='utf-8') as stream:
                     writer = csv.DictWriter(stream, fieldnames=list(rows[0]))
                     writer.writeheader()
                     writer.writerows(rows)
@@ -226,7 +226,7 @@ class ActionTests(unittest.TestCase):
                 tempfile.TemporaryDirectory() as tmp,
             ):
                 folder = Path(tmp)
-                with (folder / 'steer.csv').open('w', newline='') as stream:
+                with (folder / 'steer.csv').open('w', newline='', encoding='utf-8') as stream:
                     writer = csv.writer(stream)
                     writer.writerow(['frame', 'x', 'y', 'z', 'object_id', 'object_name'])
                     x, base, z = self.spawn

@@ -924,7 +924,7 @@ class Phase3LiveEndToEndTests(unittest.TestCase):
                 text=True,
                 timeout=120,
                 check=False,
-            )
+             encoding='utf-8', errors='replace')
             self.assertEqual(boot_proc.returncode, 0, boot_proc.stderr or boot_proc.stdout[-800:])
             boot_out = (boot_proc.stdout + '\n' + boot_proc.stderr).lower()
             self.assertNotIn('banner_custom.png', boot_out)

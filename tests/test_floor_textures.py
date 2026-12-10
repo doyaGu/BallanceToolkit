@@ -79,7 +79,7 @@ class FloorTextureTests(unittest.TestCase):
                 a, b, c = t.points
                 area += abs((b[0] - a[0]) * (c[2] - a[2]) - (b[2] - a[2]) * (c[0] - a[0])) / 2
             self.assertAlmostEqual(area, 550)
-            manifest = json.loads((folder / 'manifest.json').read_text())
+            manifest = json.loads((folder / 'manifest.json').read_text(encoding='utf-8'))
             self.assertIn('Floor_Top_Border', {m['name'] for m in manifest['materials']})
 
     def test_adapter_uses_native_profile_to_flat_texture(self):

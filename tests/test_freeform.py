@@ -267,7 +267,7 @@ class RouteTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             folder = Path(tmp)
             self.assertEqual(build(authored, folder, None, 'Free Shapes'), 0)
-            manifest = json.loads((folder / 'manifest.json').read_text())
+            manifest = json.loads((folder / 'manifest.json').read_text(encoding='utf-8'))
             objects = manifest['scenes'][0]['objects']
             self.assertTrue(any('Phys_FloorRails' in o['groups'] for o in objects))
             for file in ('sector1.obj', 'rails1.obj'):

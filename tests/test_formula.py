@@ -99,7 +99,9 @@ class FormulaTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             folder = Path(tmp)
             self.assertEqual(build(route, folder, None, 'Formula'), 0)
-            objects = json.loads((folder / 'manifest.json').read_text())['scenes'][0]['objects']
+            objects = json.loads((folder / 'manifest.json').read_text(encoding='utf-8'))['scenes'][
+                0
+            ]['objects']
             rib = next(o for o in objects if o['name'].startswith('Support_Ribs_'))
             self.assertEqual(rib['groups'], [])
             self.assertNotEqual(rib.get('visible'), False)
@@ -173,7 +175,7 @@ class DeathZoneTests(unittest.TestCase):
             objects = [level_object('Floor', 'floor.obj', [0, 0, 0], ['Phys_Floors'])]
             policy = {'keepouts': [{'box': [0, 5, -90, -10, 0, 5], 'reason': 'lower recovery pad'}]}
             meshes = write_fall_zones(objects, folder, policy)
-            audit = json.loads((folder / 'death_zones.json').read_text())
+            audit = json.loads((folder / 'death_zones.json').read_text(encoding='utf-8'))
             self.assertEqual(len(meshes), len(audit['boxes']))
             self.assertFalse(
                 any(
@@ -195,13 +197,10 @@ class DeathZoneTests(unittest.TestCase):
             layout = SimpleNamespace(balloon=((0.0, -80.4, -67.08), (0.0, -1.0)))
             policy = {'tile': 25, 'clearance': 18, 'quantum': 5, 'depth': 20, 'margin': 80}
             write_fall_zones(objects, folder, policy, layout=layout)
-            boxes = json.loads((folder / 'death_zones.json').read_text())['boxes']
+            boxes = json.loads((folder / 'death_zones.json').read_text(encoding='utf-8'))['boxes']
             # Balloon carries the ball forward in -Z around (0, -78..-72, -87); must stay clear.
             self.assertFalse(
-                any(
-                    b[0] < 0 < b[1] and b[2] < -74.0 < b[3] and b[4] < -87.0 < b[5]
-                    for b in boxes
-                ),
+                any(b[0] < 0 < b[1] and b[2] < -74.0 < b[3] and b[4] < -87.0 < b[5] for b in boxes),
                 f'balloon departure corridor still obstructed: {boxes}',
             )
 

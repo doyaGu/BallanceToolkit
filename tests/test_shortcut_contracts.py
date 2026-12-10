@@ -177,7 +177,7 @@ class ShortcutRunnerTests(unittest.TestCase):
                 name = 'Ball_Paper' if failure == 'ball' and not normal else 'Ball_Wood'
                 rows.append((frame, position, identity, name))
             write_ball_trace(folder, rows)
-            (folder / 'physics.csv').write_text('synthetic physics trace')
+            (folder / 'physics.csv').write_text('synthetic physics trace', encoding='utf-8')
             if normal or failure != 'checkpoint':
                 stdout.write(message(500, 'Checkpoint reached'))
             if not normal and failure == 'death':
@@ -209,13 +209,14 @@ class ShortcutRunnerTests(unittest.TestCase):
                 self.assertEqual(command[command.index('-n') + 1], '24000')
                 self.assertEqual(command[-1], commands[0][-1])
             records = [
-                json.loads((runtime.out / p['id'] / 'input.json').read_text()) for p in profiles
+                json.loads((runtime.out / p['id'] / 'input.json').read_text(encoding='utf-8'))
+                for p in profiles
             ]
             self.assertEqual(len({r['level_sha256'] for r in records}), 1)
             self.assertEqual(len({r['harness_sha256'] for r in records}), 1)
             for name in ('shortcuts.json', 'cut/validation.json', 'combined/route_points.json'):
                 self.assertEqual(evidence.inspect(runtime.out / name)['status'], 'current')
-            (runtime.out / 'cut/validation.json').write_text('{}')
+            (runtime.out / 'cut/validation.json').write_text('{}', encoding='utf-8')
             self.assertEqual(
                 evidence.inspect(runtime.out / 'cut/validation.json')['status'], 'stale'
             )
@@ -248,8 +249,8 @@ class ShortcutRunnerTests(unittest.TestCase):
             report = runtime.out / 'shortcuts.json'
             project.write_json(report, {'status': 'passed'})
             sidecar = Path(str(report) + '.evidence.json')
-            sidecar.write_text('{}')
-            (runtime.source / 'route.json').write_text('{}')
+            sidecar.write_text('{}', encoding='utf-8')
+            (runtime.source / 'route.json').write_text('{}', encoding='utf-8')
             with patch.object(shortcuts.subprocess, 'run') as execute:
                 with self.assertRaisesRegex(ValueError, 'stale'):
                     shortcuts.run_shortcuts(
@@ -260,7 +261,7 @@ class ShortcutRunnerTests(unittest.TestCase):
                         runtime.game,
                     )
                 execute.assert_not_called()
-            self.assertEqual(json.loads(report.read_text())['status'], 'failed')
+            self.assertEqual(json.loads(report.read_text(encoding='utf-8'))['status'], 'failed')
             self.assertFalse(sidecar.exists())
 
 

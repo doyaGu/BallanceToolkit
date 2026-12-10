@@ -221,7 +221,7 @@ def target_instances(case):
 
 def release_states(folder, case):
     """Bind at the unperturbed rest location, then follow the same runtime ID."""
-    snapshots = json.loads((folder / 'observations.json').read_text())
+    snapshots = json.loads((folder / 'observations.json').read_text(encoding='utf-8'))
     first = next(
         (s for s in snapshots if s['frame'] == first_frame(case) - case['parameters']['phase_frames']),
         None,
@@ -376,18 +376,18 @@ def run_tolerance(source, specification, out, nmo, game, selected=None):
         or resource_check(source, game)['status'] == 'failed'
     ):
         raise ValueError('tolerance source or native resources are stale; rebuild first')
-    spec = json.loads(specification.read_text())
+    spec = json.loads(specification.read_text(encoding='utf-8'))
     if not isinstance(spec, dict) or not isinstance(spec.get('suite'), str):
         raise ValueError('tolerance suite needs a scenario suite path')
     suite = specification.parent / spec['suite']
-    layout = Layout(json.loads((source / 'route.json').read_text()))
-    experiments = compile_experiments(spec, json.loads(suite.read_text()), layout)
+    layout = Layout(json.loads((source / 'route.json').read_text(encoding='utf-8')))
+    experiments = compile_experiments(spec, json.loads(suite.read_text(encoding='utf-8')), layout)
     if selected:
         experiments = [e for e in experiments if e['id'] == selected]
         if not experiments:
             raise ValueError(f'unknown experiment: {selected}')
     level = project.pack(source, nmo)
-    manifest = json.loads((source / 'manifest.json').read_text())
+    manifest = json.loads((source / 'manifest.json').read_text(encoding='utf-8'))
     markers = {
         o['name']: project.object_position(o)
         for s in manifest['scenes']
@@ -472,7 +472,7 @@ def run_tolerance(source, specification, out, nmo, game, selected=None):
     project.write_json(report_path, report)
     evidence.attach(report_path, provenance)
     csv_tmp = out / '.tolerance.csv.tmp'
-    with csv_tmp.open('w', newline='') as stream:
+    with csv_tmp.open('w', newline='', encoding='utf-8') as stream:
         writer = csv.writer(stream)
         writer.writerow(
             ['experiment', 'sample', *AXES, 'outcome', 'observed_entry_speed', 'respawn_frames']

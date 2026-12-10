@@ -154,7 +154,7 @@ def _run_steered_ivp(
             text=True,
             timeout=180,
             check=False,
-        )
+         encoding='utf-8', errors='replace')
     run_log.write_text(proc.stdout + '\n' + proc.stderr, encoding='utf-8')
     if proc.returncode != 0:
         raise RuntimeError(
@@ -212,7 +212,7 @@ def _run_controlled_ivp(
             text=True,
             timeout=180,
             check=False,
-        )
+         encoding='utf-8', errors='replace')
     run_log.write_text(proc.stdout + '\n' + proc.stderr, encoding='utf-8')
     if proc.returncode != 0:
         raise RuntimeError(

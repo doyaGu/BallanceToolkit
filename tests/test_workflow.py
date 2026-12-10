@@ -46,11 +46,13 @@ class WorkflowTests(unittest.TestCase):
             self.assertEqual(build(course, folder, None, 'Fan'), 0)
             names = [
                 o['name']
-                for o in json.loads((folder / 'manifest.json').read_text())['scenes'][0]['objects']
+                for o in json.loads((folder / 'manifest.json').read_text(encoding='utf-8'))[
+                    'scenes'
+                ][0]['objects']
             ]
             self.assertTrue(any('_Floor_FanTower_' in n for n in names))
             self.assertFalse(any('_FanTower_Pillar_' in n for n in names))
-            placements = json.loads((folder / 'scenery_placement.json').read_text())
+            placements = json.loads((folder / 'scenery_placement.json').read_text(encoding='utf-8'))
             self.assertEqual(placements[0]['action'], 'omitted by design')
 
     def test_departure_checks_columns_ahead_of_the_parked_balloon(self):
@@ -66,7 +68,9 @@ class WorkflowTests(unittest.TestCase):
             }
 
             def findings():
-                (folder / 'manifest.json').write_text(json.dumps({'scenes': [{'objects': [obj]}]}))
+                (folder / 'manifest.json').write_text(
+                    json.dumps({'scenes': [{'objects': [obj]}]}), encoding='utf-8'
+                )
                 return check_scenery(load_project(folder), layout)
 
             for heading, position in [((1, 0), [40, 0, 0]), ((0, -1), [0, 0, -40])]:
@@ -84,15 +88,21 @@ class WorkflowTests(unittest.TestCase):
         script = Path(__file__).resolve().parents[1] / 'scripts/ballance_verify_level.py'
         with tempfile.TemporaryDirectory() as tmp:
             folder = Path(tmp)
-            (folder / 'manifest.json').write_text('broken JSON')
+            (folder / 'manifest.json').write_text('broken JSON', encoding='utf-8')
             output = folder / 'validation.json'
-            output.write_text('{"status":"passed"}')
+            output.write_text('{"status":"passed"}', encoding='utf-8')
             result = subprocess.run(
-                [sys.executable, str(script), str(folder), '--json'], text=True, capture_output=True
+                [sys.executable, str(script), str(folder), '--json'],
+                text=True,
+                capture_output=True,
+                encoding='utf-8',
+                errors='replace',
             )
             self.assertEqual(result.returncode, 2)
             self.assertEqual(json.loads(result.stdout)['status'], 'failed')
-            self.assertEqual(json.loads(output.read_text()), json.loads(result.stdout))
+            self.assertEqual(
+                json.loads(output.read_text(encoding='utf-8')), json.loads(result.stdout)
+            )
 
     def test_geometry_review_remains_visible_and_strict_mode_fails_it(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -110,23 +120,27 @@ class WorkflowTests(unittest.TestCase):
     def test_rebuild_invalidates_old_validation_and_resets_scenery_changes(self):
         with tempfile.TemporaryDirectory() as tmp:
             folder = Path(tmp)
-            (folder / 'validation.json').write_text('{"status":"passed"}')
-            (folder / 'scenery_placement.json').write_text('[{"action":"omitted"}]')
+            (folder / 'validation.json').write_text('{"status":"passed"}', encoding='utf-8')
+            (folder / 'scenery_placement.json').write_text(
+                '[{"action":"omitted"}]', encoding='utf-8'
+            )
             build({'sectors': [[{'road': 20}]]}, folder, None, 'Probe')
             self.assertFalse((folder / 'validation.json').exists())
-            self.assertEqual(json.loads((folder / 'scenery_placement.json').read_text()), [])
+            self.assertEqual(
+                json.loads((folder / 'scenery_placement.json').read_text(encoding='utf-8')), []
+            )
 
     def test_build_records_only_current_inputs_and_detects_mesh_edits_and_removal(self):
         route = {'sectors': [[{'road': 20}]]}
         with tempfile.TemporaryDirectory() as tmp:
             folder = Path(tmp)
-            (folder / 'obsolete.obj').write_text('not part of this map')
+            (folder / 'obsolete.obj').write_text('not part of this map', encoding='utf-8')
             self.assertEqual(build(route, folder, None, 'Probe'), 0)
-            self.assertEqual(json.loads((folder / 'route.json').read_text()), route)
+            self.assertEqual(json.loads((folder / 'route.json').read_text(encoding='utf-8')), route)
             self.assertEqual(project.inspect(folder)['status'], 'passed')
             self.assertNotIn('obsolete.obj', project.inputs(folder))
             mesh = folder / 'sector1.obj'
-            mesh.write_text(mesh.read_text() + '# edited\n')
+            mesh.write_text(mesh.read_text(encoding='utf-8') + '# edited\n', encoding='utf-8')
             self.assertEqual(project.inspect(folder)['changed'], ['sector1.obj'])
             mesh.unlink()
             self.assertEqual(project.inspect(folder)['missing'], ['sector1.obj'])
@@ -143,14 +157,16 @@ class WorkflowTests(unittest.TestCase):
             folder = Path(tmp)
             build({'sectors': [[{'road': 20}]]}, folder, None, 'Probe')
             mesh = folder / 'sector1.obj'
-            mesh.write_text(mesh.read_text() + '# changed\n')
+            mesh.write_text(mesh.read_text(encoding='utf-8') + '# changed\n', encoding='utf-8')
             with patch('ballance.verify.report.play') as run:
                 report = verify(folder, Nmo(), frames=1000, game=folder)
             run.assert_not_called()
             self.assertEqual(report['status'], 'failed')
             self.assertEqual(report['checks']['play']['status'], 'skipped')
             write(report, folder / 'validation.json')
-            self.assertEqual(json.loads((folder / 'validation.json').read_text()), report)
+            self.assertEqual(
+                json.loads((folder / 'validation.json').read_text(encoding='utf-8')), report
+            )
 
     def test_exported_column_and_ball_headroom_are_checked_in_world_space(self):
         layout = Layout({'sectors': [[{'road': 10}]]})
@@ -174,7 +190,9 @@ class WorkflowTests(unittest.TestCase):
             }
 
             def findings():
-                (folder / 'manifest.json').write_text(json.dumps({'scenes': [{'objects': [obj]}]}))
+                (folder / 'manifest.json').write_text(
+                    json.dumps({'scenes': [{'objects': [obj]}]}), encoding='utf-8'
+                )
                 return check_scenery(load_project(folder), layout)
 
             self.assertEqual(findings()[0]['kind'], 'ball clearance')
@@ -209,14 +227,16 @@ class WorkflowTests(unittest.TestCase):
                             }
                         ]
                     }
-                )
+                ),
+                encoding='utf-8',
             )
             self.assertEqual(check_scenery(load_project(folder), layout), [])
 
+    @unittest.skipIf(os.name == 'nt', 'the stand-in nmo is a POSIX shell script')
     def test_relative_executable_survives_gameplay_working_directory(self):
         with tempfile.TemporaryDirectory(dir='.') as tmp:
             path = Path(tmp) / 'nmo'
-            path.write_text('#!/bin/sh\nexit 0\n')
+            path.write_text('#!/bin/sh\nexit 0\n', encoding='utf-8')
             path.chmod(0o755)
             nmo = Nmo('./' + os.path.relpath(path))
             self.assertEqual(nmo.executable, str(path.resolve()))
@@ -225,7 +245,7 @@ class WorkflowTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             folder = Path(tmp)
             build({'sectors': [[{'road': 10}]]}, folder, None, 'Failed play probe')
-            (folder / 'steer.csv').write_text('old successful trace')
+            (folder / 'steer.csv').write_text('old successful trace', encoding='utf-8')
             with (
                 patch('ballance.verify.play.pack'),
                 patch('ballance.verify.play.base_for', return_value=folder / 'base.nmo'),
@@ -241,7 +261,7 @@ class WorkflowTests(unittest.TestCase):
     def test_summary_ignores_events_and_positions_after_finish(self):
         with tempfile.TemporaryDirectory() as tmp:
             folder = Path(tmp)
-            (folder / 'route_points.json').write_text('[[0,0],[10,0]]')
+            (folder / 'route_points.json').write_text('[[0,0],[10,0]]', encoding='utf-8')
             (folder / 'manifest.json').write_text(
                 json.dumps(
                     {
@@ -260,7 +280,8 @@ class WorkflowTests(unittest.TestCase):
                             }
                         ]
                     }
-                )
+                ),
+                encoding='utf-8',
             )
             (folder / 'run.log').write_text(
                 '\n'.join(
@@ -270,11 +291,13 @@ class WorkflowTests(unittest.TestCase):
                         (500, 'Level_Finish'),
                         (600, 'Ball Off'),
                     ]
-                )
+                ),
+                encoding='utf-8',
             )
             (folder / 'steer.csv').write_text(
                 'frame,x,y,z,speed,next,up,down,left,right\n'
-                '360,0,0,0,0,0,0,0,0,0\n500,10,0,0,1,1,0,0,0,0\n600,100,-500,0,0,1,0,0,0,0\n'
+                '360,0,0,0,0,0,0,0,0,0\n500,10,0,0,1,1,0,0,0,0\n600,100,-500,0,0,1,0,0,0,0\n',
+                encoding='utf-8',
             )
             result = read_run(folder, 1000)
             self.assertEqual(result.finished, 500)
@@ -288,7 +311,7 @@ class WorkflowTests(unittest.TestCase):
             self.assertEqual(len(result.trace), 2)
             self.assertEqual([r['reached'] for r in result.rewards], [True, False])
             self.assertEqual(result.missed[0][2], 90)
-            (folder / 'steer.csv').write_text('frame,x,y,z,speed,next\n')
+            (folder / 'steer.csv').write_text('frame,x,y,z,speed,next\n', encoding='utf-8')
             with self.assertRaisesRegex(RuntimeError, 'empty trace'):
                 read_run(folder, 1000)
 
@@ -298,7 +321,7 @@ class WorkflowTests(unittest.TestCase):
             level = folder / 'Level_01.NMO'
             level.write_bytes(b'fixture')
             route = folder / 'route_points.json'
-            route.write_text('[[0,0],[10,0],[20,0]]')
+            route.write_text('[[0,0],[10,0],[20,0]]', encoding='utf-8')
             with (
                 patch('ballance.verify.play.harness.ensure', return_value=folder / 'base.nmo'),
                 patch(
@@ -322,7 +345,7 @@ class WorkflowTests(unittest.TestCase):
             command = run.call_args.args[0]
             self.assertEqual(command[command.index('--steer') + 1], '0,0;10,0@360-1000')
             self.assertEqual(
-                command[command.index('--shot') + 1], f"{folder.resolve() / 'preview.png'}@1100"
+                command[command.index('--shot') + 1], f'{folder.resolve() / "preview.png"}@1100'
             )
             with self.assertRaisesRegex(ValueError, 'handoff'):
                 watch(level, route, Nmo(), folder, approach=True)

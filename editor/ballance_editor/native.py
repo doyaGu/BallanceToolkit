@@ -46,7 +46,7 @@ class NativePreview:
         folder.mkdir(parents=True, exist_ok=True)
         record = folder / 'preview.json'
         if record.exists():
-            data = json.loads(record.read_text())
+            data = json.loads(record.read_text(encoding='utf-8'))
         else:
             self.nmo.export_meshes(path, folder)
             meshes = {
@@ -85,14 +85,14 @@ class NativePreview:
                 'materials': materials,
                 'objects': objects,
             }
-            record.write_text(json.dumps(data))
+            record.write_text(json.dumps(data), encoding='utf-8')
         self.templates[key] = data
         return data
 
     def scene(self, folder):
         if not self.game:
             return [], [], set(), []
-        resources = json.loads((folder / 'resources.json').read_text())
+        resources = json.loads((folder / 'resources.json').read_text(encoding='utf-8'))
         objects = []
         materials = {}
         replaced = set()
@@ -174,11 +174,13 @@ class NativePreview:
                 for p in reports
                 if p.exists()
                 and evidence.inspect(p)['status'] == 'current'
-                and json.loads(p.read_text())
+                and json.loads(p.read_text(encoding='utf-8'))
                 .get('checks', {})
                 .get('mechanism_motion', {})
                 .get('bodies')
-                and json.loads(p.read_text())['checks']['mechanism_motion'].get('trace_sha256')
+                and json.loads(p.read_text(encoding='utf-8'))['checks']['mechanism_motion'].get(
+                    'trace_sha256'
+                )
                 == trace_digest
             ),
             None,
@@ -197,7 +199,7 @@ class NativePreview:
         )
         if self.motion_cache and self.motion_cache[0] == key:
             return self.motion_cache[1]
-        result = json.loads(report.read_text())
+        result = json.loads(report.read_text(encoding='utf-8'))
         motion = result['checks']['mechanism_motion']
         ids = {}
         tracks = {}
@@ -212,7 +214,7 @@ class NativePreview:
                 ids[str(identifier)] = name
         last = {}
         finish = result['checks'].get('play', {}).get('finished_frame')
-        with trace.open(newline='') as stream:
+        with trace.open(newline='', encoding='utf-8') as stream:
             reader = csv.DictReader(stream)
             if reader.fieldnames != ['frame', 'id', 'name', *[f'm{k}' for k in range(16)]]:
                 raise ValueError('Invalid native pose trace')

@@ -1253,7 +1253,10 @@ def _run_doctor(args: argparse.Namespace) -> int:
     view_ok = has_view(nmo) if nmo_ok else False
 
     game = _resolve_game(str(args.game) if args.game else None)
-    game_ok = bool(game and (game / '3D Entities' / 'Gameplay.nmo').is_file())
+    found_game = None
+    if game is None:  # look where the game is usually installed
+        game = found_game = studio.find_game()
+    game_ok = bool(game and studio.is_game(game))
     fixed: list[str] = []
     saved = {key for _name, _path, values in config.layers() for key in values}
     if args.fix:
@@ -1292,6 +1295,8 @@ def _run_doctor(args: argparse.Namespace) -> int:
             "Point at the game (the folder holding '3D Entities') for play, previews and the "
             "game's meshes: `ballance config set game /path/to/Ballance`."
         )
+    if found_game is not None and not args.fix:
+        hints.append(f'Found the game at {found_game}; `ballance doctor --fix` saves it.')
     if game_ok and not elem_ok:
         hints.append(
             'Run `ballance doctor --fix` to extract the game meshes once'
@@ -2118,7 +2123,7 @@ def _configure_dev(parser: argparse.ArgumentParser) -> None:
 
 def _configure_completion(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
-        'shell', nargs='?', choices=('zsh', 'bash'),
+        'shell', nargs='?', choices=('zsh', 'bash', 'powershell'),
         help='Print the completion script for this shell (none: say how to install it)',
     )
 
@@ -2127,8 +2132,11 @@ def _run_completion(args: argparse.Namespace) -> int:
     from . import completion
 
     if args.shell is None:
-        shell = Path(os.environ.get('SHELL', 'zsh')).name
-        shell = shell if shell in completion.SHELLS else 'zsh'
+        if os.name == 'nt':
+            shell = 'powershell'
+        else:
+            shell = Path(os.environ.get('SHELL', 'zsh')).name
+            shell = shell if shell in completion.SHELLS else 'zsh'
         print(f'Tab completion for {shell}: run once, and again after updating the toolkit\n')
         print(completion.INSTALL[shell])
         return 0
@@ -2557,7 +2565,7 @@ for _cmd in (
     ),
     CliCommand('init', 'The same as `new`', _configure_init, _run_init),
     CliCommand(
-        'completion', 'Tab completion for zsh or bash', _configure_completion, _run_completion,
+        'completion', 'Tab completion for zsh, bash or PowerShell', _configure_completion, _run_completion,
     ),
     CliCommand(
         'schema', 'Print or write the JSON Schema editors use to complete route.json',
@@ -2668,9 +2676,19 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _tolerant_output() -> None:
+    """Lets output a console or pipe cannot encode (Windows' code pages) come out
+    as '?' rather than stop the command."""
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, 'reconfigure') and stream.errors == 'strict':
+            with contextlib.suppress(ValueError, OSError):
+                stream.reconfigure(errors='replace')
+
+
 def main(argv: list[str] | None = None) -> int:
     argv = list(sys.argv[1:] if argv is None else argv)
     debug = bool(os.environ.get('BALLANCE_DEBUG'))
+    _tolerant_output()
     try:
         config.apply()
         if argv and argv[0] in studio.SCRIPT_COMMANDS:

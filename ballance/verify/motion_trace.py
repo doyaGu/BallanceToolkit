@@ -81,7 +81,7 @@ def inspect(path, layout, finish=None):
                     record['max_anchor_separation'] = max(record['max_anchor_separation'], gap)
 
     rows = 0
-    with path.open(newline='') as stream:
+    with path.open(newline='', encoding='utf-8') as stream:
         reader = csv.DictReader(stream)
         if reader.fieldnames != ['frame', 'id', 'name', *[f'm{k}' for k in range(16)]]:
             raise ValueError('invalid physical body trace header')
