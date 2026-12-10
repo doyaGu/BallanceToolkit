@@ -23,6 +23,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from ballance.autoplay.level import LevelExplorer  # noqa: E402
 from ballance.core.nmo import Nmo, add_nmo_argument  # noqa: E402
 from ballance.runtime.run_input import level_source  # noqa: E402
+from ballance.core.config import add_game_argument  # noqa: E402
 
 
 def main() -> int:
@@ -31,7 +32,7 @@ def main() -> int:
         'level', type=level_source,
         help='An original level number (1..13), a .nmo file or a level project folder',
     )
-    parser.add_argument('--game', type=Path, required=True, help='The Ballance folder')
+    add_game_argument(parser)
     parser.add_argument('--work', type=Path, required=True, help='Where runs and trials go')
     parser.add_argument('--sectors', help='Only these sectors, e.g. 1,3')
     parser.add_argument('--workers', type=int, default=12, help='Links tried at once')

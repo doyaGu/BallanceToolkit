@@ -22,6 +22,7 @@ from ballance.verify.pool_search import (
     replay,
     search,
 )
+from ballance.core.config import add_game_argument  # noqa: E402
 
 
 def verify(args, work, report):
@@ -82,7 +83,7 @@ def verify(args, work, report):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     add_nmo_argument(parser)
-    parser.add_argument('--game', type=Path, required=True)
+    add_game_argument(parser)
     parser.add_argument('--output', type=Path, required=True, help='full search and job trace JSON')
     parser.add_argument(
         '--level', type=level_source, default=1,

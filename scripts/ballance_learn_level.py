@@ -35,6 +35,7 @@ from ballance.autoplay.sim import Sim  # noqa: E402
 from ballance.autoplay.solve import Solver  # noqa: E402
 from ballance.core.nmo import Nmo, add_nmo_argument  # noqa: E402
 from ballance.runtime.run_input import level_source, resolve_run_input  # noqa: E402
+from ballance.core.config import add_game_argument  # noqa: E402
 
 GAMMA, LAMBDA, CLIP, EPOCHS, BATCH, RATE, ENTROPY = 0.995, 0.95, 0.2, 4, 2048, 3e-4, 0.01
 STEPS = 128  # choices of each game between two lessons
@@ -126,7 +127,7 @@ def main() -> int:
         'level', type=level_source,
         help='An original level number (1..13), a .nmo file or a level project folder',
     )
-    parser.add_argument('--game', type=Path, required=True)
+    add_game_argument(parser)
     parser.add_argument('--route', type=Path, required=True, help='route.ctl of the level')
     parser.add_argument('--work', type=Path, required=True)
     parser.add_argument('--minutes', type=float, default=60.0)

@@ -21,3 +21,4 @@ node_modules/
 /tests/test_editor_dynamics.py
 /editor/tests/test_local_play.py
 /editor/tests/test_editor_dynamics.py
+*.egg-info/

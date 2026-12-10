@@ -9,10 +9,11 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from ballance.core.nmo import Nmo, add_nmo_argument
 from ballance.core.project import write_json
 from ballance.extract.motion import measure
+from ballance.core.config import add_game_argument  # noqa: E402
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--game', type=Path, required=True)
+    add_game_argument(parser)
     parser.add_argument('--out', type=Path, required=True)
     add_nmo_argument(parser)
     args = parser.parse_args()

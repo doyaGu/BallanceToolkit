@@ -10,11 +10,12 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from ballance.core.nmo import Nmo, add_nmo_argument
 from ballance.core.project import write_json
 from ballance.verify.native_motion import PROBES, probe
+from ballance.core.config import add_game_argument  # noqa: E402
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--game', type=Path, required=True)
+    add_game_argument(parser)
     parser.add_argument('--out', type=Path, required=True)
     parser.add_argument('--resources', nargs='+', choices=PROBES, default=list(PROBES))
     parser.add_argument('--frames', type=int, default=1600)

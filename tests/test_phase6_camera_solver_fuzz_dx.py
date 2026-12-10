@@ -346,7 +346,9 @@ class Phase6UnitTests(unittest.TestCase):
             # 3. End-to-end declarative `pipeline` (graph -> build -> camera -> preview) writes summary.
             pipe_path = root / 'proj_graph' / 'pipeline.json'
             pipe_spec = json.loads(pipe_path.read_text(encoding='utf-8'))
+            self.assertEqual(pipe_spec['pack'], {'out': 'proj_graph.nmo'})
             pipe_spec.pop('verify', None)  # keep pure offline without real nmo
+            pipe_spec.pop('pack', None)
             pipe_spec['camera'] = {'step': 5.0, 'pov_top': 1}
             pipe_spec['preview'] = {'out': 'preview', 'iso_4way': False}
             pipe_path.write_text(json.dumps(pipe_spec, indent=2), encoding='utf-8')

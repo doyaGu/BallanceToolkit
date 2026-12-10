@@ -24,6 +24,7 @@ from ballance.autoplay.solve import CARRYOVER_GAP, Solver  # noqa: E402
 from ballance.autoplay.space import ground_with  # noqa: E402
 from ballance.core.nmo import Nmo, add_nmo_argument  # noqa: E402
 from ballance.runtime.run_input import level_source, resolve_run_input  # noqa: E402
+from ballance.core.config import add_game_argument  # noqa: E402
 
 
 def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -34,7 +35,7 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         'level', type=level_source,
         help='An original level number (1..13), a .nmo file, or a level project folder',
     )
-    parser.add_argument('--game', type=Path, required=True, help='The Ballance installation folder')
+    add_game_argument(parser)
     parser.add_argument('--ball', help='Override starting ball (default: the level\'s own)')
     parser.add_argument(
         '--sector', default='all',

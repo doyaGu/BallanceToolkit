@@ -1,8 +1,10 @@
-"""Unified data-driven CLI entrypoint for the Ballance toolchain (`python3 -m ballance`).
+"""The `ballance` command (also `python3 -m ballance`).
 
 Every subcommand is registered in `CLI_COMMANDS` with consistent global defaults
 (`--nmo` -> `$NMO`, `--game` -> `$BALLANCE`, `--json`), uniform exit codes, and
 a declarative `pipeline` runner chaining `plan -> build -> pack -> check -> verify`.
+Settings saved with `ballance config` (or a project's `ballance.toml`) fill in
+those variables; the tool scripts run as `ballance <command>` (see `studio`).
 """
 
 from __future__ import annotations
@@ -15,6 +17,7 @@ import os
 import shutil
 import sys
 import tempfile
+import subprocess
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -23,8 +26,10 @@ from typing import Any, Callable
 from .autoplay.refine import Refiner
 from .autoplay.sim import Sim
 from .autoplay.solve import SectorSearch
-from .core import evidence, project
+from . import studio
+from .core import config, evidence, project
 from .extract import release
+from .extract.resources import cached_elements
 from .extract.unpack import unpack_level
 from .core.nmo import Nmo
 from .core.nmo_native import discover_data_dir, discover_library
@@ -47,6 +52,7 @@ from .route.build import build as build_route
 from .route.gltf_import import ANCHOR_PREFIXES, GLTF_RULES, ROLE_PREFIXES
 from .route.ir.specs import PIECE_CATALOG
 from .route.layout import Layout
+from .route.schema import route_schema
 from .runtime import (
     resolve_backend,
     resolve_run_input,
@@ -99,6 +105,24 @@ def _resolve_nmo(value: str | None) -> Nmo:
 def _resolve_game(value: str | None) -> Path | None:
     candidate = value or os.environ.get('BALLANCE') or os.environ.get('BALLANCE_GAME_DIR')
     return Path(candidate) if candidate else None
+
+
+def _resolve_elements(
+    explicit: Path | str | None, game: Path | None, nmo: Nmo | None,
+) -> Path | None:
+    """The element meshes a build uses: the flag, the setting, else the game's, cached."""
+    if explicit:
+        return Path(explicit)
+    raw = os.environ.get('BALLANCE_ELEMENTS_DIR')
+    if raw:
+        return Path(raw)
+    if game is None or nmo is None:
+        return None
+    try:
+        return cached_elements(game, nmo, log=lambda line: print(line, file=sys.stderr))
+    except (OSError, RuntimeError, ValueError) as exc:
+        print(f'warning: building without the game meshes: {exc}', file=sys.stderr)
+        return None
 
 
 def _emit(payload: Any, *, as_json: bool, text_lines: list[str] | None = None) -> None:
@@ -252,7 +276,7 @@ def _run_build(args: argparse.Namespace) -> int:
     manifest = _invoke_build(
         args.route,
         args.out,
-        args.elements,
+        _resolve_elements(args.elements, game, nmo),
         name,
         game=game,
         nmo=nmo,
@@ -387,10 +411,20 @@ def _run_pack(args: argparse.Namespace) -> int:
         as_json=args.json,
         text_lines=[
             f'packed {result["output"]} ({result["size_bytes"]} B, '
-            f'{result["errors"]} errors, {result["warnings"]} warnings)'
+            f'{result["errors"]} errors, {result["warnings"]} warnings)',
+            *_finding_lines(result),
         ],
     )
     return 0
+
+
+def _finding_lines(packed: dict[str, Any], indent: str = '  ') -> list[str]:
+    """The level check's warnings and errors, one line each."""
+    return [
+        f"{indent}{item['severity']} {item['code']}: {item['message']}"
+        for item in packed.get('findings', ())
+        if item.get('severity') in ('error', 'warning')
+    ]
 
 
 def _configure_check(parser: argparse.ArgumentParser) -> None:
@@ -513,7 +547,10 @@ def _run_export_scene(args: argparse.Namespace) -> int:
 
 
 def _configure_pipeline(parser: argparse.ArgumentParser) -> None:
-    parser.add_argument('manifest', type=Path, help='Declarative level pipeline JSON file')
+    parser.add_argument(
+        'manifest', type=Path, nargs='?', default=Path('.'),
+        help='pipeline.json, or the project folder holding it (default: here)',
+    )
     parser.add_argument('--nmo', help='Override nmo CLI path')
     parser.add_argument('--game', type=Path, help='Override Ballance game dir')
     parser.add_argument('--json', action='store_true')
@@ -540,13 +577,14 @@ def _merge_pipeline_status(current: str, incoming: str) -> str:
 
 def _run_pipeline(args: argparse.Namespace) -> int:
     """Execute a declarative JSON pipeline (`graph` -> `route` -> `build` -> `pack` -> `verify`)."""
+    args.manifest = _pipeline_manifest(args.manifest)
     spec = json.loads(args.manifest.read_text(encoding='utf-8'))
     base_dir = args.manifest.resolve().parent
     out_dir = (base_dir / spec['out']).resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
     game = _resolve_game(str(args.game) if args.game else spec.get('game'))
     nmo_arg = args.nmo or spec.get('nmo')
-    elements = (base_dir / spec['elements']).resolve() if spec.get('elements') else None
+    explicit_elements = (base_dir / spec['elements']).resolve() if spec.get('elements') else None
 
     stages: dict[str, Any] = {}
     if 'graph' in spec:
@@ -557,7 +595,10 @@ def _run_pipeline(args: argparse.Namespace) -> int:
         project.write_json(route_out, route_data)
         stages['plan'] = {'graph_sha256': planned.graph_sha256, 'route': str(route_out)}
     elif 'route' in spec:
-        route_data = json.loads((base_dir / spec['route']).resolve().read_text(encoding='utf-8'))
+        route_path = (base_dir / spec['route']).resolve()
+        route_data = json.loads(route_path.read_text(encoding='utf-8'))
+        if route_data.get('$schema') == SCHEMA_PATH:
+            _refresh_schema(route_path.parent / SCHEMA_PATH)
     else:
         raise ValueError('pipeline manifest requires either "graph" or "route"')
 
@@ -572,15 +613,15 @@ def _run_pipeline(args: argparse.Namespace) -> int:
         or spec.get('solve')
         or spec.get('fuzz')
     )
-    nmo = _resolve_nmo(nmo_arg) if needs_nmo else None
+    nmo = _resolve_nmo(nmo_arg) if needs_nmo or game is not None else None
     manifest_path = _invoke_build(
         route_data,
         build_dir,
-        elements,
+        _resolve_elements(explicit_elements, game, nmo),
         level_name,
         game=game,
         nmo=nmo,
-        quiet_stdout=args.json,
+        quiet_stdout=True,
     )
     stages['build'] = {'manifest': str(manifest_path), 'dir': str(build_dir)}
 
@@ -609,7 +650,7 @@ def _run_pipeline(args: argparse.Namespace) -> int:
             sector=int(vcfg.get('sector', 1)),
             strict=bool(vcfg.get('strict', False)),
         )
-        stages['verify'] = {'status': report['status']}
+        stages['verify'] = {'status': report['status'], 'reasons': report.get('review_reasons', [])}
         status = _merge_pipeline_status(status, report['status'])
 
     cam_rep: dict[str, Any] | None = None
@@ -805,8 +846,76 @@ def _run_pipeline(args: argparse.Namespace) -> int:
     summary_path = out_dir / 'pipeline_summary.json'
     project.write_json(summary_path, payload)
     payload['summary_file'] = str(summary_path)
-    _emit(payload, as_json=args.json, text_lines=[f'pipeline: {status} ({", ".join(stages)})'])
+    _emit(payload, as_json=args.json, text_lines=_pipeline_lines(stages, status, base_dir))
     return 0 if status == 'passed' else 1
+
+
+SCHEMA_PATH = './.ballance/route.schema.json'  # where a project keeps its editor schema
+
+
+def _refresh_schema(path: Path) -> Path:
+    """Write the route schema there, unless it already holds this toolkit's."""
+    text = json.dumps(route_schema(), indent=2) + '\n'
+    if not path.is_file() or path.read_text(encoding='utf-8') != text:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text, encoding='utf-8')
+    return path
+
+
+def _configure_schema(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument('-o', '--out', type=Path, help='Write it here (default: print it)')
+
+
+def _run_schema(args: argparse.Namespace) -> int:
+    if args.out is None:
+        print(json.dumps(route_schema(), indent=2))
+        return 0
+    print(f'wrote {_refresh_schema(args.out)}')
+    return 0
+
+
+def _pipeline_manifest(path: Path) -> Path:
+    manifest = path / 'pipeline.json' if path.is_dir() else path
+    if not manifest.is_file():
+        raise FileNotFoundError(
+            f'{manifest} not found; `ballance new <folder>` makes a project with one'
+        )
+    return manifest
+
+
+def _shown(path: str | Path, base: Path) -> str:
+    try:
+        return str(Path(path).resolve().relative_to(base))
+    except ValueError:
+        return str(path)
+
+
+def _pipeline_lines(stages: dict[str, Any], status: str, base: Path) -> list[str]:
+    """One line per stage of a pipeline run, with what to look at."""
+    lines: list[str] = []
+    for name, stage in stages.items():
+        if name == 'build':
+            detail = _shown(stage['dir'], base)
+        elif name == 'pack':
+            detail = (
+                f"{_shown(stage['output'], base)} ({stage['size_bytes'] // 1024} KB, "
+                f"{stage['errors']} errors, {stage['warnings']} warnings)"
+            )
+        elif name == 'preview':
+            files = stage.get('files') or {}
+            shown = [_shown(path, base) for path in files.values()]
+            detail = ', '.join(shown) or _shown(stage['dir'], base)
+        elif name == 'plan':
+            detail = _shown(stage['route'], base)
+        else:
+            detail = str(stage.get('status') or stage.get('verdict') or 'done')
+        lines.append(f'{name:8s} {detail}')
+        if name == 'pack':
+            lines.extend(_finding_lines(stage, indent=' ' * 9))
+        for reason in stage.get('reasons', ()) if isinstance(stage, dict) else ():
+            lines.append(f'{"":9s}review: {reason}')
+    lines.append(f'pipeline: {status}')
+    return lines
 
 
 def _configure_camera(parser: argparse.ArgumentParser) -> None:
@@ -1064,6 +1173,10 @@ def _configure_doctor(parser: argparse.ArgumentParser) -> None:
     parser.add_argument('--nmo', help='Path to nmo CLI (default: $NMO)')
     parser.add_argument('--game', type=Path, help='Ballance installation directory (default: $BALLANCE)')
     parser.add_argument('--elements', type=Path, help='Extracted native elements folder (default: $BALLANCE_ELEMENTS_DIR)')
+    parser.add_argument(
+        '--fix', action='store_true',
+        help='Save the nmo CLI and game found into your settings and extract the game meshes',
+    )
     parser.add_argument('--json', action='store_true')
 
 
@@ -1079,23 +1192,49 @@ def _run_doctor(args: argparse.Namespace) -> int:
 
     game = _resolve_game(str(args.game) if args.game else None)
     game_ok = bool(game and (game / '3D Entities' / 'Gameplay.nmo').is_file())
+    fixed: list[str] = []
+    saved = {key for _name, _path, values in config.layers() for key in values}
+    if args.fix:
+        if nmo_ok and 'nmo' not in saved:
+            written = studio.set_setting('nmo', exe_resolved, project=False)
+            fixed.append(f'nmo = {exe_resolved} -> {written}')
+        if game_ok and 'game' not in saved:
+            written = studio.set_setting('game', str(game), project=False)
+            fixed.append(f'game = {game} -> {written}')
     elem_raw = args.elements or (
         Path(os.environ['BALLANCE_ELEMENTS_DIR']) if os.environ.get('BALLANCE_ELEMENTS_DIR') else None
     )
+    if elem_raw is None and game_ok:
+        cached = config.game_cache_dir(game, 'elements')
+        if args.fix and nmo_ok and not (cached / 'resource_index.json').is_file():
+            cached_elements(game, nmo, log=lambda line: print(line, file=sys.stderr))
+            fixed.append(f'game meshes extracted into {cached}')
+        elem_raw = cached
     elem_path = elem_raw.resolve() if elem_raw is not None else None
     elem_ok = bool(elem_path and (elem_path / 'resource_index.json').is_file())
 
     hints: list[str] = []
     if not nmo_ok:
-        hints.append('Set --nmo or $NMO to a built libnmo CLI executable.')
+        hints.append('Point at a libnmo build: `ballance config set nmo /path/to/build/cli/nmo`.')
     if nmo_ok and native_lib is None:
         hints.append('Build libnmo with -DNMO_BUILD_SHARED=ON so the in-process native bridge activates (10x faster verify/load).')
     if nmo_ok and not pool_ok:
         hints.append('Build a checkpoints-enabled nmo (-DNMO_ENABLE_CHECKPOINTS=ON) to unlock multi-worker solve/fuzz pools.')
     if not game_ok:
-        hints.append('Set --game or $BALLANCE to the Ballance Resources directory for IVP simulation, headless shots, and textured previews.')
-    if not elem_ok:
-        hints.append('Set --elements or $BALLANCE_ELEMENTS_DIR to an extracted _elements directory (run ballance_level_elements.py) for native builds.')
+        hints.append(
+            "Point at the game (the folder holding '3D Entities') for play, previews and the "
+            "game's meshes: `ballance config set game /path/to/Ballance`."
+        )
+    if game_ok and not elem_ok:
+        hints.append(
+            'Run `ballance doctor --fix` to extract the game meshes once'
+            ' (a first build does it too).'
+        )
+    if not args.fix and ((nmo_ok and 'nmo' not in saved) or (game_ok and 'game' not in saved)):
+        hints.append(
+            'Run `ballance doctor --fix` to save what was found,'
+            ' so no variables are needed next time.'
+        )
 
     status = 'error' if not nmo_ok else ('ready' if (game_ok and elem_ok and pool_ok) else 'partial')
     payload = {
@@ -1107,6 +1246,8 @@ def _run_doctor(args: argparse.Namespace) -> int:
         'nmo_data_dir': {'ok': data_dir is not None, 'path': str(data_dir) if data_dir else None},
         'game_dir': {'ok': game_ok, 'path': str(game) if game else None},
         'elements_dir': {'ok': elem_ok, 'path': str(elem_path) if elem_path else None},
+        'settings': str(config.user_config_path()),
+        'fixed': fixed,
         'hints': hints,
     }
     lines = [
@@ -1118,7 +1259,10 @@ def _run_doctor(args: argparse.Namespace) -> int:
         f'  game dir:       {"OK" if game_ok else "UNSET"} ({game or "unset"})',
         f'  elements dir:   {"OK" if elem_ok else "UNSET"} ({elem_path or "unset"})',
     ]
+    lines.extend(f'  fixed: {f}' for f in fixed)
     lines.extend(f'  hint: {h}' for h in hints)
+    if status != 'error':
+        lines.append('  next: `ballance new my-level`, then `ballance dev` inside it')
     _emit(payload, as_json=args.json, text_lines=lines)
     return 0 if status != 'error' else 1
 
@@ -1152,6 +1296,7 @@ def _run_init(args: argparse.Namespace) -> int:
     pipe_spec: dict[str, Any] = {
         'name': level_name,
         'out': 'build',
+        'pack': {'out': f'{level_name}.nmo'},
         'verify': {'strict': False},
         'camera': {'step': 2.5, 'pov_top': 2},
         'preview': {'out': 'preview', 'iso_4way': False},
@@ -1161,6 +1306,7 @@ def _run_init(args: argparse.Namespace) -> int:
 
     if args.template == 'route':
         route_doc = {
+            '$schema': SCHEMA_PATH,
             'schema_version': 1,
             'name': level_name,
             'start': {'x': 0.0, 'z': 0.0, 'heading': '+x'},
@@ -1193,6 +1339,7 @@ def _run_init(args: argparse.Namespace) -> int:
         pipe_spec['graph'] = 'level_graph.json'
     else:
         room_route = {
+            '$schema': SCHEMA_PATH,
             'schema_version': 1,
             'name': level_name,
             'start': {'x': 0.0, 'z': 0.0, 'heading': '+x'},
@@ -1230,8 +1377,24 @@ def _run_init(args: argparse.Namespace) -> int:
         pipe_spec['route'] = 'route.json'
 
     _write_if_allowed(target_dir / 'pipeline.json', pipe_spec)
+    if 'route' in pipe_spec:
+        written.append(str(_refresh_schema(target_dir / SCHEMA_PATH)))
+    ignore = target_dir / '.gitignore'
+    if not ignore.exists():
+        ignore.write_text(f"{pipe_spec['out']}/\n", encoding='utf-8')
+        written.append(str(ignore))
     payload = {'dir': str(target_dir), 'template': args.template, 'name': level_name, 'files': written}
-    _emit(payload, as_json=args.json, text_lines=[f'initialized {args.template} project in {target_dir} ({len(written)} files)'])
+    source = pipe_spec.get('route') or pipe_spec.get('graph')
+    packed = f"{pipe_spec['out']}/{pipe_spec['pack']['out']}"
+    _emit(payload, as_json=args.json, text_lines=[
+        f'created {args.template} project {level_name} in {target_dir}',
+        f'  edit {source}; pipeline.json says what each build runs',
+        'next:',
+        f'  cd {target_dir}',
+        f'  ballance dev            rebuild on every save, writing {packed} and previews',
+        '  ballance dev --play     the same, and play the level in a window',
+        f'  ballance install {packed}   put it in the game',
+    ])
     return 0
 
 
@@ -1758,9 +1921,199 @@ def _run_fuzz(args: argparse.Namespace) -> int:
     return 0 if result['status'] != 'failed' else 1
 
 
+def _configure_config(parser: argparse.ArgumentParser) -> None:
+    actions = parser.add_subparsers(dest='action')
+    actions.add_parser('show', help='Each setting and where it came from (the default)')
+    actions.add_parser('path', help='Print the user settings file')
+    for name, help_text in (('set', 'Save a setting'), ('unset', 'Remove a saved setting')):
+        action = actions.add_parser(name, help=help_text)
+        action.add_argument('key', choices=tuple(config.BY_KEY))
+        if name == 'set':
+            action.add_argument('value')
+        action.add_argument(
+            '--project', action='store_true',
+            help=f'Change ./{config.PROJECT_FILE} instead of the user settings',
+        )
+    parser.add_argument('--json', action='store_true')
+
+
+def _run_config(args: argparse.Namespace) -> int:
+    action = args.action or 'show'
+    if action == 'path':
+        print(config.user_config_path())
+        return 0
+    if action in ('set', 'unset'):
+        written = studio.set_setting(args.key, getattr(args, 'value', None), project=args.project)
+        print(f'{action} {args.key} in {written}')
+        return 0
+    payload = {
+        key: {'value': value, 'source': source}
+        for key, (value, source) in config.resolved().items()
+    }
+    _emit(payload, as_json=args.json, text_lines=studio.config_lines())
+    return 0
+
+
+def _configure_install(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        'level', type=Path, nargs='?',
+        help="A packed .nmo, or a project folder (its pipeline's packed level)",
+    )
+    parser.add_argument(
+        '--slot', type=int, help='Replace original level N (1-13), keeping it as .orig'
+    )
+    parser.add_argument(
+        '--name', help='Name in the mod loader maps folder (default: the file name)'
+    )
+    parser.add_argument('--restore', type=int, metavar='N', help='Put original level N back')
+    parser.add_argument('--game', type=Path, help='Ballance installation (default: your settings)')
+    parser.add_argument('--nmo', help='Path to nmo CLI (default: your settings)')
+    parser.add_argument('--json', action='store_true')
+
+
+def _packed_level(path: Path) -> Path:
+    if path.is_file():
+        return path
+    manifest = _pipeline_manifest(path)
+    spec = json.loads(manifest.read_text(encoding='utf-8'))
+    pack = spec.get('pack')
+    if not pack:
+        raise ValueError(f'{manifest} packs no level; add "pack": {{"out": "<name>.nmo"}}')
+    name = pack.get('out', 'Level_01.NMO') if isinstance(pack, dict) else 'Level_01.NMO'
+    packed = manifest.parent / spec['out'] / name
+    if not packed.is_file():
+        raise FileNotFoundError(
+            f'{packed} is not built yet; run `ballance pipeline` or `ballance dev`'
+        )
+    return packed
+
+
+def _run_install(args: argparse.Namespace) -> int:
+    game = _resolve_game(str(args.game) if args.game else None)
+    if game is None:
+        raise ValueError('no game set: pass --game or `ballance config set game /path/to/Ballance`')
+    if args.restore is not None:
+        result = studio.restore_level(game, args.restore)
+        _emit(result, as_json=args.json, text_lines=[
+            f"restored {result['restored']}" if result['restored'] else result['note']
+        ])
+        return 0
+    if args.level is None:
+        raise ValueError('name a packed level or project folder to install (or --restore N)')
+    level = _packed_level(args.level)
+    if args.slot is not None and not os.environ.get('BALLANCE_ELEMENTS_DIR'):
+        # the cached meshes come from the original levels: take them before one is replaced
+        with contextlib.suppress(OSError, RuntimeError, ValueError):
+            cached_elements(
+                game, _resolve_nmo(args.nmo), log=lambda line: print(line, file=sys.stderr)
+            )
+    result = studio.install_level(level, game, slot=args.slot, name=args.name)
+    lines = [f"installed {level.name} as {result['installed']}"]
+    if result['mode'] == 'slot':
+        lines.append(f'  `ballance install --restore {args.slot}` puts the original back')
+    _emit(result, as_json=args.json, text_lines=lines)
+    return 0
+
+
+def _configure_dev(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        'project', type=Path, nargs='?', default=Path('.'),
+        help='Project folder or its pipeline.json (default: here)',
+    )
+    parser.add_argument(
+        '--play', action='store_true',
+        help='Play the level in a window, restarted after each build',
+    )
+    parser.add_argument('--once', action='store_true', help='Build once and stop')
+    parser.add_argument(
+        '--interval', type=float, default=0.5, help='Seconds between looks for changes'
+    )
+    parser.add_argument('--nmo', help='Path to nmo CLI (default: your settings)')
+    parser.add_argument('--game', type=Path, help='Ballance installation (default: your settings)')
+
+
+def _run_dev(args: argparse.Namespace) -> int:
+    manifest = _pipeline_manifest(args.project).resolve()
+    base = manifest.parent
+    spec = json.loads(manifest.read_text(encoding='utf-8'))
+    out_dir = (base / spec.get('out', 'build')).resolve()
+    run_args = argparse.Namespace(manifest=manifest, nmo=args.nmo, game=args.game, json=False)
+    player: subprocess.Popen | None = None
+
+    def build() -> bool:
+        shown = _shown(manifest, Path.cwd().resolve())
+        print(f'[{time.strftime("%H:%M:%S")}] building {shown}', flush=True)
+        started = time.monotonic()
+        try:
+            _run_pipeline(run_args)
+        except Exception as exc:  # a broken edit: report it and keep watching
+            print(f'error: {exc}', file=sys.stderr, flush=True)
+            return False
+        print(f'  built in {time.monotonic() - started:.1f} s', flush=True)
+        return True
+
+    def play() -> subprocess.Popen | None:
+        if player is not None and player.poll() is None:
+            player.terminate()
+            with contextlib.suppress(subprocess.TimeoutExpired):
+                player.wait(timeout=5)
+        command = [sys.executable, '-m', 'ballance', 'play', str(out_dir / 'project')]
+        if args.game:
+            command += ['--game', str(args.game)]
+        return subprocess.Popen(command)
+
+    seen = studio.snapshot(base, (out_dir,))
+    if build() and args.play:
+        player = play()
+    if args.once:
+        return 0
+    print(f'watching {base} for changes (Ctrl+C to stop)', flush=True)
+    try:
+        while True:
+            time.sleep(args.interval)
+            now = studio.snapshot(base, (out_dir,))
+            if now == seen:
+                continue
+            time.sleep(0.2)  # let an editor finish writing
+            now = studio.snapshot(base, (out_dir,))
+            names = [_shown(path, base) for path in studio.changed(seen, now)]
+            seen = now
+            print(f'changed: {", ".join(names[:5])}{" ..." if len(names) > 5 else ""}', flush=True)
+            if build() and args.play:
+                player = play()
+    except KeyboardInterrupt:
+        return 0
+    finally:
+        if player is not None and player.poll() is None:
+            player.terminate()
+
+
 for _cmd in (
-    CliCommand('doctor', 'Diagnose local libnmo, native bridge, pool, and Ballance environment', _configure_doctor, _run_doctor),
-    CliCommand('init', 'Scaffold a starter Ballance route/graph/room project and pipeline.json', _configure_init, _run_init),
+    CliCommand(
+        'new', 'Make a level project: a starter route and the pipeline that builds it',
+        _configure_init, _run_init,
+    ),
+    CliCommand(
+        'dev', 'Rebuild a project on every save, with previews and optionally a play window',
+        _configure_dev, _run_dev,
+    ),
+    CliCommand(
+        'install', 'Put a packed level into the game, as a custom map or over an original',
+        _configure_install, _run_install,
+    ),
+    CliCommand(
+        'config', 'Show or save settings: the nmo CLI, the game, the game meshes',
+        _configure_config, _run_config,
+    ),
+    CliCommand(
+        'doctor', 'Check the nmo CLI, the game and the meshes; --fix saves what it finds',
+        _configure_doctor, _run_doctor,
+    ),
+    CliCommand('init', 'The same as `new`', _configure_init, _run_init),
+    CliCommand(
+        'schema', 'Print or write the JSON Schema editors use to complete route.json',
+        _configure_schema, _run_schema,
+    ),
     CliCommand('catalog', 'Inspect declarative toolchain specs and registries', _configure_catalog, _run_catalog),
     CliCommand('plan', 'Compile level_graph.json into standard route.json', _configure_plan, _run_plan),
     CliCommand('build', 'Compile route.json into a Ballance project folder', _configure_build, _run_build),
@@ -1786,24 +2139,53 @@ for _cmd in (
     CLI_COMMANDS.register(_cmd.name, _cmd)
 
 
+_START = """\
+Build, check, play and solve Ballance levels.
+
+start here:
+  ballance doctor --fix        find libnmo and the game, and remember them
+  ballance new my-level        make a level project
+  ballance dev [--play]        rebuild on every save (inside the project)
+  ballance install <level>     put a packed level into the game
+
+`ballance <command> -h` explains each command."""
+
+
 def build_parser() -> argparse.ArgumentParser:
+    options: dict[str, Any] = {}
+    if sys.version_info >= (3, 14):
+        options['suggest_on_error'] = True
     parser = argparse.ArgumentParser(
-        prog='python3 -m ballance',
-        description='Unified data-driven Ballance map toolchain CLI.',
+        prog='ballance',
+        description=_START,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        **options,
     )
-    subparsers = parser.add_subparsers(dest='command', required=True)
+    subparsers = parser.add_subparsers(dest='command', required=True, metavar='<command>')
     for name, command in CLI_COMMANDS.items():
-        sub = subparsers.add_parser(name, help=command.help)
+        sub = subparsers.add_parser(name, help=command.help, description=command.help, **options)
         command.configure(sub)
         sub.set_defaults(_handler=command.handler)
+    for name, script in studio.SCRIPT_COMMANDS.items():
+        sub = subparsers.add_parser(name, help=script.help, add_help=False)
+        sub.add_argument('rest', nargs=argparse.REMAINDER)
     return parser
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = build_parser()
-    args = parser.parse_args(argv)
+    argv = list(sys.argv[1:] if argv is None else argv)
+    debug = bool(os.environ.get('BALLANCE_DEBUG'))
     try:
+        config.apply()
+        if argv and argv[0] in studio.SCRIPT_COMMANDS:
+            return studio.run_script(argv[0], argv[1:])
+        args = build_parser().parse_args(argv)
         return int(args._handler(args))
+    except KeyboardInterrupt:
+        return 130
     except Exception as exc:
+        if debug:
+            raise
         print(f'error: {exc}', file=sys.stderr)
+        print('(BALLANCE_DEBUG=1 shows where it happened)', file=sys.stderr)
         return 2

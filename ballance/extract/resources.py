@@ -1,9 +1,11 @@
 """Export described resources and record their native sources and runtime bodies."""
 
 import json
+import shutil
 import tempfile
 from pathlib import Path
 
+from ..core.config import game_cache_dir
 from ..core.nmo import field_values, matrix_of
 from ..core.project import write_json
 from ..core.space import bounds
@@ -122,3 +124,29 @@ def export_elements(levels: elements.Levels, out: Path) -> dict[str, str]:
         if all(kind in found for kind in elements.KINDS):
             break
     return found
+
+
+def cached_elements(game: Path, nmo, log=print) -> Path:
+    """The game's element meshes, extracted into the cache the first time they are needed."""
+    folder = game_cache_dir(game, 'elements')
+    if (folder / INDEX).is_file():
+        return folder
+    levels = elements.Levels(game, nmo)
+    if not levels.files:
+        raise FileNotFoundError(f"no Level_*.NMO under {game / '3D Entities' / 'Level'}")
+    log(f'extracting the game meshes once into {folder}')
+    folder.parent.mkdir(parents=True, exist_ok=True)
+    staging = Path(tempfile.mkdtemp(prefix='.elements-', dir=folder.parent))
+    try:
+        export_elements(levels, staging)
+        if not (staging / INDEX).is_file():
+            raise RuntimeError(f'extracting the game meshes from {game} wrote no {INDEX}')
+        try:
+            staging.rename(folder)
+        except OSError:
+            if not (folder / INDEX).is_file():  # another run finished first otherwise
+                raise
+    finally:
+        if staging.exists():
+            shutil.rmtree(staging, ignore_errors=True)
+    return folder
