@@ -577,19 +577,25 @@ def verify(
     checks = ctx.checks
     statuses = [c['status'] for c in checks.values()]
     played = checks['play']
-    review = (
-        'review' in statuses
-        or 'unavailable' in statuses
-        or played.get('missed_rewards', 0) > 0
-        or played.get('death_zones', {}).get('status') == 'review'
-        or bool(checks.get('build', {}).get('warnings'))
-        or checks.get('build', {}).get('native_assets') is False
-    )
-    status = 'failed' if 'failed' in statuses else 'review' if review else 'passed'
+    reasons = [
+        f'{name} needs a look ({check.get("reason") or check["status"]})'
+        for name, check in checks.items()
+        if check['status'] in ('review', 'unavailable')
+    ]
+    if played.get('missed_rewards', 0) > 0:
+        reasons.append(f'the play missed {played["missed_rewards"]} rewards')
+    if played.get('death_zones', {}).get('status') == 'review':
+        reasons.append('a death zone needs a look')
+    if checks.get('build', {}).get('warnings'):
+        reasons.append(f'the build warned: {"; ".join(map(str, checks["build"]["warnings"]))}')
+    if checks.get('build', {}).get('native_assets') is False:
+        reasons.append("built without the game's meshes (set the game, or `ballance doctor --fix`)")
+    status = 'failed' if 'failed' in statuses else 'review' if reasons else 'passed'
     return {
         'schema_version': 1,
         'source': str(source),
         'status': status,
+        'review_reasons': reasons,
         'checks': checks,
         'evidence': provenance,
         'limits': [
@@ -625,4 +631,5 @@ def summary(report: dict) -> list[str]:
         lines.extend(extra_lines)
         lines.append(f'{name}: {check["status"]} — {detail}')
     lines.append(f'verification: {report["status"]}')
+    lines.extend(f'  review: {reason}' for reason in report.get('review_reasons', ()))
     return lines
