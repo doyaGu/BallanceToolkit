@@ -65,6 +65,10 @@ def placed_box(path: Path, position: list[float], turn: float) -> Box | None:
     return _bounds(points)
 
 
+# how far above its road's top a part without physics may reach and still lie flush
+FLUSH = 0.05
+
+
 def _room(box: Box, top: float | None = None) -> Box:
     """The room above a floor whose top is at top (the box's, unless given)."""
     x0, x1, y0, y1, z0, z1 = box
@@ -97,6 +101,7 @@ def part_boxes(part: Part, assets: Assets) -> tuple[list[Box], list[Box]]:
             )
             solid.append(box)
             room.append(_room((box[0], box[1], low, high + RISE, box[4], box[5])))
+    floor_top = max((box[3] for box in solid), default=None)
     for function, (x, z), *rest in part.extras:
         mesh = Mesh()
         function(mesh, x, z, *rest)
@@ -129,9 +134,15 @@ def part_boxes(part: Part, assets: Assets) -> tuple[list[Box], list[Box]]:
             if floor.support:
                 continue  # independently placed and checked by scenery.fit
             box = placed_box(assets.out / assets.mesh(floor.name), position, turn)
-            if box:
+            if not box:
+                continue
+            if any(group.startswith('Phys_') for group in floor.groups):
                 solid.append(box)
                 room.append(_room(box))
+            elif floor_top is None or box[3] > floor_top + FLUSH:
+                # a clamp, cap or pillar has no physics: nothing rolls on it,
+                # and a railing's clamp, flush with its road, is in no one's way
+                solid.append(box)
     for entry in part.elements + part.modules:
         kind, _, position, *turn = entry
         pose = part.mechanism_entries.get(id(entry))
