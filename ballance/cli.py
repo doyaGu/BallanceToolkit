@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import difflib
 import io
 import json
 import os
@@ -310,7 +311,8 @@ def _run_build(args: argparse.Namespace) -> int:
 
 
 def _configure_unpack(parser: argparse.ArgumentParser) -> None:
-    parser.add_argument('level', type=Path, help='Input .nmo level file')
+    parser.add_argument('level', help=_LEVEL_HELP)
+    parser.add_argument('--game', type=Path, help='Ballance installation (default: your settings)')
     parser.add_argument('-o', '--out', type=Path, required=True, help='Output project directory')
     parser.add_argument('--nmo', help='Path to nmo CLI (default: $NMO)')
     parser.add_argument(
@@ -338,6 +340,7 @@ def _configure_unpack(parser: argparse.ArgumentParser) -> None:
 
 
 def _run_unpack(args: argparse.Namespace) -> int:
+    args.level, _ = _level_file(args.level, _resolve_game(str(args.game) if args.game else None))
     nmo = _resolve_nmo(args.nmo)
     result = unpack_level(
         args.level,
@@ -440,13 +443,15 @@ def _finding_lines(packed: dict[str, Any], indent: str = '  ') -> list[str]:
 
 
 def _configure_check(parser: argparse.ArgumentParser) -> None:
-    parser.add_argument('level', type=Path, help='Input .nmo level file')
+    parser.add_argument('level', help=_LEVEL_HELP)
+    parser.add_argument('--game', type=Path, help='Ballance installation (default: your settings)')
     parser.add_argument('--nmo', help='Path to nmo CLI (default: $NMO)')
     parser.add_argument('--strict', action='store_true')
     parser.add_argument('--json', action='store_true')
 
 
 def _run_check(args: argparse.Namespace) -> int:
+    args.level, _ = _level_file(args.level, _resolve_game(str(args.game) if args.game else None))
     report = level_check(args.level, _resolve_nmo(args.nmo))
     errors = report.count('error')
     warnings = report.count('warning')
@@ -2111,6 +2116,26 @@ def _configure_dev(parser: argparse.ArgumentParser) -> None:
     )
 
 
+def _configure_completion(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        'shell', nargs='?', choices=('zsh', 'bash'),
+        help='Print the completion script for this shell (none: say how to install it)',
+    )
+
+
+def _run_completion(args: argparse.Namespace) -> int:
+    from . import completion
+
+    if args.shell is None:
+        shell = Path(os.environ.get('SHELL', 'zsh')).name
+        shell = shell if shell in completion.SHELLS else 'zsh'
+        print(f'Tab completion for {shell}: run once, and again after updating the toolkit\n')
+        print(completion.INSTALL[shell])
+        return 0
+    sys.stdout.write(completion.SHELLS[args.shell](completion.commands()))
+    return 0
+
+
 def _configure_try(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         'level', nargs='?', type=Path, default=Path('.'),
@@ -2284,8 +2309,12 @@ def _run_dev(args: argparse.Namespace) -> int:
             signal.signal(signal.SIGTERM, previous)
 
 
+_LEVEL_HELP = 'An original level number (1-13), a .nmo file or a project folder'
+
+
 def _level_file(text: str, game: Path | None) -> tuple[Path, int | None]:
     """A LEVEL argument as a level file: an original's number, a .nmo, or a project folder."""
+    text = str(text)
     if text.isdigit():
         if game is None:
             raise ValueError(
@@ -2302,9 +2331,7 @@ def _level_file(text: str, game: Path | None) -> tuple[Path, int | None]:
 
 
 def _add_level_arguments(parser: argparse.ArgumentParser) -> None:
-    parser.add_argument(
-        'level', help='An original level number (1-13), a .nmo file or a project folder'
-    )
+    parser.add_argument('level', help=_LEVEL_HELP)
     parser.add_argument('--game', type=Path, help='Ballance installation (default: your settings)')
     parser.add_argument('--nmo', help='Path to nmo CLI (default: your settings)')
 
@@ -2493,7 +2520,7 @@ for _cmd in (
         _configure_init, _run_init,
     ),
     CliCommand(
-        'dev', 'Rebuild a project on every save, with previews and optionally a play window',
+        'dev', 'Rebuild a project on every save, with a live 3D preview',
         _configure_dev, _run_dev,
     ),
     CliCommand(
@@ -2517,7 +2544,7 @@ for _cmd in (
         _configure_pieces, _run_pieces,
     ),
     CliCommand(
-        'edit', 'Rename, move or delete objects, or move elements between sectors, in any level',
+        'edit', 'Rename, move or delete objects, or move them between sectors, in any level',
         _configure_edit, _run_edit,
     ),
     CliCommand(
@@ -2530,33 +2557,36 @@ for _cmd in (
     ),
     CliCommand('init', 'The same as `new`', _configure_init, _run_init),
     CliCommand(
+        'completion', 'Tab completion for zsh or bash', _configure_completion, _run_completion,
+    ),
+    CliCommand(
         'schema', 'Print or write the JSON Schema editors use to complete route.json',
         _configure_schema, _run_schema,
     ),
-    CliCommand('catalog', 'Inspect declarative toolchain specs and registries', _configure_catalog, _run_catalog),
+    CliCommand('catalog', "The toolkit's specs and registries", _configure_catalog, _run_catalog),
     CliCommand('plan', 'Compile level_graph.json into standard route.json', _configure_plan, _run_plan),
     CliCommand('build', 'Compile route.json into a Ballance project folder', _configure_build, _run_build),
-    CliCommand('unpack', 'Unpack a .nmo level file into a repackable project folder', _configure_unpack, _run_unpack),
-    CliCommand('pack', 'Atomically pack and check a project folder into .nmo', _configure_pack, _run_pack),
-    CliCommand('check', 'Run static Virtools/Ballance checks on an .nmo file', _configure_check, _run_check),
+    CliCommand('unpack', 'Unpack any level into a project folder that packs back', _configure_unpack, _run_unpack),
+    CliCommand('pack', 'Pack a project folder into a .nmo, and check it', _configure_pack, _run_pack),
+    CliCommand('check', 'Check any level for what Virtools or Ballance would trip on', _configure_check, _run_check),
     CliCommand('verify', 'Run declarative verification gates on a level', _configure_verify, _run_verify),
     CliCommand(
         'compare', 'What changed between two levels, object by object', _configure_compare,
         _run_compare,
     ),
-    CliCommand('camera', 'Run 4-way camera occlusion, continuity, lookahead, and 2x2 POV diagnostics', _configure_camera, _run_camera),
+    CliCommand('camera', 'Check the camera along the route: occlusion, continuity, lookahead', _configure_camera, _run_camera),
     CliCommand('solve', 'Solve a level or project and independently replay the resulting route', _configure_solve, _run_solve),
-    CliCommand('refine', 'Frame-by-frame refine an already-verified route JSON or .ctl file with fresh-world replay', _configure_refine, _run_refine),
-    CliCommand('fuzz', 'Run fixed-seed anti-cheese fuzzer with fresh-world replay confirmation', _configure_fuzz, _run_fuzz),
-    CliCommand('shadow-check', 'Run optional headless positive-control shadow differential regression', _configure_shadow_check, _run_shadow_check),
-    CliCommand('preview', 'Render automated review previews with camera occlusion overlays and optional POV/headless shots', _configure_preview, _run_preview),
+    CliCommand('refine', 'Refine a verified route frame by frame, replaying it in a fresh world', _configure_refine, _run_refine),
+    CliCommand('fuzz', 'Hunt for shortcuts with fixed seeds, confirming each in a fresh world', _configure_fuzz, _run_fuzz),
+    CliCommand('shadow-check', 'Check shadows headless against a positive control', _configure_shadow_check, _run_shadow_check),
+    CliCommand('preview', 'Render review pictures, with camera occlusion drawn on them', _configure_preview, _run_preview),
     CliCommand(
         'export-scene',
-        'Export a level to GLB via nmo scene export with toggleable diagnostic layers',
+        'Export a level as a GLB model, with optional diagnostic layers',
         _configure_export_scene,
         _run_export_scene,
     ),
-    CliCommand('pipeline', 'Execute a declarative JSON plan/build/pack/verify/camera/preview/solve/fuzz pipeline', _configure_pipeline, _run_pipeline),
+    CliCommand('pipeline', "Run a project's pipeline: plan, build, pack, verify, preview, solve, fuzz", _configure_pipeline, _run_pipeline),
 ):
     CLI_COMMANDS.register(_cmd.name, _cmd)
 
@@ -2567,30 +2597,73 @@ Build, check, play and solve Ballance levels.
 start here:
   ballance doctor --fix        find libnmo and the game, and remember them
   ballance new my-level        make a level project
-  ballance dev [--play]        rebuild on every save (inside the project)
-  ballance install <level>     put a packed level into the game
+  ballance dev [--try]         rebuild on every save, and play each build through
+  ballance try                 have the autopilot play the level and say where it went wrong
+  ballance install             put the packed level into the game
   ballance info <level>        what any level holds, and what is wrong with it
 
-`ballance <command> -h` explains each command."""
+A <level> is an original's number (1-13), a .nmo file or a project folder."""
+
+# The help page lists the commands under these headings, in this order.
+COMMAND_GROUPS: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ('make a level', ('new', 'dev', 'try', 'play', 'install', 'pieces', 'schema')),
+    (
+        'any level',
+        ('info', 'check', 'compare', 'textures', 'edit', 'view', 'analyze', 'export-scene',
+         'unpack', 'pack'),
+    ),
+    ('settings', ('config', 'doctor', 'completion')),
+    ('autoplay', ('seek', 'autopilot', 'explore', 'learn', 'solve', 'refine')),
+    (
+        'pipeline and deeper checks',
+        ('pipeline', 'build', 'plan', 'verify', 'camera', 'preview', 'fuzz', 'shadow-check',
+         'verify-scenarios', 'verify-shortcuts', 'verify-tolerance', 'verify-native-motion',
+         'verify-pool-search', 'check-evidence'),
+    ),
+    (
+        'game data',
+        ('catalog', 'resources', 'elements', 'materials', 'motion-catalog'),
+    ),
+)
+HIDDEN_COMMANDS = ('init',)  # `new` under its old name
+
+
+def _command_list(helps: dict[str, str]) -> str:
+    """The help page's list of commands, by group."""
+    width = max(len(name) for name in helps) + 2
+    lines = []
+    for title, names in COMMAND_GROUPS:
+        lines.append(f'{title}:')
+        lines += [f'  {name:<{width}}{helps[name]}' for name in names]
+        lines.append('')
+    lines.append('`ballance <command> -h` explains each command.')
+    return '\n'.join(lines)
 
 
 def build_parser() -> argparse.ArgumentParser:
     options: dict[str, Any] = {}
     if sys.version_info >= (3, 14):
         options['suggest_on_error'] = True
+    helps = {name: command.help for name, command in CLI_COMMANDS.items()}
+    helps.update({name: script.help for name, script in studio.SCRIPT_COMMANDS.items()})
     parser = argparse.ArgumentParser(
         prog='ballance',
+        usage='ballance <command> [options]',
         description=_START,
+        epilog=_command_list(helps),
         formatter_class=argparse.RawDescriptionHelpFormatter,
         **options,
     )
-    subparsers = parser.add_subparsers(dest='command', required=True, metavar='<command>')
+    # the commands are listed by group in the epilog, so not one by one here
+    subparsers = parser.add_subparsers(
+        dest='command', required=True, metavar='<command>', help=argparse.SUPPRESS
+    )
     for name, command in CLI_COMMANDS.items():
-        sub = subparsers.add_parser(name, help=command.help, description=command.help, **options)
+        sub = subparsers.add_parser(name, description=command.help, **options)
         command.configure(sub)
         sub.set_defaults(_handler=command.handler)
     for name, script in studio.SCRIPT_COMMANDS.items():
-        sub = subparsers.add_parser(name, help=script.help, add_help=False)
+        sub = subparsers.add_parser(name, add_help=False)
         sub.add_argument('rest', nargs=argparse.REMAINDER)
     return parser
 
@@ -2602,6 +2675,18 @@ def main(argv: list[str] | None = None) -> int:
         config.apply()
         if argv and argv[0] in studio.SCRIPT_COMMANDS:
             return studio.run_script(argv[0], argv[1:])
+        if not argv:  # the help page, which starts with what to run first
+            build_parser().print_help()
+            return 0
+        if not argv[0].startswith('-'):
+            known = [*CLI_COMMANDS, *studio.SCRIPT_COMMANDS]
+            if argv[0] not in known:
+                shown = [name for name in known if name not in HIDDEN_COMMANDS]
+                close = difflib.get_close_matches(argv[0], shown, n=3, cutoff=0.6)
+                hint = f'; did you mean {" or ".join(close)}?' if close else ''
+                print(f'ballance: no command {argv[0]!r}{hint}', file=sys.stderr)
+                print('`ballance -h` lists the commands', file=sys.stderr)
+                return 2
         args = build_parser().parse_args(argv)
         return int(args._handler(args))
     except KeyboardInterrupt:
