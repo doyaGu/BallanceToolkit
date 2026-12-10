@@ -161,18 +161,19 @@ def _configure_catalog(parser: argparse.ArgumentParser) -> None:
 
 
 def _run_catalog(args: argparse.Namespace) -> int:
-    sections: dict[str, Any] = {
-        'pieces': {
+    # each section is made only when asked for: `scripts` needs libnmo's tables
+    sections: dict[str, Callable[[], Any]] = {
+        'pieces': lambda: {
             'kinds': list(PIECE_CATALOG.all_kinds()),
             'registered_handlers': list(PIECE_REGISTRY.names()),
             'categories': sorted({s.category for s in PIECE_CATALOG.specs.values()}),
         },
-        'rooms': {
+        'rooms': lambda: {
             'link_kinds': list(ROOM_CATALOG.link_kinds()),
             'registered_emitters': list(LINK_EMITTERS.names()),
             'chute_kinds': sorted(ROOM_CATALOG.chutes.keys()),
         },
-        'plan': {
+        'plan': lambda: {
             'node_kinds': list(PLAN_CATALOG.node_kinds),
             'edge_roles': list(PLAN_CATALOG.edge_roles),
             'edge_kinds': list(PLAN_CATALOG.edge_kinds),
@@ -182,8 +183,8 @@ def _run_catalog(args: argparse.Namespace) -> int:
             'registered_branch_emitters': list(BRANCH_EMITTERS.names()),
             'identity': planner_identity(),
         },
-        'calibration': load_calibration(),
-        'gltf': {
+        'calibration': load_calibration,
+        'gltf': lambda: {
             'anchor_prefixes': [prefix for prefix, _ in ANCHOR_PREFIXES],
             'role_prefixes': [item['prefix'] for item in ROLE_PREFIXES],
             'texture_policy': dict(GLTF_RULES['texture_policy']),
@@ -191,13 +192,21 @@ def _run_catalog(args: argparse.Namespace) -> int:
             'all_diagnostic_layers': list(ALL_DIAGNOSTIC_LAYERS),
             'registered_layer_builders': list(DIAGNOSTIC_LAYER_BUILDERS.names()),
         },
-        'scripts': script_catalog(),
-        'camera': dict(CAMERA_RULES),
-        'shadow_regression': dict(SHADOW_REGRESSION_RULES),
-        'checks': {'rules': list(LEVEL_CHECK_RULES.names())},
-        'gates': {'gates': list(VERIFICATION_GATES.names())},
+        'scripts': script_catalog,
+        'camera': lambda: dict(CAMERA_RULES),
+        'shadow_regression': lambda: dict(SHADOW_REGRESSION_RULES),
+        'checks': lambda: {'rules': list(LEVEL_CHECK_RULES.names())},
+        'gates': lambda: {'gates': list(VERIFICATION_GATES.names())},
     }
-    payload = sections if args.section == 'all' else {args.section: sections[args.section]}
+    if args.section != 'all':
+        payload = {args.section: sections[args.section]()}
+    else:
+        payload = {}
+        for name, make in sections.items():
+            try:
+                payload[name] = make()
+            except FileNotFoundError as exc:  # a section whose data this machine lacks
+                payload[name] = {'unavailable': str(exc)}
     lines = [
         f'{name}: {len(value) if isinstance(value, (list, dict)) else value}'
         for name, value in payload.items()

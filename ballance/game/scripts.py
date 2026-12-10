@@ -50,9 +50,10 @@ def _load_data_json(filename: str) -> list[dict[str, Any]]:
     for path in candidates:
         if path.is_file():
             return json.loads(path.read_text(encoding='utf-8'))
-    searched = ', '.join(str(p) for p in candidates)
+    searched = ', '.join(str(p) for p in candidates) or 'no libnmo found'
     raise FileNotFoundError(
-        f'required Virtools stock database {filename!r} not found (searched: {searched})'
+        f'required Virtools stock database {filename!r} not found (searched: {searched}); '
+        + libnmo.NO_DATA_HINT
     )
 
 

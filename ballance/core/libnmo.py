@@ -4,10 +4,11 @@ The toolchain is a project of its own and reaches libnmo only from outside:
 through the nmo executable, the shared library beside it and the metadata
 tables the CLI reads.  This module is the one place that knows where to look.
 
-The CLI is `$NMO`, `$NMO_BIN`, `$NMO_TEST_CLI` or `nmo` on PATH.  The data
-directory is `$NMO_DATA_DIR`, else found from the CLI the way nmo finds its
-own (`share/libnmo/data` of an install, `data/` of a build tree), else
-`$LIBNMO_ROOT/data` of a libnmo checkout.
+The CLI is `$NMO`, `$NMO_BIN`, `$NMO_TEST_CLI`, the one saved with
+`ballance config`, or `nmo` on PATH.  The data directory is `$NMO_DATA_DIR`,
+else found from the CLI the way nmo finds its own (`share/libnmo/data` of an
+install, `data/` of a build tree), else `$LIBNMO_ROOT/data` of a libnmo
+checkout.
 """
 
 from __future__ import annotations
@@ -16,14 +17,27 @@ import os
 import shutil
 from pathlib import Path
 
+from . import config
+
 DATA_MARKER = 'virtools_building_blocks.json'
 CLI_VARIABLES = ('NMO', 'NMO_BIN', 'NMO_TEST_CLI')
+NO_DATA_HINT = (
+    "libnmo's data directory was not found: `ballance config set nmo /path/to/build/cli/nmo`"
+    ' (or set NMO_DATA_DIR, or LIBNMO_ROOT to a libnmo checkout)'
+)
 _BESIDE_CLI = ('../share/libnmo/data', '../data', '../../data')  # as nmo_tool_session.c
 
 
 def cli_candidates() -> list[str]:
-    """The nmo executables configured in the environment, most specific first."""
+    """The nmo executables configured in the environment or saved with
+    `ballance config`, most specific first."""
     found = [os.environ[name] for name in CLI_VARIABLES if os.environ.get(name)]
+    try:
+        saved = config.resolved().get('nmo')
+    except ValueError:  # a broken settings file: `ballance config` reports it
+        saved = None
+    if saved is not None:
+        found.append(saved[0])
     on_path = shutil.which('nmo')
     if on_path:
         found.append(on_path)
@@ -83,8 +97,5 @@ def require_data_dir(executable: str | os.PathLike | None = None) -> Path:
     """data_dir(), or an error that says how to point at libnmo."""
     found = data_dir(executable)
     if found is None:
-        raise RuntimeError(
-            "libnmo's data directory was not found: set NMO_DATA_DIR, point NMO at a "
-            'built or installed nmo CLI, or set LIBNMO_ROOT to a libnmo checkout'
-        )
+        raise RuntimeError(NO_DATA_HINT)
     return found

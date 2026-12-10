@@ -371,7 +371,11 @@ def _two_sector_elevator_route(*, rise: float = 12.0) -> dict:
     }
 
 
+
+NEEDS_TABLES = "needs libnmo's Virtools tables: `ballance config set nmo ...` or LIBNMO_ROOT"
+
 class Phase4UnitTests(unittest.TestCase):
+    @unittest.skipUnless(libnmo.data_dir(), NEEDS_TABLES)
     def test_stock_bb_whitelist_and_negative_rejection(self) -> None:
         rules = script_rules()
         self.assertEqual(rules['schema_version'], 1)
@@ -432,6 +436,7 @@ class Phase4UnitTests(unittest.TestCase):
         self.assertEqual(len(op_viols), 1)
         self.assertEqual(op_viols[0]['name'], 'CustomOp')
 
+    @unittest.skipUnless(libnmo.data_dir(), NEEDS_TABLES)
     def test_extract_check_blocks_disallowed_bb_and_op(self) -> None:
         class _FakeNmo:
             def data(self, *args):
@@ -795,6 +800,7 @@ class Phase4UnitTests(unittest.TestCase):
                 f'expected clash warning for unhosted detached box on road, got {unhosted_clashes}',
             )
 
+    @unittest.skipUnless(libnmo.data_dir(), NEEDS_TABLES)
     def test_cli_catalog_scripts(self) -> None:
         cat = script_catalog()
         self.assertEqual(
