@@ -26,8 +26,11 @@ def pack_release(
 ) -> dict:
     """Pack `folder` into `output`, refusing it when the level checks fail.
 
-    Optimizes CKMesh geometry, deduplicates non-Shadow identical meshes, and
-    clusters meshes for zlib by default (`optimize=True`).
+    With `optimize=True` (the default) libnmo leaves out the normals the game
+    rebuilds bit for bit, strips DepthTestCubes colliders' UVs and clusters
+    meshes for zlib; it no longer shares meshes or renumbers vertices, which
+    scripts can see. The route build already shares the meshes it may and
+    leaves out the normals of the meshes it draws (`route.build.derive_normals`).
     With check=False only the pack's own validation runs, as in
     `core.project.pack_release`; `strict` and `block_codes` need the checks.
     """

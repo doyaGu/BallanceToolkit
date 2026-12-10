@@ -1391,41 +1391,40 @@ class UnpackRoundTripIntegrationTests(unittest.TestCase):
             info0 = project.pack_release(proj, opt_raw, nmo, compress=0, optimize=True, checker=None)
             self.assertTrue(info9['optimized'])
             self.assertTrue(info0['optimized'])
+            self.assertEqual(info9['optimize_stats']['meshes_deduplicated'], 0)
+            self.assertEqual(
+                info9['optimize_stats']['vertices_before'], info9['optimize_stats']['vertices_after']
+            )
 
             # compress=0 must actually leave data uncompressed (write_mode & 0x8 == 0)
             hdr0 = struct.unpack_from('<8s14I', opt_raw.read_bytes(), 0)
             self.assertEqual(hdr0[5] & 0x8, 0)
             self.assertEqual(hdr0[7], hdr0[8])
 
-            # Plain1, Plain2, and visible Stopper1 share one non-collider CKMesh (keeping UVs);
-            # Shadow1 & Shadow2 stay distinct;
-            # Collider1 (DepthTestCubes) is compacted as collider (5 unique positions, uniform UV 0,0);
-            # ZeroN preserves zero_normals_stored=True.
+            # libnmo's CLI optimizer keeps what scripts can see: every object keeps
+            # its own CKMesh, and each mesh its vertices, their order, its faces and
+            # its material slots (the unused one included). It only leaves out
+            # normals BuildNormals rebuilds bit for bit; a DepthTestCubes collider
+            # also loses its UVs. Explicit zero normals stay stored.
             ents = {o['name']: field_values(o) for o in nmo.objects(opt_nmo, 'CK3dObject')}
-            self.assertEqual(ents['Plain1']['current_mesh'], ents['Plain2']['current_mesh'])
-            self.assertEqual(ents['Plain1']['current_mesh'], ents['Stopper1']['current_mesh'])
-            self.assertNotEqual(ents['Plain1']['current_mesh'], ents['Collider1']['current_mesh'])
-            self.assertNotEqual(ents['Shadow1']['current_mesh'], ents['Shadow2']['current_mesh'])
+            meshes = [ents[name]['current_mesh'] for name in (
+                'Plain1', 'Plain2', 'Shadow1', 'Shadow2', 'Collider1', 'Stopper1', 'ZeroN')]
+            self.assertEqual(len(set(meshes)), len(meshes))
 
             views = nmo.mesh_views(opt_nmo, include_materials=True)
             if views is not None:
-                plain_v = views[int(ents['Plain1']['current_mesh'])]
-                self.assertEqual(plain_v.vertex_count, 5)
-                self.assertEqual(plain_v.material_group_count, 2)
-                self.assertFalse(plain_v.zero_normals_stored)
-                fm = plain_v.face_materials
-                switches = sum(1 for a, b in zip(fm, fm[1:]) if a != b)
-                self.assertEqual(switches, 1)
-
-                stopper_v = views[int(ents['Stopper1']['current_mesh'])]
-                self.assertTrue(
-                    any((u, v) != (0.0, 0.0) for _px, _py, _pz, _nx, _ny, _nz, u, v in stopper_v.iter_vertices())
-                )
-
-                collider_v = views[int(ents['Collider1']['current_mesh'])]
-                self.assertEqual(collider_v.vertex_count, 5)
-                for _px, _py, _pz, nx, ny, nz, u, v in collider_v.iter_vertices():
-                    self.assertEqual((nx, ny, nz, u, v), (0.0, 0.0, 0.0, 0.0, 0.0))
+                for name in ('Plain1', 'Plain2', 'Shadow1', 'Shadow2', 'Collider1', 'Stopper1'):
+                    with self.subTest(object=name):
+                        view = views[int(ents[name]['current_mesh'])]
+                        self.assertEqual(view.vertex_count, 9)
+                        self.assertEqual(list(view.unpack_indices()), list(range(9)))
+                        self.assertEqual(view.material_group_count, 3)
+                        self.assertEqual(view.face_materials, (1, 2, 1))
+                        self.assertFalse(view.zero_normals_stored)
+                        points = [tuple(row[:3]) for row in view.iter_vertices()]
+                        self.assertEqual(points[:3], [(0.0, 0.0, 0.0), (1.0, 0.0, 0.0), (0.0, 1.0, 0.0)])
+                        uvs = {tuple(row[6:8]) for row in view.iter_vertices()}
+                        self.assertEqual(len(uvs), 1 if name == 'Collider1' else 5)
 
                 zeron_v = views[int(ents['ZeroN']['current_mesh'])]
                 self.assertTrue(zeron_v.zero_normals_stored)
@@ -1474,9 +1473,13 @@ class UnpackRoundTripIntegrationTests(unittest.TestCase):
                 '--collider-groups', 'DepthTestCubes',
             )
             ostats = opt_json['optimize_stats']
-            self.assertGreater(ostats['vertices_before'], ostats['vertices_after'])
-            self.assertGreater(ostats['material_switches_before'], ostats['material_switches_after'])
-            self.assertEqual(ostats['meshes_deduplicated'], 2)
+            self.assertEqual(ostats['meshes_deduplicated'], 0)
+            self.assertEqual(ostats['vertices_before'], ostats['vertices_after'])
+            self.assertEqual(ostats['material_groups_before'], ostats['material_groups_after'])
+            self.assertEqual(
+                ostats['material_switches_before'], ostats['material_switches_after']
+            )
+            self.assertGreater(ostats['meshes_normals_omitted'], 0)
 
             # convert copy --optimize emits a concise text summary line.
             conv_txt = subprocess.run(

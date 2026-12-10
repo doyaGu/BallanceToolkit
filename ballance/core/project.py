@@ -365,6 +365,10 @@ def _apply_project_extras(folder: Path, raw: Path, stage_dir: Path, nmo: Nmo) ->
     return current
 
 
+# libnmo's CLI optimizer keeps every object's own mesh, its vertex order and
+# its material slots, since scripts index them; it only leaves out normals
+# BuildNormals rebuilds bit for bit and simplifies the collider groups' meshes.
+# Shadow receivers' meshes stay out of any simplification.
 OPTIMIZE_KEEP_UNIQUE_GROUPS: tuple[str, ...] = ('Shadow',)
 OPTIMIZE_COLLIDER_GROUPS: tuple[str, ...] = ('DepthTestCubes',)
 
@@ -469,7 +473,7 @@ def pack_release(
             built = _apply_project_extras(folder, raw, stage_dir, nmo)
             if compress > 0 or optimize:
                 staged = stage_dir / 'packed.nmo'
-                nmo.run(
+                packed = nmo.data(
                     'convert',
                     'copy',
                     '--compress',
@@ -482,9 +486,10 @@ def pack_release(
                 )
             else:
                 staged = built
+                packed = {}
         else:
             staged = stage_dir / 'packed.nmo'
-            nmo.run(
+            packed = nmo.data(
                 'patch',
                 'apply',
                 '--project',
@@ -529,6 +534,8 @@ def pack_release(
         'size_bytes': output.stat().st_size,
         'compress': compress,
         'optimized': optimize,
+        # what libnmo's optimizer did (see `nmo convert copy --optimize`)
+        'optimize_stats': packed.get('optimize_stats') if optimize else None,
         'checked': checker is not None,
         'errors': errors,
         'warnings': warnings,
