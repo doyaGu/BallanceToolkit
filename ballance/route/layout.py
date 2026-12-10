@@ -9,6 +9,8 @@ checkpoints and the balloon, and the points along the middle of the track.
 
 from __future__ import annotations
 
+import difflib
+
 from ..core.geometry import HEADINGS, Heading, Point, across, at, back_of, turn_of
 from ..game.catalog import FINISH_BALLOON_ALLOWED_BALLS, finish_balloon_ball_error
 from ..game.measures import (
@@ -26,7 +28,9 @@ from ..kit.floors import NARROW, RISE, Floors
 from ..kit.pieces import funnel
 from .adapters.dispatch import lay_piece
 from .editing import piece_kind as _authoritative_piece_kind
+from .ir.identity import Piece
 from .ir.model import Part, Sector, Track
+from .ir.specs import PIECE_CATALOG
 from .ir.ports import prepare_grid
 from .modules import MODULE_FLOORS
 from .templates import expand
@@ -47,6 +51,38 @@ def _piece_kind(piece: dict) -> str:
         return detected
     return next((key for key in piece if key != 'id'), 'unknown')
 
+
+# fields read before a piece is laid, or that only label it
+UNREAD_FIELDS_ALLOWED = ('id', 'name')
+NOTE_PREFIXES = ('_', '$', '//')
+
+
+def where_in_route(pointer: str) -> str:
+    """'/sectors/3/7/branches/0/route/1' as 'sector 4, piece 8, branch 1, piece 2'."""
+    parts = pointer.strip('/').split('/')
+    named: list[str] = []
+    index = 0
+    while index < len(parts):
+        part = parts[index]
+        number = parts[index + 1] if index + 1 < len(parts) else ''
+        if part == 'sectors' and number.isdigit():
+            named.append(f'sector {int(number) + 1}')
+            index += 2
+            if index < len(parts) and parts[index].isdigit():
+                named.append(f'piece {int(parts[index]) + 1}')
+                index += 1
+        elif part == 'branches' and number.isdigit():
+            named.append(f'branch {int(number) + 1}')
+            index += 2
+        elif part in ('route', 'pieces') and number.isdigit():
+            named.append(f'piece {int(number) + 1}')
+            index += 2
+        elif part == 'definitions':
+            named.append(f'definition {number.replace("~1", "/").replace("~0", "~")!r}')
+            index += 2
+        else:
+            index += 1
+    return ', '.join(named) or pointer
 
 class Layout:
     """A route laid out."""
@@ -111,7 +147,8 @@ class Layout:
         self.switches: list[str] = []  # the switches' names
         self._waiting: dict[str, list[tuple]] = {}  # branches to areas not yet laid
         self._named: dict[str, tuple] = {}  # areas named by the piece being laid
-        self._lay(expand(route))
+        expanded = expand(route)
+        self._lay(expanded)
         if set(self.placements) - self.entry_poses.keys():
             raise ValueError(
                 'placements reference missing route elements: '
@@ -133,6 +170,7 @@ class Layout:
             for floor in MODULE_FLOORS[kind]
             if floor.support
         ]
+        self._name_unread_fields(expanded)
 
     def _lay(self, sectors: list[list[dict]]) -> None:
         if not sectors:
@@ -724,6 +762,51 @@ class Layout:
                 bid = br.get('branch_id') or 'alt_main'
                 errors.append(f'alt_main branch {bid!r}: {branch_error}')
         return errors
+
+    def _name_unread_fields(self, sectors: list[list[dict]]) -> None:
+        """Warns of each field of a piece the builder never read: it changes
+        nothing, and is most often a misspelling of one it does. Fields
+        starting with _, $ or // are notes and are left alone."""
+
+        def pieces(items: list) -> list[Piece]:
+            found = []
+            for piece in items:
+                if isinstance(piece, Piece):
+                    found.append(piece)
+                for branch in dict.get(piece, 'branches') or ():
+                    if isinstance(branch, dict) and isinstance(branch.get('route'), list):
+                        found += pieces(branch['route'])
+            return found
+
+        laying = self.laying
+        for piece in pieces([piece for sector in sectors for piece in sector]):
+            unread = [
+                key
+                for key in piece
+                if isinstance(key, str)
+                and key not in piece.reads
+                and key not in UNREAD_FIELDS_ALLOWED
+                and not key.startswith(NOTE_PREFIXES)
+            ]
+            if not unread:
+                continue
+            kinds = [kind for kind in PIECE_CATALOG.piece_kinds(dict(piece)) if kind in piece]
+            known = set(piece.reads) | set(UNREAD_FIELDS_ALLOWED)
+            for kind in kinds:
+                known |= set(PIECE_CATALOG.require(kind).editable_fields)
+            known = sorted(str(key) for key in known if isinstance(key, str))
+            named = []
+            for key in unread:
+                guess = difflib.get_close_matches(key, known, n=1, cutoff=0.6)
+                named.append(f'{key!r} (did you mean {guess[0]!r}?)' if guess else repr(key))
+            what = f' ({kinds[0]})' if len(kinds) == 1 else ''
+            effect = 'it changes' if len(unread) == 1 else 'they change'
+            self.laying = piece.origin.pointer
+            self.warn(
+                f'{where_in_route(piece.origin.pointer)}{what}: the builder does not read '
+                f'{", ".join(named)}, so {effect} nothing'
+            )
+        self.laying = laying
 
     def warn(self, message: str) -> None:
         self.warnings.append(message)

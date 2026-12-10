@@ -346,7 +346,7 @@ def lay_helix(
     if getattr(piece, 'origin', None) is not None:
         from .ir.identity import Piece as OriginPiece
 
-        synth_piece = OriginPiece(synth_piece, piece.origin)
+        synth_piece = OriginPiece(synth_piece, piece.origin, getattr(piece, 'reads', None))
 
     start_p, start_h, start_d = track.p, track.h, track.d
     lay_path(layout, sector, part, synth_piece, track)

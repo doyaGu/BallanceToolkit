@@ -689,7 +689,7 @@ def lay(layout, index, part, piece, track):
             generated = piece.copy()
             del generated['connector']
             generated[key] = path
-            generated = Piece(generated, piece.origin)
+            generated = Piece(generated, piece.origin, piece.reads)
             lay_path(layout, index, part, generated, track)
         if 'endpoint' in piece['connector']:
             track.free_port = replace(track.free_port, smooth=True)

@@ -6,8 +6,10 @@ pieces retain positional IDs; their identity is explicitly not insertion-stable.
 
 from __future__ import annotations
 
+import copy
 from dataclasses import asdict, dataclass
 import re
+from typing import Any
 
 
 def pointer(value: str) -> str:
@@ -30,11 +32,42 @@ class Origin:
 
 
 class Piece(dict):
-    """A normal piece mapping with provenance preserved by deepcopy/mirror."""
+    """A normal piece mapping with provenance preserved by deepcopy/mirror.
 
-    def __init__(self, value: dict, origin: Origin):
+    It also notes each field the builder looks up, shared with its copies,
+    so the fields it never reads (a misspelt one, most often) can be named.
+    Iterating over it reads nothing."""
+
+    def __init__(self, value: dict, origin: Origin, reads: set | None = None):
         super().__init__(value)
         self.origin = origin
+        self.reads: set = set() if reads is None else reads
+
+    def __getitem__(self, key: Any) -> Any:
+        self.reads.add(key)
+        return super().__getitem__(key)
+
+    def __contains__(self, key: object) -> bool:
+        self.reads.add(key)
+        return super().__contains__(key)
+
+    def get(self, key: Any, default: Any = None) -> Any:
+        self.reads.add(key)
+        return super().get(key, default)
+
+    def pop(self, key: Any, *default: Any) -> Any:
+        self.reads.add(key)
+        return super().pop(key, *default)
+
+    def setdefault(self, key: Any, default: Any = None) -> Any:
+        self.reads.add(key)
+        return super().setdefault(key, default)
+
+    def copy(self) -> Piece:
+        return Piece(self, self.origin, self.reads)
+
+    def __deepcopy__(self, memo: dict) -> Piece:
+        return Piece(copy.deepcopy(dict(self), memo), self.origin, self.reads)
 
 
 def identify(
