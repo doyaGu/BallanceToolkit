@@ -8,6 +8,7 @@ dependencies.
 
 from __future__ import annotations
 
+import difflib
 from typing import Any, Callable
 
 from ...core.registry import Registry
@@ -37,6 +38,26 @@ def _register_default_pieces() -> None:
 _register_default_pieces()
 
 
+def piece_kind_error(piece: dict, kinds: list[str]) -> str:
+    """Why a piece names no kind, or several, with the kinds its keys may have meant."""
+    known = sorted(PIECE_CATALOG.all_kinds())
+    if kinds:
+        return (
+            f'a route piece is one kind, but this one names {len(kinds)}: {", ".join(kinds)}'
+            ' (put each in a piece of its own)'
+        )
+    guesses = [
+        f'{key!r} -> {match[0]!r}'
+        for key in piece
+        if isinstance(key, str)
+        for match in [difflib.get_close_matches(key, known, n=1, cutoff=0.6)]
+        if match
+    ]
+    if guesses:
+        return f'a route piece names no known kind; did you mean {", ".join(guesses)}?'
+    return f'a route piece names no known kind (one of: {", ".join(known)})'
+
+
 def lay_piece(layout: Any, sector: int, part: Sector, piece: dict, track: Track) -> None:
     context = placement.begin(layout, part, piece, track)
     _lay_piece(layout, sector, part, piece, track)
@@ -64,7 +85,7 @@ def _lay_piece(layout: Any, sector: int, part: Sector, piece: dict, track: Track
 
     kinds = PIECE_CATALOG.piece_kinds(piece)
     if len(kinds) != 1:
-        raise ValueError('each route piece needs exactly one piece kind')
+        raise ValueError(piece_kind_error(piece, kinds))
     kind = kinds[0]
     spec = PIECE_CATALOG.require(kind)
     handler = PIECE_REGISTRY.require(kind, context='route piece')
