@@ -1467,8 +1467,8 @@ def _run_init(args: argparse.Namespace) -> int:
         f'  edit {source}; pipeline.json says what each build runs',
         'next:',
         f'  cd {target_dir}',
-        f'  ballance dev            rebuild on every save, writing {packed} and previews',
-        '  ballance dev --play     the same, and play the level in a window',
+        f'  ballance dev --try      rebuild on every save, write {packed}, play it through',
+        '  ballance pieces         what a route can lay; `ballance pieces NAME` for one',
         f'  ballance install {packed}   put it in the game',
     ])
     return 0
