@@ -6,8 +6,8 @@
 <meta name="theme-color" content="#eef1f4">
 <title>Ballance level</title>
 <style>
-/* A surveyor's plan sheet: cool paper, slate ink, the level drawn as the plate.
-   Sector colours mark the pieces on the map and in the list alike. */
+/* A surveyor's sheet: cool paper, slate ink, the level in 3D on a dark plate.
+   Sector colours mark the pieces on the level and in the list alike. */
 :root {
   color-scheme: light;
   --paper: #eef1f4;
@@ -39,28 +39,34 @@ header h1 { margin: 0; font-size: 22px; font-weight: 650; letter-spacing: -0.01e
 #status.review strong { color: var(--review); }
 #status.failed strong { color: var(--failed); }
 
-.views { margin-left: auto; display: inline-flex; border: 1px solid var(--rule); border-radius: 7px;
-  overflow: hidden; background: var(--paper); }
-.views button { font: inherit; font-size: 14px; color: var(--ink-soft); background: none; border: 0;
-  padding: 4px 14px; cursor: pointer; }
-.views button + button { border-left: 1px solid var(--rule); }
-.views button[aria-pressed="true"] { background: var(--ink); color: var(--sheet); }
-.views button:hover:not([aria-pressed="true"]) { color: var(--ink); background: var(--sheet); }
-.zoom { display: inline-flex; align-items: center; gap: 8px; font-size: 14px; color: var(--ink-soft); }
+.camera { margin-left: auto; display: inline-flex; gap: 8px; }
+.camera button { font: inherit; font-size: 14px; color: var(--ink); background: var(--sheet);
+  border: 1px solid var(--rule); border-radius: 6px; padding: 3px 12px; cursor: pointer; }
+.camera button:hover { border-color: var(--ink-soft); }
 
 main { display: grid; grid-template-columns: minmax(0, 1fr) 380px; min-height: 0; }
-#view { overflow: auto; padding: 16px; overscroll-behavior: contain; }
-#plate { background: var(--plate); border-radius: 4px; display: inline-block; line-height: 0; }
-#stage { position: relative; display: inline-block; }
-#stage img { display: block; max-width: none; height: auto; }
-#stage.stale img { opacity: .4; }
+#view { position: relative; margin: 12px; background: var(--plate); border-radius: 4px; overflow: hidden;
+  min-height: 320px; }
+#canvas { position: absolute; inset: 0; width: 100%; height: 100%; display: block; touch-action: none;
+  cursor: grab; }
+#canvas:active { cursor: grabbing; }
+#view.stale #canvas { opacity: .45; }
+#markers { position: absolute; inset: 0; pointer-events: none; }
+#markers .marker { pointer-events: auto; }
+#help { position: absolute; left: 12px; bottom: 10px; margin: 0; font-size: 13px; color: #c3ccd6;
+  pointer-events: none; }
+#empty { position: absolute; inset: 0; display: grid; place-items: center; color: #c3ccd6; margin: 0; }
+#empty[hidden] { display: none; }
 
-.marker { position: absolute; transform: translate(-50%, -50%); min-width: 22px; height: 22px; padding: 0 5px;
+.marker { position: absolute; left: 0; top: 0; transform: translate(var(--x), var(--y)) translate(-50%, -50%); min-width: 22px; height: 22px; padding: 0 5px;
   border-radius: 11px; border: 2px solid var(--sheet); background: var(--c, var(--s8)); color: #fff;
   font: 600 11px/18px system-ui, sans-serif; cursor: pointer; }
-.marker:hover { transform: translate(-50%, -50%) scale(1.15); }
-.dots .marker { min-width: 10px; height: 10px; padding: 0; border-width: 1px; font-size: 0; }
-.dots .marker[aria-current="true"], .dots .marker.broken { min-width: 22px; height: 22px; border-width: 2px; font-size: 11px; }
+.marker:hover { transform: translate(var(--x), var(--y)) translate(-50%, -50%) scale(1.15); }
+.marker[hidden] { display: none; }
+.marker.other { opacity: .35; }
+#markers.dots .marker { min-width: 10px; height: 10px; padding: 0; border-width: 1px; font-size: 0; }
+#markers.dots .marker[aria-current="true"], #markers.dots .marker.warned { box-shadow: 0 0 0 3px var(--review); }
+#markers .marker.broken { min-width: 22px; height: 22px; border-width: 2px; font-size: 11px; }
 .marker[aria-current="true"] { background: var(--sheet); color: var(--ink); border-color: var(--c); z-index: 2;
   box-shadow: 0 0 0 3px var(--c); }
 .marker.broken { background: var(--failed); border-color: #fff; z-index: 3; }
@@ -72,6 +78,11 @@ aside h2 { margin: 0 0 6px; font-size: 16px; font-weight: 650; }
 #failure { background: #fbeceb; border-left: 4px solid var(--failed); }
 #failure h2 { color: var(--failed); }
 #failure p { margin: 6px 0 0; overflow-wrap: anywhere; }
+#warnings h2 { color: var(--review); }
+#warnings ol { margin: 6px 0 0; padding-left: 20px; }
+#warnings li { margin: 4px 0; overflow-wrap: anywhere; }
+#warnings li button { all: unset; cursor: pointer; color: var(--focus); text-decoration: underline; }
+#warnings li button:focus-visible { outline: 2px solid var(--focus); }
 a { color: var(--focus); }
 a:hover { text-decoration-thickness: 2px; }
 .where { color: var(--ink-soft); font-size: 14px; overflow-wrap: anywhere; }
@@ -94,27 +105,39 @@ td { padding: 0; }
 #log { font: 12.5px/1.5 ui-monospace, "SF Mono", Menlo, monospace; color: var(--ink-soft); white-space: pre-wrap; margin: 0; }
 
 @media (max-width: 860px) { main { grid-template-columns: 1fr; } aside { border-left: 0; border-top: 1px solid var(--rule); } }
-@media (prefers-reduced-motion: reduce) { .marker:hover { transform: translate(-50%, -50%); } }
+@media (prefers-reduced-motion: reduce) {
+  .marker:hover { transform: translate(var(--x), var(--y)) translate(-50%, -50%); } }
 </style>
 </head>
 <body>
 <header>
   <h1 id="name">Ballance level</h1>
   <p id="status" role="status" aria-live="polite"><strong>Building…</strong></p>
-  <div class="views" id="views" role="group" aria-label="View"></div>
-  <label class="zoom" for="zoom">Zoom <input id="zoom" type="range" min="10" max="200" value="100"></label>
+  <div class="camera" role="group" aria-label="Camera">
+    <button type="button" id="fit" title="F">Whole Level</button>
+    <button type="button" id="top" title="T">From Above</button>
+  </div>
 </header>
 <main>
-  <div id="view"><div id="plate"><div id="stage"><img id="img" alt="The level from above, its pieces numbered"></div></div></div>
+  <div id="view">
+    <canvas id="canvas" tabindex="0" aria-label="The level in 3D. Arrow keys turn it, shift and arrows pan, plus and minus zoom, F shows the whole level, T looks down on it."></canvas>
+    <div id="markers"></div>
+    <p id="empty">Waiting for the first build…</p>
+    <p id="help">Drag to turn, right-drag to pan, scroll to zoom. Esc clears the selection.</p>
+  </div>
   <aside>
     <section id="failure" hidden>
       <h2>The build stopped</h2>
       <p id="failure-text"></p>
       <p id="failure-where" class="where"></p>
     </section>
+    <section id="warnings" hidden aria-labelledby="warnings-title">
+      <h2 id="warnings-title"></h2>
+      <ol id="warning-list"></ol>
+    </section>
     <section id="piece">
       <h2>Pieces</h2>
-      <p class="note">Pick a number on the map or in the list to see the piece and open it in your editor.
+      <p class="note">Pick a number on the level or in the list to see the piece and open it in your editor.
         Save route.json and this page follows the build.</p>
     </section>
     <section aria-labelledby="list-title">
@@ -127,14 +150,15 @@ td { padding: 0; }
     </section>
   </aside>
 </main>
+<script src="/view3d.js"></script>
 <script>
 const SECTORS = 8;
-const VIEW_NAMES = {top: 'Plan', overview: 'Overview', panorama: 'Panorama'};
-let state = null, version = -1, view = 'top', selected = null, zoomed = false;
+let state = null, version = -1, sceneVersion = 0, selected = null, view = null;
 const $ = id => document.getElementById(id);
 const esc = s => String(s).replace(/[&<>"]/g, c => ({'&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;'}[c]));
 const colour = sector => `var(--s${((sector || 1) - 1) % SECTORS + 1})`;
 const clock = new Intl.DateTimeFormat(undefined, {hour: '2-digit', minute: '2-digit', second: '2-digit'});
+const markers = new Map();  // pointer -> button
 
 function openLink(line, text) {
   if (!state.route) return '';
@@ -148,12 +172,14 @@ function render() {
   const when = state.finished ? ` at ${clock.format(new Date(state.finished * 1000))}` : '';
   const words = {building: 'Building…', passed: 'Passed', review: 'Built, needs review', failed: 'Failed'};
   $('status').className = state.status;
-  $('status').innerHTML = `<strong>${words[state.status] || esc(state.status)}</strong>`
+  const warned = state.status === 'failed' ? 0 : (state.warnings || []).length;
+  const warnText = warned ? `, ${warned === 1 ? '1 warning' : warned + ' warnings'}` : '';
+  $('status').innerHTML = `<strong>${words[state.status] || esc(state.status)}${warnText}</strong>`
     + (state.status === 'building' ? '' : `<span>${when}</span>`);
 
   const failed = state.status === 'failed' && state.error;
   $('failure').hidden = !failed;
-  $('stage').classList.toggle('stale', !!failed || state.status === 'building');
+  $('view').classList.toggle('stale', !!failed || state.status === 'building');
   if (failed) {
     const broken = state.pieces.find(p => p.pointer === state.error.pointer);
     $('failure-text').textContent = state.error.message;
@@ -161,33 +187,82 @@ function render() {
       ? (broken ? `Piece ${broken.n} in sector ${broken.sector}. ` : '') + openLink(state.error.line) : '';
   }
 
-  const images = state.images || {};
-  if (!images[view]) view = 'top';
-  $('views').innerHTML = Object.keys(images).map(name =>
-    `<button type="button" data-view="${name}" aria-pressed="${name === view}">${VIEW_NAMES[name] || esc(name)}</button>`).join('');
-  $('img').src = images[view] ? `/img/${images[view]}?v=${state.version}` : '';
-  drawMarkers();
+  const warnings = (state.status !== 'failed' && state.warnings) || [];
+  $('warnings').hidden = !warnings.length;
+  $('warnings-title').textContent = warnings.length === 1 ? '1 warning' : `${warnings.length} warnings`;
+  $('warning-list').innerHTML = warnings.map(w => `<li>${esc(w.message)}`
+    + (w.n ? ` <button type="button" data-pointer="${esc(w.pointer)}">Piece ${w.n}</button>` : '')
+    + '</li>').join('');
+
+  makeMarkers();
   drawList();
   $('log').textContent = (state.lines || []).join('\n') || 'Nothing built yet.';
   showPiece();
+  if (state.scene && state.scene !== sceneVersion) loadScene(state.scene);
 }
 
-function drawMarkers() {
-  document.querySelectorAll('.marker').forEach(m => m.remove());
-  if (view !== 'top') return;
-  const broken = state.error && state.error.pointer;
+async function loadScene(version) {
+  sceneVersion = version;
+  try {
+    const [meta, data] = await Promise.all([
+      fetch('/scene.json', {cache: 'no-store'}).then(r => r.json()),
+      fetch('/scene.bin', {cache: 'no-store'}).then(r => r.arrayBuffer()),
+    ]);
+    if (!view) view = new View3D($('canvas'), placeMarkers);
+    view.load(meta, data, key => `/texture/${key}.png`);
+    $('empty').hidden = true;
+  } catch (e) {
+    $('empty').hidden = false;
+    $('empty').textContent = `The 3D view could not open: ${e.message}`;
+  }
+}
+
+function makeMarkers() {
+  const layer = $('markers');
+  layer.replaceChildren();
+  markers.clear();
+  const broken = state.status === 'failed' && state.error && state.error.pointer;
   for (const p of state.pieces) {
     const m = document.createElement('button');
     m.type = 'button';
-    m.className = 'marker' + (broken && broken === p.pointer ? ' broken' : '');
-    m.style.left = (100 * p.x / state.size[0]) + '%'; m.style.top = (100 * p.y / state.size[1]) + '%';
+    m.className = 'marker' + (broken === p.pointer ? ' broken' : '')
+      + (p.warned && state.status !== 'failed' ? ' warned' : '');
     m.style.setProperty('--c', colour(p.sector));
     m.textContent = p.n;
     m.setAttribute('aria-label', `Piece ${p.n}, ${p.kind}, sector ${p.sector}`);
     if (selected === p.pointer) m.setAttribute('aria-current', 'true');
     m.onclick = () => select(p.pointer, false);
-    $('stage').appendChild(m);
+    layer.appendChild(m);
+    markers.set(p.pointer, m);
   }
+  if (view) view.redraw();
+}
+
+// numbers when markers stand apart, dots when they would crowd the level
+const NUMBERS_APART = 24;
+function placeMarkers(v) {
+  const placed = [];
+  for (const p of state ? state.pieces : []) {
+    const m = markers.get(p.pointer);
+    if (!m) continue;
+    const at = v.project(p.at);
+    const r = $('view').getBoundingClientRect();
+    m.hidden = !at || at[0] < -20 || at[1] < -20 || at[0] > r.width + 20 || at[1] > r.height + 20;
+    if (m.hidden) continue;
+    m.style.setProperty('--x', at[0].toFixed(1) + 'px');
+    m.style.setProperty('--y', at[1].toFixed(1) + 'px');
+    m.classList.toggle('other', v.sector !== null && p.sector !== v.sector);
+    placed.push(at);
+  }
+  let close = 0;
+  for (let i = 0; i < placed.length; i++) {
+    let nearest = Infinity;
+    for (let j = 0; j < placed.length; j++) {
+      if (i !== j) nearest = Math.min(nearest, Math.hypot(placed[i][0] - placed[j][0], placed[i][1] - placed[j][1]));
+    }
+    if (nearest < NUMBERS_APART) close++;
+  }
+  $('markers').classList.toggle('dots', close > placed.length / 4);
 }
 
 function drawList() {
@@ -207,38 +282,31 @@ function drawList() {
 
 function select(pointer, fromList) {
   selected = pointer;
+  const p = state.pieces.find(x => x.pointer === pointer);
   render();
-  const marker = document.querySelector('.marker[aria-current="true"]');
-  if (fromList && marker) marker.scrollIntoView({block: 'center', inline: 'center',
-    behavior: matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth'});
+  if (view) {
+    view.setSector(p ? p.sector : null);
+    if (p && fromList) view.lookAt(p.at, 60);
+  }
 }
 
 function showPiece() {
   const p = state.pieces.find(x => x.pointer === selected);
-  if (!p) return;
+  if (!p) {
+    $('piece').innerHTML = '<h2>Pieces</h2><p class="note">Pick a number on the level or in the list to see'
+      + ' the piece and open it in your editor. Save route.json and this page follows the build.</p>';
+    return;
+  }
   $('piece').innerHTML = `<h2>Piece ${p.n}: ${esc(p.kind)}</h2>`
     + `<p class="where">Sector ${p.sector}, ${esc(p.pointer)}</p>`
     + `<pre>${esc(p.json)}</pre>${openLink(p.line)}`;
 }
 
-$('views').onclick = e => { const b = e.target.closest('button'); if (b) { view = b.dataset.view; render(); } };
+$('warning-list').onclick = e => { const b = e.target.closest('button'); if (b) select(b.dataset.pointer, true); };
 $('list').onclick = e => { const b = e.target.closest('.row'); if (b) select(b.dataset.pointer, true); };
-// below this zoom the markers are dots, so 100-odd of them do not hide the map
-const NUMBERS_FROM = 0.6;
-const applyZoom = () => {
-  const img = $('img'), scale = $('zoom').value / 100;
-  if (!img.naturalWidth) return;
-  img.style.width = Math.round(img.naturalWidth * scale) + 'px';
-  $('stage').classList.toggle('dots', scale < NUMBERS_FROM);
-};
-$('zoom').oninput = () => { zoomed = true; applyZoom(); };
-$('img').onload = () => {
-  const img = $('img');
-  if (!zoomed && img.naturalWidth) {
-    $('zoom').value = Math.max(10, Math.round(Math.min(1, ($('view').clientWidth - 32) / img.naturalWidth) * 100));
-  }
-  applyZoom();
-};
+$('fit').onclick = () => view && view.fit();
+$('top').onclick = () => view && view.top();
+document.addEventListener('keydown', e => { if (e.key === 'Escape' && selected) select(null, false); });
 
 async function poll() {
   try {

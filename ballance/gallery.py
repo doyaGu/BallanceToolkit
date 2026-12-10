@@ -1,11 +1,13 @@
 """The piece gallery: every piece guide example built, drawn and put on a page.
 
 `ballance pieces --gallery DIR` writes DIR/index.html, a picture of each
-example in DIR/img and the levels they were drawn from in DIR/levels.
+example in DIR/img, its 3D scene in DIR/scenes (scripts, so the page works
+opened as a file) and the levels they were drawn from in DIR/levels.
 """
 
 from __future__ import annotations
 
+import base64
 import contextlib
 import html
 import io
@@ -22,6 +24,7 @@ from .view.overlays import Label
 from .view.preview import auto_scale
 from .view.render import Camera, Textures, render
 from .view.sheet import frame
+from .view.web3d import TextureFolder, web_scene
 from .extract.scene import load as load_scene
 
 YAW, PITCH, WIDTH = 35.0, 42.0, 640
@@ -108,7 +111,11 @@ def build_gallery(
     write the page.  Returns one record per entry: its picture or its error."""
     chosen = [guide.find(name) for name in only] if only else list(guide.entries())
     textures = Textures((game / 'Textures') if game and (game / 'Textures').is_dir() else None)
+    folder = TextureFolder(game / 'Textures' if game else None)
     out.mkdir(parents=True, exist_ok=True)
+    (out / 'scenes').mkdir(exist_ok=True)
+    shutil.copyfile(Path(__file__).resolve().with_name('view3d.js'), out / 'view3d.js')
+    used_textures: dict[str, bytes] = {}
     records: list[dict[str, Any]] = []
     for entry in chosen:
         name = guide.slug(entry)
@@ -126,6 +133,11 @@ def build_gallery(
             record['image'] = str(picture.relative_to(out))
             with Image.open(picture) as drawn:
                 record['width'], record['height'] = drawn.size
+            scene_file = out / 'scenes' / f'{name}.js'
+            used_textures.update(
+                write_scene(level, guide.featured_pointers(entry), folder, scene_file, name)
+            )
+            record['scene'] = name
         except Exception as exc:  # one bad example must not stop the gallery
             record['error'] = str(exc)
         record['warnings'] = [
@@ -135,8 +147,45 @@ def build_gallery(
         log(f'  {entry["id"]:22} {status}')
         records.append(record)
     if only is None:
+        uris = {
+            key: 'data:image/png;base64,' + base64.b64encode(png).decode('ascii')
+            for key, png in used_textures.items()
+        }
+        (out / 'scenes' / 'textures.js').write_text(
+            f'window.BallanceTextures = {json.dumps(uris)};\n', encoding='utf-8'
+        )
         (out / 'index.html').write_text(gallery_page(records), encoding='utf-8')
     return records
+
+
+def write_scene(
+    level: Path, featured: list[str], folder: TextureFolder, target: Path, name: str
+) -> dict[str, bytes]:
+    """Writes the example's 3D scene as a script that files it under its name
+    in window.BallanceScenes, marking the featured pieces; returns the
+    textures it uses, as PNGs by key."""
+    scene = web_scene(load_scene(level, None), folder, skip=SCENERY)
+    places = piece_places(level)
+    marks = []
+    for pointer in featured:
+        place = places.get(pointer)
+        if place is None:
+            continue
+        (ax, ay, az), (bx, by, bz) = place['entry'], place['end']
+        marks.append(
+            [round((ax + bx) / 2, 2), round(max(ay, by) + 1.0, 2), round((az + bz) / 2, 2)]
+        )
+    payload = {
+        'meta': scene.meta,
+        'data': base64.b64encode(scene.data).decode('ascii'),
+        'marks': marks,
+    }
+    target.write_text(
+        '(window.BallanceScenes = window.BallanceScenes || {})'
+        f'[{json.dumps(name)}] = {json.dumps(payload)};\n',
+        encoding='utf-8',
+    )
+    return scene.textures
 
 
 _STYLE = """
@@ -168,8 +217,35 @@ h2 { font-size:22px; margin:40px 0 0; padding-bottom:6px; border-bottom:2px soli
   text-transform:capitalize; scroll-margin-top:16px; }
 .piece { display:grid; grid-template-columns: 380px minmax(0, 1fr); gap:28px; padding:24px 0;
   border-bottom:1px solid var(--rule); scroll-margin-top:16px; }
-.piece figure { margin:0; background:var(--plate); border-radius:4px; display:flex;
+.piece figure { position:relative; margin:0; background:var(--plate); border-radius:4px;
+  display:flex;
   align-items:center; justify-content:center; min-height:220px; }
+.piece figure .open3d { position:absolute; right:8px; bottom:8px; font:inherit; font-size:13px;
+  padding:3px 12px; border:1px solid #fff3; border-radius:5px; background:#0009; color:#fff;
+  cursor:pointer; }
+.piece figure .open3d:hover { background:#000c; border-color:#fff8; }
+dialog { width:min(1200px, 94vw); height:min(820px, 90vh); padding:0; border:0; border-radius:6px;
+  background:var(--sheet); color:var(--ink); box-shadow:0 12px 48px #0006; }
+dialog[open] { display:grid; grid-template-rows:auto 1fr; }
+dialog::backdrop { background:#0b101899; }
+dialog header { display:flex; align-items:center; gap:10px; padding:10px 14px;
+  border-bottom:1px solid var(--rule); }
+dialog header h2 { margin:0 auto 0 0; padding:0; border:0; font-size:17px; text-transform:none; }
+dialog header button { font:inherit; font-size:14px; padding:3px 12px; border:1px solid var(--rule);
+  border-radius:6px; background:#fff; color:var(--ink); cursor:pointer; }
+.stage3d { position:relative; background:var(--plate); min-height:0; }
+.stage3d canvas { position:absolute; inset:0; width:100%; height:100%; touch-action:none;
+  cursor:grab; }
+.stage3d canvas:active { cursor:grabbing; }
+.stage3d .mark { position:absolute; left:0; top:0;
+  transform:translate(var(--x), var(--y)) translate(-50%, -100%); pointer-events:none;
+  background:#ffd640; color:#1d2a36; font-size:12px; font-weight:600; padding:1px 7px;
+  border-radius:3px; white-space:nowrap; }
+.stage3d .help { position:absolute; left:12px; bottom:10px; margin:0; font-size:13px;
+  color:#c3ccd6; pointer-events:none; }
+.stage3d .note3d { position:absolute; inset:0; display:grid; place-items:center; margin:0;
+  color:#c3ccd6; }
+.stage3d .note3d[hidden] { display:none; }
 .piece figure img { max-width:100%; height:auto; display:block; }
 .piece figure .missing { color:#ffb4ab; padding:24px; font-size:14px; }
 .piece h3 { margin:0; font-size:19px; text-wrap:balance; }
@@ -202,6 +278,62 @@ document.querySelectorAll('.example button').forEach(button => {
     setTimeout(() => { button.textContent = 'Copy'; }, 1500);
   });
 });
+const dialog = document.getElementById('viewer');
+let view = null, marks = [], markTitle = '';
+const loaded = new Map();
+function script(src) {
+  if (!loaded.has(src)) {
+    loaded.set(src, new Promise((done, fail) => {
+      const tag = document.createElement('script');
+      tag.src = src; tag.onload = done;
+      tag.onerror = () => fail(new Error(`${src} is missing: build the gallery again`));
+      document.head.appendChild(tag);
+    }));
+  }
+  return loaded.get(src);
+}
+function placeMarks(v) {
+  const layer = document.getElementById('marks');
+  layer.replaceChildren(...marks.map(at => {
+    const p = v.project(at);
+    const tag = document.createElement('span');
+    tag.className = 'mark';
+    tag.textContent = markTitle;
+    if (!p) tag.hidden = true;
+    else {
+      tag.style.setProperty('--x', p[0].toFixed(1) + 'px');
+      tag.style.setProperty('--y', p[1].toFixed(1) + 'px');
+    }
+    return tag;
+  }));
+}
+async function open3d(name, title) {
+  document.getElementById('viewer-title').textContent = title;
+  const note = document.getElementById('note3d');
+  note.hidden = false; note.textContent = 'Loading…';
+  marks = []; markTitle = title;
+  dialog.showModal();
+  try {
+    const scripts = ['view3d.js', 'scenes/textures.js', `scenes/${name}.js`];
+    await Promise.all(scripts.map(script));
+    const scene = window.BallanceScenes[name];
+    const bytes = Uint8Array.from(atob(scene.data), c => c.charCodeAt(0));
+    if (!view) view = new View3D(document.getElementById('canvas3d'), placeMarks);
+    marks = scene.marks;
+    view.load(scene.meta, bytes.buffer, key => (window.BallanceTextures || {})[key] || '');
+    view.fit();
+    note.hidden = true;
+    document.getElementById('canvas3d').focus();
+  } catch (error) {
+    note.textContent = `The 3D view could not open: ${error.message}`;
+  }
+}
+document.querySelectorAll('.open3d').forEach(button => {
+  button.addEventListener('click', () => open3d(button.dataset.scene, button.dataset.title));
+});
+document.getElementById('close3d').addEventListener('click', () => dialog.close());
+document.getElementById('fit3d').addEventListener('click', () => view && view.fit());
+document.getElementById('top3d').addEventListener('click', () => view && view.top());
 const filter = document.getElementById('filter');
 filter.addEventListener('input', () => {
   const wanted = filter.value.trim().toLowerCase();
@@ -212,6 +344,25 @@ filter.addEventListener('input', () => {
     section.hidden = !section.querySelector('.piece:not([hidden])');
   });
 });
+"""
+
+
+_DIALOG = """
+<dialog id="viewer" aria-labelledby="viewer-title">
+  <header>
+    <h2 id="viewer-title"></h2>
+    <button type="button" id="fit3d" title="F">Whole Example</button>
+    <button type="button" id="top3d" title="T">From Above</button>
+    <button type="button" id="close3d">Close</button>
+  </header>
+  <div class="stage3d">
+    <canvas id="canvas3d" tabindex="0" aria-label="The example in 3D. Arrow keys turn it, shift and
+      arrows pan, plus and minus zoom, F shows all of it, T looks down on it."></canvas>
+    <div id="marks"></div>
+    <p class="note3d" id="note3d" hidden></p>
+    <p class="help">Drag to turn, right-drag to pan, scroll to zoom. Esc closes.</p>
+  </div>
+</dialog>
 """
 
 
@@ -245,6 +396,11 @@ def _piece(entry: dict[str, Any], record: dict[str, Any] | None) -> str:
             joined = ', '.join(json.dumps(p) for p in entry['after'])
             parts.append(f'goes on to <code>{e(joined)}</code>')
         context = f'<p class="context">In the picture it {"; it ".join(parts)}.</p>'
+    if record and record.get('scene'):
+        picture += (
+            f'<button type="button" class="open3d" data-scene="{e(record["scene"])}" '
+            f'data-title="{e(entry["title"])}">View in 3D</button>'
+        )
     return (
         f'<article class="piece" id="{e(guide.slug(entry))}"><figure>{picture}</figure><div>'
         f'<h3>{e(entry["title"])}<code translate="no">{e(piece_name(entry))}</code></h3>'
@@ -284,5 +440,5 @@ def gallery_page(records: list[dict[str, Any]]) -> str:
         '<label for="filter">Filter</label>'
         '<input id="filter" type="search" autocomplete="off" placeholder="paper, rail, lift…">'
         f'<ol>{contents}</ol></nav>'
-        f'<main>{sections}</main><script>{_SCRIPT}</script></body></html>\n'
+        f'<main>{sections}</main>{_DIALOG}<script>{_SCRIPT}</script></body></html>\n'
     )

@@ -1,17 +1,17 @@
 """The live preview `ballance dev` serves: a page that shows the last build.
 
-After each build, LivePreview draws the level from above and works out where
-each authored piece is in the picture, so the page can put a numbered marker
-on it; clicking one shows the piece's JSON and opens route.json at its line.
-A failed build shows its error, with the line of the piece it names.  The
-page polls /state and reloads the pictures when a build finishes.
+After each build, LivePreview packs the level for the page's 3D view
+(view3d.js) and works out where each authored piece is, so the page can put a
+numbered marker on it; clicking one shows the piece's JSON and opens
+route.json at its line.  A failed build shows its error, with the line of the
+piece it names, over the last level that built.  The page polls /state and
+fetches the scene again when a build changes it.
 """
 
 from __future__ import annotations
 
 import http.server
 import json
-import os
 import re
 import socketserver
 import threading
@@ -23,11 +23,9 @@ from urllib.parse import urlparse
 from .core.jsonlines import pointer_lines, pointer_value
 from .extract.scene import load as load_scene
 from .gallery import SCENERY, piece_places
-from .view.preview import auto_scale
-from .view.render import Camera, Textures, render
-from .view.sheet import frame
+from .view.web3d import TextureFolder, WebScene, web_scene
 
-TOP_YAW, TOP_PITCH, TOP_WIDTH = 0.0, 90.0, 1400
+MARKER_RISE = 1.0  # markers float this far over the track
 POINTER_IN_TEXT = re.compile(r'at (/[^\s\]\)]+)')
 SYNTAX_LINE = re.compile(r'line (\d+) column (\d+)')
 PIECE_TEXT_LIMIT = 4000
@@ -60,15 +58,12 @@ class LivePreview:
     """What the page shows, rebuilt after every build."""
 
     def __init__(
-        self, route: Path | None, project: Path, previews: Path, game: Path | None, name: str = ''
+        self, route: Path | None, project: Path, game: Path | None, name: str = ''
     ) -> None:
         self.route = route
         self.project = project
-        self.previews = previews
-        self.textures = Textures(
-            (game / 'Textures') if game and (game / 'Textures').is_dir() else None
-        )
-        self.top = previews / 'live_top.png'
+        self.textures = TextureFolder(game / 'Textures' if game else None)
+        self.scene: WebScene | None = None
         self._lock = threading.Lock()
         self._state: dict[str, Any] = {
             'version': 0,
@@ -78,7 +73,7 @@ class LivePreview:
             'pieces': [],
             'lines': [],
             'error': None,
-            'images': {},
+            'scene': 0,
         }
 
     @property
@@ -109,45 +104,54 @@ class LivePreview:
         for line in lines:
             if line.startswith('pipeline:'):
                 status = line.split(':', 1)[1].strip().split()[0] or 'passed'
-        pieces, size = self._draw_top()
-        images = {'top': 'top.png'}
-        for name in ('overview', 'panorama'):
-            if (self.previews / f'{name}.png').is_file():
-                images[name] = f'{name}.png'
+        objects = load_scene(self.project, None)
+        scene = web_scene(objects, self.textures, unframed=SCENERY)
+        pieces = self._pieces()
+        warnings = self._warnings(pieces)
+        with self._lock:
+            self.scene = scene
         self._publish(
             status=status,
             finished=time.time(),
             lines=lines,
             error=None,
             pieces=pieces,
-            size=size,
-            images=images,
+            warnings=warnings,
+            scene=self.state['scene'] + 1,
         )
+
+    def _warnings(self, pieces: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        """The build's warnings, each with the piece it is about, if any."""
+        found = self.project / 'build_warnings.json'
+        if not found.is_file():
+            return []
+        by_pointer = {piece['pointer']: piece for piece in pieces}
+        warnings = []
+        for item in json.loads(found.read_text(encoding='utf-8')):
+            piece = by_pointer.get(item.get('pointer'))
+            warnings.append(
+                {
+                    'message': item['message'],
+                    'pointer': item.get('pointer'),
+                    'n': piece['n'] if piece else None,
+                    'line': piece['line'] if piece else None,
+                }
+            )
+            if piece is not None:
+                piece['warned'] = True
+        return warnings
 
     def _route_text(self) -> str | None:
         if self.route is None or not self.route.is_file():
             return None
         return self.route.read_text(encoding='utf-8')
 
-    def _draw_top(self) -> tuple[list[dict[str, Any]], list[int]]:
-        scene = [obj for obj in load_scene(self.project, None) if not obj.name.startswith(SCENERY)]
+    def _pieces(self) -> list[dict[str, Any]]:
+        """Each authored piece: where it is, and its JSON and line in route.json."""
         points_file = self.project / 'route_points.json'
         route_points = (
             json.loads(points_file.read_text(encoding='utf-8')) if points_file.is_file() else []
         )
-        framed = frame(scene, route_points, None, None)
-        camera = Camera(
-            TOP_YAW,
-            TOP_PITCH,
-            framed.bounds,
-            auto_scale(framed.bounds, TOP_YAW, TOP_PITCH, max_width=TOP_WIDTH, max_scale=12.0),
-        )
-        image = render(scene, self.textures, camera)
-        self.previews.mkdir(parents=True, exist_ok=True)
-        staging = self.top.with_suffix('.partial.png')
-        image.save(staging)
-        os.replace(staging, self.top)
-
         text = self._route_text()
         document = json.loads(text) if text else None
         lines = pointer_lines(text) if text else {}
@@ -159,7 +163,6 @@ class LivePreview:
             mx, mz = (ax + bx) / 2, (az + bz) / 2
             if track:  # onto the track's middle, for pieces that curve away from their ends
                 mx, mz = min(track, key=lambda p: (p[0] - mx) ** 2 + (p[1] - mz) ** 2)
-            px, py = camera.pixel((mx, max(ay, by), mz))
             piece = pointer_value(document, pointer) if document is not None else None
             shown = json.dumps(piece, indent=2, ensure_ascii=False) if piece is not None else ''
             pieces.append(
@@ -169,16 +172,19 @@ class LivePreview:
                     'kind': place['kind'],
                     'sector': place['sector'],
                     'line': lines.get(pointer),
-                    'x': round(px, 1),
-                    'y': round(py, 1),
+                    'at': [round(mx, 2), round(max(ay, by) + MARKER_RISE, 2), round(mz, 2)],
                     'json': shown[:PIECE_TEXT_LIMIT],
                 }
             )
-        return pieces, [image.width, image.height]
+        return pieces
+
+
+HERE = Path(__file__).resolve().parent
+TEXTURE_PATH = re.compile(r'/texture/([a-z0-9_.-]+)\.png')
 
 
 def _page() -> bytes:
-    return (Path(__file__).resolve().parent / 'live_page.html').read_bytes()
+    return (HERE / 'live_page.html').read_bytes()
 
 
 def serve(preview: LivePreview, port: int) -> tuple[socketserver.TCPServer, str]:
@@ -204,16 +210,20 @@ def serve(preview: LivePreview, port: int) -> tuple[socketserver.TCPServer, str]
             elif path == '/state':
                 body = json.dumps(preview.state, ensure_ascii=False).encode('utf-8')
                 self._send(body, 'application/json; charset=utf-8')
-            elif path.startswith('/img/'):
-                name = path[len('/img/') :]
-                files = {'top.png': preview.top}
-                for other in ('overview.png', 'panorama.png'):
-                    files[other] = preview.previews / other
-                target = files.get(name)
-                if target is None or not target.is_file():
+            elif path == '/view3d.js':
+                self._send((HERE / 'view3d.js').read_bytes(), 'text/javascript; charset=utf-8')
+            elif path in ('/scene.json', '/scene.bin') and preview.scene is not None:
+                scene = preview.scene
+                if path == '/scene.json':
+                    self._send(json.dumps(scene.meta).encode('utf-8'), 'application/json')
+                else:
+                    self._send(scene.data, 'application/octet-stream')
+            elif (texture := TEXTURE_PATH.fullmatch(path)) and preview.scene is not None:
+                png = preview.scene.textures.get(texture.group(1))
+                if png is None:
                     self._send(b'not found', 'text/plain', 404)
                 else:
-                    self._send(target.read_bytes(), 'image/png')
+                    self._send(png, 'image/png')
             else:
                 self._send(b'not found', 'text/plain', 404)
 

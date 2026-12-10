@@ -22,4 +22,4 @@ dev = ['ruff==0.16.9']
 include = ['ballance*']
 
 [tool.setuptools.package-data]
-ballance = ['specs/*.json', 'live_page.html', 'route/piece_guide.json']
+ballance = ['specs/*.json', 'live_page.html', 'view3d.js', 'route/piece_guide.json']

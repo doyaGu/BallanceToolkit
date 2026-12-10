@@ -2106,11 +2106,9 @@ def _run_dev(args: argparse.Namespace) -> int:
 
         planned = out_dir / 'planned_route.json'
         route = (base / spec['route']).resolve() if spec.get('route') else planned
-        previews = out_dir / (spec.get('preview') or {}).get('out', 'preview')
         live = live_preview.LivePreview(
             route,
             out_dir / 'project',
-            previews,
             _resolve_game(str(args.game) if args.game else None),
             name=str(spec.get('name') or base.name),
         )
