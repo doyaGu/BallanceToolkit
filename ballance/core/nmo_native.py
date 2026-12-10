@@ -21,7 +21,6 @@ from dataclasses import dataclass
 import json
 import os
 from pathlib import Path
-import shutil
 import struct
 import sys
 from typing import Any, Iterator, Sequence
@@ -648,12 +647,8 @@ def _resolve_compute_library(executable: str | None = None) -> _LoadedLibrary | 
         if loaded.has_scene_query_api or loaded.has_scene_raster_api:
             return loaded
 
-    candidates: list[str | None] = [
-        os.environ.get('NMO_BIN'),
-        os.environ.get('NMO_TEST_CLI'),
-        shutil.which('nmo'),
-        None,
-    ]
+    # every nmo the toolchain would run ($NMO, saved settings, PATH), then the library's own search
+    candidates: list[str | None] = [*libnmo.cli_candidates(), None]
     for cand in candidates:
         lib_path = discover_library(cand) if cand else discover_library(None)
         if lib_path is None:
