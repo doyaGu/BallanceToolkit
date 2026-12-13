@@ -17,6 +17,7 @@ function localPause() {
     localKeys = 0;
     clearTimeout(localTimer);
     $('localRun').textContent = '▶ 运行';
+    localSetEnabled();
     document.querySelectorAll('[data-local-key]').forEach((b) => b.classList.remove('active'));
 }
 function localObjectVisible(obj) {
@@ -89,6 +90,9 @@ function localPoseChanged(value) {
             text += `\n${target.joint.angles[1] - target.joint.angles[0] >= 360 ? '转角' : '关节角'} ${angle.toFixed(1)}°`;
         }
     }
+    if ($('localRewind').checked && value.rewind === false) {
+        text += '\n此引擎未提供物理快照，正在使用普通试玩。';
+    }
     if (value.status === 'dead') {
         text += '\n点击“重试本次起点”重新开始。';
     }
@@ -146,12 +150,32 @@ function localSetEnabled() {
         $(id).disabled = localPending || busy;
     }
     $('localRetry').disabled = !active || localPending || busy;
+    $('localHistory').hidden = !active || !localSnapshot.rewind;
+    $('localRestore').disabled = !active || localPending || busy || localPlaying;
+    $('localMark').disabled =
+        $('localRestore').disabled || (localSnapshot?.nodes?.length || 0) >= 32;
+    if (active && localSnapshot.rewind) {
+        const nodes = $('localNodes');
+        if (
+            nodes.dataset.session !== localSnapshot.session ||
+            nodes.length !== localSnapshot.nodes.length
+        ) {
+            nodes.dataset.session = localSnapshot.session;
+            nodes.replaceChildren(
+                ...localSnapshot.nodes.map(
+                    (n) => new Option('#' + n.id + ' · ' + n.frame + ' 帧', n.id)
+                )
+            );
+            nodes.selectedIndex = nodes.length - 1;
+        }
+    }
 }
 function localConfiguration() {
     return {
         instance: localOwner || null,
         sector: Number($('localSector').value),
         checkpoint: $('localStart').value === 'checkpoint',
+        rewind: $('localRewind').checked,
         position: localPosition(),
         ball: $('localBall').value,
     };
@@ -235,6 +259,35 @@ async function startLocal(retry = false) {
         localPoseChanged(value);
     } catch (e) {
         $('localStatus').textContent = e.message;
+    } finally {
+        localPending = false;
+        localSetEnabled();
+    }
+}
+async function checkpointLocal(action) {
+    if (localPending || !localSnapshot?.rewind || localPlaying || busy) {
+        return;
+    }
+    const generation = localGeneration;
+    localPause();
+    localPending = true;
+    localSetEnabled();
+    try {
+        const result = await api('/local-play', {
+            action,
+            revision: state.revision,
+            session: localSnapshot.session,
+            node: Number($('localNodes').value),
+        });
+        if (generation !== localGeneration) {
+            return;
+        }
+        if (action === 'restore') {
+            localTrail = [];
+        }
+        localPoseChanged(result);
+    } catch (error) {
+        $('localStatus').textContent = error.message;
     } finally {
         localPending = false;
         localSetEnabled();
@@ -382,6 +435,8 @@ $('localClose').onclick = async () => {
 $('localSpawn').onclick = () => startLocal();
 $('localReset').onclick = () => startLocal();
 $('localRetry').onclick = () => startLocal(true);
+$('localMark').onclick = () => checkpointLocal('save');
+$('localRestore').onclick = () => checkpointLocal('restore');
 $('localStep').onclick = () => {
     const keys = localKeys;
     localPause();

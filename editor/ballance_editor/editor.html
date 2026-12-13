@@ -11,8 +11,9 @@
             <button id="undo" title="撤销 · ⌘Z">↶ 撤销</button
             ><button id="redo" title="重做 · ⇧⌘Z">↷ 重做</button>
         </div>
-        <button id="showChecks">检查地图</button><button id="localOpen">局部试玩</button
-        ><button id="play" class="primary">▷ 试玩</button><button id="save">保存到源文件</button>
+        <button id="designOpen">路网与机关</button><button id="showChecks">检查地图</button
+        ><button id="localOpen">局部试玩</button><button id="play" class="primary">▷ 试玩</button
+        ><button id="save">保存到源文件</button>
     </header>
     <main>
         <nav id="library" aria-label="零件与地图">
@@ -100,6 +101,14 @@
                     ><button id="localStep" disabled>单步</button
                     ><button id="localReset">开始 / 重置</button
                     ><button id="localRetry" disabled>重试本次起点</button>
+                </div>
+                <label
+                    ><input type="checkbox" checked id="localRewind" />下次启动启用物理回退</label
+                >
+                <div class="row" id="localHistory" hidden>
+                    <button id="localMark">保存现场</button>
+                    <select id="localNodes" aria-label="回退到已保存的帧"></select>
+                    <button id="localRestore">回退</button>
                 </div>
                 <div class="local-arrows" aria-label="试玩方向键">
                     <button data-local-key="1" aria-label="试玩向前">↑</button
@@ -295,6 +304,22 @@
             <div id="checks"></div>
         </div>
     </dialog>
+    <dialog id="designDialog">
+        <div class="dialog-heading">
+            <h2>路网与机关</h2>
+            <button id="designClose" aria-label="关闭设计面板">✕</button>
+        </div>
+        <div class="designRow">
+            <button id="designRoad">跨区回路</button><button id="designLatch">联动机关</button
+            ><button id="designGraph">解谜状态</button>
+        </div>
+        <div id="designBody"></div>
+        <p id="designInfo" role="status"></p>
+        <div class="designRow">
+            <button id="designPreview">预览</button
+            ><button id="designApply" class="primary">应用到草稿</button>
+        </div>
+    </dialog>
     <dialog id="playDialog">
         <div class="dialog-heading">
             <h2>试玩这一小节</h2>
@@ -320,5 +345,6 @@
     <script src="/scene_picking.js"></script>
     <script src="/scene_tools.js"></script>
     <script src="/local_play.js"></script>
+    <script src="/design.js"></script>
     <script src="/bootstrap.js"></script>
 </html>

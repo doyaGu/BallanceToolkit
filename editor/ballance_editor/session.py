@@ -11,7 +11,7 @@ from ballance.core import project, evidence
 from ballance.route.build import build
 from .model import model, edited_route, impact
 from .spatial import compiled
-from . import commands
+from . import commands, design
 from ballance.verify import report
 from ballance.extract.scene import load_project
 
@@ -123,9 +123,13 @@ class Session:
             stack.pop()
             selection = entity_id
         else:
-            candidate, selection = commands.change(
-                self.route, current, action, entity_id, piece, scope, preset
-            )
+            if action in ('name_area', 'connect', 'save_latch', 'remove_latch', 'progression'):
+                candidate, _ = design.change(self.route, action, piece)
+                selection = entity_id
+            else:
+                candidate, selection = commands.change(
+                    self.route, current, action, entity_id, piece, scope, preset
+                )
             if candidate == self.route:
                 return self.state()
             self.undo = (self.undo + [deepcopy(self.route)])[-100:]
@@ -145,6 +149,7 @@ class Session:
                 self.elements,
                 'Rail editor',
                 incremental=True,
+                route_dir=self.source.parent,
                 game=self.game,
                 nmo=self.nmo,
             ):
@@ -176,6 +181,7 @@ class Session:
                     self.elements,
                     'Rail editor',
                     incremental=True,
+                    route_dir=self.source.parent,
                     game=self.game,
                     nmo=self.nmo,
                 ):
@@ -248,7 +254,13 @@ class Session:
             with tempfile.TemporaryDirectory(prefix='.preview-', dir=self.root) as tmp:
                 folder = Path(tmp)
                 if build(
-                    candidate, folder, self.elements, 'Rail editor', game=self.game, nmo=self.nmo
+                    candidate,
+                    folder,
+                    self.elements,
+                    'Rail editor',
+                    game=self.game,
+                    nmo=self.nmo,
+                    route_dir=self.source.parent,
                 ):
                     raise ValueError('Spatial preview could not build native resources')
                 after = compiled(after, folder)
@@ -287,6 +299,7 @@ class Session:
             self.elements,
             'Rail editor',
             incremental=True,
+            route_dir=self.source.parent,
             game=self.game,
             nmo=self.nmo,
         ):

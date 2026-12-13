@@ -6,7 +6,6 @@ probe state never enters the authored route or full-level verification.
 
 import json
 import math
-import os
 from pathlib import Path
 import queue
 import re
@@ -20,6 +19,7 @@ from ballance.core import project
 from ballance.core.path import vector
 from ballance.route.dynamics import copy_runtime
 from ballance.runtime import harness
+from ballance.runtime.control import supports_checkpoint_pool
 from ballance.verify.resources import check as resource_check
 
 FRAME_MS = 1000 / 60
@@ -37,6 +37,8 @@ class LocalPlay:
         self.bindings = {}
         self.last = None
         self.bounds_revision = None
+        self.rewind = False
+        self.nodes = {}
 
     def fall_limit(self):
         """Local recovery below all geometry, death zones and finite sweeps.
@@ -91,6 +93,8 @@ class LocalPlay:
             self.log = None
         self.token = None
         self.last = None
+        self.nodes.clear()
+        self.rewind = False
 
     def _start_reader(self):
         stdout = self.process.stdout
@@ -116,7 +120,7 @@ class LocalPlay:
         self._queue = out_queue
         self._reader = reader
 
-    def _read(self):
+    def _reply(self):
         if self._queue is None:
             self._start_reader()
         deadline = time.monotonic() + 30
@@ -134,7 +138,10 @@ class LocalPlay:
                 )
             self.buffer += chunk
         line, self.buffer = self.buffer.split(b'\n', 1)
-        data = json.loads(line)
+        return json.loads(line)
+
+    def _read(self):
+        data = self._reply()
         if 'entities' not in data:
             raise RuntimeError('Local engine exited before completing the requested frames')
         for item in data['entities']:
@@ -170,13 +177,23 @@ class LocalPlay:
             for i, row in enumerate(sectors, 1)
         ]
 
-    def start(self, identifier=None, position=None, ball=None, *, sector=None, checkpoint=False):
+    def start(
+        self,
+        identifier=None,
+        position=None,
+        ball=None,
+        *,
+        sector=None,
+        checkpoint=False,
+        rewind=False,
+    ):
         position, ball, sector = self._validate_start(
             identifier, position, ball, sector, checkpoint
         )
         session = self.session
         self.close()
         self.revision = session.revision()
+        self.rewind = bool(rewind and supports_checkpoint_pool(session.nmo))
         self.instance = identifier
         self.position = position
         self.ball = ball
@@ -197,7 +214,7 @@ class LocalPlay:
             'run',
             '--control',
             '--physics',
-            'ivp',
+            'ivp-region' if self.rewind else 'ivp',
             '--delta',
             str(FRAME_MS),
             '--observe',
@@ -233,6 +250,8 @@ class LocalPlay:
             required = {o['name'] for o in objects if o['instance'] == identifier}
             if identifier and (not required or required - set(self.bindings.values())):
                 raise RuntimeError('Selected mechanism did not bind to the native world')
+            if self.rewind:
+                data = self._save_node(data['frame'])
             result = self._result(data)
             if result['status'] == 'alive' and (
                 not result['ball']
@@ -444,6 +463,8 @@ class LocalPlay:
             'frame': data['frame'] - self.origin_frame,
             'frame_ms': FRAME_MS,
             'poses': poses,
+            'rewind': self.rewind,
+            'nodes': [{'id': key, 'frame': frame} for key, frame in self.nodes.items()],
             'ball': visible_balls[0] if len(visible_balls) == 1 else None,
             'spawn': self.position,
             'sector': self.sector,
@@ -478,9 +499,57 @@ class LocalPlay:
             self.close()
             raise
 
+    def _node_command(self, op, serial):
+        self.process.stdin.write(f'node {op} {serial}\n'.encode())
+        self.process.stdin.flush()
+
+    def _save_node(self, expected):
+        serial = len(self.nodes) + 1
+        self._node_command('save', serial)
+        metrics = self._reply()
+        if metrics.get('root_serial') != 1:
+            raise RuntimeError('Native checkpoint capture failed')
+        data = self._read()
+        if data['frame'] != expected:
+            raise RuntimeError('Unexpected frame after native capture')
+        self.nodes[serial] = expected - self.origin_frame
+        return data
+
+    def checkpoint_action(self, token, action, serial=None):
+        if not self.rewind or not self.token or token != self.token:
+            raise ValueError('No matching native checkpoint session')
+        if self.revision != self.session.revision():
+            self.close()
+            raise ValueError('The draft changed; reset local play')
+        if action == 'save':
+            if len(self.nodes) >= 32:
+                raise ValueError('32 saved checkpoints. Restart the probe to release them.')
+        elif action == 'restore':
+            if type(serial) is not int or serial not in self.nodes:
+                raise ValueError('Unknown checkpoint')
+        else:
+            raise ValueError('Unknown checkpoint operation')
+        try:
+            if action == 'save':
+                data = self._save_node(self.origin_frame + self.last['frame'])
+            else:
+                self._node_command('load', serial)
+                data = self._read()
+                if data['frame'] != self.origin_frame + self.nodes[serial]:
+                    raise RuntimeError('Restored a different frame')
+            return self._result(data)
+        except Exception:
+            self.close()
+            raise
+
     def retry(self, token):
         # Validate the original session and revision before discarding its world.
         self.step(token, 0)
         return self.start(
-            self.instance, self.position, self.ball, sector=self.sector, checkpoint=self.checkpoint
+            self.instance,
+            self.position,
+            self.ball,
+            sector=self.sector,
+            checkpoint=self.checkpoint,
+            rewind=self.rewind,
         )

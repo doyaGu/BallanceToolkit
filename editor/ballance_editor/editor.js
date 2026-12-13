@@ -907,7 +907,17 @@ async function documentAction(action, customPiece = null) {
             d.piece = pendingPiece();
             d.scope = $('scope').value;
         }
-        if (['transform', 'snap'].includes(action)) {
+        if (
+            [
+                'transform',
+                'snap',
+                'name_area',
+                'connect',
+                'save_latch',
+                'remove_latch',
+                'progression',
+            ].includes(action)
+        ) {
             d.piece = customPiece;
         }
         if (action === 'insert') {

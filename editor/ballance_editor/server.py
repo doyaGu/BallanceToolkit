@@ -15,6 +15,7 @@ import secrets
 from http.server import BaseHTTPRequestHandler, HTTPServer
 import webbrowser
 
+from ballance.core.extensions import add_extensions, load_extensions
 from ballance.core.nmo import Nmo, add_nmo_argument
 from ballance_editor.session import Session
 
@@ -34,9 +35,12 @@ def local_play_action(session, data):
             data.get('ball', 'Wood'),
             sector=data.get('sector'),
             checkpoint=data.get('checkpoint', False),
+            rewind=data.get('rewind', False),
         )
     elif action == 'step':
         return session.local_play.step(data['session'], data.get('frames', 1), data.get('keys', 0))
+    elif action in ('save', 'restore'):
+        return session.local_play.checkpoint_action(data['session'], action, data.get('node'))
     elif action == 'retry':
         return session.local_play.retry(data['session'])
     elif action == 'stop':
@@ -94,6 +98,7 @@ def server(session, port=0):
                     '/scene_picking.js',
                     '/scene_tools.js',
                     '/local_play.js',
+                    '/design.js',
                     '/studio.css',
                 ):
                     return self.send(
@@ -134,6 +139,14 @@ def server(session, port=0):
                         data.get('scope'),
                         data.get('preset'),
                     )
+                elif self.path == '/design':
+                    from ballance_editor import design
+
+                    session._guard(data['revision'])
+                    if data.get('action'):
+                        _, value = design.change(session.route, data['action'], data.get('piece'))
+                    else:
+                        value = design.overview(session)
                 elif self.path == '/snap-candidates':
                     session._guard(data['revision'])
                     from ballance_editor.transforms import candidates
@@ -187,7 +200,9 @@ def main(argv=None):
         '--open', action='store_true', help='Open the editor in the default browser'
     )
     add_nmo_argument(parser)
+    add_extensions(parser)
     args = parser.parse_args(argv)
+    load_extensions(args.extension)
     session = Session(args.route, args.workspace, args.elements, Nmo(args.nmo), args.game)
     session.prepare()
     httpd = server(session, args.port)

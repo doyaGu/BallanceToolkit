@@ -10,7 +10,8 @@ import json
 from ballance.game.resources import catalog
 from ballance.route import attachments, motions
 from ballance.route.ir.identity import pointer
-from ballance.route.spaces import part_id
+from ballance.route.ir.identity import part_id
+from ballance.core.project import mesh_owners, object_mesh
 
 
 def entity(identifier, label, category, sector, position, piece, path, scope):
@@ -138,6 +139,7 @@ def compiled(view, folder):
     }
     from ballance.route.clashes import placed_box
 
+    owners = mesh_owners(list(objects.values()))
     for binding in spatial['attachments']:
         parent = parents.get(binding['parent'])
         sector = parent['sector'] if parent else binding.get('sector', 0)
@@ -151,8 +153,11 @@ def compiled(view, folder):
         for name in binding['objects']:
             obj = objects[name]
             transform = obj['transform']
+            mesh = object_mesh(obj, owners)
+            if not mesh:
+                raise ValueError(f'No mesh for scenery {name}')
             box = placed_box(
-                folder / obj['mesh']['obj'],
+                folder / mesh,
                 transform['position'],
                 transform.get('rotation_euler_deg', [0, 0, 0])[1],
             )
