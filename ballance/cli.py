@@ -2361,6 +2361,36 @@ def _add_level_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument('--nmo', help='Path to nmo CLI (default: your settings)')
 
 
+def _configure_connect(parser):
+    add_extensions(parser)
+    parser.add_argument('route', type=Path)
+    parser.add_argument('--from', dest='source', required=True, help='Later named area')
+    parser.add_argument('--to', dest='target', required=True, help='Earlier named area')
+    parser.add_argument('--id', dest='edge_id', required=True)
+    for flag in ('--side', '--target-side'):
+        parser.add_argument(flag, choices=('straight', 'left', 'right'))
+    parser.add_argument('--max-expansions', type=int, default=1200, help='Budget per port pair')
+    parser.add_argument('--out', type=Path, help='New route file. Omit to preview only.')
+
+
+def _run_connect(args):
+    from .plan.returns import plan_return
+
+    load_extensions(args.extension)
+
+    candidate, summary = plan_return(
+        json.loads(args.route.read_text(encoding='utf-8')), args.source, args.target,
+        edge_id=args.edge_id, side=args.side, target_side=args.target_side,
+        max_expansions=args.max_expansions,
+    )
+    if args.out:
+        with args.out.open('x', encoding='utf-8') as out:
+            json.dump(candidate, out, indent=2, ensure_ascii=False)
+            out.write('\n')
+    print(json.dumps(summary, ensure_ascii=False))
+    return 0
+
+
 def _configure_audit(parser):
     parser.add_argument(
         'source', type=Path, help='Built folder, .nmo, or route.json for a logic-only check'
@@ -2711,6 +2741,9 @@ for _cmd in (
         _configure_schema, _run_schema,
     ),
     CliCommand(
+        'connect', 'Plan a return road between sectors', _configure_connect, _run_connect,
+    ),
+    CliCommand(
         'audit', 'Inspect joints, solids, shadow receivers and puzzle states',
         _configure_audit, _run_audit,
     ),
@@ -2775,7 +2808,7 @@ COMMAND_GROUPS: tuple[tuple[str, tuple[str, ...]], ...] = (
     ('autoplay', ('seek', 'autopilot', 'explore', 'learn', 'solve', 'refine')),
     (
         'pipeline and deeper checks',
-        ('pipeline', 'build', 'plan', 'verify', 'audit', 'trace', 'camera', 'preview',
+        ('pipeline', 'build', 'plan', 'connect', 'verify', 'audit', 'trace', 'camera', 'preview',
          'fuzz', 'shadow-check',
          'verify-scenarios', 'verify-shortcuts', 'verify-tolerance', 'verify-native-motion',
          'verify-pool-search', 'check-evidence'),

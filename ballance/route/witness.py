@@ -232,14 +232,16 @@ def scan_proximity_hazards(layout: Any) -> dict[str, Any]:
         # alt_main joins an intra-sector node prior to the sector exit funnel, so it
         # also must not graze any CP or finish directly.
         for seg in br['pieces']:
-            _check_segment(
-                br['branch_id'],
-                role,
-                sec,
-                seg,
-                allow_cp_indices=set(),
-                allow_finish=False,
-            )
+            points = seg.get('centreline') or [seg['start_pos'], seg['end_pos']]
+            for a, b in zip(points, points[1:]):
+                _check_segment(
+                    br['branch_id'],
+                    role,
+                    sec,
+                    dict(seg, start_pos=a, end_pos=b),
+                    allow_cp_indices=set(),
+                    allow_finish=False,
+                )
 
     return {
         'cp_trigger_radius': CP_TRIGGER_RADIUS,

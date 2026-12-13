@@ -12,6 +12,7 @@ from __future__ import annotations
 import difflib
 
 from ..core.geometry import HEADINGS, Heading, Point, across, at, back_of, turn_of
+from ..core.path import sample_path
 from ..game.catalog import FINISH_BALLOON_ALLOWED_BALLS, finish_balloon_ball_error
 from ..game.measures import (
     BALLOON_BELOW_ROAD,
@@ -394,6 +395,21 @@ class Layout:
             raise ValueError(
                 f'branch {branch_id!r}: unknown end_mode {end_mode!r}; expected one of {valid_end_modes}'
             )
+        # Keep checkpoint order and the main witness independent of optional return roads.
+        crossing = branch.get('cross_sector', False)
+        if crossing is not False and not (
+            crossing is True
+            and role == 'optional'
+            and end_mode == 'rejoin'
+            and target in self.nodes
+            and self.nodes[target][0] is not None
+            and self.node_sectors[target] < sector_index
+            and not (visit or take or branch.get('push') or branch.get('to_port'))
+            and floor == 'area'
+            and route
+            and all('floor_path' in item and set(item) <= {'id', 'floor_path'} for item in route)
+        ):
+            raise ValueError('cross_sector requires an optional static rejoin to an earlier area')
         if role is not None or end_mode is not None:
             self.has_phase2a_routes = True
             if end_mode is None:
@@ -410,8 +426,7 @@ class Layout:
                 else:
                     end_mode = 'rejoin' if target else ('return' if visit else 'deadend')
 
-            # Phase 2A boundary: forbid cross-sector walkable loopback / rejoin.
-            if target is not None:
+            if target is not None and not crossing:
                 target_sector = self.node_sectors.get(target)
                 if target_sector is not None and target_sector != sector_index:
                     raise ValueError(
@@ -497,6 +512,8 @@ class Layout:
             self.points.extend(attachment['approach'])
         self.floors = floors
         t = Track(p, d, h, floor=floor, step=node, deck=branch.get('deck'))
+        if crossing and floor == 'area':
+            t.floor = 'road'
         if attachment:
             t.free_port = attachment['port']
             t.width = t.free_port.section.width
@@ -540,7 +557,17 @@ class Layout:
                     'ball_out': self.last_ball,
                 }
             )
-            branch_waypoints_3d.append(list(ep3))
+            if crossing:
+                # A chord can both miss an activation and reject a safe detour.
+                path = [branch_waypoints_3d[-1]]
+                for sample in sample_path(piece['floor_path'])[1:]:
+                    along, right, dy = sample.point
+                    x, z = at(sp, sd, along, right)
+                    path.append([x, sh + RISE + dy, z])
+                branch_pieces[-1]['centreline'] = path
+                branch_waypoints_3d.extend(path[1:])
+            else:
+                branch_waypoints_3d.append(list(ep3))
             self._branch(sector_index, sector, t, number)
 
         branch_exit_ball = self.last_ball
