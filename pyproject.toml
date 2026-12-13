@@ -26,4 +26,4 @@ data = [
     'base_ballance_bb_manifest.json', 'level_materials.json', 'mechanism_parameters.json',
     'motion_catalog.json', 'resource_catalog.json',
 ]
-ballance = ['specs/*.json', 'live_page.html', 'view3d.js', 'verify/timeline.html', 'route/piece_guide.json']
+ballance = ['specs/*.json', 'live_page.html', 'view3d.js', 'verify/timeline.html', 'verify/ToolkitProbe.mod.as', 'route/piece_guide.json']

@@ -2391,6 +2391,69 @@ def _run_connect(args):
     return 0
 
 
+def _configure_client(parser):
+    parser.add_argument('level', type=Path, help='Packed .nmo to test in the isolated client')
+    parser.add_argument('--game', help='Installed game folder')
+    parser.add_argument('--nmo', help='Path to nmo CLI for validation')
+    parser.add_argument('--wine', help='Wine executable. Uses a disposable prefix.')
+    parser.add_argument(
+        '--ballanced', type=Path, help='Native Ballanced runtime with BML+ (or BALLANCED_ROOT)'
+    )
+    parser.add_argument('--seconds', type=int, default=25)
+    parser.add_argument('--original', action='store_true', help='Use the saved Player.exe.orig')
+    parser.add_argument(
+        '--direct', action='store_true',
+        help='Windows Player only. Ballanced automatically uses BML+ map load.',
+    )
+    parser.add_argument('--control', action='store_true', help='Also run installed Level 1')
+    parser.add_argument('--review', action='store_true', help='Record play observations')
+    parser.add_argument('--json', action='store_true')
+
+
+def _run_client(args):
+    from .verify.player import player_smoke
+
+    game = _resolve_game(args.game)
+    runtime = args.ballanced or os.environ.get('BALLANCED_ROOT')
+    if not game and runtime and not (args.wine or args.original):
+        game = Path(runtime).expanduser()
+    if not game:
+        raise ValueError('Set BALLANCE or pass --game')
+    from .verify.player import review_play
+
+    if args.review and not sys.stdin.isatty():
+        raise ValueError('--review requires an interactive terminal')
+    nmo = _resolve_nmo(args.nmo)
+    options = dict(
+        wine=args.wine, seconds=args.seconds, direct=args.direct, original=args.original,
+        ballanced=args.ballanced,
+    )
+
+    def run(level):
+        if args.review:
+            print(f'Test {level.name}. Check controls, shadows and respawn.', file=sys.stderr)
+        report = player_smoke(game, level, nmo, **options)
+        if args.review and report['status'] == 'review':
+            def observe(question):
+                print(question, '[y/n/skip]', file=sys.stderr, flush=True)
+                return sys.stdin.readline().strip().lower()
+
+            review_play(report, observe)
+        return report
+
+    control = run(game / '3D Entities/Level/Level_01.NMO') if args.control else None
+    result = run(args.level)
+    if control:
+        result['control'] = control
+        result['target_status'] = result['status']
+        if control['status'] == 'failed':
+            result['status'] = 'failed'
+        elif control['status'] == 'review' and result['status'] == 'passed':
+            result['status'] = 'review'
+    print(json.dumps(result, ensure_ascii=False, indent=None if args.json else 2))
+    return {'review': 3, 'failed': 1, 'passed': 0}[result['status']]
+
+
 def _configure_audit(parser):
     parser.add_argument(
         'source', type=Path, help='Built folder, .nmo, or route.json for a logic-only check'
@@ -2744,6 +2807,10 @@ for _cmd in (
         'connect', 'Plan a return road between sectors', _configure_connect, _run_connect,
     ),
     CliCommand(
+        'client', 'Check native Ballanced + BML+ or Windows Player in a disposable copy',
+        _configure_client, _run_client,
+    ),
+    CliCommand(
         'audit', 'Inspect joints, solids, shadow receivers and puzzle states',
         _configure_audit, _run_audit,
     ),
@@ -2808,7 +2875,7 @@ COMMAND_GROUPS: tuple[tuple[str, tuple[str, ...]], ...] = (
     ('autoplay', ('seek', 'autopilot', 'explore', 'learn', 'solve', 'refine')),
     (
         'pipeline and deeper checks',
-        ('pipeline', 'build', 'plan', 'connect', 'verify', 'audit', 'trace', 'camera', 'preview',
+        ('pipeline', 'build', 'plan', 'connect', 'verify', 'audit', 'client', 'trace', 'camera', 'preview',
          'fuzz', 'shadow-check',
          'verify-scenarios', 'verify-shortcuts', 'verify-tolerance', 'verify-native-motion',
          'verify-pool-search', 'check-evidence'),
