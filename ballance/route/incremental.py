@@ -49,6 +49,8 @@ _NON_MESH_ROUTE_KEYS = frozenset(
         'props',
         'prop_defs',
         'gameplay',
+        'surface_checks',
+        'progression',
         'routes_witness',
         'scripts',
         'elevators',

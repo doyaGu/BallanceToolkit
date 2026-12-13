@@ -30,9 +30,11 @@ from .manifest import (
     prune_unused_floor_materials,
 )
 from .motion_stops import prepare as prepare_motion_stops
+from .progression import analyze_progression
 from .props import prepare_assets as prepare_props_assets
 from .resources import describe as describe_resources
 from .room_slice import compile_gameplay_semantics
+from .receivers import partition_receivers
 from .scripts import prepare_scripts
 from .shadow_split import (
     level_shadow_receivers,
@@ -151,12 +153,13 @@ def build(
     name: str,
     *,
     incremental: bool = False,
+    route_dir: Path | None = None,
     game=None,
     nmo=None,
 ) -> int:
     """Build in isolation and publish a complete generation, retaining history."""
     try:
-        route_dir = route.resolve().parent if isinstance(route, Path) else None
+        route_dir = route.resolve().parent if isinstance(route, Path) else route_dir
         request = {'source_file': str(route.resolve())} if isinstance(route, Path) else route
         with project.generation(out, request) as staged:
             if isinstance(route, Path):
@@ -198,6 +201,10 @@ def _build(
     out.mkdir(parents=True, exist_ok=True)
     layout = Layout(route)
     gameplay = compile_contracts(route, layout)
+    if 'progression' in route:
+        report = analyze_progression(route['progression'],sectors=len(layout.sectors))
+        if report['status'] != 'passed':
+            raise ValueError(f'Puzzle progression: {report}')
 
     if len(layout.sectors) < 2:
         layout.warn(
@@ -334,6 +341,7 @@ def _build(
         project.write_json(out / 'scripts.json', prepared_scripts.scripts_doc)
     if prepared_scripts.keyframes_doc is not None:
         project.write_json(out / 'script_keyframes.json', prepared_scripts.keyframes_doc)
+    partition_receivers(route, manifest, out, prepared_scripts.scripts_doc)
     attachments.bind_objects(layout, manifest)
     project.write_json(out / 'resources.json', describe_resources(layout, assets, manifest))
     project.write_json(

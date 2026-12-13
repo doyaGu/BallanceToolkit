@@ -6,11 +6,14 @@ checks (`extract.check`) so the layers below `extract` stay free of them.
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
 from ..core import project
 from ..core.nmo import Nmo
 from .check import check as check_level
+from .scene import load
+from .surfaces import inspect_surfaces
 
 
 def pack_release(
@@ -34,13 +37,37 @@ def pack_release(
     With check=False only the pack's own validation runs, as in
     `core.project.pack_release`; `strict` and `block_codes` need the checks.
     """
+
+    def checked(level, runner):
+        report = check_level(level, runner)
+        snapshot = folder / project.ROUTE_SNAPSHOT
+        if snapshot.is_file():
+            route = json.loads(snapshot.read_text(encoding='utf-8'))
+            props = route.get('props', [])
+            if 'surface_checks' in route or any(
+                p.get('shadow') in ('deck', 'layered') for p in props
+            ):
+                result = inspect_surfaces(
+                    load(level, runner, hidden=True),
+                    route.get('surface_checks', {'receivers': []}),
+                    props=props,
+                )
+                for item in result['findings']:
+                    report.add(
+                        item.get('severity', 'error'),
+                        item['kind'],
+                        f'Packed surface check: {item}',
+                        finding=item,
+                    )
+        return report
+
     return project.pack_release(
         folder,
         output,
         nmo,
         compress=compress,
         optimize=optimize,
-        checker=check_level if check else None,
+        checker=checked if check else None,
         strict=strict,
         block_codes=block_codes,
     )

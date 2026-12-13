@@ -18,6 +18,7 @@ from pathlib import Path
 import re
 from typing import Any
 
+from ..core.latch import latch_schedule
 from ..core.obj import Mesh
 from ..core.registry import Registry
 from ..core.scripts import (
@@ -327,6 +328,32 @@ def _compile_visual_entry(
     return entry
 
 
+@ROUTE_SCRIPT_COMPILERS.decorator('latch')
+def _compile_latch(idx, entry, state):
+    schedule = latch_schedule(entry)
+    if schedule['sector'] > state.max_sector:
+        raise ValueError(f'Latch {idx}: sector outside route')
+    known = state.known_objects
+    for sensor in schedule['sensors']:
+        for key in ('socket', 'body'):
+            name = sensor[key]
+            if key == 'body' and name in ('Ball_Wood', 'Ball_Paper', 'Ball_Stone'):
+                continue
+            if name not in known:
+                raise ValueError(f'Latch {idx}: unknown sensor object {name}')
+    for move in schedule['moves']:
+        name = move['target']
+        if name not in known:
+            raise ValueError(f'Latch {idx}: unknown move target {name}')
+        obj = known[name]
+        if any(g.startswith('Phys_') for g in obj.get('groups', [])):
+            raise ValueError(f'Latch {idx}: use collision=none and solid for {name}')
+        position = obj.get('transform', {}).get('position', obj.get('position'))
+        if position is not None and math.dist(position, move['from']) > 0.0001:
+            raise ValueError(f'Latch {idx}: {name} move must start at its authored position')
+    return schedule
+
+
 @ROUTE_SCRIPT_COMPILERS.decorator('physics_elevator')
 def _compile_elevator_script_entry(
     idx: int, entry: dict[str, Any], state: _RouteScriptState
@@ -453,6 +480,17 @@ def prepare_scripts(
         entry = ROUTE_SCRIPT_COMPILERS.get(kind)(idx, dict(item), state)
         _register_entry(entry)
 
+    drivers = {}
+    for entry in compiled_entries:
+        if entry['kind'] == 'latch':
+            for move in entry['moves']:
+                name = move['target']
+                if name in drivers:
+                    raise ValueError(f'Multiple latches drive {name!r}')
+                drivers[name] = entry['id']
+    for entry in compiled_entries:
+        if entry['kind'] in VISUAL_SCRIPT_KINDS and entry.get('target') in drivers:
+            raise ValueError(f"Visual script also drives latch target {entry['target']!r}")
     if compiled_entries:
         prepared.scripts_doc = {
             'schema_version': 1,

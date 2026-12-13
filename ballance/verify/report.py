@@ -27,6 +27,8 @@ from ..route.assets import Assets
 from ..route.layout import Layout
 from ..route.motion_stops import prepare as prepare_motion_stops
 from ..extract.scene import load
+from ..extract.surfaces import inspect_surfaces
+from ..route.progression import analyze_progression
 from .camera_occlusion import analyze_camera_occlusion
 from .clearance import check as clearance_check
 from .gameplay import inspect as gameplay_check
@@ -204,6 +206,33 @@ def _fmt_geometry(check: dict[str, Any]) -> tuple[str, list[str]]:
     return detail, extra
 
 
+def _gate_design(ctx: VerifyContext) -> dict | None:
+    if ctx.route_path is None or not ctx.route_path.is_file():
+        return None
+    route = json.loads(ctx.route_path.read_text(encoding='utf-8'))
+    checks = {}
+    props = route.get('props', [])
+    if 'surface_checks' in route or any(p.get('shadow') in ('deck', 'layered') for p in props):
+        checks['surfaces'] = inspect_surfaces(
+            ctx.scene, route.get('surface_checks', {'receivers': []}), props=props
+        )
+    if 'progression' in route:
+        checks['progression'] = analyze_progression(
+            route['progression'], sectors=len(ctx.layout.sectors)
+        )
+    if not checks:
+        return None
+    failures = [k for k, v in checks.items() if v['status'] != 'passed']
+    status = 'passed'
+    if failures:
+        status = (
+            'review'
+            if not ctx.strict and all(checks[k]['status'] == 'review' for k in failures)
+            else 'failed'
+        )
+    return dict(status=status, reason=', '.join(failures or checks), **checks)
+
+
 def _gate_connections(ctx: VerifyContext) -> dict:
     if ctx.layout is None:
         return {'status': 'skipped', 'reason': 'No builder route snapshot.'}
@@ -333,7 +362,8 @@ def _gate_play(ctx: VerifyContext) -> dict:
         return {'status': 'skipped', 'reason': 'Not requested.'}
     checks = ctx.checks
     if (
-        checks.get('connections', {}).get('status') == 'failed'
+        checks.get('design', {}).get('status') == 'failed'
+        or checks.get('connections', {}).get('status') == 'failed'
         or checks['build']['status'] == 'failed'
         or checks.get('resources', {}).get('status') == 'failed'
         or checks.get('mechanisms', {}).get('template_mismatches')
@@ -475,6 +505,9 @@ def _register_builtin_gates() -> None:
         VerificationGate('resources', 'source', _gate_resources, _fmt_resources, 'Native resource hash check'),
         VerificationGate('level', 'source', _gate_level, _fmt_level, 'Virtools/Ballance NMO static checks'),
         VerificationGate('geometry', 'scene', _gate_geometry, _fmt_geometry, 'Mesh holes and open walls'),
+        VerificationGate(
+            'design', 'route', _gate_design, default_summary_formatter, 'Surface and progress',
+        ),
         VerificationGate('connections', 'route', _gate_connections, _fmt_connections, 'Route port seam connections'),
         VerificationGate(
             'finish_balloon',

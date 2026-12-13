@@ -23,6 +23,7 @@ from ..game.catalog import resolve_collision_groups
 from ..kit.sculpt import build_from_spec
 from .clashes import part_boxes
 from .gltf_import import import_gltf_asset, prepare_custom_materials
+from .receivers import receiver_flag
 from .spaces import SCENERY_MARGIN, part_id, route_space
 
 MAX_CKMESH_VERTICES = MAX_MESH_VERTICES
@@ -50,6 +51,7 @@ _PROP_KEYS = frozenset(
         'collision',
         'sound',
         'shadow',
+        'shadow_materials',
         'clearance',
     }
 )
@@ -442,7 +444,16 @@ def prepare_assets(
             raise ValueError(f'prop {name!r}: "visible" must be boolean')
         collision = item.get('collision', 'none')
         sound = item.get('sound', 'auto')
-        shadow = item.get('shadow', 'auto')
+        shadow = receiver_flag(item, collision, visible)
+        if 'shadow_materials' in item:
+            materials = item['shadow_materials']
+            if (
+                item.get('shadow') != 'layered'
+                or not isinstance(materials, list)
+                or not materials
+                or not all(isinstance(m, str) and m for m in materials)
+            ):
+                raise ValueError('shadow_materials needs layered shadows and a list of materials')
         clearance = item.get('clearance', 'auto')
         if clearance not in CLEARANCE_MODES:
             raise ValueError(f'prop {name!r}: unknown clearance mode {clearance!r}')
@@ -474,6 +485,8 @@ def prepare_assets(
             }
 
         if 'gltf' in resolved_spec:
+            if item.get('shadow') == 'layered':
+                raise ValueError('glTF already partitions receivers; use shadow=true')
             _validate_gltf_options(resolved_spec, name)
             gltf_src = _resolve_source_file(resolved_spec['gltf'], route_dir, name, 'glTF')
             imp_mats = bool(resolved_spec.get('import_materials', True))

@@ -25,6 +25,11 @@
     "physics_RT.dll"
   ],
   "building_blocks": {
+    "Proximity": {
+      "guid": "5321CACB-DCDC5213",
+      "dll": "Logics.dll",
+      "category": "logic"
+    },
     "Linear Progression": {
       "guid": "FFF45680-AA512A39",
       "dll": "Logics.dll",
@@ -117,10 +122,12 @@
     }
   },
   "parameter_operations": {
+    "Convert": "428009B4-1CAA5C78",
     "Get Object By Name": "599203F6-23B06096",
     "Equal": "6C62476B-7A922973"
   },
   "parameter_types": {
+    "3D Entity": "5B8A05D5-31EA28D4",
     "String": "6BD010E2-115617EA",
     "Integer": "5A5716FD-44E276D7",
     "Float": "47884C3F-432C2C20",

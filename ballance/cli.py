@@ -35,6 +35,11 @@ from .extract import release
 from .extract.resources import cached_elements
 from .extract.summary import level_summary, summary_lines, textures as level_textures
 from .extract.unpack import unpack_level
+from .core.history import compact_history
+from .extract.surfaces import inspect_surfaces
+from .route.progression import analyze_progression
+from .verify.pacing import camera_samples, inspect_trace
+from .core.extensions import add_extensions, load_extensions
 from .core.nmo import Nmo, has_view
 from .core.nmo_native import discover_data_dir, discover_library
 from .core.registry import Registry
@@ -249,6 +254,7 @@ def _run_plan(args: argparse.Namespace) -> int:
 
 
 def _configure_build(parser: argparse.ArgumentParser) -> None:
+    add_extensions(parser)
     parser.add_argument('route', type=Path, help='Input route.json path')
     parser.add_argument('-o', '--out', type=Path, required=True, help='Output project directory')
     parser.add_argument('--name', help='Level name for manifest (default: output folder name)')
@@ -283,6 +289,7 @@ def _invoke_build(
 
 
 def _run_build(args: argparse.Namespace) -> int:
+    load_extensions(args.extension)
     game = _resolve_game(str(args.game) if args.game else None)
     nmo = _resolve_nmo(args.nmo) if (args.nmo or args.pack or game) else None
     name = args.name or args.out.name
@@ -985,6 +992,9 @@ def _configure_camera(parser: argparse.ArgumentParser) -> None:
     parser.add_argument('source', type=Path, help='Input .nmo file or built project folder')
     parser.add_argument('--nmo', help='Path to nmo CLI (default: $NMO)')
     parser.add_argument('--game', type=Path, help='Ballance installation directory (optional textures for POV sheets)')
+    parser.add_argument(
+        '--trace', type=Path, help='Check recorded ball positions from a steer.csv or run folder'
+    )
     parser.add_argument('--step', type=float, default=2.5, help='Route sampling interval in world units')
     parser.add_argument('--pov-out', type=Path, default=None, help='Render 2x2 InGameCam player-POV sheets for top hotspots')
     parser.add_argument('--pov-top', type=int, default=3, help='Maximum hotspot POV sheets to render (default: 3)')
@@ -1000,10 +1010,15 @@ def _run_camera(args: argparse.Namespace) -> int:
     route_snap = source / project.ROUTE_SNAPSHOT
     layout = (
         Layout(json.loads(route_snap.read_text(encoding='utf-8')))
-        if source.is_dir() and route_snap.is_file()
+        if not args.trace and source.is_dir() and route_snap.is_file()
         else None
     )
-    result = analyze_camera_occlusion(scene, layout=layout, sample_step=args.step, strict=args.strict)
+    samples = camera_samples(args.trace, source, args.step) if args.trace else None
+    result = analyze_camera_occlusion(
+        scene, layout=layout, sample_points=samples, sample_step=args.step, strict=args.strict
+    )
+    if samples:
+        result['scope'] += ' Recorded centres against static geometry, without camera control.'
     pov_sheets: list[str] = []
     if args.pov_out is not None and args.pov_top > 0:
         pov_dir = args.pov_out.resolve()
@@ -2346,6 +2361,128 @@ def _add_level_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument('--nmo', help='Path to nmo CLI (default: your settings)')
 
 
+def _configure_audit(parser):
+    parser.add_argument(
+        'source', type=Path, help='Built folder, .nmo, or route.json for a logic-only check'
+    )
+    parser.add_argument(
+        '--route', type=Path, help='Use surface_checks and progression from this route.json'
+    )
+    parser.add_argument('--nmo', help='Path to nmo CLI for packed geometry')
+    parser.add_argument('--json', action='store_true')
+
+
+def _run_audit(args):
+    source = args.source
+    logic = source.suffix.lower() == '.json' and source.is_file()
+    route_path = args.route or (source if logic else source / project.ROUTE_SNAPSHOT)
+    route = {}
+    if args.route or route_path.is_file():
+        route = json.loads(route_path.read_text(encoding='utf-8'))
+        if not isinstance(route, dict):
+            raise ValueError('Expected a route JSON object')
+    result = {}
+    if 'progression' in route:
+        sectors = len(route['sectors']) if 'sectors' in route else None
+        result['progression'] = analyze_progression(route['progression'], sectors=sectors)
+    if not logic:
+        scene = load_scene(
+            source, _resolve_nmo(args.nmo) if source.is_file() else None, hidden=True
+        )
+        result['surfaces'] = inspect_surfaces(
+            scene, route.get('surface_checks'), props=route.get('props', [])
+        )
+    if not result:
+        raise ValueError('Logic-only check requires route.progression')
+    _emit(result, as_json=args.json)
+    return int(any(r['status'] not in ('passed', 'review') for r in result.values()))
+
+
+def _configure_trace(parser):
+    parser.add_argument(
+        'source', type=Path, help='steer.csv or run folder with optional result.json'
+    )
+    parser.add_argument(
+        '--compare', type=Path, help='Reference trace, aligned by exact frame number'
+    )
+    parser.add_argument('--html', type=Path, help='Create an offline, interactive replay timeline')
+    parser.add_argument('--camera', type=Path, help='Overlay static camera checks for this level')
+    parser.add_argument(
+        '--step', type=float, default=2.5, help='Camera sample spacing in game units'
+    )
+    parser.add_argument('--nmo', help='Path to nmo CLI for packed geometry')
+    parser.add_argument(
+        '--body', action='append', default=[], help='Body to overlay from motion.csv (repeatable)'
+    )
+    parser.add_argument(
+        '--minimum', type=float, default=4, help='Minimum uninterrupted span in seconds'
+    )
+    parser.add_argument('--frame-ms', type=float, help='Override the fixed step in milliseconds')
+    parser.add_argument(
+        '--tolerance', type=float, default=0.1, help='First divergence distance in game units'
+    )
+    parser.add_argument('--json', action='store_true')
+
+
+def _run_trace(args):
+    options = {} if args.frame_ms is None else {'frame_ms': args.frame_ms}
+    if args.camera:
+        options.update(
+            camera_scene=load_scene(args.camera, _resolve_nmo(args.nmo), hidden=True),
+            camera_level=args.camera,
+            step=args.step,
+        )
+    report = inspect_trace(
+        args.source,
+        compare=args.compare,
+        html=args.html,
+        bodies=args.body,
+        minimum=args.minimum,
+        tolerance=args.tolerance,
+        **options,
+    )
+    lines = [
+        f'{report["samples"]} samples, {report["seconds"]} s, '
+        f'{report["trace_gaps"]} gaps, {report["input_changes"]} input changes'
+    ]
+    lines.extend(
+        f'{s["start"]}–{s["end"]}  {s["seconds"]} s  {s["kind"]} {s["keys"]}'
+        for s in report['spans'][:10]
+    )
+    if args.compare:
+        lines.append(f'First divergence: {report["comparison"]["first_divergence"]}')
+    if args.camera:
+        cam = report['camera']
+        lines.append(
+            f'Static camera: {cam["blind_spots"]} four-way blind samples '
+            f'out of {cam["samples_tested"]}, {cam["forced_switches"]} forced switches'
+        )
+    if args.html:
+        lines.append(str(args.html))
+    _emit(report, as_json=args.json, text_lines=lines)
+    return 0
+
+
+def _configure_history(parser):
+    parser.add_argument('folder', type=Path, help='Built project with a .history directory')
+    parser.add_argument(
+        '--keep', type=int, default=2, help='Recent snapshots to leave alone (default 2)'
+    )
+    parser.add_argument(
+        '--archive', type=Path, help='Write and verify a new ZIP outside the project'
+    )
+    parser.add_argument(
+        '--prune', action='store_true', help='Remove only verified archived snapshots'
+    )
+    parser.add_argument('--json', action='store_true')
+
+
+def _run_history(args):
+    result = compact_history(args.folder, keep=args.keep, archive=args.archive, prune=args.prune)
+    _emit(result, as_json=args.json)
+    return 0
+
+
 def _configure_info(parser: argparse.ArgumentParser) -> None:
     _add_level_arguments(parser)
     parser.add_argument('--json', action='store_true')
@@ -2573,6 +2710,18 @@ for _cmd in (
         'schema', 'Print or write the JSON Schema editors use to complete route.json',
         _configure_schema, _run_schema,
     ),
+    CliCommand(
+        'audit', 'Inspect joints, solids, shadow receivers and puzzle states',
+        _configure_audit, _run_audit,
+    ),
+    CliCommand(
+        'trace', 'Review input timing and compare recorded trajectories',
+        _configure_trace, _run_trace,
+    ),
+    CliCommand(
+        'history', 'Measure or archive earlier project builds',
+        _configure_history, _run_history,
+    ),
     CliCommand('catalog', "The toolkit's specs and registries", _configure_catalog, _run_catalog),
     CliCommand('plan', 'Compile level_graph.json into standard route.json', _configure_plan, _run_plan),
     CliCommand('build', 'Compile route.json into a Ballance project folder', _configure_build, _run_build),
@@ -2616,7 +2765,7 @@ A <level> is an original's number (1-13), a .nmo file or a project folder."""
 
 # The help page lists the commands under these headings, in this order.
 COMMAND_GROUPS: tuple[tuple[str, tuple[str, ...]], ...] = (
-    ('make a level', ('new', 'dev', 'try', 'play', 'install', 'pieces', 'schema')),
+    ('make a level', ('new', 'dev', 'try', 'play', 'install', 'pieces', 'schema', 'history')),
     (
         'any level',
         ('info', 'check', 'compare', 'textures', 'edit', 'view', 'analyze', 'export-scene',
@@ -2626,7 +2775,8 @@ COMMAND_GROUPS: tuple[tuple[str, tuple[str, ...]], ...] = (
     ('autoplay', ('seek', 'autopilot', 'explore', 'learn', 'solve', 'refine')),
     (
         'pipeline and deeper checks',
-        ('pipeline', 'build', 'plan', 'verify', 'camera', 'preview', 'fuzz', 'shadow-check',
+        ('pipeline', 'build', 'plan', 'verify', 'audit', 'trace', 'camera', 'preview',
+         'fuzz', 'shadow-check',
          'verify-scenarios', 'verify-shortcuts', 'verify-tolerance', 'verify-native-motion',
          'verify-pool-search', 'check-evidence'),
     ),

@@ -805,7 +805,7 @@ class Phase4UnitTests(unittest.TestCase):
         cat = script_catalog()
         self.assertEqual(
             set(cat['emitters']),
-            {'shuttle', 'waypoints', 'bob', 'rotate', 'physics_elevator'},
+            {'shuttle', 'waypoints', 'bob', 'rotate', 'physics_elevator', 'latch'},
         )
         self.assertGreater(cat['stock_bb_whitelist_count'], 300)
         import io

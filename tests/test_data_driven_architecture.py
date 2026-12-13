@@ -95,7 +95,7 @@ class DataDrivenArchitectureTests(unittest.TestCase):
         self.assertEqual(set(DIAGNOSTIC_LAYER_BUILDERS.names()), set(ALL_DIAGNOSTIC_LAYERS))
         self.assertEqual(
             set(SCRIPT_EMITTERS.names()),
-            {'shuttle', 'waypoints', 'bob', 'rotate', 'physics_elevator'},
+            {'shuttle', 'waypoints', 'bob', 'rotate', 'physics_elevator', 'latch'},
         )
         self.assertEqual(set(SCRIPT_SCHEDULERS.names()), set(SCRIPT_EMITTERS.names()))
         self.assertEqual(set(ROUTE_SCRIPT_COMPILERS.names()), set(SCRIPT_EMITTERS.names()))

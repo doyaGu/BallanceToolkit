@@ -27,6 +27,7 @@ from .behavior_graph import (
     vec3_tuple,
 )
 from .elevator_script import compile_elevator_schedule, elevator_timing, emit_physics_elevator
+from .latch import emit_latch, latch_schedule
 from .nmo import Nmo
 from .registry import Registry
 from .types import Vec3, v_len, v_lerp, v_sub, v_unit
@@ -59,6 +60,8 @@ SCRIPT_EMITTERS = Registry('script_emitter')
 SCRIPT_SCHEDULERS = Registry('script_scheduler')
 VISUAL_SCRIPT_KINDS: frozenset[str] = frozenset(script_rules()['visual_archetypes'].keys())
 
+SCRIPT_EMITTERS.register('latch', emit_latch)
+SCRIPT_SCHEDULERS.register('latch', latch_schedule)
 SCRIPT_EMITTERS.register('physics_elevator', emit_physics_elevator)
 SCRIPT_SCHEDULERS.register('physics_elevator', compile_elevator_schedule)
 
@@ -644,6 +647,12 @@ def attach_scripts(
     dispatcher_name = str(scripts_doc.get('dispatcher_name') or 'Script_Dispatcher')
     mesh_targets: set[str] = set()
     for entry in entries:
+        if entry.get('kind') == 'latch':
+            mesh_targets.update(
+                m['target']
+                for m in latch_schedule(entry)['moves']
+                if m.get('solid') in ('before', 'after')
+            )
         if entry.get('kind') == 'physics_elevator':
             if entry.get('platform'):
                 mesh_targets.add(str(entry['platform']))
