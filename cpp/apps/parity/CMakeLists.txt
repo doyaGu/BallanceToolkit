@@ -1,0 +1,19 @@
+add_executable(btk-parity
+    src/main.cpp
+)
+
+target_link_libraries(btk-parity
+    PRIVATE
+        btk_build_options
+        btk::core
+        btk::game
+        btk::kit
+        btk::runtime
+        btk::extract
+        btk::view
+        btk::route
+        btk::rooms
+        btk::plan
+        btk::autoplay
+        btk::verify
+)

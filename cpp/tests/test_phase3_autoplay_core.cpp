@@ -1,0 +1,228 @@
+#include <catch2/catch_approx.hpp>
+#include <catch2/catch_test_macros.hpp>
+
+#include "btk/autoplay/ballistics.hpp"
+#include "btk/autoplay/book.hpp"
+#include "btk/autoplay/graph_algo.hpp"
+#include "btk/autoplay/guide.hpp"
+#include "btk/autoplay/modules.hpp"
+#include "btk/autoplay/regions.hpp"
+#include "btk/autoplay/space.hpp"
+#include "btk/autoplay/steer.hpp"
+#include "btk/autoplay/terrain.hpp"
+
+#include <cmath>
+#include <limits>
+
+using Catch::Approx;
+
+TEST_CASE("autoplay::steer round-trips precision/rush/push/wait and simplifies paths", "[phase3][autoplay][steer]") {
+    using namespace btk::autoplay;
+
+    const std::string raw = "0,0;10,2,,precision;20,0,,rush;30,0,,60;40,5,12,push:45;50,0,,,Sack,51,1,2.5";
+    auto pts = parse_steer_points(raw);
+    REQUIRE(pts.size() == 6);
+    CHECK(pts[1].precision == true);
+    CHECK(pts[2].hold == -1);
+    CHECK(pts[3].hold == 60);
+    CHECK(pts[4].y == Approx(12.0));
+    CHECK(pts[4].push == 45);
+    REQUIRE(pts[5].wait.has_value());
+    CHECK(pts[5].wait->object_name == "Sack");
+    CHECK(format_steer_points(pts) == raw);
+
+    // Collinear path simplifies to endpoints
+    std::vector<btk::core::Vec3d> line;
+    for (int i = 0; i <= 20; ++i) line.push_back({static_cast<double>(i), 0.0, 0.0});
+    auto simp = simplify_steer(line);
+    REQUIRE(simp.size() == 2);
+    CHECK(simp[0].x == Approx(0.0));
+    CHECK(simp[1].x == Approx(20.0));
+}
+
+TEST_CASE("autoplay::Book tracks version, odds, price, and option chance", "[phase3][autoplay][book]") {
+    using namespace btk::autoplay;
+
+    Book b;
+    CHECK(b.version() == 0);
+    CHECK(b.price("Wood", "roll|open") == Approx(0.0));
+    b.record_step("Wood", "flight|1|2", false);
+    CHECK(b.version() == 1);
+    CHECK(b.price("Wood", "flight|1|2") > 0.0);
+    CHECK(b.price("Stone", "flight|1|2") == Approx(0.0));
+
+    const double p0 = b.chance("Wood", "roll|open", "go");
+    CHECK(p0 == Approx(0.6));
+    b.record_option("Wood", "roll|open", "go", true);
+    CHECK(b.chance("Wood", "roll|open", "go") > p0);
+}
+
+TEST_CASE("autoplay::graph_algo preserves parallel edges on transpose, Dijkstra, BFS, and SCC", "[phase3][autoplay][graph]") {
+    using namespace btk::autoplay;
+
+    // 4-node graph with parallel edges 0->1 (weights 10.0 and 2.0) and cycle 1->2->1, plus dead 3
+    CsrStructure csr;
+    csr.num_nodes = 4;
+    csr.indptr = {0, 2, 3, 4, 4};
+    csr.indices = {1, 1, 2, 1};
+    std::vector<double> w = {10.0, 2.0, 3.0, 4.0};
+
+    DijkstraWorkspace ws;
+    const uint32_t src = 0;
+    ws.run(csr, w, {&src, 1});
+    CHECK(ws.dist(0) == Approx(0.0));
+    CHECK(ws.dist(1) == Approx(2.0));
+    CHECK(ws.dist(2) == Approx(5.0));
+    CHECK(!std::isfinite(ws.dist(3)));
+    CHECK(ws.pred(1) == 0);
+    CHECK(ws.pred(2) == 1);
+
+    // Transpose preserves BOTH parallel edges (1->0 with weights 10.0 and 2.0)
+    auto tr = transpose_csr_preserving_parallel(csr);
+    REQUIRE(tr.graph.indices.size() == 4);
+    std::vector<double> tw(tr.edge_order.size());
+    for (std::size_t i = 0; i < tr.edge_order.size(); ++i) tw[i] = w[tr.edge_order[i]];
+
+    const uint32_t tsrc = 2;
+    ws.run(tr.graph, tw, {&tsrc, 1});
+    CHECK(ws.dist(0) == Approx(5.0));
+    CHECK(ws.dist(1) == Approx(3.0));
+
+    auto reach = csr_bfs_reachable(csr, {&src, 1}, w);
+    CHECK(reach.size() == 3);
+
+    auto [ncomp, comp] = csr_tarjan_scc(csr, w);
+    CHECK(ncomp == 3); // {0}, {1,2}, {3}
+    CHECK(comp[1] == comp[2]);
+    CHECK(comp[0] != comp[1]);
+}
+
+TEST_CASE("autoplay::space room_and_tops and build_ground on flat floor", "[phase3][autoplay][space]") {
+    using namespace btk::autoplay;
+
+    std::vector<RawTri3d> floor = {
+        {{0.0, 0.0, 0.0}, {10.0, 0.0, 0.0}, {10.0, 0.0, 6.0}},
+        {{0.0, 0.0, 0.0}, {10.0, 0.0, 6.0}, {0.0, 0.0, 6.0}},
+    };
+    auto rt = room_and_tops(floor);
+    CHECK(rt.room.size() >= 60);
+    CHECK(rt.tops.size() == 60);
+    for (const auto& [cell, h] : rt.tops) {
+        CHECK(cell.i >= 0);
+        CHECK(cell.i < 10);
+        CHECK(cell.j >= 0);
+        CHECK(cell.j < 6);
+        CHECK(h == Approx(0.0).margin(1e-6));
+    }
+
+    btk::extract::SceneObject obj;
+    obj.name = "Phys_Floor_01";
+    obj.groups = {"Phys_Floors"};
+    obj.packed.positions = {
+        0.f, 0.f, 0.f, 10.f, 0.f, 0.f, 10.f, 0.f, 6.f,
+        0.f, 0.f, 0.f, 10.f, 0.f, 6.f, 0.f, 0.f, 6.f,
+    };
+    auto g = build_ground({obj});
+    CHECK(g.cell_count() >= 60);
+    auto nn = nearest_node(g, {5.5, 0.0, 3.5}, 3);
+    REQUIRE(nn.has_value());
+    CHECK(nn->i == 5);
+    CHECK(nn->j == 3);
+
+    // Loose box sitting on top of the floor at x=[4..6], y=[0..3], z=[2..4]
+    btk::extract::SceneObject box;
+    box.name = "P_Box_01";
+    box.groups = {"Phys_Floors"};
+    box.packed.positions = {
+        4.f, 3.f, 2.f, 6.f, 3.f, 2.f, 6.f, 3.f, 4.f,
+        4.f, 3.f, 2.f, 6.f, 3.f, 4.f, 4.f, 3.f, 4.f,
+    };
+    auto full = build_ground({obj}, {box});
+    auto gw_inc = ground_with({obj}, {}, {box}, kSpaceRadius, &full);
+    auto gw_raw = ground_with({obj}, {}, {box}, kSpaceRadius, nullptr);
+    CHECK(gw_inc.terrain.cell_count() == gw_raw.terrain.cell_count());
+    CHECK(gw_inc.terrain.total_nodes() == gw_raw.terrain.total_nodes());
+    CHECK(gw_inc.in_way == gw_raw.in_way);
+    CHECK(gw_inc.on_top == gw_raw.on_top);
+    CHECK(!gw_inc.on_top.empty());
+    CHECK(!gw_inc.in_way.empty());
+}
+
+TEST_CASE("autoplay::ballistics matches damped physics equations", "[phase3][autoplay][ballistics]") {
+    using namespace btk::autoplay;
+
+    const auto& wood = ball_flight_params("Wood");
+    const auto& paper = ball_flight_params("Paper");
+    CHECK(wood.gravity > 0.0);
+    CHECK(paper.drag > wood.drag);
+
+    // Check fall_time_frames satisfies y0 - y(T) == fall
+    for (double fall : {2.0, 15.0, 80.0}) {
+        const double t = fall_time_frames(fall, 0.15, wood);
+        REQUIRE(std::isfinite(t));
+        const double vt = wood.terminal_speed();
+        const double A = decay_integral(t, wood.drag);
+        const double dy = (0.15 + vt) * A - vt * t;
+        CHECK(-dy == Approx(fall).margin(1e-5));
+    }
+
+    auto [v_req, t_f] = required_launch_speed(20.0, 10.0, 0.2, 1.0, 1.0, wood);
+    CHECK(std::isfinite(v_req));
+    CHECK(v_req >= 0.0);
+    CHECK(t_f > 0.0);
+
+    std::vector<ArcSample> arc;
+    damped_arc_points(0.0, 10.0, 0.0, 20.0, 0.0, v_req, v_req * 0.2, t_f, wood, 8, 1.0, arc);
+    REQUIRE(arc.size() == 8);
+    CHECK(arc.front().x > 0.0);
+    CHECK(arc.back().x < 20.0);
+}
+
+TEST_CASE("autoplay::Ways, Guide, ForwardTree, and Regions navigate flat + gap + trafo terrain", "[phase3][autoplay][guide]") {
+    using namespace btk::autoplay;
+
+    // Two flat platforms separated by a 4-unit gap with a drop (jumpable by flight)
+    btk::extract::SceneObject p1, p2;
+    p1.name = "Phys_Floor_A";
+    p1.groups = {"Phys_Floors"};
+    p1.packed.positions = {
+        0.f, 4.f, 0.f, 12.f, 4.f, 0.f, 12.f, 4.f, 6.f,
+        0.f, 4.f, 0.f, 12.f, 4.f, 6.f, 0.f, 4.f, 6.f,
+    };
+    p2.name = "Phys_Floor_B";
+    p2.groups = {"Phys_Floors"};
+    p2.packed.positions = {
+        16.f, 0.f, 0.f, 30.f, 0.f, 0.f, 30.f, 0.f, 6.f,
+        16.f, 0.f, 0.f, 30.f, 0.f, 6.f, 16.f, 0.f, 6.f,
+    };
+
+    auto g = build_ground({p1, p2});
+    std::map<std::string, btk::core::Vec3d> trafos = {
+        {"P_Trafo_Stone_01", {20.5, 2.0, 3.5}},
+    };
+    auto ways = std::make_shared<Ways>(Ways::build(g, {}, trafos));
+    CHECK(ways->num_nodes() >= 100);
+    CHECK(!ways->flights.empty());
+
+    // Guide targeting end of second platform as Stone
+    Guide guide(ways, {28.5, 0.0, 3.5}, nullptr, kFlightDoubt, kBallStone);
+    guide.start_from({2.5, 6.0, 3.5}, "Wood");
+    const double rem = guide.remaining({2.5, 6.0, 3.5}, "Wood");
+    CHECK(std::isfinite(rem));
+    CHECK(rem < kNowhere);
+    auto path = guide.ahead({2.5, 6.0, 3.5}, "Wood", 100.0);
+    CHECK(path.size() >= 10);
+    auto bc = guide.break_count({2.5, 6.0, 3.5}, "Wood", true);
+    CHECK(bc.breaks == 0);
+
+    // ForwardTree reaches the same destination
+    auto ftree = ways->forward_tree({2.5, 6.0, 3.5}, "Wood");
+    REQUIRE(ftree.has_value());
+    CHECK(std::isfinite(ftree->cost({28.5, 2.0, 3.5}, "Stone")));
+    CHECK(!ftree->steps_to({28.5, 2.0, 3.5}, "Stone").empty());
+
+    // RollingRegions finds connected components
+    auto rr = compute_rolling_regions(*ways);
+    CHECK(!rr.regions[kBallWood].empty());
+    CHECK(rr.region_at({2.5, 6.0, 3.5}, "Wood", *ways).has_value());
+}
