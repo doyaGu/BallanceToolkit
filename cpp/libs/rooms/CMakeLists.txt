@@ -1,7 +1,9 @@
 add_library(btk_rooms ${BTK_LIB_TYPE}
     src/board.cpp
     src/catalog.cpp
+    src/compile.cpp
     src/layer.cpp
+    src/primitives.cpp
 )
 add_library(btk::rooms ALIAS btk_rooms)
 

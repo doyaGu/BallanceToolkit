@@ -2,6 +2,7 @@ add_library(btk_plan ${BTK_LIB_TYPE}
     src/archetypes.cpp
     src/compiler.cpp
     src/layer.cpp
+    src/returns.cpp
     src/router.cpp
 )
 add_library(btk::plan ALIAS btk_plan)

@@ -3,9 +3,12 @@
 #include "btk/core/json_util.hpp"
 #include "btk/plan/archetypes.hpp"
 #include "btk/plan/compiler.hpp"
+#include "btk/plan/returns.hpp"
 #include "btk/plan/router.hpp"
 #include "btk/rooms/board.hpp"
 #include "btk/rooms/catalog.hpp"
+#include "btk/rooms/compile.hpp"
+#include "btk/rooms/primitives.hpp"
 #include "btk/route/analysis.hpp"
 #include "btk/route/falls.hpp"
 #include "btk/route/layout.hpp"
@@ -359,4 +362,117 @@ TEST_CASE("route::analysis templates, mirror, layered falls, scripts, witness, a
     CHECK(lf.rejected_count == 0);
 
     std::filesystem::remove_all(out_dir, ec);
+}
+
+TEST_CASE("rooms::compile_board, primitives, runways, and semantics v1 parity", "[phase5][rooms][compile]") {
+    using namespace btk::rooms;
+    BoardSpec b;
+    b.name = "RoomCompileParity";
+    b.start_tile = "t0";
+    b.start_dir = "+x";
+    b.goal_tile = "t3";
+    b.goal_dir = "+x";
+
+    auto mk_tile = [](std::string id, double x, int sec, std::optional<std::string> tr = std::nullopt) {
+        TileNode t;
+        t.id = std::move(id); t.cx = x; t.sector = sec; t.trafo = std::move(tr);
+        return t;
+    };
+    auto mk_link = [](std::string u, std::string v, std::string dir, std::string kind) {
+        LinkSpec lk;
+        lk.u = std::move(u); lk.v = std::move(v); lk.direction = std::move(dir); lk.kind = std::move(kind);
+        return lk;
+    };
+    b.add_tile(mk_tile("t0", 0.0, 1));
+    b.add_tile(mk_tile("t1", 7.5, 1));
+    b.add_checkpoint("cp1", 19.0, 0.0, 0.0, "+x", 1, 2);
+    b.add_tile(mk_tile("t2", 30.5, 2, "Paper"));
+    b.add_tile(mk_tile("t3", 52.0, 2));
+    b.tiles["t1"].stopper_sides.insert("+z");
+    b.box_starts.push_back("t1");
+    b.extra_points.push_back("t2");
+
+    b.connect(mk_link("t0", "t1", "+x", "open"));
+    b.connect(mk_link("t1", "cp1", "+x", "open"));
+    b.connect(mk_link("cp1", "t2", "+x", "open"));
+    b.connect(mk_link("t2", "t3", "+x", "plates"));
+
+    const auto out_dir = std::filesystem::temp_directory_path() / "btk_test_rooms_compile";
+    std::error_code ec;
+    std::filesystem::remove_all(out_dir, ec);
+    const auto res = compile_board(b, out_dir);
+    CHECK(std::filesystem::is_regular_file(res.manifest_path));
+    CHECK(std::filesystem::is_regular_file(res.semantics_path));
+    CHECK(res.floor_chunks >= 1);
+    CHECK(res.wall_chunks >= 1);
+    CHECK(res.stopper_chunks == 1);
+    CHECK(res.object_count >= 6);
+
+    const auto sem_text = derive_board_semantics_json(b, false);
+    auto sdoc = btk::core::JsonDoc::parse(sem_text);
+    CHECK(btk::core::json_int(sdoc.root(), "schema_version").value_or(0) == 1);
+    CHECK(yyjson_arr_size(yyjson_obj_get(sdoc.root(), "tiles")) == 5);
+    CHECK(yyjson_arr_size(yyjson_obj_get(sdoc.root(), "stoppers")) == 1);
+    std::filesystem::remove_all(out_dir, ec);
+}
+
+TEST_CASE("plan::route_free_segment, full graph branches/decoys/overrides, and plan_return", "[phase5][plan][full]") {
+    using namespace btk::plan;
+    CorridorRequest req;
+    req.edge_id = "free_e1";
+    req.start = {0.0, 0.0, 0.0, {1.0, 0.0}, 0.0, "floor", 5.0};
+    req.goal = {30.0, 0.0, 10.0, {1.0, 0.0}, 0.0, "floor", 5.0};
+    const auto fc = route_free_segment(req, {}, 1500);
+    CHECK(!fc.world_points.empty());
+    CHECK(!fc.volumes.empty());
+
+    // Graph with chamber, hub, trafo, decoy_deadend, decoy_gate, overrides, and Tier-2 verification
+    const std::string g = R"({
+        "schema_version": 1,
+        "name": "FullPlanTest",
+        "start": {"x": 0, "z": 0, "heading": "+x", "ball": "Wood"},
+        "decks": [{"id": 0, "y": 0.0}],
+        "nodes": [
+            {"id": "h1", "sector": 1, "deck": 0, "kind": "hub", "order": 1, "area": [20, 20], "exit": "straight"},
+            {"id": "c1", "sector": 2, "deck": 0, "kind": "chamber", "order": 1, "area": [20, 20], "exit": "straight"}
+        ],
+        "edges": [
+            {"id": "m1", "from": "h1", "to": "c1", "sector": 1, "role": "main", "kind": "road", "params": {"length": 20}},
+            {"id": "d1", "from": "h1", "sector": 1, "role": "decoy_deadend", "kind": "deadend"},
+            {"id": "g1", "from": "c1", "sector": 2, "role": "decoy_gate", "kind": "gate_plates"}
+        ],
+        "overrides": {
+            "m1": {"set": {"road": 25}}
+        }
+    })";
+    const auto plan = plan_level_graph_text(g, 2000, true);
+    CHECK(plan.sectors == 2);
+    CHECK(plan.route_json.find("\"planner_meta\"") != std::string::npos);
+    CHECK(plan.route_json.find("\"decoy_deadend\"") != std::string::npos);
+    CHECK(plan.route_json.find("\"decoy_gate\"") != std::string::npos);
+
+    // Return corridor planning from sector 2 area back to sector 1 area
+    auto rdoc = btk::core::JsonDoc::parse(R"({
+        "schema_version": 1,
+        "name": "ReturnTest",
+        "start": {"x": 0, "z": 0, "heading": "+x"},
+        "sectors": [
+            [
+                {"road": 10},
+                {"area": [15, 15], "name": "a1", "exit": "straight"},
+                {"road": 10}
+            ],
+            [
+                {"road": 15},
+                {"turn": "right"},
+                {"road": 30},
+                {"turn": "right"},
+                {"area": [15, 15], "name": "a2", "exit": "straight"},
+                {"road": 10}
+            ]
+        ]
+    })");
+    const auto ret = plan_return(rdoc.root(), "a2", "a1", "ret_1", "right", "right", 1200);
+    CHECK(!ret.preview.points.empty());
+    CHECK(ret.updated_route_json.find("\"ret_1\"") != std::string::npos);
 }
