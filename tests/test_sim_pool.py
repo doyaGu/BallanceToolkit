@@ -20,6 +20,60 @@ def snapshot(frame):
 
 
 class SimPoolTests(unittest.TestCase):
+    def test_tree_siblings_keep_order_and_release_shared_handles_once(self):
+        pool = SimPool(None, 1)
+        pool.close = Mock()
+        pool.request = Mock(side_effect=[
+            dict(node=1, state=snapshot(0)), dict(node=4, state=snapshot(8)), {}, {},
+        ])
+        pool.exchange = Mock(return_value=dict(ok=True, results=[
+            dict(node=2, state=snapshot(5)), dict(node=3, state=snapshot(2)),
+        ]))
+        parent = PoolSim(pool, snapshot(0))
+        children = parent.try_fork_tree(['step 5 1', 'step 2 0', 'step 5 1'])
+        pool.exchange.assert_called_once_with(
+            'advance_tree', node=1, levels=[['step 5 1', 'step 2 0']],
+        )
+        self.assertEqual([c.waiting for c in children], [1, 1, 1])
+        self.assertEqual([c.receive().frame for c in children], [5, 2, 5])
+        self.assertEqual(children[0].step(3).frame, 8)
+        self.assertEqual(children[2].state.frame, 5)
+        self.assertEqual(parent.state.frame, 0)
+        pool.close_many(children)
+        parent.close()
+        self.assertEqual([c.args[0] for c in pool.request.call_args_list],
+                         ['root', 'advance', 'release_batch', 'release'])
+        self.assertEqual(pool.request.call_args_list[2].kwargs['nodes'], [4, 3, 2])
+        pool.close.assert_called_once()
+
+    def test_only_unknown_tree_operation_falls_back_to_scalar(self):
+        pool = SimPool(None, 1)
+        pool.close = Mock()
+        pool.request = Mock(return_value=dict(node=1, state=snapshot(0)))
+        pool.exchange = Mock(side_effect=[
+            dict(ok=False, error='command_failed'), dict(ok=False, error='unknown_operation'),
+        ])
+        parent = PoolSim(pool, snapshot(0))
+        commands = ['step 3 0', 'step 5 0']
+        with self.assertRaisesRegex(ValueError, 'command_failed'):
+            parent.try_fork_tree(commands)
+        self.assertIsNone(parent.try_fork_tree(commands))
+        self.assertIsNone(parent.try_fork_tree(commands))
+        self.assertEqual(pool.exchange.call_count, 2)
+        self.assertEqual(pool.branches, 1)
+        parent.close()
+
+    def test_tree_rollback_failure_retires_worker(self):
+        pool = SimPool(None, 1)
+        pool.close = Mock()
+        pool.request = Mock(return_value=dict(node=1, state=snapshot(0)))
+        pool.exchange = Mock(return_value=dict(ok=False, error='rollback_failed'))
+        parent = PoolSim(pool, snapshot(0))
+        with self.assertRaisesRegex(ValueError, 'rollback_failed'):
+            parent.try_fork_tree(['step 1 0', 'step 2 4'])
+        self.assertTrue(pool.broken)
+        parent.close()
+
     def test_forks_share_source_and_pipeline_replies_in_order(self):
         pool = SimPool(None, 4)
         pool.close = Mock()

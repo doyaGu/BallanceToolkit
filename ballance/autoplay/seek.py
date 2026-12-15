@@ -3646,22 +3646,29 @@ class Seeker:
                     if not valid:
                         continue
                     ppool = _parallel_pool(sim)
-                    if ppool is not None:
+                    children = None
+                    if isinstance(sim, PoolSim):
+                        first = [given[0] for _, given, _, _, _ in valid]
                         try:
-                            children = sim.fork_and_submit_many(
-                                [given[0] for _, given, _, _, _ in valid]
+                            children = (
+                                sim.fork_and_submit_many(first) if ppool is not None
+                                else sim.try_fork_tree(first)
                             )
                         except (RuntimeError, OSError):
-                            if not self.racing:
-                                node.came['crashed'] = node.came.get('crashed', 0) + len(valid)
+                            self._record_crashed(node, len(valid))
                             continue
+                    if children is not None:
                         for (label, given, way, family, ahead), copy in zip(valid, children):
                             next_order += 1
                             self.tries += 1
-                            pool_active[copy] = Try(
+                            attempt = Try(
                                 node, label, [given[0]], copy, way=way, family=family,
                                 ahead=ahead, pending=list(given[1:]), order=next_order,
                             )
+                            if ppool is not None:
+                                pool_active[copy] = attempt
+                            else:
+                                register(attempt)
                         continue
                     for label, given, way, family, ahead in valid:
                         copy = None

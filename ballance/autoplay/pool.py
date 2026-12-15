@@ -22,7 +22,7 @@ class JobFailed(ValueError):
 
 _encode_json = json.JSONEncoder(separators=(',', ':')).encode
 _decode_json = json.JSONDecoder().decode
-_BODIES_OPS = frozenset(('wait_any', 'setup', 'root', 'advance', 'probe'))
+_BODIES_OPS = frozenset(('wait_any', 'setup', 'root', 'advance', 'advance_tree', 'probe'))
 
 
 def _decode_reply_defer_bodies(line: str) -> dict:
@@ -254,6 +254,7 @@ class SimPool(PoolConnection):
         self.branches = 0
         self._pending_releases: list[int] = []
         self._supports_bodies_flag = True
+        self.advance_tree = workers == 1
 
     def _flush_releases(self, extra_nodes=()):
         pending = getattr(self, '_pending_releases', None)
@@ -694,6 +695,42 @@ class PoolSim:
         source = self._source()
         source.references += 1
         return PoolSim(self.pool, self.latest, source, state=self.state)
+
+    def try_fork_tree(self, commands: list[str]) -> list[PoolSim] | None:
+        """Expand one decision boundary, or return None for the scalar path.
+
+        Identical inputs share an immutable handle, never a reply queue. The
+        seeker must still score each occurrence, in its original order.
+        """
+        if not self.pool.advance_tree or not 2 <= len(commands) <= 512:
+            return None
+        source = self._source()
+        unique = list(dict.fromkeys(commands))
+        reply = self.pool.exchange('advance_tree', node=source.node, levels=[unique])
+        if not reply['ok']:
+            error = reply.get('error')
+            if error == 'unknown_operation':
+                self.pool.advance_tree = False
+                return None
+            if error in ('worker_retired', 'pool_unavailable', 'rollback_failed'):
+                self.pool.broken = True
+            raise ValueError(f'advance_tree: {reply}')
+        results = reply['results']
+        if len(results) != len(unique):
+            self.pool.broken = True
+            raise ValueError('advance_tree: incomplete frontier')
+        handles = {
+            cmd: (_Handle(result['node'], 0), result['state'])
+            for cmd, result in zip(unique, results)
+        }
+        children = []
+        for cmd in commands:
+            handle, snapshot = handles[cmd]
+            handle.references += 1
+            child = PoolSim(self.pool, snapshot, handle, state=self.state)
+            child.replies.append(snapshot)
+            children.append(child)
+        return children
 
     def fork_and_submit_many_seqs(self, command_seqs, *, bodies: bool = True):
         """Fork one child per non-empty command sequence, running each in one C advance job."""
