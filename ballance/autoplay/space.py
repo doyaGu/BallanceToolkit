@@ -286,6 +286,25 @@ _PART_SPAN_CACHE: dict[tuple[int, float], tuple[SceneObject, tuple[np.ndarray, .
 _HOLDING_CACHE: dict[int, tuple[Terrain, dict, dict, dict, dict, set]] = {}
 
 
+def export_holding_cache(terrain: Terrain) -> tuple[dict, dict, dict, dict, set] | None:
+    """Return serializable holding-cache payload for `terrain`, or None if uncached."""
+    entry = _HOLDING_CACHE.get(id(terrain))
+    if entry is not None and entry[0] is terrain:
+        return entry[1:]
+    return None
+
+
+def restore_holding_cache(
+    terrain: Terrain, payload: tuple[dict, dict, dict, dict, set] | None,
+) -> None:
+    """Attach a restored holding-cache payload to `terrain` for incremental `ground_with`."""
+    if payload is None:
+        return
+    if len(_HOLDING_CACHE) >= 8:
+        del _HOLDING_CACHE[next(iter(_HOLDING_CACHE))]
+    _HOLDING_CACHE[id(terrain)] = (terrain, *payload)
+
+
 def _cached_scene_spans(
     scene: list[SceneObject], radius: float,
 ) -> tuple[dict[str, tuple[float, float, float]], tuple[np.ndarray, ...] | None]:
@@ -423,7 +442,10 @@ def _ground_from_spans(
                     cur_faces.append(co)
                     cur_spans.append((low_h, top_h))
             beams: set = set()
-            kept = _holding(layers, faces, beams, spans, base_cache=base_cache)
+            kept = _holding(
+                layers, faces, beams, spans,
+                base_cache=base_cache, dirty_cells=dirty_cells, base_kept=base_terrain.layers,
+            )
             return Terrain(kept, beams, {}, set(), marks, spans)
 
     if len(span_parts) == 1:
@@ -547,6 +569,7 @@ def ground_with(
     bare_get = bare.layers.get
     full_get = full.layers.get
     on_top, in_way = [], []
+    appended_cells: set[tuple[int, int]] = set()
     for cell, heights in full.layers.items():
         bhs = bare_get(cell)
         if bhs == heights:
@@ -557,6 +580,7 @@ def ground_with(
                 name = part(cell, h)
                 if name is not None:
                     layers.setdefault(cell, []).append(h)
+                    appended_cells.add(cell)
                     on_top.append((cell, h, name))
     for cell, heights in bare.layers.items():
         fhs = full_get(cell)
@@ -568,8 +592,8 @@ def ground_with(
                 name = part(cell, h)
                 if name is not None:
                     in_way.append((cell, h, name))
-    for heights in layers.values():
-        heights.sort()
+    for cell in appended_cells:
+        layers[cell].sort()
     merged = Terrain(layers, bare.rails | full.rails, {}, set(), bare.marks, bare.spans)
     return (
         merged,
@@ -586,6 +610,46 @@ def tops(triangles: np.ndarray, radius: float = RADIUS) -> list[tuple[tuple[int,
         ((int(a), int(b)), float(h) - radius)
         for a, b, h, flat in zip(i, j, height, on) if flat >= FLAT
     ]
+
+
+def room_and_tops(
+    triangles: np.ndarray, radius: float = RADIUS,
+) -> tuple[dict[tuple[int, int], tuple[float, float]], list[tuple[tuple[int, int], float]]]:
+    """Compute `(room(triangles, radius), tops(triangles, radius))` in one span pass."""
+    i, j, under, top, facing, railed = _triangle_spans(triangles, radius, CELL, None)
+    if len(i) == 0:
+        return {}, []
+    i_min, i_max = int(i.min()), int(i.max())
+    j_min, j_max = int(j.min()), int(j.max())
+    if (i_max - i_min) < (1 << 31) and (j_max - j_min) < (1 << 31):
+        col_key = ((i - i_min) << 32) | (j - j_min)
+        uniq, inv = np.unique(col_key, return_inverse=True)
+        ui = ((uniq >> 32) + i_min).tolist()
+        uj = ((uniq & 0xFFFFFFFF) + j_min).tolist()
+    else:
+        uniq, inv = np.unique(np.stack([i, j], axis=1), axis=0, return_inverse=True)
+        ui = uniq[:, 0].tolist()
+        uj = uniq[:, 1].tolist()
+    n_cells = len(ui)
+    min_under = np.full(n_cells, np.inf, dtype=np.float64)
+    max_top = np.full(n_cells, -np.inf, dtype=np.float64)
+    np.minimum.at(min_under, inv, under)
+    np.maximum.at(max_top, inv, top)
+    room_map = {
+        (ci, cj): (u, t)
+        for ci, cj, u, t in zip(ui, uj, (min_under - radius).tolist(), (max_top - radius).tolist())
+    }
+    ti, tj, height, on = _merge_rest_spans(
+        i, j, under, top, facing, railed, has_rail=False, with_spans=False,
+    )
+    mask = on >= FLAT
+    tops_list = [
+        ((ci, cj), h)
+        for ci, cj, h in zip(
+            ti[mask].tolist(), tj[mask].tolist(), (height[mask] - radius).tolist(),
+        )
+    ]
+    return room_map, tops_list
 
 
 def room(
@@ -655,6 +719,7 @@ def room(
 def _holding(
     layers: dict, faces: dict, beams: set | None = None, spans: dict | None = None,
     *, base_cache: tuple | None = None, holds_out: dict[tuple, bool] | None = None,
+    dirty_cells: set[tuple[int, int]] | None = None, base_kept: dict | None = None,
 ) -> dict:
     """The rests that hold a ball: on a flat face, cradled, or running down
     into one or further than FLOW cells; and the tops of ridges (a rail by
@@ -764,13 +829,53 @@ def _holding(
                     x = across_list[idx]
                     c1 = round_it[x]
                     c2 = round_it[7 - x]
-                    if (c1 is None or c1[1] is None or c1[2] < h_minus_slide) and (
-                        c2 is None or c2[1] is None or c2[2] < h_minus_slide
-                    ):
-                        if not (
+                    drop1 = c1 is None or c1[1] is None or c1[2] < h_minus_slide
+                    drop2 = c2 is None or c2[1] is None or c2[2] < h_minus_slide
+                    if on_rail and not (drop1 and drop2):
+                        # Single-tube rails centered slightly off a cell midpoint drop only
+                        # ~0.08-0.18 at 1 cell across (< SLIDE=0.20), yet drop sharply at
+                        # 2 cells across. Keep only the local crest across the tube.
+                        peak1 = drop1 or c1[2] <= h + 1e-3
+                        peak2 = drop2 or c2[2] <= h + 1e-3
+                        if peak1 and peak2:
+                            adi, adj = steps_list[x]
+                            far_th = h_minus_slide - 0.15
+                            if not drop1:
+                                fhs = layers_get((cell[0] + 2 * adi, cell[1] + 2 * adj))
+                                drop1 = not fhs or all(
+                                    hh < far_th or hh > h + near_hi for hh in fhs
+                                )
+                            if not drop2:
+                                fhs = layers_get((cell[0] - 2 * adi, cell[1] - 2 * adj))
+                                drop2 = not fhs or all(
+                                    hh < far_th or hh > h + near_hi for hh in fhs
+                                )
+                    if drop1 and drop2:
+                        outer_flank = (
                             (c1 is None and c2 is not None and c2[1] is None and c2[2] > h_plus_wall)
                             or (c2 is None and c1 is not None and c1[1] is None and c1[2] > h_plus_wall)
-                        ):
+                        )
+                        if not outer_flank and on_rail:
+                            adi, adj = steps_list[x]
+                            if c1 is None and c2 is not None and c2[1] is None and c2[2] > h + 0.5:
+                                mhs = layers_get((cell[0] - adi, cell[1] - adj))
+                                mid = [hh for hh in (mhs or ()) if h + 0.5 < hh <= h + 2.5]
+                                if mid:
+                                    m_lo = min(mid)
+                                    fhs = layers_get((cell[0] - 2 * adi, cell[1] - 2 * adj))
+                                    outer_flank = bool(fhs) and any(
+                                        m_lo + 0.1 < hh <= h + 3.0 for hh in fhs
+                                    )
+                            elif c2 is None and c1 is not None and c1[1] is None and c1[2] > h + 0.5:
+                                mhs = layers_get((cell[0] + adi, cell[1] + adj))
+                                mid = [hh for hh in (mhs or ()) if h + 0.5 < hh <= h + 2.5]
+                                if mid:
+                                    m_lo = min(mid)
+                                    fhs = layers_get((cell[0] + 2 * adi, cell[1] + 2 * adj))
+                                    outer_flank = bool(fhs) and any(
+                                        m_lo + 0.1 < hh <= h + 3.0 for hh in fhs
+                                    )
+                        if not outer_flank:
                             is_ridge = True
                             break
             if is_ridge:
@@ -802,43 +907,45 @@ def _holding(
     kept = {}
     if base_cache is not None and layers:
         base_layers, base_faces, base_spans, base_holds, base_beams = base_cache
-        changed = [
-            c for c, hs in layers.items()
-            if base_layers.get(c) != hs
-            or base_faces.get(c) != faces[c]
-            or base_spans.get(c) != spans.get(c)
-        ]
-        changed.extend(c for c in base_layers if c not in layers)
+        if dirty_cells is not None:
+            changed = [
+                c for c in dirty_cells
+                if base_layers.get(c) != layers.get(c)
+                or base_faces.get(c) != faces.get(c)
+                or base_spans.get(c) != spans.get(c)
+            ]
+        else:
+            changed = [
+                c for c, hs in layers.items()
+                if base_layers.get(c) != hs
+                or base_faces.get(c) != faces[c]
+                or base_spans.get(c) != spans.get(c)
+            ]
+            changed.extend(c for c in base_layers if c not in layers)
         if not changed:
-            for cell, heights in layers.items():
-                cx, cz = cell
-                keep = [h for k, h in enumerate(heights) if base_holds.get((cx, cz, k), False)]
-                if keep:
-                    kept[cell] = keep
+            if base_kept is not None:
+                kept = dict(base_kept)
+            else:
+                for cell, heights in layers.items():
+                    cx, cz = cell
+                    keep = [h for k, h in enumerate(heights) if base_holds.get((cx, cz, k), False)]
+                    if keep:
+                        kept[cell] = keep
             if beams is not None:
                 beams.update(base_beams)
             return kept
-        min_i = min(c[0] for c in layers)
-        max_i = max(c[0] for c in layers)
-        min_j = min(c[1] for c in layers)
-        max_j = max(c[1] for c in layers)
-        for ci, cj in changed:
-            if ci < min_i:
-                min_i = ci
-            if ci > max_i:
-                max_i = ci
-            if cj < min_j:
-                min_j = cj
-            if cj > max_j:
-                max_j = cj
-        span_i = max_i - min_i + 1
-        span_j = max_j - min_j + 1
+        pad = FLOW + 2
+        c_min_i = min(c[0] for c in changed) - pad
+        c_max_i = max(c[0] for c in changed) + pad
+        c_min_j = min(c[1] for c in changed) - pad
+        c_max_j = max(c[1] for c in changed) + pad
+        span_i = c_max_i - c_min_i + 1
+        span_j = c_max_j - c_min_j + 1
         if span_i * span_j <= 20_000_000:
-            pad = FLOW + 2
             mark = np.zeros((span_i, span_j), dtype=np.int32)
             mark[
-                np.array([c[0] - min_i for c in changed], dtype=np.int32),
-                np.array([c[1] - min_j for c in changed], dtype=np.int32),
+                np.fromiter((c[0] - c_min_i for c in changed), dtype=np.int32, count=len(changed)),
+                np.fromiter((c[1] - c_min_j for c in changed), dtype=np.int32, count=len(changed)),
             ] = 1
             cs0 = np.zeros((span_i + 1, span_j), dtype=np.int32)
             np.cumsum(mark, axis=0, out=cs0[1:])
@@ -855,12 +962,56 @@ def _holding(
             ) > 0
             if beams is not None and base_beams:
                 for bx, bz, bh in base_beams:
-                    bi, bj = bx - min_i, bz - min_j
-                    if 0 <= bi < span_i and 0 <= bj < span_j and not dirty[bi, bj]:
+                    bi, bj = bx - c_min_i, bz - c_min_j
+                    if not (0 <= bi < span_i and 0 <= bj < span_j and dirty[bi, bj]):
                         beams.add((bx, bz, bh))
+            if base_kept is not None:
+                kept = dict(base_kept)
+                for c in changed:
+                    if c not in layers:
+                        kept.pop(c, None)
+                if int(dirty.sum()) <= len(layers):
+                    di_nz, dj_nz = np.nonzero(dirty)
+                    cand_cells = zip((di_nz + c_min_i).tolist(), (dj_nz + c_min_j).tolist())
+                    for cell in cand_cells:
+                        heights = layers_get(cell)
+                        if heights is None:
+                            continue
+                        cx, cz = cell
+                        cell_faces = faces[cell]
+                        keep = []
+                        for k, h in enumerate(heights):
+                            if cell_faces[k] >= flat_th:
+                                holds[(cx, cz, k)] = True
+                                keep.append(h)
+                            elif settle((cx, cz, k)):
+                                keep.append(h)
+                        if keep:
+                            kept[cell] = keep
+                        else:
+                            kept.pop(cell, None)
+                else:
+                    for cell, heights in layers.items():
+                        cx, cz = cell
+                        bi, bj = cx - c_min_i, cz - c_min_j
+                        if 0 <= bi < span_i and 0 <= bj < span_j and dirty[bi, bj]:
+                            cell_faces = faces[cell]
+                            keep = []
+                            for k, h in enumerate(heights):
+                                if cell_faces[k] >= flat_th:
+                                    holds[(cx, cz, k)] = True
+                                    keep.append(h)
+                                elif settle((cx, cz, k)):
+                                    keep.append(h)
+                            if keep:
+                                kept[cell] = keep
+                            else:
+                                kept.pop(cell, None)
+                return kept
             for cell, heights in layers.items():
                 cx, cz = cell
-                if not dirty[cx - min_i, cz - min_j]:
+                bi, bj = cx - c_min_i, cz - c_min_j
+                if not (0 <= bi < span_i and 0 <= bj < span_j and dirty[bi, bj]):
                     keep = [h for k, h in enumerate(heights) if base_holds[(cx, cz, k)]]
                     if keep:
                         kept[cell] = keep

@@ -31,6 +31,7 @@ def _name(*parts) -> str:
 class Book:
     def __init__(self, path: Path | None = None) -> None:
         self.path = path
+        self.version: int = 0
         self.steps: dict[str, list[int]] = {}  # ball|kind: wins, losses
         self.options: dict[str, list[int]] = {}  # ball|kind ahead|family: wins, tries
         self._step_keys: dict[tuple[str, tuple], str] = {}
@@ -54,6 +55,7 @@ class Book:
             count = self.steps[sk] = [0, 0]
         idx = 0 if won else 1
         count[idx] += 1
+        self.version += 1
         if count[idx] >= MOST:  # both halved: the older counts fade
             count[0], count[1] = count[0] // 2, count[1] // 2
 

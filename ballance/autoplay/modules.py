@@ -18,18 +18,28 @@ from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
 from pathlib import Path
 
+import numpy as np
+
 from ..core.nmo import Nmo, place, turn
 from ..core.obj import Triangle, read_obj
-from ..extract.scene import SceneObject, cached_level as _cached, level_objects, load_level
+from ..extract.scene import (
+    PackedGeometry,
+    SceneObject,
+    cached_level as _cached,
+    level_objects,
+    load_level,
+)
 from .terrain import Point3
 
-PLACEHOLDER = re.compile(r'^(P_Modul_\d+|P_Box|P_Ball_(?:Paper|Wood|Stone))_\d+$')
+PLACEHOLDER = re.compile(r'^(P_Modul_\d+|P_Box|P_Ball_(?:Paper|Wood|Stone))_\d+[A-Za-z]*$')
 # mechanisms, and the boxes and loose balls to push
 FAN = 'P_Modul_18'
 PUSHER = 'P_Modul_01'
 STONE_STACK = 'P_Modul_34'
 SWITCH_BRIDGE = 'P_Modul_37'
 NO_GROUND = {FAN, 'P_Modul_26'}  # the fan's air and the sack on its rope
+# Visual-only template parts with physical=false in motion_catalog.json (no IVP collision).
+NO_GROUND_PARTS = {'P_Modul_19_Axis', 'P_Modul_08_Fix'}
 PUSHABLE = {'P_Box', 'P_Ball_Paper', 'P_Ball_Wood', 'P_Ball_Stone'}
 COLLISION = re.compile(r'_Coll?\d*_')  # a mesh the physics collides with, not one drawn
 
@@ -151,13 +161,49 @@ def ground_parts(
         if p.kind in NO_GROUND or (not pushables and p.kind in PUSHABLE):
             continue
         m = p.matrix
+        rot = np.array(
+            [[m[0], m[1], m[2]], [m[4], m[5], m[6]], [m[8], m[9], m[10]]],
+            dtype=np.float64,
+        )
+        det = float(np.linalg.det(rot))
+        nrm_mat = np.linalg.inv(rot).T if abs(det) > 1e-12 else rot
         for obj in template(game, nmo, p.kind):
+            if obj.name in NO_GROUND_PARTS:
+                continue
             dx, dy, dz = moved.get((p.name, obj.name), (0.0, 0.0, 0.0))
 
             def at(q, m=m, dx=dx, dy=dy, dz=dz):
                 x, y, z = place(m, q)
                 return (x + dx, y + dy, z + dz)
 
+            packed = getattr(obj, 'packed', None)
+            if packed is not None and packed.triangle_count > 0:
+                trans = np.array([m[12] + dx, m[13] + dy, m[14] + dz], dtype=np.float64)
+                pos = np.asarray(packed.positions, dtype=np.float64) @ rot + trans
+                raw_nrm = np.asarray(packed.normals, dtype=np.float64) @ nrm_mat
+                nrm_len = np.linalg.norm(raw_nrm, axis=-1, keepdims=True)
+                nrm = np.where(nrm_len > 1e-12, raw_nrm / np.where(nrm_len > 1e-12, nrm_len, 1.0), 0.0)
+                lo = pos.min(axis=(0, 1))
+                hi = pos.max(axis=(0, 1))
+                parts.append(
+                    SceneObject(
+                        f'{p.name}:{obj.name}',
+                        ['Phys_Floors', 'Mechanism', p.kind],
+                        None,
+                        at(obj.at),
+                        packed=PackedGeometry(
+                            positions=pos,
+                            normals=nrm,
+                            uvs=packed.uvs,
+                            tri_material_id=packed.tri_material_id,
+                            tri_material_slot=packed.tri_material_slot,
+                            material_names_by_id=packed.material_names_by_id,
+                            bbox_min=(float(lo[0]), float(lo[1]), float(lo[2])),
+                            bbox_max=(float(hi[0]), float(hi[1]), float(hi[2])),
+                        ),
+                    )
+                )
+                continue
             triangles = [
                 Triangle(
                     t.material,

@@ -100,21 +100,40 @@ def simplify(path: list[Point3], tolerance: float = TOLERANCE) -> list[SteerPoin
 
 
 def _simplified(path: list[Point3], tolerance: float = TOLERANCE) -> list[Point3]:
-    if len(path) < 3:
+    n = len(path)
+    if n < 3:
         return path
-    a, b = path[0], path[-1]
-    length = math.hypot(b[0] - a[0], b[2] - a[2]) or 1e-9
-    worst, at = 0.0, 0
-    for k in range(1, len(path) - 1):
-        p = path[k]
-        off = abs((b[0] - a[0]) * (a[2] - p[2]) - (a[0] - p[0]) * (b[2] - a[2])) / length
-        if abs(p[1] - (a[1] + (b[1] - a[1]) * k / (len(path) - 1))) > 1.5:
-            off = max(off, tolerance * 2)
-        if off > worst:
-            worst, at = off, k
-    if worst <= tolerance:
-        return [a, b]
-    return _simplified(path[: at + 1], tolerance)[:-1] + _simplified(path[at:], tolerance)
+    out: list[Point3] = [path[0]]
+    stack: list[tuple[int, int]] = [(0, n - 1)]
+    hypot = math.hypot
+    tol2 = tolerance * 2.0
+    while stack:
+        lo, hi = stack.pop()
+        if hi - lo <= 1:
+            out.append(path[hi])
+            continue
+        a, b = path[lo], path[hi]
+        ax, ay, az = a
+        bx, by, bz = b
+        dx, dy, dz = bx - ax, by - ay, bz - az
+        length = hypot(dx, dz) or 1e-9
+        inv_len = 1.0 / length
+        inv_span = 1.0 / (hi - lo)
+        worst = 0.0
+        at = lo
+        for k in range(lo + 1, hi):
+            px, py, pz = path[k]
+            off = abs(dx * (az - pz) - (ax - px) * dz) * inv_len
+            if abs(py - (ay + dy * ((k - lo) * inv_span))) > 1.5 and tol2 > off:
+                off = tol2
+            if off > worst:
+                worst, at = off, k
+        if worst <= tolerance:
+            out.append(b)
+        else:
+            stack.append((at, hi))
+            stack.append((lo, at))
+    return out
 
 
 def fix(

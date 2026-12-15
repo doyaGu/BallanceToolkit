@@ -22,6 +22,7 @@ class JobFailed(ValueError):
 
 _encode_json = json.JSONEncoder(separators=(',', ':')).encode
 _decode_json = json.JSONDecoder().decode
+_BODIES_OPS = frozenset(('wait_any', 'setup', 'root', 'advance', 'probe'))
 
 
 def _decode_reply_defer_bodies(line: str) -> dict:
@@ -115,7 +116,11 @@ class PoolConnection:
             self.broken = True
             raise ValueError(f'native pool exited before answering {op} #{self.sequence}')
         try:
-            reply = _decode_reply_defer_bodies(line) if self._defer_bodies else _decode_json(line)
+            reply = (
+                _decode_reply_defer_bodies(line)
+                if (self._defer_bodies and op in _BODIES_OPS)
+                else _decode_json(line)
+            )
         except ValueError:
             self.broken = True
             raise
