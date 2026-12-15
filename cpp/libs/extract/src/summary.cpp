@@ -33,6 +33,16 @@ std::string plural(int n, const char* noun) {
     return std::to_string(n) + " " + noun + (n == 1 ? "" : "s");
 }
 
+std::string strip_slot_quotes(std::string_view raw) {
+    while (!raw.empty() && std::isspace(static_cast<unsigned char>(raw.front()))) raw.remove_prefix(1);
+    while (!raw.empty() && std::isspace(static_cast<unsigned char>(raw.back()))) raw.remove_suffix(1);
+    if (raw.size() >= 2 && raw.front() == '"' && raw.back() == '"') {
+        raw.remove_prefix(1);
+        raw.remove_suffix(1);
+    }
+    return std::string(raw);
+}
+
 } // namespace
 
 std::vector<TextureInfo> level_textures(
@@ -46,6 +56,86 @@ std::vector<TextureInfo> level_textures(
         for (const auto& entry : std::filesystem::directory_iterator(*game / "Textures", ec)) {
             available->insert(to_lower(entry.path().filename().string()));
         }
+    }
+
+    // Fast in-process path via LibNmoBridge (avoids 1 + N subprocess spawns for external textures)
+    if (auto bridge = nmo.native_bridge()) {
+        std::vector<TextureInfo> out;
+        auto tex_docs = nmo.objects(path, "CKTexture");
+        out.reserve(tex_docs.size());
+        for (const auto& doc : tex_docs) {
+            yyjson_val* root = doc.root();
+            if (!root || !yyjson_is_obj(root)) continue;
+            TextureInfo ti;
+            ti.id = static_cast<uint32_t>(btk::core::json_int(root, "id").value_or(0));
+            ti.name = std::string(btk::core::json_str(root, "name").value_or(""));
+
+            std::string save_opts;
+            int bitmap_kind = 0;
+            bool has_slot_fn = false;
+            bool has_pixel_slots = false;
+            std::optional<std::string> first_slot;
+
+            if (yyjson_val* fields = yyjson_obj_get(root, "fields"); fields && yyjson_is_arr(fields)) {
+                std::size_t fi = 0, fm = 0;
+                yyjson_val* f = nullptr;
+                yyjson_arr_foreach(fields, fi, fm, f) {
+                    auto fname = btk::core::json_str(f, "name").value_or("");
+                    yyjson_val* fv = yyjson_obj_get(f, "value");
+                    if (fname == "reader_width" && fv && yyjson_is_int(fv)) {
+                        ti.width = static_cast<int>(yyjson_get_sint(fv));
+                    } else if (fname == "reader_height" && fv && yyjson_is_int(fv)) {
+                        ti.height = static_cast<int>(yyjson_get_sint(fv));
+                    } else if (fname == "bitmap_kind" && fv && yyjson_is_int(fv)) {
+                        bitmap_kind = static_cast<int>(yyjson_get_sint(fv));
+                    } else if (fname == "save_options" && fv && yyjson_is_str(fv)) {
+                        save_opts.assign(yyjson_get_str(fv), yyjson_get_len(fv));
+                    } else if (fname == "has_slot_filenames" && fv && yyjson_is_bool(fv)) {
+                        has_slot_fn = yyjson_get_bool(fv);
+                    } else if ((fname == "reader_slots" || fname == "raw_slots" || fname == "bitmap2_slots") && fv) {
+                        if (yyjson_is_str(fv)) {
+                            std::string_view sv(yyjson_get_str(fv), yyjson_get_len(fv));
+                            if (!sv.empty() && sv != "null") has_pixel_slots = true;
+                        } else if (!yyjson_is_null(fv)) {
+                            has_pixel_slots = true;
+                        }
+                    } else if (fname == "slot_filenames") {
+                        yyjson_val* items = yyjson_obj_get(f, "items");
+                        if (items && yyjson_is_arr(items)) {
+                            std::size_t si = 0, sm = 0;
+                            yyjson_val* sv = nullptr;
+                            yyjson_arr_foreach(items, si, sm, sv) {
+                                if (yyjson_is_str(sv)) {
+                                    std::string s = strip_slot_quotes({yyjson_get_str(sv), yyjson_get_len(sv)});
+                                    if (!s.empty()) {
+                                        first_slot = std::move(s);
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            const bool explicit_ext = save_opts.find("EXTERNAL") != std::string::npos;
+            const bool explicit_emb = save_opts.find("RAWDATA") != std::string::npos ||
+                                      save_opts.find("IMAGEFORMAT") != std::string::npos ||
+                                      save_opts.find("INCLUDEORIGINALFILE") != std::string::npos;
+            ti.embedded = !explicit_ext && (explicit_emb || has_pixel_slots || bitmap_kind != 0 ||
+                                            ti.width > 0 || ti.height > 0 || (!has_slot_fn && !first_slot.has_value()));
+            if (!ti.embedded && first_slot.has_value()) {
+                ti.file = std::move(first_slot);
+                if (available.has_value()) {
+                    std::string norm = *ti.file;
+                    std::replace(norm.begin(), norm.end(), '\\', '/');
+                    auto base = std::filesystem::path(norm).filename().string();
+                    ti.in_game = available->count(to_lower(base)) > 0;
+                }
+            }
+            out.push_back(std::move(ti));
+        }
+        return out;
     }
 
     auto doc = nmo.run_json({"texture", "list", path.string()});
@@ -175,12 +265,20 @@ LevelSummary summarize_level(
         }
     }
 
-    try {
-        auto info = nmo.run_json({"file", "info", path.string()});
-        yyjson_val* data = yyjson_obj_get(info.root(), "data");
-        out.objects = static_cast<int>(btk::core::json_int(data, "object_count").value_or(0));
-    } catch (...) {
-        out.objects = static_cast<int>(nmo.object_list(path).size());
+    if (auto bridge = nmo.native_bridge()) {
+        try {
+            out.objects = static_cast<int>(bridge->file_info(path).object_count);
+        } catch (...) {
+            out.objects = static_cast<int>(nmo.object_list(path).size());
+        }
+    } else {
+        try {
+            auto info = nmo.run_json({"file", "info", path.string()});
+            yyjson_val* data = yyjson_obj_get(info.root(), "data");
+            out.objects = static_cast<int>(btk::core::json_int(data, "object_count").value_or(0));
+        } catch (...) {
+            out.objects = static_cast<int>(nmo.object_list(path).size());
+        }
     }
 
     // Standard problems matching ballance.extract.summary.level_summary

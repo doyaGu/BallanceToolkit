@@ -887,36 +887,59 @@ LevelCheckReport check_level(const std::filesystem::path& level, const btk::core
     LevelCheckReport report;
     CheckContext ctx{level, nmo, report, 0, {}, {}, {}, {}, {}, {}, 0, {}};
 
+    auto bridge = nmo.native_bridge();
+
     // 1. File version
-    try {
-        auto vdoc = nmo.run_json({"convert", "version", level.string()});
-        yyjson_val* data = yyjson_obj_get(vdoc.root(), "data");
-        ctx.file_version = static_cast<int>(btk::core::json_int(data, "file_version").value_or(0));
-    } catch (...) {
-        ctx.file_version = 0;
+    if (bridge) {
+        try {
+            ctx.file_version = static_cast<int>(bridge->file_info(level).file_version);
+        } catch (...) {
+            ctx.file_version = 0;
+        }
+    } else {
+        try {
+            auto vdoc = nmo.run_json({"convert", "version", level.string()});
+            yyjson_val* data = yyjson_obj_get(vdoc.root(), "data");
+            ctx.file_version = static_cast<int>(btk::core::json_int(data, "file_version").value_or(0));
+        } catch (...) {
+            ctx.file_version = 0;
+        }
     }
 
     // 2. Object list
-    for (const auto& o : nmo.object_list(level)) {
+    const auto all_objs = nmo.object_list(level);
+    for (const auto& o : all_objs) {
         ctx.names_by_class[o.class_name].push_back(o.name);
     }
 
     // 3. Groups (detect duplicate group names)
-    try {
-        auto gdoc = nmo.run_json({"group", "list", level.string()});
-        yyjson_val* data = yyjson_obj_get(gdoc.root(), "data");
-        yyjson_val* gs = data ? yyjson_obj_get(data, "groups") : nullptr;
-        if (gs && yyjson_is_arr(gs)) {
+    if (bridge) {
+        try {
             std::set<std::string> seen;
-            std::size_t i = 0, m = 0; yyjson_val* item = nullptr;
-            yyjson_arr_foreach(gs, i, m, item) {
-                std::string gname(btk::core::json_str(item, "name").value_or(""));
-                if (!seen.insert(gname).second) {
-                    report.add("error", "duplicate_group", "two groups are named " + gname);
+            for (const auto& g : bridge->group_list(level)) {
+                if (!seen.insert(g.name).second) {
+                    report.add("error", "duplicate_group", "two groups are named " + g.name);
                 }
             }
+        } catch (...) {
         }
-    } catch (...) {
+    } else {
+        try {
+            auto gdoc = nmo.run_json({"group", "list", level.string()});
+            yyjson_val* data = yyjson_obj_get(gdoc.root(), "data");
+            yyjson_val* gs = data ? yyjson_obj_get(data, "groups") : nullptr;
+            if (gs && yyjson_is_arr(gs)) {
+                std::set<std::string> seen;
+                std::size_t i = 0, m = 0; yyjson_val* item = nullptr;
+                yyjson_arr_foreach(gs, i, m, item) {
+                    std::string gname(btk::core::json_str(item, "name").value_or(""));
+                    if (!seen.insert(gname).second) {
+                        report.add("error", "duplicate_group", "two groups are named " + gname);
+                    }
+                }
+            }
+        } catch (...) {
+        }
     }
     ctx.groups = nmo.groups(level);
 
@@ -952,21 +975,35 @@ LevelCheckReport check_level(const std::filesystem::path& level, const btk::core
     }
 
     // 5. Mesh vertex counts
-    try {
-        auto mdoc = nmo.run_json({"mesh", "list", level.string()});
-        yyjson_val* data = yyjson_obj_get(mdoc.root(), "data");
-        yyjson_val* ms = data ? yyjson_obj_get(data, "meshes") : nullptr;
-        if (ms && yyjson_is_arr(ms)) {
-            std::size_t i = 0, m = 0; yyjson_val* item = nullptr;
-            yyjson_arr_foreach(ms, i, m, item) {
-                uint32_t mid = static_cast<uint32_t>(btk::core::json_int(item, "id").value_or(0));
-                int vc = static_cast<int>(btk::core::json_int(item, "vertices").value_or(0));
-                std::string mname(btk::core::json_str(item, "name").value_or(""));
-                ctx.mesh_vertices[mid] = vc;
-                ctx.mesh_list.emplace_back(std::move(mname), vc);
+    if (bridge) {
+        for (const auto& o : all_objs) {
+            if (o.class_name != "CKMesh" && o.class_name != "CKPatchMesh") continue;
+            try {
+                if (auto mv = bridge->mesh_view(level, o.id); mv.has_value()) {
+                    const int vc = static_cast<int>(mv->vertex_count);
+                    ctx.mesh_vertices[o.id] = vc;
+                    ctx.mesh_list.emplace_back(o.name, vc);
+                }
+            } catch (...) {
             }
         }
-    } catch (...) {
+    } else {
+        try {
+            auto mdoc = nmo.run_json({"mesh", "list", level.string()});
+            yyjson_val* data = yyjson_obj_get(mdoc.root(), "data");
+            yyjson_val* ms = data ? yyjson_obj_get(data, "meshes") : nullptr;
+            if (ms && yyjson_is_arr(ms)) {
+                std::size_t i = 0, m = 0; yyjson_val* item = nullptr;
+                yyjson_arr_foreach(ms, i, m, item) {
+                    uint32_t mid = static_cast<uint32_t>(btk::core::json_int(item, "id").value_or(0));
+                    int vc = static_cast<int>(btk::core::json_int(item, "vertices").value_or(0));
+                    std::string mname(btk::core::json_str(item, "name").value_or(""));
+                    ctx.mesh_vertices[mid] = vc;
+                    ctx.mesh_list.emplace_back(std::move(mname), vc);
+                }
+            }
+        } catch (...) {
+        }
     }
 
     // 6. Execute all 13 rules in exact registration order

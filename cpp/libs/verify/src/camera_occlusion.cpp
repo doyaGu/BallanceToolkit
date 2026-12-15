@@ -7,6 +7,7 @@
 #include <cmath>
 #include <limits>
 #include <set>
+#include <thread>
 #include <tuple>
 
 namespace btk::verify {
@@ -314,7 +315,27 @@ CameraOcclusion4WayReport analyze_camera_occlusion_4way(
     rep.samples_tested = samples.size();
     if (samples.empty()) return rep;
 
-    std::vector<TriRef> tris;
+    struct TriF {
+        float ax, ay, az;
+        float e1x, e1y, e1z;
+        float e2x, e2y, e2z;
+        uint32_t obj_idx;
+    };
+    struct TriBuild {
+        float minx, miny, minz, maxx, maxy, maxz;
+        float cx, cy, cz;
+        TriF tri;
+    };
+    struct BvhNodeF {
+        float minx, miny, minz, maxx, maxy, maxz;
+        int left = -1;
+        int right = -1;
+        uint32_t first = 0;
+        uint32_t count = 0;
+    };
+
+    std::vector<const std::string*> obj_names;
+    std::vector<TriBuild> builds;
     for (const auto& obj : scene) {
         if (!obj.visible || obj.packed.empty()) continue;
         if (obj.name.rfind("SkyLayer", 0) == 0 || obj.name.rfind("DepthTestCube", 0) == 0 ||
@@ -329,51 +350,141 @@ CameraOcclusion4WayReport analyze_camera_occlusion_4way(
             if (g == "Phys_Floors" || g == "Phys_FloorRails") is_track_grp = true;
         }
         if (is_ignored_grp && !is_track_grp) continue;
+        const uint32_t oidx = static_cast<uint32_t>(obj_names.size());
+        obj_names.push_back(&obj.name);
         const auto& pos = obj.packed.positions;
+        builds.reserve(builds.size() + pos.size() / 9);
         for (std::size_t t = 0; t + 8 < pos.size(); t += 9) {
-            const btk::core::Vec3d a{pos[t], pos[t + 1], pos[t + 2]};
-            const btk::core::Vec3d b{pos[t + 3], pos[t + 4], pos[t + 5]};
-            const btk::core::Vec3d c{pos[t + 6], pos[t + 7], pos[t + 8]};
-            TriRef tr;
-            tr.obj_name = &obj.name;
-            tr.a = a; tr.b = b; tr.c = c;
-            tr.bmin = {std::min({a.x, b.x, c.x}), std::min({a.y, b.y, c.y}), std::min({a.z, b.z, c.z})};
-            tr.bmax = {std::max({a.x, b.x, c.x}), std::max({a.y, b.y, c.y}), std::max({a.z, b.z, c.z})};
-            tr.centroid = {(a.x + b.x + c.x) / 3.0, (a.y + b.y + c.y) / 3.0, (a.z + b.z + c.z) / 3.0};
-            tris.push_back(tr);
+            const float ax = pos[t], ay = pos[t + 1], az = pos[t + 2];
+            const float bx = pos[t + 3], by = pos[t + 4], bz = pos[t + 5];
+            const float cx = pos[t + 6], cy = pos[t + 7], cz = pos[t + 8];
+            TriBuild tb;
+            tb.minx = std::min({ax, bx, cx});
+            tb.miny = std::min({ay, by, cy});
+            tb.minz = std::min({az, bz, cz});
+            tb.maxx = std::max({ax, bx, cx});
+            tb.maxy = std::max({ay, by, cy});
+            tb.maxz = std::max({az, bz, cz});
+            tb.cx = (ax + bx + cx) * (1.0f / 3.0f);
+            tb.cy = (ay + by + cy) * (1.0f / 3.0f);
+            tb.cz = (az + bz + cz) * (1.0f / 3.0f);
+            tb.tri = TriF{ax, ay, az, bx - ax, by - ay, bz - az, cx - ax, cy - ay, cz - az, oidx};
+            builds.push_back(tb);
         }
     }
-    if (tris.empty()) return rep;
+    if (builds.empty()) return rep;
 
-    std::vector<BvhNode> nodes;
-    const int root = build_bvh(tris, nodes, 0, tris.size());
-    std::vector<int> stack;
-    stack.reserve(64);
+    std::vector<BvhNodeF> nodes;
+    nodes.reserve(builds.size() / 2 + 16);
+    auto build_f = [&](auto& self, std::size_t first, std::size_t count) -> int {
+        const int idx = static_cast<int>(nodes.size());
+        nodes.emplace_back();
+        float bminx = 1e30f, bminy = 1e30f, bminz = 1e30f;
+        float bmaxx = -1e30f, bmaxy = -1e30f, bmaxz = -1e30f;
+        float cminx = 1e30f, cminy = 1e30f, cminz = 1e30f;
+        float cmaxx = -1e30f, cmaxy = -1e30f, cmaxz = -1e30f;
+        for (std::size_t i = first; i < first + count; ++i) {
+            const auto& tb = builds[i];
+            bminx = std::min(bminx, tb.minx); bminy = std::min(bminy, tb.miny); bminz = std::min(bminz, tb.minz);
+            bmaxx = std::max(bmaxx, tb.maxx); bmaxy = std::max(bmaxy, tb.maxy); bmaxz = std::max(bmaxz, tb.maxz);
+            cminx = std::min(cminx, tb.cx); cminy = std::min(cminy, tb.cy); cminz = std::min(cminz, tb.cz);
+            cmaxx = std::max(cmaxx, tb.cx); cmaxy = std::max(cmaxy, tb.cy); cmaxz = std::max(cmaxz, tb.cz);
+        }
+        nodes[static_cast<std::size_t>(idx)].minx = bminx;
+        nodes[static_cast<std::size_t>(idx)].miny = bminy;
+        nodes[static_cast<std::size_t>(idx)].minz = bminz;
+        nodes[static_cast<std::size_t>(idx)].maxx = bmaxx;
+        nodes[static_cast<std::size_t>(idx)].maxy = bmaxy;
+        nodes[static_cast<std::size_t>(idx)].maxz = bmaxz;
 
-    auto cast_ray = [&](btk::core::Vec3d orig, btk::core::Vec3d target, double t_max_margin) -> const std::string* {
-        const btk::core::Vec3d delta{target.x - orig.x, target.y - orig.y, target.z - orig.z};
-        const double dist = std::sqrt(delta.x * delta.x + delta.y * delta.y + delta.z * delta.z);
-        if (dist <= t_max_margin + 0.1) return nullptr;
-        const btk::core::Vec3d dir{delta.x / dist, delta.y / dist, delta.z / dist};
-        const btk::core::Vec3d inv_dir{
-            std::abs(dir.x) > 1e-12 ? (1.0 / dir.x) : 1e30,
-            std::abs(dir.y) > 1e-12 ? (1.0 / dir.y) : 1e30,
-            std::abs(dir.z) > 1e-12 ? (1.0 / dir.z) : 1e30,
-        };
-        double best_t = dist - t_max_margin;
-        const std::string* hit = nullptr;
+        if (count <= 8) {
+            nodes[static_cast<std::size_t>(idx)].first = static_cast<uint32_t>(first);
+            nodes[static_cast<std::size_t>(idx)].count = static_cast<uint32_t>(count);
+            return idx;
+        }
+        const float ex = cmaxx - cminx, ey = cmaxy - cminy, ez = cmaxz - cminz;
+        int axis = 0;
+        if (ey > ex && ey >= ez) axis = 1;
+        else if (ez > ex && ez > ey) axis = 2;
+        const std::size_t mid = first + count / 2;
+        std::nth_element(
+            builds.begin() + static_cast<std::ptrdiff_t>(first),
+            builds.begin() + static_cast<std::ptrdiff_t>(mid),
+            builds.begin() + static_cast<std::ptrdiff_t>(first + count),
+            [axis](const TriBuild& a, const TriBuild& b) {
+                if (axis == 0) return a.cx < b.cx;
+                if (axis == 1) return a.cy < b.cy;
+                return a.cz < b.cz;
+            });
+        const int left = self(self, first, mid - first);
+        const int right = self(self, mid, first + count - mid);
+        nodes[static_cast<std::size_t>(idx)].left = left;
+        nodes[static_cast<std::size_t>(idx)].right = right;
+        return idx;
+    };
+    const int root = build_f(build_f, 0, builds.size());
+
+    std::vector<TriF> tris(builds.size());
+    for (std::size_t i = 0; i < builds.size(); ++i) tris[i] = builds[i].tri;
+    builds.clear();
+    builds.shrink_to_fit();
+
+    auto cast_ray_any = [&](btk::core::Vec3d orig, btk::core::Vec3d target, double t_max_margin,
+                            std::vector<int>& stack) -> const std::string* {
+        const float dx = static_cast<float>(target.x - orig.x);
+        const float dy = static_cast<float>(target.y - orig.y);
+        const float dz = static_cast<float>(target.z - orig.z);
+        const float dist = std::sqrt(dx * dx + dy * dy + dz * dz);
+        const float margin = static_cast<float>(t_max_margin);
+        if (dist <= margin + 0.1f) return nullptr;
+        const float inv_dist = 1.0f / dist;
+        const float dirx = dx * inv_dist, diry = dy * inv_dist, dirz = dz * inv_dist;
+        const float invx = std::abs(dirx) > 1e-8f ? (1.0f / dirx) : 1e30f;
+        const float invy = std::abs(diry) > 1e-8f ? (1.0f / diry) : 1e30f;
+        const float invz = std::abs(dirz) > 1e-8f ? (1.0f / dirz) : 1e30f;
+        const float ox = static_cast<float>(orig.x);
+        const float oy = static_cast<float>(orig.y);
+        const float oz = static_cast<float>(orig.z);
+        float best_t = dist - margin;
+        int32_t hit_obj = -1;
+
         stack.clear();
         stack.push_back(root);
         while (!stack.empty()) {
-            const BvhNode& node = nodes[static_cast<std::size_t>(stack.back())];
+            const BvhNodeF& node = nodes[static_cast<std::size_t>(stack.back())];
             stack.pop_back();
-            if (!ray_aabb_hit(orig, inv_dir, best_t, node.bmin, node.bmax)) continue;
+            float tx1 = (node.minx - ox) * invx, tx2 = (node.maxx - ox) * invx;
+            float tmin = std::min(tx1, tx2), tmax = std::max(tx1, tx2);
+            float ty1 = (node.miny - oy) * invy, ty2 = (node.maxy - oy) * invy;
+            tmin = std::max(tmin, std::min(ty1, ty2));
+            tmax = std::min(tmax, std::max(ty1, ty2));
+            float tz1 = (node.minz - oz) * invz, tz2 = (node.maxz - oz) * invz;
+            tmin = std::max(tmin, std::min(tz1, tz2));
+            tmax = std::min(tmax, std::max(tz1, tz2));
+            if (tmax < std::max(0.05f, tmin) || tmin > best_t) continue;
+
             if (node.count > 0) {
-                for (std::size_t i = node.first; i < node.first + node.count; ++i) {
-                    double t = 0.0;
-                    if (ray_tri_hit(orig, dir, tris[i].a, tris[i].b, tris[i].c, 0.05, best_t, t)) {
+                const uint32_t end = node.first + node.count;
+                for (uint32_t i = node.first; i < end; ++i) {
+                    const TriF& tr = tris[i];
+                    const float px = diry * tr.e2z - dirz * tr.e2y;
+                    const float py = dirz * tr.e2x - dirx * tr.e2z;
+                    const float pz = dirx * tr.e2y - diry * tr.e2x;
+                    const float det = tr.e1x * px + tr.e1y * py + tr.e1z * pz;
+                    if (std::abs(det) < 1e-7f) continue;
+                    const float inv_det = 1.0f / det;
+                    const float tx = ox - tr.ax, ty = oy - tr.ay, tz = oz - tr.az;
+                    const float u = (tx * px + ty * py + tz * pz) * inv_det;
+                    if (u < -1e-4f || u > 1.0001f) continue;
+                    const float qx = ty * tr.e1z - tz * tr.e1y;
+                    const float qy = tz * tr.e1x - tx * tr.e1z;
+                    const float qz = tx * tr.e1y - ty * tr.e1x;
+                    const float v = (dirx * qx + diry * qy + dirz * qz) * inv_det;
+                    if (v < -1e-4f || u + v > 1.0001f) continue;
+                    const float t = (tr.e2x * qx + tr.e2y * qy + tr.e2z * qz) * inv_det;
+                    if (t >= 0.05f && t < best_t) {
                         best_t = t;
-                        hit = tris[i].obj_name;
+                        hit_obj = static_cast<int32_t>(tr.obj_idx);
                     }
                 }
             } else {
@@ -381,7 +492,7 @@ CameraOcclusion4WayReport analyze_camera_occlusion_4way(
                 if (node.right >= 0) stack.push_back(node.right);
             }
         }
-        return hit;
+        return hit_obj >= 0 ? obj_names[static_cast<std::size_t>(hit_obj)] : nullptr;
     };
 
     static constexpr std::array<btk::core::Vec3d, 4> kDirOffsets = {{
@@ -392,71 +503,107 @@ CameraOcclusion4WayReport analyze_camera_occlusion_4way(
     }};
     const double ray_r = 2.0 * opts.ball_ray_radius_scale; // 1.4u
 
+    struct PerSampleRes {
+        uint8_t clear_mask = 0;
+        uint8_t occ_dirs = 0;
+        bool lookahead_blocked = false;
+        std::string primary_occ;
+    };
+    std::vector<PerSampleRes> per_sample(samples.size());
+
+    auto eval_range = [&](std::size_t begin, std::size_t end) {
+        std::vector<int> stack;
+        stack.reserve(64);
+        for (std::size_t si = begin; si < end; ++si) {
+            const auto& s = samples[si];
+            const btk::core::Vec3d ball{s.position.x, s.position.y + 2.0, s.position.z};
+            int occ_dirs = 0;
+            uint8_t mask = 0;
+            std::string primary_occ;
+
+            for (int di = 0; di < 4; ++di) {
+                const btk::core::Vec3d cam{ball.x + kDirOffsets[di].x, ball.y + kDirOffsets[di].y, ball.z + kDirOffsets[di].z};
+                const double hl = std::hypot(kDirOffsets[di].x, kDirOffsets[di].z);
+                const btk::core::Vec3d rx{-kDirOffsets[di].z / hl * ray_r, 0.0, kDirOffsets[di].x / hl * ray_r};
+                const std::array<btk::core::Vec3d, 5> targets = {{
+                    ball,
+                    {ball.x + rx.x, ball.y, ball.z + rx.z},
+                    {ball.x - rx.x, ball.y, ball.z - rx.z},
+                    {ball.x, ball.y + ray_r, ball.z},
+                    {ball.x, ball.y - ray_r, ball.z},
+                }};
+                int blocked = 0;
+                bool center_blocked = false;
+                for (int r = 0; r < 5; ++r) {
+                    if (const std::string* h = cast_ray_any(cam, targets[r], opts.self_clearance, stack)) {
+                        ++blocked;
+                        if (r == 0) center_blocked = true;
+                        if (primary_occ.empty()) primary_occ = *h;
+                    }
+                }
+                const bool dir_occ = (static_cast<double>(blocked) / 5.0 >= opts.occluded_ray_fraction) ||
+                                     (center_blocked && blocked >= 2);
+                if (dir_occ) ++occ_dirs;
+                else mask |= static_cast<uint8_t>(1u << di);
+            }
+
+            bool la_blocked = false;
+            if (s.heading.has_value() && mask != 0) {
+                const btk::core::Vec3d ahead{
+                    ball.x + s.heading->x * opts.lookahead_distance,
+                    ball.y + s.slope * opts.lookahead_distance,
+                    ball.z + s.heading->y * opts.lookahead_distance};
+                bool any_clear_lookahead = false;
+                for (int di = 0; di < 4; ++di) {
+                    if (!(mask & (1u << di))) continue;
+                    const btk::core::Vec3d cam{ball.x + kDirOffsets[di].x, ball.y + kDirOffsets[di].y, ball.z + kDirOffsets[di].z};
+                    if (!cast_ray_any(cam, ahead, opts.self_clearance, stack)) {
+                        any_clear_lookahead = true;
+                        break;
+                    }
+                }
+                la_blocked = !any_clear_lookahead;
+            }
+            per_sample[si] = PerSampleRes{mask, static_cast<uint8_t>(occ_dirs), la_blocked, std::move(primary_occ)};
+        }
+    };
+
+    const unsigned hw = std::max(1u, std::thread::hardware_concurrency());
+    const unsigned n_threads = (samples.size() >= 256) ? std::min<unsigned>(4u, hw) : 1u;
+    if (n_threads <= 1) {
+        eval_range(0, samples.size());
+    } else {
+        std::vector<std::thread> workers;
+        workers.reserve(n_threads - 1);
+        const std::size_t chunk = (samples.size() + n_threads - 1) / n_threads;
+        for (unsigned t = 1; t < n_threads; ++t) {
+            const std::size_t b = std::min(samples.size(), static_cast<std::size_t>(t) * chunk);
+            const std::size_t e = std::min(samples.size(), b + chunk);
+            workers.emplace_back([&, b, e]() { eval_range(b, e); });
+        }
+        eval_range(0, std::min(samples.size(), chunk));
+        for (auto& w : workers) w.join();
+    }
+
     std::vector<uint8_t> clear_masks(samples.size(), 0);
     for (std::size_t si = 0; si < samples.size(); ++si) {
         const auto& s = samples[si];
-        const btk::core::Vec3d ball{s.position.x, s.position.y + 2.0, s.position.z};
-        int occ_dirs = 0;
-        std::string primary_occ;
-
-        for (int di = 0; di < 4; ++di) {
-            const btk::core::Vec3d cam{ball.x + kDirOffsets[di].x, ball.y + kDirOffsets[di].y, ball.z + kDirOffsets[di].z};
-            // Perpendicular right vector in XZ for 5-ray bundle
-            const double hl = std::hypot(kDirOffsets[di].x, kDirOffsets[di].z);
-            const btk::core::Vec3d rx{-kDirOffsets[di].z / hl * ray_r, 0.0, kDirOffsets[di].x / hl * ray_r};
-            const std::array<btk::core::Vec3d, 5> targets = {{
-                ball,
-                {ball.x + rx.x, ball.y, ball.z + rx.z},
-                {ball.x - rx.x, ball.y, ball.z - rx.z},
-                {ball.x, ball.y + ray_r, ball.z},
-                {ball.x, ball.y - ray_r, ball.z},
-            }};
-            int blocked = 0;
-            bool center_blocked = false;
-            for (int r = 0; r < 5; ++r) {
-                if (const std::string* h = cast_ray(cam, targets[r], opts.self_clearance)) {
-                    ++blocked;
-                    if (r == 0) center_blocked = true;
-                    if (primary_occ.empty()) primary_occ = *h;
-                }
-            }
-            const bool dir_occ = (static_cast<double>(blocked) / 5.0 >= opts.occluded_ray_fraction) ||
-                                 (center_blocked && blocked >= 2);
-            if (dir_occ) ++occ_dirs;
-            else clear_masks[si] |= static_cast<uint8_t>(1u << di);
-        }
-
-        if (occ_dirs == 4) {
+        const auto& ps = per_sample[si];
+        clear_masks[si] = ps.clear_mask;
+        if (ps.occ_dirs == 4) {
             ++rep.blind_spots;
             ++rep.occluded_samples;
             rep.blind_spot_positions.push_back(s.position);
-            rep.all_findings.push_back(CameraHotspot{"blind_spot", s.position, s.label, primary_occ, 1.0});
-        } else if (occ_dirs > 0) {
+            rep.all_findings.push_back(CameraHotspot{"blind_spot", s.position, s.label, ps.primary_occ, 1.0});
+        } else if (ps.occ_dirs > 0) {
             ++rep.occluded_samples;
             rep.partial_occlusion_positions.push_back(s.position);
             rep.all_findings.push_back(CameraHotspot{
-                "partial_occlusion", s.position, s.label, primary_occ, static_cast<double>(occ_dirs) / 4.0});
+                "partial_occlusion", s.position, s.label, ps.primary_occ, static_cast<double>(ps.occ_dirs) / 4.0});
         }
-
-        // Lookahead check when heading is known and at least one clear direction exists
-        if (s.heading.has_value() && clear_masks[si] != 0) {
-            const btk::core::Vec3d ahead{
-                ball.x + s.heading->x * opts.lookahead_distance,
-                ball.y + s.slope * opts.lookahead_distance,
-                ball.z + s.heading->y * opts.lookahead_distance};
-            bool any_clear_lookahead = false;
-            for (int di = 0; di < 4; ++di) {
-                if (!(clear_masks[si] & (1u << di))) continue;
-                const btk::core::Vec3d cam{ball.x + kDirOffsets[di].x, ball.y + kDirOffsets[di].y, ball.z + kDirOffsets[di].z};
-                if (!cast_ray(cam, ahead, opts.self_clearance)) {
-                    any_clear_lookahead = true;
-                    break;
-                }
-            }
-            if (!any_clear_lookahead) {
-                ++rep.lookahead_blocked_samples;
-                rep.all_findings.push_back(CameraHotspot{"lookahead_blocked", s.position, s.label, primary_occ, 1.0});
-            }
+        if (ps.lookahead_blocked) {
+            ++rep.lookahead_blocked_samples;
+            rep.all_findings.push_back(CameraHotspot{"lookahead_blocked", s.position, s.label, ps.primary_occ, 1.0});
         }
     }
 
