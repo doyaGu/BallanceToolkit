@@ -17,9 +17,46 @@ namespace {
 struct GlbMesh {
     std::string name;
     std::array<double, 4> rgba{0.7, 0.75, 0.8, 1.0};
-    std::vector<float> positions; // flat xyz
+    std::vector<float> positions; // flat xyz (glTF RH)
+    std::vector<float> normals;   // flat xyz (glTF RH, optional; computed if empty)
     std::vector<uint32_t> indices;
 };
+
+void compute_vertex_normals(GlbMesh& m) {
+    const std::size_t n_verts = m.positions.size() / 3;
+    if (m.normals.size() == m.positions.size()) return;
+    m.normals.assign(n_verts * 3, 0.0f);
+    for (std::size_t i = 0; i + 2 < m.indices.size(); i += 3) {
+        const uint32_t i0 = m.indices[i];
+        const uint32_t i1 = m.indices[i + 1];
+        const uint32_t i2 = m.indices[i + 2];
+        if (i0 >= n_verts || i1 >= n_verts || i2 >= n_verts) continue;
+        const float* p0 = m.positions.data() + i0 * 3;
+        const float* p1 = m.positions.data() + i1 * 3;
+        const float* p2 = m.positions.data() + i2 * 3;
+        const float ux = p1[0] - p0[0], uy = p1[1] - p0[1], uz = p1[2] - p0[2];
+        const float vx = p2[0] - p0[0], vy = p2[1] - p0[1], vz = p2[2] - p0[2];
+        const float nx = uy * vz - uz * vy;
+        const float ny = uz * vx - ux * vz;
+        const float nz = ux * vy - uy * vx;
+        for (uint32_t idx : {i0, i1, i2}) {
+            m.normals[idx * 3 + 0] += nx;
+            m.normals[idx * 3 + 1] += ny;
+            m.normals[idx * 3 + 2] += nz;
+        }
+    }
+    for (std::size_t i = 0; i < n_verts; ++i) {
+        float& nx = m.normals[i * 3 + 0];
+        float& ny = m.normals[i * 3 + 1];
+        float& nz = m.normals[i * 3 + 2];
+        const float len = std::sqrt(nx * nx + ny * ny + nz * nz);
+        if (len > 1e-6f) {
+            nx /= len; ny /= len; nz /= len;
+        } else {
+            nx = 0.0f; ny = 1.0f; nz = 0.0f;
+        }
+    }
+}
 
 void append_box_to_mesh(GlbMesh& m, const btk::core::Vec3d& lo, const btk::core::Vec3d& hi) {
     // Convert Virtools LH (x, y, z) to glTF RH (x, y, -z) with outward CCW winding.
@@ -62,8 +99,9 @@ void write_glb_file(const std::filesystem::path& out_path, const std::vector<Glb
     };
 
     for (std::size_t mi = 0; mi < meshes.size(); ++mi) {
-        const auto& m = meshes[mi];
+        GlbMesh m = meshes[mi];
         if (m.positions.empty() || m.indices.empty()) continue;
+        compute_vertex_normals(m);
 
         // Material
         const std::size_t mat_idx = yyjson_mut_arr_size(mats);
@@ -122,6 +160,30 @@ void write_glb_file(const std::filesystem::path& out_path, const std::vector<Glb
             yyjson_mut_arr_append(accs, ac);
         }
 
+        // Normals bufferView + accessor
+        pad4();
+        const std::size_t norm_off = bin.size();
+        const std::size_t norm_bytes = m.normals.size() * sizeof(float);
+        bin.resize(norm_off + norm_bytes);
+        std::memcpy(bin.data() + norm_off, m.normals.data(), norm_bytes);
+        const std::size_t norm_bv = yyjson_mut_arr_size(bvs);
+        {
+            yyjson_mut_val* bv = yyjson_mut_obj(jdoc.get());
+            yyjson_mut_obj_add_int(jdoc.get(), bv, "buffer", 0);
+            yyjson_mut_obj_add_uint(jdoc.get(), bv, "byteOffset", norm_off);
+            yyjson_mut_obj_add_uint(jdoc.get(), bv, "byteLength", norm_bytes);
+            yyjson_mut_arr_append(bvs, bv);
+        }
+        const std::size_t norm_acc = yyjson_mut_arr_size(accs);
+        {
+            yyjson_mut_val* ac = yyjson_mut_obj(jdoc.get());
+            yyjson_mut_obj_add_uint(jdoc.get(), ac, "bufferView", norm_bv);
+            yyjson_mut_obj_add_int(jdoc.get(), ac, "componentType", 5126); // FLOAT
+            yyjson_mut_obj_add_uint(jdoc.get(), ac, "count", m.normals.size() / 3);
+            yyjson_mut_obj_add_str(jdoc.get(), ac, "type", "VEC3");
+            yyjson_mut_arr_append(accs, ac);
+        }
+
         // Indices bufferView + accessor
         pad4();
         const std::size_t idx_off = bin.size();
@@ -154,6 +216,7 @@ void write_glb_file(const std::filesystem::path& out_path, const std::vector<Glb
             yyjson_mut_val* prim = yyjson_mut_obj(jdoc.get());
             yyjson_mut_val* attrs = yyjson_mut_obj(jdoc.get());
             yyjson_mut_obj_add_uint(jdoc.get(), attrs, "POSITION", pos_acc);
+            yyjson_mut_obj_add_uint(jdoc.get(), attrs, "NORMAL", norm_acc);
             yyjson_mut_obj_add_val(jdoc.get(), prim, "attributes", attrs);
             yyjson_mut_obj_add_uint(jdoc.get(), prim, "indices", idx_acc);
             yyjson_mut_obj_add_uint(jdoc.get(), prim, "material", mat_idx);
@@ -233,11 +296,40 @@ DiagnosticExportReport export_diagnostic_glb(
         const uint32_t base = static_cast<uint32_t>(level_mesh.positions.size() / 3);
         const auto& pos = obj.packed.positions;
         const std::size_t n_verts = pos.size() / 3;
+        const bool has_norm = obj.packed.normals.size() == pos.size();
         level_mesh.positions.reserve(level_mesh.positions.size() + pos.size());
+        level_mesh.normals.reserve(level_mesh.normals.size() + pos.size());
         for (std::size_t i = 0; i < n_verts; ++i) {
             level_mesh.positions.push_back(pos[i * 3 + 0]);
             level_mesh.positions.push_back(pos[i * 3 + 1]);
             level_mesh.positions.push_back(-pos[i * 3 + 2]);
+            if (has_norm) {
+                level_mesh.normals.push_back(obj.packed.normals[i * 3 + 0]);
+                level_mesh.normals.push_back(obj.packed.normals[i * 3 + 1]);
+                level_mesh.normals.push_back(-obj.packed.normals[i * 3 + 2]);
+            }
+        }
+        if (!has_norm) {
+            // Compute flat normals for this object's triangles so level_mesh.normals stays aligned
+            const std::size_t n_tris = n_verts / 3;
+            for (std::size_t t = 0; t < n_tris; ++t) {
+                const float* p0 = &level_mesh.positions[(base + t * 3 + 0) * 3];
+                const float* p1 = &level_mesh.positions[(base + t * 3 + 2) * 3];
+                const float* p2 = &level_mesh.positions[(base + t * 3 + 1) * 3];
+                const float ux = p1[0] - p0[0], uy = p1[1] - p0[1], uz = p1[2] - p0[2];
+                const float vx = p2[0] - p0[0], vy = p2[1] - p0[1], vz = p2[2] - p0[2];
+                float nx = uy * vz - uz * vy;
+                float ny = uz * vx - ux * vz;
+                float nz = ux * vy - uy * vx;
+                const float len = std::sqrt(nx * nx + ny * ny + nz * nz);
+                if (len > 1e-6f) { nx /= len; ny /= len; nz /= len; }
+                else { nx = 0.0f; ny = 1.0f; nz = 0.0f; }
+                for (int k = 0; k < 3; ++k) {
+                    level_mesh.normals.push_back(nx);
+                    level_mesh.normals.push_back(ny);
+                    level_mesh.normals.push_back(nz);
+                }
+            }
         }
         const uint32_t n_tris = static_cast<uint32_t>(n_verts / 3);
         for (uint32_t t = 0; t < n_tris; ++t) {
@@ -305,6 +397,119 @@ DiagnosticExportReport export_diagnostic_glb(
             rep.emitted_layers.push_back("shadow_chunks");
             rep.triangle_count += sc.indices.size() / 3;
             meshes.push_back(std::move(sc));
+        }
+    }
+
+    if (opts.layers.contains("passages") && opts.passages_json.has_value() &&
+        std::filesystem::is_regular_file(*opts.passages_json)) {
+        GlbMesh pg;
+        pg.name = "DIAG_Passages";
+        pg.rgba = {0.2, 0.85, 0.9, 0.30};
+        try {
+            auto doc = btk::core::JsonDoc::parse_file(*opts.passages_json);
+            yyjson_val* root = doc.root();
+            yyjson_val* arr = yyjson_is_arr(root) ? root : yyjson_obj_get(root, "passages");
+            if (!arr && yyjson_is_obj(root)) arr = yyjson_obj_get(root, "points");
+            if (yyjson_is_arr(arr)) {
+                std::size_t idx = 0, mx = 0;
+                yyjson_val* item = nullptr;
+                yyjson_arr_foreach(arr, idx, mx, item) {
+                    auto read_pt = [](yyjson_val* v) -> std::optional<btk::core::Vec3d> {
+                        if (yyjson_is_arr(v) && yyjson_arr_size(v) >= 3) {
+                            return btk::core::Vec3d{
+                                yyjson_get_num(yyjson_arr_get(v, 0)),
+                                yyjson_get_num(yyjson_arr_get(v, 1)),
+                                yyjson_get_num(yyjson_arr_get(v, 2))};
+                        }
+                        if (yyjson_is_obj(v)) {
+                            if (yyjson_val* at = yyjson_obj_get(v, "at"); yyjson_is_arr(at) && yyjson_arr_size(at) >= 3) {
+                                return btk::core::Vec3d{
+                                    yyjson_get_num(yyjson_arr_get(at, 0)),
+                                    yyjson_get_num(yyjson_arr_get(at, 1)),
+                                    yyjson_get_num(yyjson_arr_get(at, 2))};
+                            }
+                            if (yyjson_val* xv = yyjson_obj_get(v, "x")) {
+                                return btk::core::Vec3d{
+                                    yyjson_get_num(xv),
+                                    yyjson_get_num(yyjson_obj_get(v, "y")),
+                                    yyjson_get_num(yyjson_obj_get(v, "z"))};
+                            }
+                        }
+                        return std::nullopt;
+                    };
+                    if (auto pt = read_pt(item); pt.has_value()) {
+                        append_box_to_mesh(pg, {pt->x - 1.2, pt->y, pt->z - 1.2}, {pt->x + 1.2, pt->y + 2.4, pt->z + 1.2});
+                    } else if (yyjson_is_obj(item)) {
+                        if (yyjson_val* pts = yyjson_obj_get(item, "points"); yyjson_is_arr(pts)) {
+                            std::size_t pi = 0, pm = 0;
+                            yyjson_val* pv = nullptr;
+                            yyjson_arr_foreach(pts, pi, pm, pv) {
+                                if (auto pt2 = read_pt(pv); pt2.has_value()) {
+                                    append_box_to_mesh(pg, {pt2->x - 1.0, pt2->y, pt2->z - 1.0}, {pt2->x + 1.0, pt2->y + 2.0, pt2->z + 1.0});
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        } catch (...) {
+        }
+        if (!pg.indices.empty()) {
+            rep.emitted_layers.push_back("passages");
+            rep.triangle_count += pg.indices.size() / 3;
+            meshes.push_back(std::move(pg));
+        }
+    }
+
+    if (opts.layers.contains("anchors") && opts.anchors_json.has_value() &&
+        std::filesystem::is_regular_file(*opts.anchors_json)) {
+        GlbMesh an;
+        an.name = "DIAG_Anchors";
+        an.rgba = {0.85, 0.35, 0.95, 0.90};
+        try {
+            auto doc = btk::core::JsonDoc::parse_file(*opts.anchors_json);
+            yyjson_val* root = doc.root();
+            auto emit_anchor_val = [&](yyjson_val* v) {
+                if (yyjson_is_arr(v) && yyjson_arr_size(v) >= 3) {
+                    const double x = yyjson_get_num(yyjson_arr_get(v, 0));
+                    const double y = yyjson_get_num(yyjson_arr_get(v, 1));
+                    const double z = yyjson_get_num(yyjson_arr_get(v, 2));
+                    append_box_to_mesh(an, {x - 0.8, y - 0.8, z - 0.8}, {x + 0.8, y + 0.8, z + 0.8});
+                } else if (yyjson_is_obj(v)) {
+                    yyjson_val* at = yyjson_obj_get(v, "at");
+                    if (!at) at = yyjson_obj_get(v, "position");
+                    if (yyjson_is_arr(at) && yyjson_arr_size(at) >= 3) {
+                        const double x = yyjson_get_num(yyjson_arr_get(at, 0));
+                        const double y = yyjson_get_num(yyjson_arr_get(at, 1));
+                        const double z = yyjson_get_num(yyjson_arr_get(at, 2));
+                        append_box_to_mesh(an, {x - 0.8, y - 0.8, z - 0.8}, {x + 0.8, y + 0.8, z + 0.8});
+                    }
+                }
+            };
+            if (yyjson_is_obj(root)) {
+                yyjson_val* anchors = yyjson_obj_get(root, "anchors");
+                yyjson_val* target = anchors ? anchors : root;
+                if (yyjson_is_obj(target)) {
+                    std::size_t idx = 0, mx = 0;
+                    yyjson_val* k = nullptr;
+                    yyjson_val* v = nullptr;
+                    yyjson_obj_foreach(target, idx, mx, k, v) {
+                        emit_anchor_val(v);
+                    }
+                } else if (yyjson_is_arr(target)) {
+                    std::size_t idx = 0, mx = 0;
+                    yyjson_val* v = nullptr;
+                    yyjson_arr_foreach(target, idx, mx, v) {
+                        emit_anchor_val(v);
+                    }
+                }
+            }
+        } catch (...) {
+        }
+        if (!an.indices.empty()) {
+            rep.emitted_layers.push_back("anchors");
+            rep.triangle_count += an.indices.size() / 3;
+            meshes.push_back(std::move(an));
         }
     }
 

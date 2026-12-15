@@ -13,8 +13,10 @@
 namespace btk::view {
 
 struct DiagnosticExportOptions {
-    std::set<std::string> layers{"death_zones", "markers", "shadow_chunks"};
-    std::optional<std::filesystem::path> trace_csv; // Hard invariant: zero trace nodes if nullopt!
+    std::set<std::string> layers{"death_zones", "markers", "shadow_chunks", "passages", "anchors"};
+    std::optional<std::filesystem::path> trace_csv;     // Hard invariant: zero trace nodes if nullopt!
+    std::optional<std::filesystem::path> passages_json; // Optional route passages / route_points JSON
+    std::optional<std::filesystem::path> anchors_json;  // Optional gltf_anchors.json
 };
 
 struct DiagnosticExportReport {

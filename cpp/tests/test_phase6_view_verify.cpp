@@ -6,7 +6,10 @@
 #include "btk/verify/shadow_render.hpp"
 #include "btk/view/canvas.hpp"
 #include "btk/view/diagnostic_export.hpp"
+#include "btk/view/overlays.hpp"
+#include "btk/view/preview.hpp"
 #include "btk/view/render.hpp"
+#include "btk/view/web3d.hpp"
 
 #include <algorithm>
 #include <filesystem>
@@ -68,6 +71,68 @@ TEST_CASE("view::Canvas PNG round-trip, software 3D render, and GLB diagnostic e
     CHECK(rep.node_count >= 2);
     CHECK(rep.triangle_count >= 4);
     for (const auto& l : rep.emitted_layers) CHECK(l != "trace");
+
+    // Verify GLB includes NORMAL accessor and passages/anchors layers when provided
+    const auto passages_p = tmp / "passages.json";
+    const auto anchors_p = tmp / "anchors.json";
+    {
+        std::ofstream pf(passages_p);
+        pf << R"({"passages": [{"points": [[5, 0, 5], [15, 0, 15]]}]})";
+        std::ofstream af(anchors_p);
+        af << R"({"anchors": {"start": {"at": [2, 1, 2]}}})";
+    }
+    DiagnosticExportOptions full_opts;
+    full_opts.passages_json = passages_p;
+    full_opts.anchors_json = anchors_p;
+    const auto rep2 = export_diagnostic_glb(scene, tmp / "diag_full.glb", full_opts);
+    CHECK(std::find(rep2.emitted_layers.begin(), rep2.emitted_layers.end(), "passages") != rep2.emitted_layers.end());
+    CHECK(std::find(rep2.emitted_layers.begin(), rep2.emitted_layers.end(), "anchors") != rep2.emitted_layers.end());
+    {
+        std::ifstream gf(tmp / "diag_full.glb", std::ios::binary);
+        std::string gdata((std::istreambuf_iterator<char>(gf)), std::istreambuf_iterator<char>());
+        CHECK(gdata.find("\"NORMAL\"") != std::string::npos);
+    }
+
+    // web3d: build_web_scene produces /scene.json + /scene.bin matching view3d.js protocol
+    const auto web = build_web_scene(scene);
+    CHECK(web.triangle_count == 4);
+    CHECK(web.meta_json.find("\"format\":1") != std::string::npos);
+    CHECK(web.bin_bytes.size() == 4 * (9 + 9 + 6) * sizeof(float));
+
+    // overlays: trace_overlays, occlusion_overlays, mechanism_labels, draw_overlays
+    const auto tr_ov = trace_overlays({
+        TraceSample{0, {0.0, 0.0, 0.0}, 2.0},
+        TraceSample{50, {10.0, 0.0, 0.0}, 12.0},
+        TraceSample{100, {20.0, 0.0, 0.0}, 22.0},
+    });
+    CHECK(tr_ov.size() >= 3);
+    const auto occ_ov = occlusion_overlays({{5.0, 0.0, 5.0}, {6.0, 0.0, 5.5}}, {{15.0, 0.0, 15.0}});
+    CHECK(occ_ov.size() == 3); // 1 clustered partial dot + 1 blind dot + 1 BLIND text
+    auto scene_with_mech = scene;
+    btk::extract::SceneObject fan;
+    fan.name = "P_Modul_18_01";
+    fan.groups = {"Phys_Floors", "Sector_01"};
+    fan.visible = true;
+    fan.at = {10.0, 0.0, 10.0};
+    scene_with_mech.push_back(fan);
+    const auto [mech_ov, mech_counts] = mechanism_labels(scene_with_mech, {0.0, 20.0, 0.0, 20.0});
+    CHECK(mech_ov.size() == 1);
+    CHECK(mech_counts.at("P_Modul_18") == 1);
+
+    // render_review_bundle + render_camera_pov_sheet
+    PreviewBundleOptions pbo;
+    pbo.width = 160;
+    pbo.height = 120;
+    pbo.include_iso_4way = true;
+    pbo.blind_spot_points = {{10.0, 0.0, 10.0}};
+    const auto manifest = render_review_bundle(scene_with_mech, tmp / "review", pbo);
+    CHECK(std::filesystem::is_regular_file(manifest.manifest_path));
+    CHECK(manifest.files.contains("panorama"));
+    CHECK(manifest.files.contains("overview"));
+    CHECK(manifest.files.contains("iso_4way"));
+    const auto pov_path = render_camera_pov_sheet(
+        scene_with_mech, {10.0, 0.0, 10.0}, tmp / "pov.png", "TestHotspot", "blind_spot", {}, 120, 90);
+    CHECK(std::filesystem::is_regular_file(pov_path));
 
     std::filesystem::remove_all(tmp, ec);
 }

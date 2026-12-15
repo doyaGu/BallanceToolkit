@@ -3,11 +3,13 @@
 #include "btk/core/config.hpp"
 #include "btk/core/embedded_assets.hpp"
 #include "btk/core/json_util.hpp"
+#include "btk/core/jsonlines.hpp"
 #include "btk/core/libnmo_locator.hpp"
 #include "btk/core/version.hpp"
 #include "btk/extract/scene.hpp"
 #include "btk/route/layout.hpp"
 #include "btk/view/diagnostic_export.hpp"
+#include "btk/view/web3d.hpp"
 
 #include <httplib.h>
 
@@ -38,158 +40,42 @@ void handle_sigint(int) {
     g_stop_dev.store(true);
 }
 
-struct WebScenePayload {
-    std::string meta_json;
-    std::string bin_bytes;
+struct PieceMarker {
+    std::string pointer;
+    std::string label;
+    int line = 0;
 };
 
-int sector_of_obj(const btk::extract::SceneObject& obj) {
-    for (const auto& g : obj.groups) {
-        if (g.rfind("Sector_", 0) == 0) {
-            try { return std::stoi(g.substr(7)); } catch (...) {}
-        }
-    }
-    if (obj.name.size() >= 3 && obj.name[0] == 'A' &&
-        std::isdigit(static_cast<unsigned char>(obj.name[1]))) {
-        try { return std::stoi(obj.name.substr(1, 2)); } catch (...) {}
-    }
-    return 0;
-}
-
-std::array<double, 3> colour_for_obj(const btk::extract::SceneObject& obj) {
-    for (const auto& g : obj.groups) {
-        if (g == "Phys_FloorRails") return {0.72, 0.74, 0.78};
-        if (g == "Phys_FloorStopper") return {0.82, 0.62, 0.36};
-        if (g == "DepthTestCubes") return {0.85, 0.25, 0.25};
-    }
-    return {0.74, 0.68, 0.56};
-}
-
-/// Packs scene geometry into the exact `/scene.json` + `/scene.bin` binary layout expected by `view3d.js`.
-WebScenePayload build_web_scene(const std::vector<btk::extract::SceneObject>& scene) {
-    struct BatchData {
-        int sector = 0;
-        std::string material;
-        std::array<double, 3> colour{0.7, 0.7, 0.7};
-        std::vector<float> positions;
-        std::vector<float> normals;
-        std::vector<float> uvs;
-    };
-
-    std::map<std::pair<int, std::string>, BatchData> groups;
-    float min_p[3] = {1e30f, 1e30f, 1e30f};
-    float max_p[3] = {-1e30f, -1e30f, -1e30f};
-    bool has_bounds = false;
-
-    for (const auto& obj : scene) {
-        if (!obj.visible || obj.packed.empty() || obj.name.rfind("SkyLayer", 0) == 0) continue;
-        const int sec = sector_of_obj(obj);
-        const auto col = colour_for_obj(obj);
-        const std::string mat = obj.groups.empty() ? std::string("Default") : obj.groups.front();
-        auto& b = groups[{sec, mat}];
-        if (b.material.empty()) {
-            b.sector = sec;
-            b.material = mat;
-            b.colour = col;
-        }
-        const auto& pos = obj.packed.positions;
-        const std::size_t n_tris = pos.size() / 9;
-        const bool has_norm = obj.packed.normals.size() == pos.size();
-        const bool has_uv = obj.packed.uvs.size() == n_tris * 6;
-
-        b.positions.insert(b.positions.end(), pos.begin(), pos.end());
-        for (std::size_t t = 0; t < n_tris; ++t) {
-            const float* p = pos.data() + t * 9;
-            for (int c = 0; c < 3; ++c) {
-                min_p[0] = std::min(min_p[0], p[c * 3 + 0]);
-                min_p[1] = std::min(min_p[1], p[c * 3 + 1]);
-                min_p[2] = std::min(min_p[2], p[c * 3 + 2]);
-                max_p[0] = std::max(max_p[0], p[c * 3 + 0]);
-                max_p[1] = std::max(max_p[1], p[c * 3 + 1]);
-                max_p[2] = std::max(max_p[2], p[c * 3 + 2]);
-            }
-            has_bounds = true;
-            if (has_norm) {
-                const float* n = obj.packed.normals.data() + t * 9;
-                b.normals.insert(b.normals.end(), n, n + 9);
-            } else {
-                const float ux = p[3] - p[0], uy = p[4] - p[1], uz = p[5] - p[2];
-                const float vx = p[6] - p[0], vy = p[7] - p[1], vz = p[8] - p[2];
-                float nx = uy * vz - uz * vy;
-                float ny = uz * vx - ux * vz;
-                float nz = ux * vy - uy * vx;
-                const float len = std::sqrt(nx * nx + ny * ny + nz * nz);
-                if (len > 1e-6f) { nx /= len; ny /= len; nz /= len; }
-                for (int c = 0; c < 3; ++c) {
-                    b.normals.push_back(nx); b.normals.push_back(ny); b.normals.push_back(nz);
-                }
-            }
-            if (has_uv) {
-                const float* uv = obj.packed.uvs.data() + t * 6;
-                b.uvs.insert(b.uvs.end(), uv, uv + 6);
-            } else {
-                for (int k = 0; k < 6; ++k) b.uvs.push_back(0.0f);
+std::vector<PieceMarker> collect_piece_markers(const std::filesystem::path& route_path) {
+    std::vector<PieceMarker> out;
+    try {
+        std::string text = read_text_file(route_path);
+        auto line_map = btk::core::json_pointer_lines(text);
+        auto doc = btk::core::JsonDoc::parse(text);
+        yyjson_val* root = doc.root();
+        yyjson_val* sectors = yyjson_is_obj(root) ? yyjson_obj_get(root, "sectors") : nullptr;
+        if (!yyjson_is_arr(sectors)) return out;
+        std::size_t si = 0, sm = 0;
+        yyjson_val* sec = nullptr;
+        yyjson_arr_foreach(sectors, si, sm, sec) {
+            yyjson_val* pieces = yyjson_is_obj(sec) ? yyjson_obj_get(sec, "pieces") : nullptr;
+            if (!yyjson_is_arr(pieces)) continue;
+            std::size_t pi = 0, pm = 0;
+            yyjson_val* pc = nullptr;
+            yyjson_arr_foreach(pieces, pi, pm, pc) {
+                std::string ptr = "/sectors/" + std::to_string(si) + "/pieces/" + std::to_string(pi);
+                PieceMarker m;
+                m.pointer = ptr;
+                if (auto it = line_map.find(ptr); it != line_map.end()) m.line = it->second;
+                std::string kind(btk::core::json_str(pc, "kind").value_or(""));
+                std::string name(btk::core::json_str(pc, "name").value_or(""));
+                m.label = name.empty() ? kind : (name + " (" + kind + ")");
+                out.push_back(std::move(m));
             }
         }
+    } catch (...) {
     }
-
-    std::vector<float> all_pos, all_norm, all_uv;
-    btk::core::JsonMutDoc jdoc;
-    yyjson_mut_val* root = yyjson_mut_obj(jdoc.get());
-    yyjson_mut_doc_set_root(jdoc.get(), root);
-    yyjson_mut_val* batches = yyjson_mut_arr(jdoc.get());
-
-    std::size_t first = 0;
-    for (const auto& [_, b] : groups) {
-        const std::size_t count = b.positions.size() / 9;
-        if (count == 0) continue;
-        all_pos.insert(all_pos.end(), b.positions.begin(), b.positions.end());
-        all_norm.insert(all_norm.end(), b.normals.begin(), b.normals.end());
-        all_uv.insert(all_uv.end(), b.uvs.begin(), b.uvs.end());
-
-        yyjson_mut_val* bo = yyjson_mut_obj(jdoc.get());
-        yyjson_mut_obj_add_int(jdoc.get(), bo, "sector", b.sector);
-        yyjson_mut_obj_add_strcpy(jdoc.get(), bo, "material", b.material.c_str());
-        yyjson_mut_obj_add_null(jdoc.get(), bo, "texture");
-        yyjson_mut_val* col = yyjson_mut_arr(jdoc.get());
-        yyjson_mut_arr_add_real(jdoc.get(), col, b.colour[0]);
-        yyjson_mut_arr_add_real(jdoc.get(), col, b.colour[1]);
-        yyjson_mut_arr_add_real(jdoc.get(), col, b.colour[2]);
-        yyjson_mut_obj_add_val(jdoc.get(), bo, "colour", col);
-        yyjson_mut_obj_add_real(jdoc.get(), bo, "ambient", 0.45);
-        yyjson_mut_obj_add_real(jdoc.get(), bo, "diffuse", 0.65);
-        yyjson_mut_obj_add_real(jdoc.get(), bo, "specular", 0.15);
-        yyjson_mut_obj_add_real(jdoc.get(), bo, "shininess", 16.0);
-        yyjson_mut_obj_add_bool(jdoc.get(), bo, "blend", false);
-        yyjson_mut_obj_add_uint(jdoc.get(), bo, "first", first);
-        yyjson_mut_obj_add_uint(jdoc.get(), bo, "count", count);
-        yyjson_mut_arr_append(batches, bo);
-        first += count;
-    }
-
-    yyjson_mut_obj_add_int(jdoc.get(), root, "format", 1);
-    yyjson_mut_obj_add_uint(jdoc.get(), root, "triangles", first);
-    yyjson_mut_val* bnds = yyjson_mut_arr(jdoc.get());
-    yyjson_mut_val* lo = yyjson_mut_arr(jdoc.get());
-    yyjson_mut_val* hi = yyjson_mut_arr(jdoc.get());
-    for (int i = 0; i < 3; ++i) {
-        yyjson_mut_arr_add_real(jdoc.get(), lo, has_bounds ? min_p[i] : 0.0);
-        yyjson_mut_arr_add_real(jdoc.get(), hi, has_bounds ? max_p[i] : 0.0);
-    }
-    yyjson_mut_arr_append(bnds, lo);
-    yyjson_mut_arr_append(bnds, hi);
-    yyjson_mut_obj_add_val(jdoc.get(), root, "bounds", bnds);
-    yyjson_mut_obj_add_val(jdoc.get(), root, "batches", batches);
-
-    const std::size_t bytes_pos = all_pos.size() * sizeof(float);
-    const std::size_t bytes_norm = all_norm.size() * sizeof(float);
-    const std::size_t bytes_uv = all_uv.size() * sizeof(float);
-    std::string bin(bytes_pos + bytes_norm + bytes_uv, '\0');
-    if (bytes_pos) std::memcpy(bin.data(), all_pos.data(), bytes_pos);
-    if (bytes_norm) std::memcpy(bin.data() + bytes_pos, all_norm.data(), bytes_norm);
-    if (bytes_uv) std::memcpy(bin.data() + bytes_pos + bytes_norm, all_uv.data(), bytes_uv);
-
-    return WebScenePayload{jdoc.dump(false), std::move(bin)};
+    return out;
 }
 
 int cmd_config(const std::vector<std::string>& raw) {
@@ -365,8 +251,10 @@ int cmd_dev(const std::vector<std::string>& raw) {
         std::string error;
         std::vector<std::string> lines;
         std::vector<std::string> warnings;
+        std::vector<PieceMarker> pieces;
         std::string scene_json;
         std::string scene_bin;
+        std::map<std::string, std::string> textures_png;
         std::string glb_bytes;
     };
     auto live = std::make_shared<LiveState>();
@@ -376,11 +264,13 @@ int cmd_dev(const std::vector<std::string>& raw) {
         std::filesystem::path scene_src = target;
         std::vector<std::string> warnings;
         std::vector<std::string> lines;
+        std::vector<PieceMarker> pieces;
         std::string err;
-        WebScenePayload web;
+        btk::view::WebScene web;
         std::string glb;
         try {
             if (watch_route.has_value()) {
+                pieces = collect_piece_markers(*watch_route);
                 btk::route::BuildRouteOptions opts;
                 opts.name = live->name;
                 auto built = btk::route::build_route_file(*watch_route, build_dir / "project", opts);
@@ -394,7 +284,9 @@ int cmd_dev(const std::vector<std::string>& raw) {
                 lines.push_back("loaded " + scene_src.string());
             }
             auto scene = btk::extract::load_scene(scene_src, nmo, true);
-            web = build_web_scene(scene);
+            std::optional<std::filesystem::path> tex_dir;
+            if (game.has_value()) tex_dir = *game / "Textures";
+            web = btk::view::build_web_scene(scene, tex_dir);
             std::filesystem::path glb_path = build_dir / "live.glb";
             btk::view::export_diagnostic_glb(scene, glb_path);
             glb = read_text_file(glb_path);
@@ -408,8 +300,10 @@ int cmd_dev(const std::vector<std::string>& raw) {
             live->error.clear();
             live->lines = std::move(lines);
             live->warnings = std::move(warnings);
+            live->pieces = std::move(pieces);
             live->scene_json = std::move(web.meta_json);
             live->scene_bin = std::move(web.bin_bytes);
+            live->textures_png = std::move(web.textures_png);
             live->glb_bytes = std::move(glb);
             live->scene_rev++;
         } else {
@@ -452,6 +346,17 @@ int cmd_dev(const std::vector<std::string>& raw) {
         std::lock_guard<std::mutex> lock(live->mu);
         res.set_content(live->scene_bin, "application/octet-stream");
     });
+    svr.Get(R"(/texture/(.+)\.png)", [live](const httplib::Request& req, httplib::Response& res) {
+        std::lock_guard<std::mutex> lock(live->mu);
+        const std::string key = req.matches[1];
+        auto it = live->textures_png.find(key);
+        if (it == live->textures_png.end()) {
+            res.status = 404;
+            res.set_content("texture not found", "text/plain");
+            return;
+        }
+        res.set_content(it->second, "image/png");
+    });
     svr.Get("/path.json", [](const httplib::Request&, httplib::Response& res) {
         res.set_content("[]", "application/json");
     });
@@ -479,7 +384,16 @@ int cmd_dev(const std::vector<std::string>& raw) {
             yyjson_mut_obj_add_null(doc.get(), root, "route");
         }
         yyjson_mut_obj_add_int(doc.get(), root, "scene", live->scene_rev);
-        yyjson_mut_obj_add_val(doc.get(), root, "pieces", yyjson_mut_arr(doc.get()));
+        yyjson_mut_val* parr = yyjson_mut_arr(doc.get());
+        for (const auto& pm : live->pieces) {
+            yyjson_mut_val* po = yyjson_mut_obj(doc.get());
+            yyjson_mut_obj_add_strcpy(doc.get(), po, "pointer", pm.pointer.c_str());
+            yyjson_mut_obj_add_strcpy(doc.get(), po, "label", pm.label.c_str());
+            if (pm.line > 0) yyjson_mut_obj_add_int(doc.get(), po, "line", pm.line);
+            else yyjson_mut_obj_add_null(doc.get(), po, "line");
+            yyjson_mut_arr_add_val(parr, po);
+        }
+        yyjson_mut_obj_add_val(doc.get(), root, "pieces", parr);
         yyjson_mut_obj_add_null(doc.get(), root, "trial");
         yyjson_mut_val* larr = yyjson_mut_arr(doc.get());
         for (const auto& l : live->lines) yyjson_mut_arr_add_strcpy(doc.get(), larr, l.c_str());
