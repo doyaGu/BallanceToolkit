@@ -1,0 +1,24 @@
+add_executable(ballance
+    src/main.cpp
+    src/cli_common.cpp
+    src/cmd_build_plan.cpp
+    src/cmd_play_verify.cpp
+    src/cmd_tools_dev.cpp
+)
+
+target_link_libraries(ballance
+    PRIVATE
+        btk_build_options
+        btk::core
+        btk::game
+        btk::kit
+        btk::runtime
+        btk::extract
+        btk::view
+        btk::route
+        btk::rooms
+        btk::plan
+        btk::autoplay
+        btk::verify
+        httplib::httplib
+)
