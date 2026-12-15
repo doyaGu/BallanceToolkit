@@ -20,6 +20,9 @@ nanobind_add_module(_btk_native
 target_link_libraries(_btk_native
     PRIVATE
         btk_build_options
+        btk::extract
+        btk::view
+        btk::rooms
         btk::plan
         btk::verify
 )

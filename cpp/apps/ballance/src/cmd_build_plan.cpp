@@ -2,6 +2,7 @@
 
 #include "btk/core/embedded_assets.hpp"
 #include "btk/core/json_util.hpp"
+#include "btk/extract/release.hpp"
 #include "btk/extract/scene.hpp"
 #include "btk/game/catalog.hpp"
 #include "btk/plan/archetypes.hpp"
@@ -234,25 +235,30 @@ int cmd_build(const std::vector<std::string>& raw) {
 }
 
 int cmd_pack(const std::vector<std::string>& raw) {
-    auto args = parse_args(raw, {"--json"}, {{"-o", "--out"}});
+    auto args = parse_args(
+        raw,
+        {"--json", "--strict", "--no-check", "--no-optimize"},
+        {{"-o", "--out"}});
     const std::filesystem::path folder = args.require_positional(0, "project_dir");
     const std::filesystem::path out_nmo = args.require_value("--out");
-    const int compress = args.get_int("--compress", 9);
+
+    btk::extract::ReleasePackOptions opts;
+    opts.compress = args.get_int("--compress", 9);
+    opts.optimize = !args.has_flag("--no-optimize");
+    opts.check = !args.has_flag("--no-check");
+    opts.strict = args.has_flag("--strict");
 
     auto nmo = resolve_nmo(args);
-    std::size_t size_bytes = pack_project_dir(nmo, folder, out_nmo, compress);
+    auto res = btk::extract::pack_release(folder, out_nmo, nmo, opts);
 
     if (args.has_flag("--json")) {
-        btk::core::JsonMutDoc doc;
-        yyjson_mut_val* root = yyjson_mut_obj(doc.get());
-        yyjson_mut_doc_set_root(doc.get(), root);
-        auto out_str = std::filesystem::weakly_canonical(out_nmo).string();
-        yyjson_mut_obj_add_strcpy(doc.get(), root, "output", out_str.c_str());
-        yyjson_mut_obj_add_uint(doc.get(), root, "size_bytes", size_bytes);
-        yyjson_mut_obj_add_int(doc.get(), root, "compress", compress);
-        std::cout << doc.dump(true) << "\n";
+        std::cout << res.to_json(true) << "\n";
     } else {
-        std::cout << "packed " << out_nmo.string() << " (" << size_bytes << " B)\n";
+        std::cout << "packed " << res.output.string() << " (" << res.size_bytes << " B";
+        if (res.checked) {
+            std::cout << ", errors=" << res.errors << ", warnings=" << res.warnings;
+        }
+        std::cout << ")\n";
     }
     return 0;
 }
@@ -531,9 +537,9 @@ void register_build_plan_commands(std::vector<CommandSpec>& out) {
     });
     out.push_back(CommandSpec{
         "pack",
-        "Pack a built level project directory into a .nmo via libnmo",
-        "ballance pack <project_dir> -o <out.nmo> [--compress 9] [--nmo PATH] [--json]",
-        {"-o", "--out", "--compress", "--nmo", "--json"},
+        "Pack a built level project directory into a validated release .nmo",
+        "ballance pack <project_dir> -o <out.nmo> [--compress 9] [--strict] [--no-check] [--no-optimize] [--nmo PATH] [--json]",
+        {"-o", "--out", "--compress", "--strict", "--no-check", "--no-optimize", "--nmo", "--json"},
         cmd_pack,
     });
     out.push_back(CommandSpec{

@@ -43,6 +43,7 @@ int main(int argc, char** argv) {
         std::vector<btk::cli::CommandSpec> commands;
         btk::cli::register_build_plan_commands(commands);
         btk::cli::register_play_verify_commands(commands);
+        btk::cli::register_studio_extra_commands(commands);
         btk::cli::register_tools_dev_commands(commands, commands);
 
         if (argc < 2) {

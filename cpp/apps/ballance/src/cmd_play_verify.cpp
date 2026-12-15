@@ -4,12 +4,15 @@
 #include "btk/autoplay/refine.hpp"
 #include "btk/autoplay/solve.hpp"
 #include "btk/core/json_util.hpp"
+#include "btk/extract/check.hpp"
 #include "btk/extract/scene.hpp"
+#include "btk/extract/summary.hpp"
 #include "btk/verify/camera_occlusion.hpp"
 #include "btk/verify/compare.hpp"
 #include "btk/verify/report.hpp"
 #include "btk/verify/shadow_render.hpp"
 #include "btk/view/diagnostic_export.hpp"
+#include "btk/view/preview.hpp"
 #include "btk/view/render.hpp"
 
 #include <algorithm>
@@ -317,21 +320,45 @@ int cmd_summary(const std::vector<std::string>& raw) {
     return 0;
 }
 
-int cmd_compare(const std::vector<std::string>& raw) {
+int cmd_info(const std::vector<std::string>& raw) {
     auto args = parse_args(raw, {"--json"});
+    const auto game = resolve_game(args);
+    const auto level = resolve_level(args.require_positional(0, "level"), game);
+    if (std::filesystem::is_directory(level.path)) {
+        return cmd_summary(raw);
+    }
+    auto nmo = resolve_nmo(args);
+    auto sum = btk::extract::summarize_level(level.path, nmo, game);
+    if (args.has_flag("--json")) {
+        std::cout << sum.to_json(true) << "\n";
+    } else {
+        for (const auto& line : sum.summary_lines(args.get("--ball"))) {
+            std::cout << line << "\n";
+        }
+    }
+    return 0;
+}
+
+int cmd_compare(const std::vector<std::string>& raw) {
+    auto args = parse_args(raw, {"--json", "--raw"});
     const auto game = resolve_game(args);
     const auto a = resolve_level(args.require_positional(0, "expected"), game);
     const auto b = resolve_level(args.require_positional(1, "actual"), game);
     const double tol = args.get_double("--tol", 1e-4);
 
     auto nmo = resolve_nmo(args);
-    auto rep = btk::verify::compare_nmo_files(nmo, a.path, b.path, tol);
+    auto scene_a = btk::extract::load_scene(a.path, nmo, true);
+    auto scene_b = btk::extract::load_scene(b.path, nmo, true);
+    auto snap_a = btk::verify::snapshot_scene(scene_a, a.path.string());
+    auto snap_b = btk::verify::snapshot_scene(scene_b, b.path.string());
+    auto rep = btk::verify::compare_snapshots(snap_a, snap_b, tol);
+
     if (args.has_flag("--json")) {
         std::cout << rep.to_json(true) << "\n";
     } else if (rep.identical) {
         std::cout << "compare: MATCH (" << a.path.filename().string()
                   << " == " << b.path.filename().string() << ")\n";
-    } else {
+    } else if (args.has_flag("--raw")) {
         std::cout << "compare: DIFF (only_in_a=" << rep.only_in_a.size()
                   << ", only_in_b=" << rep.only_in_b.size()
                   << ", modified=" << rep.modified.size() << ")\n";
@@ -339,6 +366,11 @@ int cmd_compare(const std::vector<std::string>& raw) {
             std::cout << "  modified " << m.name
                       << " (pos_diff=" << m.position_diff
                       << ", geom=" << (m.geometry_changed ? "yes" : "no") << ")\n";
+        }
+    } else {
+        auto changes = btk::verify::describe_changes(snap_a, snap_b, rep);
+        for (const auto& line : btk::verify::format_change_lines(changes)) {
+            std::cout << line << "\n";
         }
     }
     return rep.identical ? 0 : 1;
@@ -369,53 +401,93 @@ int cmd_shadow_check(const std::vector<std::string>& raw) {
 }
 
 int cmd_camera(const std::vector<std::string>& raw) {
-    auto args = parse_args(raw, {"--json"});
+    auto args = parse_args(raw, {"--json", "--strict"});
     const auto game = resolve_game(args);
     const auto level = resolve_level(args.require_positional(0, "level"), game);
-    const double margin = args.get_double("--margin", 2.2);
-    const double max_occ = args.get_double("--max-occluded", 0.05);
 
     auto nmo = resolve_nmo(args);
     auto scene = btk::extract::load_scene(level.path, nmo, true);
 
-    // Retail Ballance 4-way camera offsets (+22 horizontal, +35 vertical; matching camera_occlusion.py)
-    constexpr std::array<btk::core::Vec3d, 4> kRetailCamOffsets = {{
-        {22.0, 35.0, 0.0},
-        {-22.0, 35.0, 0.0},
-        {0.0, 35.0, 22.0},
-        {0.0, 35.0, -22.0},
-    }};
-    std::vector<btk::verify::CameraSample> samples;
     if (auto trace_p = args.get("--trace"); trace_p.has_value()) {
+        const double margin = args.get_double("--margin", 2.2);
+        const double max_occ = args.get_double("--max-occluded", 0.05);
+        std::vector<btk::verify::CameraSample> samples;
         auto places = btk::autoplay::parse_trace_places(*trace_p);
         for (const auto& [frame, pos] : places) {
             const btk::core::Vec3d cam{pos.x + 22.0, pos.y + 35.0, pos.z};
             samples.push_back(btk::verify::CameraSample{pos, cam, frame});
         }
-    } else {
-        int idx = 0;
-        for (const auto& obj : scene) {
-            if (obj.name.rfind("PS_", 0) == 0 || obj.name.rfind("PC_", 0) == 0 ||
-                obj.name.rfind("PE_", 0) == 0) {
-                const btk::core::Vec3d pos{obj.at.x, obj.at.y + 1.5, obj.at.z};
-                for (const auto& off : kRetailCamOffsets) {
-                    const btk::core::Vec3d cam{pos.x + off.x, pos.y + off.y, pos.z + off.z};
-                    samples.push_back(btk::verify::CameraSample{pos, cam, idx++});
-                }
-            }
+        auto rep = btk::verify::analyze_camera_occlusion(scene, samples, margin, max_occ);
+        if (args.has_flag("--json")) {
+            std::cout << rep.to_json(true) << "\n";
+        } else {
+            std::cout << "camera: " << rep.status
+                      << " (" << rep.occluded_samples << "/" << rep.total_samples
+                      << " occluded, " << std::fixed << std::setprecision(1)
+                      << (rep.occluded_fraction * 100.0) << "%)\n";
+        }
+        return rep.status == "passed" ? 0 : 1;
+    }
+
+    btk::verify::CameraOcclusion4WayOptions opts;
+    opts.sample_step = args.get_double("--step", 2.5);
+    opts.strict = args.has_flag("--strict");
+    auto rep = btk::verify::analyze_camera_occlusion_4way(scene, {}, opts);
+    auto hotspots = btk::verify::hotspot_points(rep, 3);
+
+    if (auto pov_dir = args.get("--pov-out"); pov_dir.has_value()) {
+        std::filesystem::create_directories(*pov_dir);
+        for (std::size_t i = 0; i < hotspots.size(); ++i) {
+            const auto& h = hotspots[i];
+            std::filesystem::path out_png =
+                std::filesystem::path(*pov_dir) / ("hotspot_" + std::to_string(i + 1) + ".png");
+            btk::view::render_camera_pov_sheet(scene, h.position, out_png, h.label, h.kind);
         }
     }
 
-    auto rep = btk::verify::analyze_camera_occlusion(scene, samples, margin, max_occ);
     if (args.has_flag("--json")) {
         std::cout << rep.to_json(true) << "\n";
     } else {
         std::cout << "camera: " << rep.status
-                  << " (" << rep.occluded_samples << "/" << rep.total_samples
-                  << " occluded, " << std::fixed << std::setprecision(1)
-                  << (rep.occluded_fraction * 100.0) << "%)\n";
+                  << " (samples=" << rep.samples_tested
+                  << ", occluded=" << rep.occluded_samples
+                  << ", blind_spots=" << rep.blind_spots
+                  << ", forced_switches=" << rep.forced_switches
+                  << ", min_switches=" << rep.min_switches << ")\n";
+        for (const auto& h : hotspots) {
+            std::cout << "  [" << h.kind << "] (" << h.position.x << ", "
+                      << h.position.y << ", " << h.position.z << ") "
+                      << h.primary_occluder << "\n";
+        }
     }
-    return rep.status == "passed" ? 0 : 1;
+    return rep.status == "failed" ? 1 : 0;
+}
+
+int cmd_verify(const std::vector<std::string>& raw);
+
+int cmd_check(const std::vector<std::string>& raw) {
+    auto args = parse_args(raw, {"--json", "--strict"});
+    const auto game = resolve_game(args);
+    const auto level = resolve_level(args.require_positional(0, "level"), game);
+    if (std::filesystem::is_directory(level.path)) {
+        return cmd_verify(raw);
+    }
+    auto nmo = resolve_nmo(args);
+    auto rep = btk::extract::check_level(level.path, nmo);
+    const int errs = rep.count("error");
+    const int warns = rep.count("warning");
+    const int infos = rep.count("info");
+    if (args.has_flag("--json")) {
+        std::cout << rep.to_json(level.path, true) << "\n";
+    } else {
+        std::cout << "check: " << level.path.filename().string()
+                  << " (errors=" << errs << ", warnings=" << warns << ", info=" << infos << ")\n";
+        for (const auto& item : rep.items) {
+            std::cout << "  [" << item.severity << "] " << item.code << ": " << item.message << "\n";
+        }
+    }
+    if (errs > 0 || (args.has_flag("--strict") && warns > 0)) return 1;
+    return 0;
 }
 
 int cmd_verify(const std::vector<std::string>& raw) {
@@ -474,34 +546,33 @@ int cmd_fuzz(const std::vector<std::string>& raw) {
 }
 
 int cmd_preview(const std::vector<std::string>& raw) {
-    auto args = parse_args(raw, {"--json"}, {{"-o", "--out"}});
+    auto args = parse_args(raw, {"--json", "--iso-4way", "--no-overview"}, {{"-o", "--out"}});
     const auto game = resolve_game(args);
     const auto level = resolve_level(args.require_positional(0, "level"), game);
     const std::filesystem::path out_dir = args.require_value("--out");
 
-    btk::view::RenderOptions ropts;
-    ropts.width = args.get_int("--width", 800);
-    ropts.height = args.get_int("--height", 600);
+    btk::view::PreviewBundleOptions popts;
+    popts.width = args.get_int("--width", 1280);
+    popts.height = args.get_int("--height", 720);
+    popts.yaw = args.get_double("--yaw", 35.0);
+    popts.pitch = args.get_double("--pitch", 38.0);
+    popts.include_overview = !args.has_flag("--no-overview");
+    popts.include_iso_4way = args.has_flag("--iso-4way");
+    if (auto tr = args.get("--trace"); tr.has_value()) {
+        popts.trace_csv = std::filesystem::path(*tr);
+    }
 
     auto nmo = resolve_nmo(args);
     auto scene = btk::extract::load_scene(level.path, nmo, true);
-    auto files = btk::view::render_preview_bundle(scene, out_dir, ropts);
+    auto manifest = btk::view::render_review_bundle(scene, out_dir, popts);
 
     if (args.has_flag("--json")) {
-        btk::core::JsonMutDoc doc;
-        yyjson_mut_val* root = yyjson_mut_obj(doc.get());
-        yyjson_mut_doc_set_root(doc.get(), root);
-        yyjson_mut_val* arr = yyjson_mut_arr(doc.get());
-        for (const auto& f : files) {
-            auto fs = f.string();
-            yyjson_mut_arr_add_strcpy(doc.get(), arr, fs.c_str());
-        }
-        yyjson_mut_obj_add_val(doc.get(), root, "files", arr);
-        std::cout << doc.dump(true) << "\n";
+        std::cout << manifest.to_json(true) << "\n";
     } else {
-        for (const auto& f : files) {
-            std::cout << "rendered " << f.string() << "\n";
+        for (const auto& [kind, path] : manifest.files) {
+            std::cout << "rendered " << kind << ": " << path.string() << "\n";
         }
+        std::cout << "manifest: " << manifest.manifest_path.string() << "\n";
     }
     return 0;
 }
@@ -578,16 +649,16 @@ void register_play_verify_commands(std::vector<CommandSpec>& out) {
     });
     out.push_back(CommandSpec{
         "info",
-        "Alias for summary",
-        "ballance info <level|1..13> [--game DIR] [--nmo PATH] [--json]",
-        {"--game", "--nmo", "--json"},
-        cmd_summary,
+        "Summarize level sectors, markers, elements, physics, textures, and structural issues",
+        "ballance info <level|1..13> [--ball Wood] [--game DIR] [--nmo PATH] [--json]",
+        {"--ball", "--game", "--nmo", "--json"},
+        cmd_info,
     });
     out.push_back(CommandSpec{
         "compare",
-        "Losslessly compare two .nmo levels or built project directories via SHA-256 geometry digests",
-        "ballance compare <expected> <actual> [--game DIR] [--nmo PATH] [--tol 1e-4] [--json]",
-        {"--game", "--nmo", "--tol", "--json"},
+        "Compare two levels with human-friendly rename/move/reshape summaries or raw geometry diffs",
+        "ballance compare <expected> <actual> [--raw] [--game DIR] [--nmo PATH] [--tol 1e-4] [--json]",
+        {"--raw", "--game", "--nmo", "--tol", "--json"},
         cmd_compare,
     });
     out.push_back(CommandSpec{
@@ -599,24 +670,24 @@ void register_play_verify_commands(std::vector<CommandSpec>& out) {
     });
     out.push_back(CommandSpec{
         "camera",
-        "Check camera sightlines for occlusion along a trace CSV or level markers",
-        "ballance camera <level|1..13> [--trace trace.csv] [--margin 2.2] [--max-occluded 0.05] [--game DIR] [--nmo PATH] [--json]",
-        {"--trace", "--margin", "--max-occluded", "--game", "--nmo", "--json"},
+        "Run 4-way overhead camera occlusion analysis or trace sightline checks with optional POV sheets",
+        "ballance camera <level|1..13> [--trace trace.csv] [--step 2.5] [--strict] [--pov-out DIR] [--margin 2.2] [--max-occluded 0.05] [--game DIR] [--nmo PATH] [--json]",
+        {"--trace", "--step", "--strict", "--pov-out", "--margin", "--max-occluded", "--game", "--nmo", "--json"},
         cmd_camera,
     });
     out.push_back(CommandSpec{
         "verify",
-        "Run verification gates (scene load, shadow audit, optional live solve + replay)",
+        "Run verification gates (scene load, geometry, shadow audit, 4-way camera, optional live solve + replay)",
         "ballance verify <level|1..13> [--play] [-w 4] [--game DIR] [--nmo PATH] [-o report.json] [--json]",
         {"--play", "-w", "--workers", "--game", "--nmo", "--work", "-o", "--out", "--json"},
         cmd_verify,
     });
     out.push_back(CommandSpec{
         "check",
-        "Alias for verify (static scene and shadow gates)",
-        "ballance check <level|1..13> [--game DIR] [--nmo PATH] [--json]",
-        {"--game", "--nmo", "--json"},
-        cmd_verify,
+        "Run all 13 level integrity checks against a .nmo file",
+        "ballance check <level|1..13> [--strict] [--game DIR] [--nmo PATH] [--json]",
+        {"--strict", "--game", "--nmo", "--json"},
+        cmd_check,
     });
     out.push_back(CommandSpec{
         "fuzz",
@@ -627,9 +698,9 @@ void register_play_verify_commands(std::vector<CommandSpec>& out) {
     });
     out.push_back(CommandSpec{
         "preview",
-        "Render orthographic top-down, isometric, and contact-sheet PNG previews",
-        "ballance preview <level|1..13> -o <out_dir> [--width 800] [--height 600] [--game DIR] [--nmo PATH] [--json]",
-        {"-o", "--out", "--width", "--height", "--game", "--nmo", "--json"},
+        "Render review previews (panorama, overview, optional 4-way isometric) and preview_manifest.json",
+        "ballance preview <level|1..13> -o <out_dir> [--width 1280] [--height 720] [--yaw 35] [--pitch 38] [--iso-4way] [--no-overview] [--trace trace.csv] [--game DIR] [--nmo PATH] [--json]",
+        {"-o", "--out", "--width", "--height", "--yaw", "--pitch", "--iso-4way", "--no-overview", "--trace", "--game", "--nmo", "--json"},
         cmd_preview,
     });
     out.push_back(CommandSpec{

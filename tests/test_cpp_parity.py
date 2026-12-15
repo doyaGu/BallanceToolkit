@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+import tempfile
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -55,6 +56,20 @@ def _env_dir(*names: str) -> Path | None:
 
 
 PARITY_BIN = _env_file('BTK_PARITY_BIN')
+
+
+def _resolve_ballance_bin() -> Path | None:
+    explicit = _env_file('BTK_BALLANCE_BIN')
+    if explicit is not None:
+        return explicit
+    if PARITY_BIN is not None:
+        candidate = PARITY_BIN.parent.parent / 'ballance' / 'ballance'
+        if candidate.is_file():
+            return candidate
+    return None
+
+
+BALLANCE_BIN = _resolve_ballance_bin()
 
 
 @unittest.skipIf(PARITY_BIN is None, 'BTK_PARITY_BIN not set')
@@ -238,6 +253,113 @@ class CppParityTests(unittest.TestCase):
         self.assertEqual(cpp_g['sector1_breaks'], py_brk)
         self.assertAlmostEqual(cpp_g['sector1_rem'], py_rem, delta=1e-2)
         self.assertAlmostEqual(cpp_g['wood_regions'], len(py_rr.regions['Wood']), delta=5)
+
+    def _run_cli(self, *args: str, ok_codes: tuple[int, ...] = (0,)) -> str:
+        if BALLANCE_BIN is None:
+            self.skipTest('ballance binary not found alongside BTK_PARITY_BIN')
+        res = subprocess.run(
+            [str(BALLANCE_BIN), *args],
+            capture_output=True,
+            check=False,
+        )
+        err = res.stderr.decode('utf-8', errors='replace')
+        self.assertIn(res.returncode, ok_codes, msg=f'ballance {args} failed: {err}')
+        return res.stdout.decode('utf-8')
+
+    def test_pieces_schema_and_route_build_parity(self):
+        from ballance.route.build import build as py_build_route
+        from ballance.route.ir.specs import PIECE_CATALOG
+        from ballance.route.schema import route_schema
+
+        cpp_pieces = json.loads(self._run_cli('pieces', '--json'))
+        self.assertEqual(set(cpp_pieces), set(PIECE_CATALOG.all_kinds()))
+
+        cpp_schema = json.loads(self._run_cli('schema', '--compact'))
+        py_schema = route_schema()
+        self.assertEqual(cpp_schema.get('$schema'), py_schema.get('$schema'))
+        self.assertEqual(
+            set(cpp_schema.get('$defs', {}).keys()),
+            set(py_schema.get('$defs', {}).keys()),
+        )
+
+        route_spec = {
+            'schema_version': 1,
+            'name': 'ParityRoute',
+            'start': {'x': 0, 'y': 0, 'z': 0, 'heading': '+x'},
+            'sectors': [[
+                {'road': 20},
+                {'area': [15, 15]},
+                {'road': 10},
+                {'turn': 'left'},
+                {'road': 15, 'drop': -2.5},
+                {'rail': 15},
+                {'road': 10},
+            ]],
+        }
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            route_json = root / 'route.json'
+            route_json.write_text(json.dumps(route_spec), encoding='utf-8')
+            py_dir = root / 'py_out'
+            cpp_dir = root / 'cpp_out'
+            py_build_route(route_json, py_dir, None, 'ParityRoute')
+            cpp_res = json.loads(
+                self._run_cli(
+                    'build', str(route_json), '-o', str(cpp_dir),
+                    '--name', 'ParityRoute', '--json',
+                ),
+            )
+            self.assertEqual(cpp_res['sectors'], 1)
+            self.assertTrue((cpp_dir / 'manifest.json').is_file())
+            self.assertTrue((cpp_dir / 'build_info.json').is_file())
+            py_man = json.loads((py_dir / 'manifest.json').read_text(encoding='utf-8'))
+            cpp_man = json.loads((cpp_dir / 'manifest.json').read_text(encoding='utf-8'))
+            self.assertGreater(len(cpp_man['scenes'][0]['objects']), 0)
+            self.assertGreater(len(py_man['scenes'][0]['objects']), 0)
+            py_groups = {g['name'] for g in py_man['groups']}
+            cpp_groups = {g['name'] for g in cpp_man['groups']}
+            self.assertEqual(cpp_groups, py_groups)
+
+    def test_extract_check_info_materials_and_camera_parity_on_retail_level(self):
+        from ballance.core.nmo import Nmo
+        from ballance.extract import check as py_check, scene as py_scene, summary as py_summary
+        from ballance.verify import camera_occlusion as py_cam
+
+        nmo_exe, game_dir, level = self._require_retail_level(1)
+        py_nmo = Nmo(str(nmo_exe))
+
+        py_chk = py_check.check(level, py_nmo)
+        cpp_chk = json.loads(
+            self._run_cli('check', str(level), '--nmo', str(nmo_exe), '--json'),
+        )
+        self.assertEqual(cpp_chk['errors'], py_chk.count('error'))
+        self.assertEqual(cpp_chk['warnings'], py_chk.count('warning'))
+
+        py_sum = py_summary.level_summary(level, py_nmo, game=game_dir)
+        cpp_sum = json.loads(
+            self._run_cli(
+                'info', str(level), '--nmo', str(nmo_exe), '--game', str(game_dir), '--json',
+            ),
+        )
+        self.assertEqual(cpp_sum['objects'], py_sum['objects'])
+        self.assertEqual(cpp_sum['groups'], py_sum['groups'])
+        self.assertEqual(len(cpp_sum['sectors']), len(py_sum['sectors']))
+        self.assertEqual(cpp_sum['markers'], py_sum['markers'])
+
+        cpp_mats = json.loads(
+            self._run_cli('materials', str(level), '--nmo', str(nmo_exe), '--json'),
+        )
+        self.assertGreater(len(cpp_mats), 0)
+
+        py_sc = py_scene.load(level, py_nmo, hidden=True)
+        py_cam_rep = py_cam.analyze_camera_occlusion(py_sc)
+        cpp_cam = json.loads(
+            self._run_cli(
+                'camera', str(level), '--nmo', str(nmo_exe), '--json', ok_codes=(0, 1),
+            ),
+        )
+        self.assertEqual(cpp_cam['status'], py_cam_rep['status'])
+        self.assertEqual(cpp_cam['samples_tested'], py_cam_rep['samples_tested'])
 
 
 if __name__ == '__main__':
