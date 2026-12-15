@@ -80,38 +80,69 @@ struct CSceneGeometryView {
     const uint32_t* tri_material_slot;
 };
 
-struct CFunctions {
-    const char* (*nmo_version)() = nullptr;
-    uint32_t (*nmo_version_int)() = nullptr;
-    const char* (*nmo_error_string)(int32_t) = nullptr;
-    int (*nmo_last_error_code)() = nullptr;
-    const char* (*nmo_last_error_message)() = nullptr;
-    void (*nmo_last_error_clear)() = nullptr;
+extern "C" {
+using FnNmoVersion = const char* (*)();
+using FnNmoVersionInt = uint32_t (*)();
+using FnNmoErrorString = const char* (*)(int32_t);
+using FnNmoLastErrorCode = int (*)();
+using FnNmoLastErrorMessage = const char* (*)();
+using FnNmoLastErrorClear = void (*)();
+using FnNmoContextCreate = void* (*)(const CContextDesc*);
+using FnNmoContextRelease = void (*)(void*);
+using FnNmoLoadOptionsDefault = CLoadOptions (*)();
+using FnNmoDocumentLoadFile = int32_t (*)(void*, const char*, const CLoadOptions*, void**);
+using FnNmoDocumentRelease = void (*)(void*);
+using FnNmoDocumentGetFileInfo = CFileInfo (*)(void*);
+using FnNmoDocumentObjectCount = std::size_t (*)(void*);
+using FnNmoDocumentObjectAt = uint32_t (*)(void*, std::size_t);
+using FnNmoDocumentObjectName = const char* (*)(void*, uint32_t);
+using FnNmoDocumentObjectClass = uint32_t (*)(void*, uint32_t);
+using FnNmoDocumentClassName = const char* (*)(void*, uint32_t);
+using FnNmoDocumentClassId = uint32_t (*)(void*, const char*);
+using FnNmoDocumentClassIsDerived = bool (*)(void*, uint32_t, uint32_t);
+using FnNmoDocumentObjectJson = int32_t (*)(void*, uint32_t, void**, std::size_t*);
+using FnNmoDocumentFreeJson = void (*)(void*);
+using FnNmoDocumentGroupMembers = int32_t (*)(void*, uint32_t, uint32_t*, std::size_t, std::size_t*);
+using FnNmoDocumentMeshView = int32_t (*)(void*, uint32_t, CMeshView*);
+using FnNmoDocumentMeshFaceMaterials = int32_t (*)(void*, uint32_t, uint32_t*, std::size_t);
+using FnNmoDocumentMeshMaterials = int32_t (*)(void*, uint32_t, uint32_t*, std::size_t);
+using FnNmoDocumentExtractSceneGeometry = int32_t (*)(void*, uint32_t, void**);
+using FnNmoSceneGeometryDestroy = void (*)(void*);
+using FnNmoSceneGeometryView = int32_t (*)(void*, CSceneGeometryView*);
+}
 
-    void* (*nmo_context_create)(const CContextDesc*) = nullptr;
-    void (*nmo_context_release)(void*) = nullptr;
-    CLoadOptions (*nmo_load_options_default)() = nullptr;
-    int32_t (*nmo_document_load_file)(void*, const char*, const CLoadOptions*, void**) = nullptr;
-    void (*nmo_document_release)(void*) = nullptr;
-    CFileInfo (*nmo_document_get_file_info)(void*) = nullptr;
-    std::size_t (*nmo_document_object_count)(void*) = nullptr;
-    uint32_t (*nmo_document_object_at)(void*, std::size_t) = nullptr;
-    const char* (*nmo_document_object_name)(void*, uint32_t) = nullptr;
-    uint32_t (*nmo_document_object_class)(void*, uint32_t) = nullptr;
-    const char* (*nmo_document_class_name)(void*, uint32_t) = nullptr;
-    uint32_t (*nmo_document_class_id)(void*, const char*) = nullptr;
-    bool (*nmo_document_class_is_derived)(void*, uint32_t, uint32_t) = nullptr;
-    int32_t (*nmo_document_object_json)(void*, uint32_t, void**, std::size_t*) = nullptr;
-    void (*nmo_document_free_json)(void*) = nullptr;
+struct CFunctions {
+    FnNmoVersion nmo_version = nullptr;
+    FnNmoVersionInt nmo_version_int = nullptr;
+    FnNmoErrorString nmo_error_string = nullptr;
+    FnNmoLastErrorCode nmo_last_error_code = nullptr;
+    FnNmoLastErrorMessage nmo_last_error_message = nullptr;
+    FnNmoLastErrorClear nmo_last_error_clear = nullptr;
+
+    FnNmoContextCreate nmo_context_create = nullptr;
+    FnNmoContextRelease nmo_context_release = nullptr;
+    FnNmoLoadOptionsDefault nmo_load_options_default = nullptr;
+    FnNmoDocumentLoadFile nmo_document_load_file = nullptr;
+    FnNmoDocumentRelease nmo_document_release = nullptr;
+    FnNmoDocumentGetFileInfo nmo_document_get_file_info = nullptr;
+    FnNmoDocumentObjectCount nmo_document_object_count = nullptr;
+    FnNmoDocumentObjectAt nmo_document_object_at = nullptr;
+    FnNmoDocumentObjectName nmo_document_object_name = nullptr;
+    FnNmoDocumentObjectClass nmo_document_object_class = nullptr;
+    FnNmoDocumentClassName nmo_document_class_name = nullptr;
+    FnNmoDocumentClassId nmo_document_class_id = nullptr;
+    FnNmoDocumentClassIsDerived nmo_document_class_is_derived = nullptr;
+    FnNmoDocumentObjectJson nmo_document_object_json = nullptr;
+    FnNmoDocumentFreeJson nmo_document_free_json = nullptr;
 
     // Optional extensions
-    int32_t (*nmo_document_group_members)(void*, uint32_t, uint32_t*, std::size_t, std::size_t*) = nullptr;
-    int32_t (*nmo_document_mesh_view)(void*, uint32_t, CMeshView*) = nullptr;
-    int32_t (*nmo_document_mesh_face_materials)(void*, uint32_t, uint32_t*, std::size_t) = nullptr;
-    int32_t (*nmo_document_mesh_materials)(void*, uint32_t, uint32_t*, std::size_t) = nullptr;
-    int32_t (*nmo_document_extract_scene_geometry)(void*, uint32_t, void**) = nullptr;
-    void (*nmo_scene_geometry_destroy)(void*) = nullptr;
-    int32_t (*nmo_scene_geometry_view)(void*, CSceneGeometryView*) = nullptr;
+    FnNmoDocumentGroupMembers nmo_document_group_members = nullptr;
+    FnNmoDocumentMeshView nmo_document_mesh_view = nullptr;
+    FnNmoDocumentMeshFaceMaterials nmo_document_mesh_face_materials = nullptr;
+    FnNmoDocumentMeshMaterials nmo_document_mesh_materials = nullptr;
+    FnNmoDocumentExtractSceneGeometry nmo_document_extract_scene_geometry = nullptr;
+    FnNmoSceneGeometryDestroy nmo_scene_geometry_destroy = nullptr;
+    FnNmoSceneGeometryView nmo_scene_geometry_view = nullptr;
 
     void* nmo_scene_bvh_create_sym = nullptr;
     void* nmo_scene_raster_ortho_sym = nullptr;
@@ -233,12 +264,14 @@ struct LibNmoBridge::Impl {
     }
 
     void* load_doc_locked(const std::filesystem::path& path) {
-        std::error_code ec;
-        auto resolved = std::filesystem::weakly_canonical(path, ec);
-        const std::string key = (ec ? path : resolved).string();
-        auto mtime = std::filesystem::last_write_time(path, ec);
-        auto fsize = std::filesystem::file_size(path, ec);
-        if (ec) {
+        std::error_code ec_canon, ec_mtime, ec_size;
+        auto resolved = std::filesystem::weakly_canonical(path, ec_canon);
+        const auto& eff_path = ec_canon ? path : resolved;
+        const auto u8_key = eff_path.u8string();
+        const std::string key(reinterpret_cast<const char*>(u8_key.data()), u8_key.size());
+        auto mtime = std::filesystem::last_write_time(path, ec_mtime);
+        auto fsize = std::filesystem::file_size(path, ec_size);
+        if (ec_mtime || ec_size) {
             throw NativeNmoError(-1, "Cannot stat .nmo file: " + key);
         }
 
@@ -416,8 +449,15 @@ JsonDoc LibNmoBridge::export_object_json(const std::filesystem::path& path, uint
     std::size_t raw_len = 0;
     int32_t st = impl_->fn.nmo_document_object_json(doc, object_id, &raw_ptr, &raw_len);
     impl_->check(st, "Cannot export object #" + std::to_string(object_id));
-    std::string text(static_cast<const char*>(raw_ptr), raw_len);
-    impl_->fn.nmo_document_free_json(raw_ptr);
+    auto free_raw = [&](void* p) {
+        if (p) impl_->fn.nmo_document_free_json(p);
+    };
+    std::unique_ptr<void, decltype(free_raw)> raw_guard(raw_ptr, free_raw);
+    std::string text;
+    if (raw_ptr != nullptr && raw_len > 0) {
+        text.assign(static_cast<const char*>(raw_ptr), raw_len);
+    }
+    raw_guard.reset();
     return JsonDoc::parse(text);
 }
 
@@ -440,8 +480,15 @@ std::vector<JsonDoc> LibNmoBridge::export_class_json(
         std::size_t raw_len = 0;
         int32_t st = impl_->fn.nmo_document_object_json(doc, o.id, &raw_ptr, &raw_len);
         impl_->check(st, "Cannot export object #" + std::to_string(o.id));
-        std::string text(static_cast<const char*>(raw_ptr), raw_len);
-        impl_->fn.nmo_document_free_json(raw_ptr);
+        auto free_raw = [&](void* p) {
+            if (p) impl_->fn.nmo_document_free_json(p);
+        };
+        std::unique_ptr<void, decltype(free_raw)> raw_guard(raw_ptr, free_raw);
+        std::string text;
+        if (raw_ptr != nullptr && raw_len > 0) {
+            text.assign(static_cast<const char*>(raw_ptr), raw_len);
+        }
+        raw_guard.reset();
         out.push_back(JsonDoc::parse(text));
     }
     return out;
@@ -541,14 +588,18 @@ NativeSceneGeometry LibNmoBridge::extract_scene_geometry(
     }
     void* doc = impl_->load_doc_locked(path);
 
-    // Precompute entity_id -> group names map
+    // Precompute entity_id -> group names map and document material names
     std::unordered_map<uint32_t, std::vector<std::string>> entity_groups;
-    if (impl_->has_group_members) {
-        const uint32_t gcid = impl_->fn.nmo_document_class_id(doc, "CKGroup");
-        for (const auto& o : impl_->object_list_for_doc_locked(doc)) {
-            if (o.class_id != gcid && !impl_->fn.nmo_document_class_is_derived(doc, o.class_id, gcid)) {
-                continue;
-            }
+    std::map<uint32_t, std::string> doc_materials;
+    const uint32_t gcid = impl_->has_group_members ? impl_->fn.nmo_document_class_id(doc, "CKGroup") : 0;
+    const uint32_t mcid = impl_->fn.nmo_document_class_id(doc, "CKMaterial");
+    for (const auto& o : impl_->object_list_for_doc_locked(doc)) {
+        if (mcid != 0 &&
+            (o.class_id == mcid || impl_->fn.nmo_document_class_is_derived(doc, o.class_id, mcid))) {
+            doc_materials.emplace(o.id, o.name);
+        }
+        if (impl_->has_group_members && gcid != 0 &&
+            (o.class_id == gcid || impl_->fn.nmo_document_class_is_derived(doc, o.class_id, gcid))) {
             std::size_t total = 0;
             if (impl_->fn.nmo_document_group_members(doc, o.id, nullptr, 0, &total) == 0 && total > 0) {
                 std::vector<uint32_t> mids(total);
@@ -567,6 +618,7 @@ NativeSceneGeometry LibNmoBridge::extract_scene_geometry(
     impl_->check(st, "Cannot extract scene geometry from " + path.string());
 
     NativeSceneGeometry out;
+    out.material_names_by_id = std::move(doc_materials);
     try {
         CSceneGeometryView view{};
         st = impl_->fn.nmo_scene_geometry_view(geom_ptr, &view);
@@ -630,26 +682,29 @@ NativeSceneGeometry LibNmoBridge::extract_scene_geometry(
 std::shared_ptr<LibNmoBridge> get_shared_libnmo(
     const std::filesystem::path& library_path,
     const std::optional<std::filesystem::path>& data_dir) {
-    static std::mutex g_mu;
-    static std::map<std::pair<std::string, std::string>, std::shared_ptr<LibNmoBridge>> g_cache;
+    // Intentionally immortal cache so dlclose/nmo_context_release never runs during atexit teardown.
+    static auto* g_mu = new std::mutex();
+    static auto* g_cache =
+        new std::map<std::pair<std::string, std::string>, std::shared_ptr<LibNmoBridge>>();
 
     std::error_code ec;
     auto lp = std::filesystem::weakly_canonical(library_path, ec);
     const std::string lkey = (ec ? library_path : lp).string();
     std::string dkey;
     if (data_dir.has_value() && !data_dir->empty()) {
-        auto dp = std::filesystem::weakly_canonical(*data_dir, ec);
-        dkey = (ec ? *data_dir : dp).string();
+        std::error_code ec_d;
+        auto dp = std::filesystem::weakly_canonical(*data_dir, ec_d);
+        dkey = (ec_d ? *data_dir : dp).string();
     }
 
-    std::lock_guard lock(g_mu);
+    std::lock_guard lock(*g_mu);
     auto key = std::make_pair(lkey, dkey);
-    auto it = g_cache.find(key);
-    if (it != g_cache.end()) {
+    auto it = g_cache->find(key);
+    if (it != g_cache->end()) {
         return it->second;
     }
     auto inst = std::make_shared<LibNmoBridge>(library_path, data_dir);
-    g_cache.emplace(std::move(key), inst);
+    g_cache->emplace(std::move(key), inst);
     return inst;
 }
 

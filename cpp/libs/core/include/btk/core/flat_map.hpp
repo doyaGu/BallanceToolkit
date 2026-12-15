@@ -4,6 +4,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <limits>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -29,7 +30,14 @@ public:
     }
 
     void clear() noexcept {
-        for (auto& s : slots_) s.occupied = 0;
+        for (auto& s : slots_) {
+            if (s.occupied) {
+                s.occupied = 0;
+                if constexpr (!std::is_trivially_destructible_v<V>) {
+                    s.value = V{};
+                }
+            }
+        }
         size_ = 0;
     }
 

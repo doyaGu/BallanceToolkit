@@ -139,6 +139,9 @@ std::vector<Triangle> read_obj(const std::filesystem::path& path) {
         throw std::runtime_error("Cannot open OBJ file: " + path.string());
     }
     const auto sz = in.tellg();
+    if (sz < 0) {
+        throw std::runtime_error("Cannot determine size of OBJ file: " + path.string());
+    }
     std::string buf(static_cast<std::size_t>(sz), '\0');
     in.seekg(0, std::ios::beg);
     if (sz > 0) {
@@ -281,8 +284,11 @@ std::vector<MeshBuilder> MeshBuilder::split(uint32_t max_vertices) const {
         while (iss >> tok) {
             auto slash = tok.find('/');
             uint32_t r = static_cast<uint32_t>(std::stoul(tok.substr(0, slash)));
-            keys.push_back(by_idx[r]);
+            if (r < by_idx.size() && by_idx[r] != nullptr) {
+                keys.push_back(by_idx[r]);
+            }
         }
+        if (keys.empty()) continue;
         uint32_t new_verts = 0;
         for (const auto* k : keys) {
             if (k && cur.corners_.find(*k) == cur.corners_.end()) ++new_verts;

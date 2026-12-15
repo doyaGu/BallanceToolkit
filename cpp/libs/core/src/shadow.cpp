@@ -114,48 +114,81 @@ double xz_poly_area(const std::vector<Vec2d>& poly) noexcept {
     return 0.5 * std::abs(s);
 }
 
-std::vector<Vec2d> xz_tri_intersection(const ShadowTri3& ta, const ShadowTri3& tb) {
-    std::vector<Vec2d> poly = {{ta[0].x, ta[0].z}, {ta[1].x, ta[1].z}, {ta[2].x, ta[2].z}};
+namespace {
+
+struct SmallPoly {
+    std::array<Vec2d, 16> pts{};
+    std::size_t count = 0;
+
+    void push(Vec2d p) noexcept {
+        if (count < pts.size()) pts[count++] = p;
+    }
+};
+
+double small_poly_area(const SmallPoly& p) noexcept {
+    if (p.count < 3) return 0.0;
+    double s = 0.0;
+    for (std::size_t i = 0; i < p.count; ++i) {
+        const auto& a = p.pts[i];
+        const auto& b = p.pts[(i + 1) % p.count];
+        s += a.x * b.y - b.x * a.y;
+    }
+    return 0.5 * std::abs(s);
+}
+
+/// Zero-allocation Sutherland-Hodgman XZ intersection of two triangles (at most 6 vertices).
+SmallPoly xz_tri_intersection_fast(const ShadowTri3& ta, const ShadowTri3& tb) noexcept {
+    SmallPoly poly;
+    poly.push({ta[0].x, ta[0].z});
+    poly.push({ta[1].x, ta[1].z});
+    poly.push({ta[2].x, ta[2].z});
     std::array<Vec2d, 3> clip = {{{tb[0].x, tb[0].z}, {tb[1].x, tb[1].z}, {tb[2].x, tb[2].z}}};
     const double area2 =
         (clip[1].x - clip[0].x) * (clip[2].y - clip[0].y) -
         (clip[1].y - clip[0].y) * (clip[2].x - clip[0].x);
-    if (std::abs(area2) <= 1e-10) return {};
+    if (std::abs(area2) <= 1e-10) return SmallPoly{};
     if (area2 < 0.0) std::swap(clip[1], clip[2]);
 
     for (std::size_t i = 0; i < 3; ++i) {
+        if (poly.count == 0) return SmallPoly{};
         const double ax = clip[i].x, az = clip[i].y;
         const double bx = clip[(i + 1) % 3].x, bz = clip[(i + 1) % 3].y;
         const double ex = bx - ax, ez = bz - az;
-        if (poly.empty()) return {};
-        std::vector<Vec2d> out;
-        out.reserve(poly.size() + 2);
-        Vec2d prev = poly.back();
+        SmallPoly out;
+        Vec2d prev = poly.pts[poly.count - 1];
         double prev_d = ex * (prev.y - az) - ez * (prev.x - ax);
-        for (const Vec2d& cur : poly) {
+        for (std::size_t k = 0; k < poly.count; ++k) {
+            const Vec2d cur = poly.pts[k];
             const double cur_d = ex * (cur.y - az) - ez * (cur.x - ax);
             if (cur_d >= -1e-9) {
                 if (prev_d < -1e-9) {
                     const double denom = prev_d - cur_d;
                     if (std::abs(denom) > 1e-12) {
                         const double t = prev_d / denom;
-                        out.push_back(Vec2d{prev.x + t * (cur.x - prev.x), prev.y + t * (cur.y - prev.y)});
+                        out.push(Vec2d{prev.x + t * (cur.x - prev.x), prev.y + t * (cur.y - prev.y)});
                     }
                 }
-                out.push_back(cur);
+                out.push(cur);
             } else if (prev_d >= -1e-9) {
                 const double denom = prev_d - cur_d;
                 if (std::abs(denom) > 1e-12) {
                     const double t = prev_d / denom;
-                    out.push_back(Vec2d{prev.x + t * (cur.x - prev.x), prev.y + t * (cur.y - prev.y)});
+                    out.push(Vec2d{prev.x + t * (cur.x - prev.x), prev.y + t * (cur.y - prev.y)});
                 }
             }
             prev = cur;
             prev_d = cur_d;
         }
-        poly = std::move(out);
+        poly = out;
     }
-    return (xz_poly_area(poly) > 1e-4) ? poly : std::vector<Vec2d>{};
+    return (small_poly_area(poly) > 1e-4) ? poly : SmallPoly{};
+}
+
+} // namespace
+
+std::vector<Vec2d> xz_tri_intersection(const ShadowTri3& ta, const ShadowTri3& tb) {
+    const SmallPoly p = xz_tri_intersection_fast(ta, tb);
+    return std::vector<Vec2d>(p.pts.begin(), p.pts.begin() + static_cast<std::ptrdiff_t>(p.count));
 }
 
 double tri_y_at(const ShadowTri3& tri, double x, double z) noexcept {
@@ -212,9 +245,10 @@ std::vector<Vec2d> clip_poly_linear_ge(
 }
 
 bool tris_vertical_overlap(const ShadowTri3& ta, const ShadowTri3& tb, double gap) {
-    const auto poly = xz_tri_intersection(ta, tb);
-    if (poly.empty()) return false;
-    for (const auto& p : poly) {
+    const SmallPoly poly = xz_tri_intersection_fast(ta, tb);
+    if (poly.count == 0) return false;
+    for (std::size_t i = 0; i < poly.count; ++i) {
+        const auto& p = poly.pts[i];
         if (std::abs(tri_y_at(ta, p.x, p.y) - tri_y_at(tb, p.x, p.y)) > gap) return true;
     }
     return false;
@@ -259,16 +293,21 @@ UpwardTriIndex index_upward_triangles(const std::vector<ShadowTri3>& tris, doubl
             };
             const std::size_t ti = out.up_tris.size();
             out.up_tris.push_back(ShadowTriEntry{t, tbb});
-            const int ix0 = static_cast<int>(std::floor(tbb[0] / cell_size));
-            const int ix1 = static_cast<int>(std::floor(tbb[1] / cell_size));
-            const int iz0 = static_cast<int>(std::floor(tbb[4] / cell_size));
-            const int iz1 = static_cast<int>(std::floor(tbb[5] / cell_size));
-            if ((ix1 - ix0 + 1) * (iz1 - iz0 + 1) > kShadowOversizedCellLimit) {
+            const int64_t ix0 = static_cast<int64_t>(std::floor(tbb[0] / cell_size));
+            const int64_t ix1 = static_cast<int64_t>(std::floor(tbb[1] / cell_size));
+            const int64_t iz0 = static_cast<int64_t>(std::floor(tbb[4] / cell_size));
+            const int64_t iz1 = static_cast<int64_t>(std::floor(tbb[5] / cell_size));
+            const int64_t span_x = ix1 - ix0 + 1;
+            const int64_t span_z = iz1 - iz0 + 1;
+            if (span_x <= 0 || span_z <= 0 ||
+                span_x > kShadowOversizedCellLimit ||
+                span_z > kShadowOversizedCellLimit ||
+                span_x * span_z > kShadowOversizedCellLimit) {
                 out.oversized.push_back(ti);
             } else {
-                for (int ix = ix0; ix <= ix1; ++ix) {
-                    for (int iz = iz0; iz <= iz1; ++iz) {
-                        out.tri_grid[{ix, iz}].push_back(ti);
+                for (int64_t ix = ix0; ix <= ix1; ++ix) {
+                    for (int64_t iz = iz0; iz <= iz1; ++iz) {
+                        out.tri_grid[{static_cast<int>(ix), static_cast<int>(iz)}].push_back(ti);
                     }
                 }
             }

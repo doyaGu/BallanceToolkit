@@ -57,11 +57,16 @@ private:
     int64_t pid_ = -1;
     int in_fd_ = -1;
     int out_fd_ = -1;
+#if defined(_WIN32)
+    void* win_proc_ = nullptr;
+    void* win_in_ = nullptr;
+    void* win_out_ = nullptr;
+#endif
     std::string read_buf_;
     std::size_t read_pos_ = 0;
-    bool exited_ = false;
-    int exit_code_ = -1;
-    std::optional<uint64_t> peak_rss_bytes_;
+    mutable bool exited_ = false;
+    mutable int exit_code_ = -1;
+    mutable std::optional<uint64_t> peak_rss_bytes_;
 };
 
 } // namespace btk::core

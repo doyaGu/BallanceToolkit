@@ -172,9 +172,47 @@ void add_sweep(
     bool cap_start,
     bool cap_end,
     std::optional<double> end_depth_opt) {
+    if (pa.size() < 2 || pb.size() < 2) {
+        return;
+    }
     const double end_depth = end_depth_opt.value_or(depth);
-    const auto aa = section_points(a, wa, pa);
-    const auto bb = section_points(b, wb, pb);
+    // Resample onto a shared sorted u grid whenever pa and pb differ in length so
+    // aa, bb, low_a, low_b always have identical size (preventing OOB indexing).
+    SectionProfile pa_eff = pa;
+    SectionProfile pb_eff = pb;
+    if (pa.size() != pb.size()) {
+        std::vector<double> us;
+        us.reserve(pa.size() + pb.size());
+        for (const auto& [u, _] : pa) us.push_back(u);
+        for (const auto& [u, _] : pb) us.push_back(u);
+        std::sort(us.begin(), us.end());
+        std::vector<double> uniq;
+        for (double u : us) {
+            if (uniq.empty() || std::abs(u - uniq.back()) > 1e-9) uniq.push_back(u);
+        }
+        auto sample_prof = [](const SectionProfile& prof, double u) {
+            if (u <= prof.front().first) return prof.front().second;
+            if (u >= prof.back().first) return prof.back().second;
+            for (std::size_t k = 0; k + 1 < prof.size(); ++k) {
+                if (u <= prof[k + 1].first) {
+                    const double span = prof[k + 1].first - prof[k].first;
+                    const double t = (std::abs(span) > 1e-12) ? (u - prof[k].first) / span : 0.0;
+                    return prof[k].second + t * (prof[k + 1].second - prof[k].second);
+                }
+            }
+            return prof.back().second;
+        };
+        pa_eff.clear();
+        pb_eff.clear();
+        pa_eff.reserve(uniq.size());
+        pb_eff.reserve(uniq.size());
+        for (double u : uniq) {
+            pa_eff.emplace_back(u, sample_prof(pa, u));
+            pb_eff.emplace_back(u, sample_prof(pb, u));
+        }
+    }
+    const auto aa = section_points(a, wa, pa_eff);
+    const auto bb = section_points(b, wb, pb_eff);
     const auto au = a.axes().second;
     const auto bu = b.axes().second;
     std::vector<btk::core::Vec3d> low_a, low_b;
@@ -247,9 +285,9 @@ void add_sweep(
         }
     }
 
-    for (std::size_t i = 0; i + 1 < pa.size(); ++i) {
-        const double u0 = pa[i].first + 0.5;
-        const double u1 = pa[i + 1].first + 0.5;
+    for (std::size_t i = 0; i + 1 < pa_eff.size(); ++i) {
+        const double u0 = pa_eff[i].first + 0.5;
+        const double u1 = pa_eff[i + 1].first + 0.5;
         if (!banded && !custom) {
             const double ua0 = (profile || adapter) ? u0 : (u0 * wa / 5.0);
             const double ua1 = (profile || adapter) ? u1 : (u1 * wa / 5.0);
@@ -282,7 +320,7 @@ void add_sweep(
     }
 
     const auto right = a.axes().first;
-    for (const auto& [idx, sign] : {std::make_pair(std::size_t{0}, -1.0), std::make_pair(pa.size() - 1, 1.0)}) {
+    for (const auto& [idx, sign] : {std::make_pair(std::size_t{0}, -1.0), std::make_pair(pa_eff.size() - 1, 1.0)}) {
         mesh.add_quad(
             "Floor_Side",
             btk::core::v_scale(right, sign),
@@ -305,8 +343,8 @@ void add_sweep(
                 {low[i], {0.0, thickness / 5.0}, std::nullopt});
         }
     };
-    if (cap_start) emit_cap(a, aa, low_a, pa, -1.0, depth);
-    if (cap_end) emit_cap(b, bb, low_b, pb, 1.0, end_depth);
+    if (cap_start) emit_cap(a, aa, low_a, pa_eff, -1.0, depth);
+    if (cap_end) emit_cap(b, bb, low_b, pb_eff, 1.0, end_depth);
 }
 
 double cross2d(btk::core::Vec2d a, btk::core::Vec2d b, btk::core::Vec2d c) noexcept {
@@ -593,6 +631,9 @@ std::array<btk::core::Vec2d, 3> platform_texture(
     }
     if (!uvs.has_value()) {
         const double det = ab.x * ac.z - ab.z * ac.x;
+        if (std::abs(det) < 1e-12) {
+            return {{{a.x / 5.0, a.z / 5.0}, {b.x / 5.0, b.z / 5.0}, {c.x / 5.0, c.z / 5.0}}};
+        }
         const double gx = (ab.y * ac.z - ab.z * ac.y) / det;
         const double gz = (ab.x * ac.y - ab.y * ac.x) / det;
         const double scale = std::hypot(1.0, gx);
@@ -621,8 +662,10 @@ std::array<btk::core::Vec2d, 3> platform_texture(
         (ac.y * du.x - ab.y * dv.x) / det,
         (ac.z * du.x - ab.z * dv.x) / det,
     };
-    const double scale_u = btk::core::v_len(tu) / std::hypot(tu.x, tu.z);
-    const double scale_v = btk::core::v_len(tv) / std::hypot(tv.x, tv.z);
+    const double hz_u = std::hypot(tu.x, tu.z);
+    const double hz_v = std::hypot(tv.x, tv.z);
+    const double scale_u = (hz_u > 1e-12) ? (btk::core::v_len(tu) / hz_u) : 1.0;
+    const double scale_v = (hz_v > 1e-12) ? (btk::core::v_len(tv) / hz_v) : 1.0;
     return {{
         {uv[0].x * scale_u, uv[0].y * scale_v},
         {uv[1].x * scale_u, uv[1].y * scale_v},

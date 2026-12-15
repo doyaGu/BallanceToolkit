@@ -15,10 +15,17 @@ Nmo::Nmo(
     std::string raw;
     if (executable.has_value() && !executable->empty()) {
         raw = *executable;
-    } else if (const char* env_nmo = std::getenv("NMO"); env_nmo && env_nmo[0] != '\0') {
-        raw = env_nmo;
     } else {
-        raw = "nmo";
+        for (const auto& cand : cli_candidates()) {
+            if (auto found = find_executable_on_path(cand)) {
+                raw = found->string();
+                break;
+            }
+        }
+        if (raw.empty()) {
+            auto cands = cli_candidates();
+            raw = cands.empty() ? std::string("nmo") : cands.front();
+        }
     }
     if (auto found = find_executable_on_path(raw)) {
         executable_ = found->string();
