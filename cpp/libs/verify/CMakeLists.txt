@@ -1,0 +1,25 @@
+add_library(btk_verify ${BTK_LIB_TYPE}
+    src/camera_occlusion.cpp
+    src/compare.cpp
+    src/layer.cpp
+    src/report.cpp
+    src/shadow_render.cpp
+)
+add_library(btk::verify ALIAS btk_verify)
+
+target_include_directories(btk_verify
+    PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include"
+)
+
+target_link_libraries(btk_verify
+    PUBLIC
+        btk_build_options
+        btk::core
+        btk::game
+        btk::runtime
+        btk::extract
+        btk::route
+        btk::autoplay
+    PRIVATE
+        btk_stb
+)
