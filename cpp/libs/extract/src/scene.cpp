@@ -1,0 +1,292 @@
+#include "btk/extract/scene.hpp"
+#include "btk/core/json_util.hpp"
+#include "btk/core/obj.hpp"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdlib>
+#include <fstream>
+#include <sstream>
+#include <stdexcept>
+#include <unordered_map>
+
+namespace btk::extract {
+namespace {
+
+bool is_left_out(std::string_view name) noexcept {
+    return name == "SkyLayer";
+}
+
+bool is_token_delim(char c) noexcept {
+    return c == ' ' || c == '\t' || c == '\r' || c == '\n' ||
+           c == '(' || c == ')' || c == '[' || c == ']' || c == ',' || c == ';';
+}
+
+} // namespace
+
+btk::core::Mat4d parse_matrix_text(std::string_view text) {
+    btk::core::Mat4d out = btk::core::kIdentityMat4d;
+    std::vector<double> nums;
+    nums.reserve(16);
+    std::size_t i = 0;
+    const std::size_t n = text.size();
+    while (i < n) {
+        while (i < n && is_token_delim(text[i])) ++i;
+        std::size_t start = i;
+        while (i < n && !is_token_delim(text[i])) ++i;
+        if (i > start) {
+            std::string tok(text.substr(start, i - start));
+            char* endptr = nullptr;
+            double v = std::strtod(tok.c_str(), &endptr);
+            if (endptr && *endptr == '\0' && std::isfinite(v)) {
+                nums.push_back(v);
+            }
+        }
+    }
+    if (nums.size() == 16) {
+        for (std::size_t k = 0; k < 16; ++k) out[k] = nums[k];
+    }
+    return out;
+}
+
+std::vector<LevelObjectInfo> level_objects(
+    const std::filesystem::path& path, const btk::core::Nmo& nmo) {
+    std::unordered_map<uint32_t, std::vector<std::string>> groups_by_id;
+    std::unordered_map<std::string, std::vector<std::string>> groups_by_name;
+    bool has_member_ids = false;
+
+    for (const auto& [gname, members] : nmo.groups(path)) {
+        for (const auto& m : members) {
+            if (m.id != 0) {
+                has_member_ids = true;
+                groups_by_id[m.id].push_back(gname);
+            } else {
+                groups_by_name[m.name].push_back(gname);
+            }
+        }
+    }
+
+    std::vector<LevelObjectInfo> out;
+    for (const auto& doc : nmo.objects(path, "CK3dObject")) {
+        yyjson_val* root = doc.root();
+        if (!root || !yyjson_is_obj(root)) continue;
+
+        LevelObjectInfo info;
+        info.id = static_cast<uint32_t>(btk::core::json_int(root, "id").value_or(0));
+        info.name = std::string(btk::core::json_str(root, "name").value_or(""));
+        if (info.id != 0 && has_member_ids) {
+            if (auto it = groups_by_id.find(info.id); it != groups_by_id.end()) {
+                info.groups = it->second;
+            }
+        } else {
+            if (auto it = groups_by_name.find(info.name); it != groups_by_name.end()) {
+                info.groups = it->second;
+            }
+        }
+
+        if (yyjson_val* fields = yyjson_obj_get(root, "fields"); fields && yyjson_is_arr(fields)) {
+            std::size_t idx, max;
+            yyjson_val* f;
+            yyjson_arr_foreach(fields, idx, max, f) {
+                auto fname = btk::core::json_str(f, "name").value_or("");
+                yyjson_val* fval = yyjson_obj_get(f, "value");
+                if (!fval || yyjson_is_null(fval)) continue;
+                if (fname == "current_mesh") {
+                    if (yyjson_is_int(fval)) {
+                        int64_t mid = yyjson_get_sint(fval);
+                        if (mid > 0) info.mesh_id = static_cast<uint32_t>(mid);
+                    } else if (yyjson_is_str(fval)) {
+                        std::string s(yyjson_get_str(fval), yyjson_get_len(fval));
+                        try {
+                            long long mid = std::stoll(s);
+                            if (mid > 0) info.mesh_id = static_cast<uint32_t>(mid);
+                        } catch (...) {
+                        }
+                    }
+                } else if (fname == "world_matrix" && yyjson_is_str(fval)) {
+                    info.matrix = parse_matrix_text(
+                        std::string_view(yyjson_get_str(fval), yyjson_get_len(fval)));
+                } else if (fname == "visibility_flags") {
+                    if (yyjson_is_str(fval)) {
+                        std::string_view sv(yyjson_get_str(fval), yyjson_get_len(fval));
+                        info.visible = (sv.find("CK_OBJECT_INTERFACEOBJ") != std::string_view::npos);
+                    } else if (yyjson_is_int(fval)) {
+                        info.visible = (yyjson_get_uint(fval) & btk::core::kNmoCkObjectVisible) != 0;
+                    }
+                }
+            }
+        }
+        out.push_back(std::move(info));
+    }
+    return out;
+}
+
+std::vector<SceneObject> load_manifest_project(
+    const std::filesystem::path& source, bool hidden) {
+    const std::filesystem::path manifest =
+        std::filesystem::is_directory(source) ? (source / "manifest.json") : source;
+    const std::filesystem::path base_dir = manifest.parent_path();
+
+    std::ifstream in(manifest, std::ios::binary);
+    if (!in) {
+        throw std::runtime_error("failed to open manifest.json: " + manifest.string());
+    }
+    std::ostringstream oss;
+    oss << in.rdbuf();
+    auto doc = btk::core::JsonDoc::parse(oss.str());
+    yyjson_val* root = doc.root();
+    yyjson_val* objs = root ? yyjson_obj_get(root, "objects") : nullptr;
+    if (!objs || !yyjson_is_arr(objs)) {
+        return {};
+    }
+
+    std::vector<SceneObject> scene;
+    std::size_t idx = 0, max = 0;
+    yyjson_val* item = nullptr;
+    yyjson_arr_foreach(objs, idx, max, item) {
+        if (!item || !yyjson_is_obj(item)) continue;
+        SceneObject obj;
+        obj.name = std::string(btk::core::json_str(item, "name").value_or(""));
+        if (yyjson_val* vis = yyjson_obj_get(item, "visible"); vis && yyjson_is_bool(vis)) {
+            obj.visible = yyjson_get_bool(vis);
+        }
+        if (!hidden && !obj.visible) continue;
+
+        if (yyjson_val* grps = yyjson_obj_get(item, "groups"); grps && yyjson_is_arr(grps)) {
+            std::size_t gi = 0, gm = 0;
+            yyjson_val* gv = nullptr;
+            yyjson_arr_foreach(grps, gi, gm, gv) {
+                if (yyjson_is_str(gv)) obj.groups.emplace_back(yyjson_get_str(gv), yyjson_get_len(gv));
+            }
+        }
+
+        double yaw_deg = 0.0;
+        if (yyjson_val* tr = yyjson_obj_get(item, "transform"); tr && yyjson_is_obj(tr)) {
+            if (yyjson_val* pos = yyjson_obj_get(tr, "position"); pos && yyjson_is_arr(pos) && yyjson_arr_size(pos) >= 3) {
+                obj.at.x = yyjson_get_num(yyjson_arr_get(pos, 0));
+                obj.at.y = yyjson_get_num(yyjson_arr_get(pos, 1));
+                obj.at.z = yyjson_get_num(yyjson_arr_get(pos, 2));
+            }
+            if (yyjson_val* rot = yyjson_obj_get(tr, "rotation_euler_deg"); rot && yyjson_is_arr(rot) && yyjson_arr_size(rot) >= 2) {
+                yaw_deg = yyjson_get_num(yyjson_arr_get(rot, 1));
+            }
+        }
+
+        std::optional<std::filesystem::path> obj_path;
+        if (yyjson_val* mesh = yyjson_obj_get(item, "mesh"); mesh && yyjson_is_obj(mesh)) {
+            if (auto rel = btk::core::json_str(mesh, "obj"); rel.has_value() && !rel->empty()) {
+                obj_path = base_dir / std::string(*rel);
+            }
+        }
+        if (obj_path.has_value() && std::filesystem::is_regular_file(*obj_path)) {
+            auto tris = btk::core::read_obj(*obj_path);
+            const double rad = yaw_deg * (3.14159265358979323846 / 180.0);
+            const double cs = std::cos(rad);
+            const double sn = std::sin(rad);
+            const bool has_rot = std::abs(yaw_deg) > 1e-6;
+            const bool has_trans = (obj.at.x != 0.0 || obj.at.y != 0.0 || obj.at.z != 0.0);
+            if (has_rot || has_trans) {
+                for (auto& t : tris) {
+                    for (auto& pt : t.points) {
+                        if (has_rot) {
+                            double rx = pt.x * cs + pt.z * sn;
+                            double rz = -pt.x * sn + pt.z * cs;
+                            pt.x = rx;
+                            pt.z = rz;
+                        }
+                        pt.x += obj.at.x;
+                        pt.y += obj.at.y;
+                        pt.z += obj.at.z;
+                    }
+                }
+            }
+            obj.packed = btk::core::pack_triangles(tris);
+        }
+        scene.push_back(std::move(obj));
+    }
+    return scene;
+}
+
+std::vector<SceneObject> load_level(
+    const std::filesystem::path& path, const btk::core::Nmo& nmo, bool hidden) {
+    if (std::filesystem::is_directory(path) || path.filename() == "manifest.json") {
+        return load_manifest_project(path, hidden);
+    }
+    uint32_t flags = btk::core::kSceneExtractDeriveNormals;
+    if (hidden) flags |= btk::core::kSceneExtractIncludeHidden;
+
+    auto geom = nmo.extract_scene_geometry(path, flags);
+    if (!geom.has_value()) {
+        throw std::runtime_error(
+            "In-process libnmo scene extraction unavailable for " + path.string());
+    }
+
+    std::vector<SceneObject> scene;
+    scene.reserve(geom->entities.size());
+    for (const auto& ent : geom->entities) {
+        const std::size_t start = ent.first_triangle;
+        const std::size_t end = start + ent.triangle_count;
+
+        SceneObject obj;
+        obj.name = ent.name;
+        obj.groups = ent.groups;
+        obj.visible = ent.visible;
+        obj.at = {
+            static_cast<double>(ent.world_matrix[12]),
+            static_cast<double>(ent.world_matrix[13]),
+            static_cast<double>(ent.world_matrix[14]),
+        };
+
+        if (end > start && end * 9 <= geom->positions_xyz.size()) {
+            obj.packed.positions.assign(
+                geom->positions_xyz.begin() + static_cast<std::ptrdiff_t>(start * 9),
+                geom->positions_xyz.begin() + static_cast<std::ptrdiff_t>(end * 9));
+            if (end * 9 <= geom->normals_xyz.size()) {
+                obj.packed.normals.assign(
+                    geom->normals_xyz.begin() + static_cast<std::ptrdiff_t>(start * 9),
+                    geom->normals_xyz.begin() + static_cast<std::ptrdiff_t>(end * 9));
+            }
+            if (end * 6 <= geom->uvs_uv.size()) {
+                obj.packed.uvs.assign(
+                    geom->uvs_uv.begin() + static_cast<std::ptrdiff_t>(start * 6),
+                    geom->uvs_uv.begin() + static_cast<std::ptrdiff_t>(end * 6));
+            }
+            if (end <= geom->tri_material_id.size()) {
+                obj.packed.tri_material_id.assign(
+                    geom->tri_material_id.begin() + static_cast<std::ptrdiff_t>(start),
+                    geom->tri_material_id.begin() + static_cast<std::ptrdiff_t>(end));
+            }
+            if (end <= geom->tri_material_slot.size()) {
+                obj.packed.tri_material_slot.assign(
+                    geom->tri_material_slot.begin() + static_cast<std::ptrdiff_t>(start),
+                    geom->tri_material_slot.begin() + static_cast<std::ptrdiff_t>(end));
+            }
+            obj.packed.material_names_by_id = geom->material_names_by_id;
+            obj.packed.bbox_min = {
+                static_cast<double>(ent.bbox_min.x),
+                static_cast<double>(ent.bbox_min.y),
+                static_cast<double>(ent.bbox_min.z),
+            };
+            obj.packed.bbox_max = {
+                static_cast<double>(ent.bbox_max.x),
+                static_cast<double>(ent.bbox_max.y),
+                static_cast<double>(ent.bbox_max.z),
+            };
+        }
+        scene.push_back(std::move(obj));
+    }
+    return scene;
+}
+
+std::vector<SceneObject> load_scene(
+    const std::filesystem::path& source, const btk::core::Nmo& nmo, bool hidden) {
+    auto all = load_level(source, nmo, hidden);
+    all.erase(
+        std::remove_if(all.begin(), all.end(), [](const SceneObject& o) {
+            return is_left_out(o.name);
+        }),
+        all.end());
+    return all;
+}
+
+} // namespace btk::extract
