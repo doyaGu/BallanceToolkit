@@ -10,8 +10,10 @@
 #include "btk/game/catalog.hpp"
 #include "btk/game/death_zone_timing.hpp"
 
+#include <chrono>
 #include <filesystem>
 #include <fstream>
+#include <thread>
 
 using Catch::Approx;
 
@@ -148,3 +150,17 @@ TEST_CASE("Game catalog, collision groups, element kind, and death zone timing",
     CHECK(budget_ok.passes == true);
     CHECK(budget_ok.recommendation == "slab_ok");
 }
+
+#if !defined(_WIN32)
+TEST_CASE("PipeProcess running() preserves exit code and peak RSS after child exits", "[phase1][core][process]") {
+    using namespace btk::core;
+    auto proc = PipeProcess::spawn({"/bin/sh", "-c", "exit 42"});
+    // Wait until running() observes exit (reaping inside running() must record exit_code_)
+    for (int i = 0; i < 200 && proc.running(); ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    CHECK_FALSE(proc.running());
+    CHECK(proc.wait() == 42);
+    CHECK(proc.peak_rss_bytes().has_value());
+}
+#endif

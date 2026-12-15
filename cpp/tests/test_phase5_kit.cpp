@@ -84,6 +84,13 @@ TEST_CASE("kit::shapes, polygons, joints, and SculptMesh build_from_spec", "[pha
     add_sweep(sw, Ring{0, 0, 0, 1, 0}, Ring{10, 0, 0, 1, 0}, 5.0, 10.0, v_section(), flat_section(), 0.0, 2.0, 5.0, true, true);
     CHECK(sw.face_count() > 10);
 
+    // Differing custom profile sizes must resample safely without OOB reads
+    btk::core::MeshBuilder sw_diff;
+    SectionProfile p5 = {{-0.5, 0.2}, {-0.25, 0.0}, {0.0, 0.1}, {0.25, 0.0}, {0.5, 0.2}};
+    SectionProfile p2 = {{-0.5, 0.0}, {0.5, 0.0}};
+    add_sweep(sw_diff, Ring{0, 0, 0, 1, 0}, Ring{10, 0, 0, 1, 0}, 5.0, 5.0, p5, p2, 0.0, 2.0, 5.0, true, true);
+    CHECK(sw_diff.face_count() > 10);
+
     auto trans = build_transition({{{0, 0, -2.5}, {0, 0, 2.5}}}, {{{5, 0, -4.0}, {5, 0, 4.0}}});
     CHECK(trans.face_count() == 12);
 

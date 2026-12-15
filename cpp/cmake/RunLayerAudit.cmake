@@ -54,6 +54,7 @@ foreach(_layer IN LISTS ALL_LAYERS)
         # 2) Enforce libnmo boundary: only core may load dynamic libraries or reference libnmo shared libs
         if(NOT "${_layer}" STREQUAL "core")
             if(_content MATCHES "#[ \t]*include[ \t]*<dlfcn\\.h>"
+               OR _content MATCHES "LoadLibrary[AW]?[ \t]*\\(|GetProcAddress[ \t]*\\("
                OR _content MATCHES "libnmo\\.(3\\.)?(dylib|so)|nmo\\.dll"
                OR _content MATCHES "nmo_context_create|nmo_document_load_file")
                 list(APPEND _errors
@@ -62,6 +63,24 @@ foreach(_layer IN LISTS ALL_LAYERS)
             endif()
         endif()
     endforeach()
+endforeach()
+
+# Also enforce libnmo boundary across apps/ and bindings/
+file(GLOB_RECURSE _extra_files
+    "${CPP_ROOT}/apps/*.h" "${CPP_ROOT}/apps/*.hpp" "${CPP_ROOT}/apps/*.cpp"
+    "${CPP_ROOT}/bindings/*.h" "${CPP_ROOT}/bindings/*.hpp" "${CPP_ROOT}/bindings/*.cpp"
+)
+foreach(_file IN LISTS _extra_files)
+    file(READ "${_file}" _content)
+    file(RELATIVE_PATH _rel "${CPP_ROOT}" "${_file}")
+    if(_content MATCHES "#[ \t]*include[ \t]*<dlfcn\\.h>"
+       OR _content MATCHES "LoadLibrary[AW]?[ \t]*\\(|GetProcAddress[ \t]*\\("
+       OR _content MATCHES "libnmo\\.(3\\.)?(dylib|so)|nmo\\.dll"
+       OR _content MATCHES "nmo_context_create|nmo_document_load_file")
+        list(APPEND _errors
+            "libnmo boundary violation in ${_rel}: reach libnmo only through btk/core/"
+        )
+    endif()
 endforeach()
 
 if(_errors)

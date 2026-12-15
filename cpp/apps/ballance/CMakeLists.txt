@@ -9,16 +9,9 @@ add_executable(ballance
 target_link_libraries(ballance
     PRIVATE
         btk_build_options
-        btk::core
-        btk::game
-        btk::kit
-        btk::runtime
-        btk::extract
         btk::view
-        btk::route
         btk::rooms
         btk::plan
-        btk::autoplay
         btk::verify
         httplib::httplib
 )

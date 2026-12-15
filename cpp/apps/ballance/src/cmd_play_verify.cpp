@@ -378,12 +378,18 @@ int cmd_camera(const std::vector<std::string>& raw) {
     auto nmo = resolve_nmo(args);
     auto scene = btk::extract::load_scene(level.path, nmo, true);
 
+    // Retail Ballance 4-way camera offsets (+22 horizontal, +35 vertical; matching camera_occlusion.py)
+    constexpr std::array<btk::core::Vec3d, 4> kRetailCamOffsets = {{
+        {22.0, 35.0, 0.0},
+        {-22.0, 35.0, 0.0},
+        {0.0, 35.0, 22.0},
+        {0.0, 35.0, -22.0},
+    }};
     std::vector<btk::verify::CameraSample> samples;
     if (auto trace_p = args.get("--trace"); trace_p.has_value()) {
         auto places = btk::autoplay::parse_trace_places(*trace_p);
         for (const auto& [frame, pos] : places) {
-            // Retail default camera offset behind & above ball
-            btk::core::Vec3d cam{pos.x + 22.0, pos.y + 18.0, pos.z};
+            const btk::core::Vec3d cam{pos.x + 22.0, pos.y + 35.0, pos.z};
             samples.push_back(btk::verify::CameraSample{pos, cam, frame});
         }
     } else {
@@ -391,9 +397,11 @@ int cmd_camera(const std::vector<std::string>& raw) {
         for (const auto& obj : scene) {
             if (obj.name.rfind("PS_", 0) == 0 || obj.name.rfind("PC_", 0) == 0 ||
                 obj.name.rfind("PE_", 0) == 0) {
-                btk::core::Vec3d pos = obj.at;
-                btk::core::Vec3d cam{pos.x + 22.0, pos.y + 18.0, pos.z};
-                samples.push_back(btk::verify::CameraSample{pos, cam, idx++});
+                const btk::core::Vec3d pos{obj.at.x, obj.at.y + 1.5, obj.at.z};
+                for (const auto& off : kRetailCamOffsets) {
+                    const btk::core::Vec3d cam{pos.x + off.x, pos.y + off.y, pos.z + off.z};
+                    samples.push_back(btk::verify::CameraSample{pos, cam, idx++});
+                }
             }
         }
     }

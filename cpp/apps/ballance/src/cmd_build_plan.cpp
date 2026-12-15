@@ -297,30 +297,56 @@ int cmd_init(const std::vector<std::string>& raw) {
         throw std::runtime_error("route.json already exists in " + dir.string() + " (pass --force to overwrite)");
     }
 
-    const std::string starter_route = R"({
-  "schema_version": 1,
-  "name": ")" + name + R"(",
-  "start": {"x": 0, "y": 0, "z": 0, "heading": "+x"},
-  "sectors": [
-    [
-      {"road": 25},
-      {"area": [10, 10]},
-      {"road": 20}
-    ]
-  ]
-}
-)";
-    const std::string starter_pipeline = R"({
-  "name": ")" + name + R"(",
-  "route": "route.json",
-  "out": "out",
-  "pack": {"out": ")" + name + R"(.nmo", "compress": 9},
-  "shadow_check": true,
-  "preview": {"out": "preview"}
-}
-)";
-    write_text_file(route_path, starter_route);
-    write_text_file(pipe_path, starter_pipeline);
+    btk::core::JsonMutDoc rdoc;
+    {
+        yyjson_mut_val* root = yyjson_mut_obj(rdoc.get());
+        yyjson_mut_doc_set_root(rdoc.get(), root);
+        yyjson_mut_obj_add_int(rdoc.get(), root, "schema_version", 1);
+        yyjson_mut_obj_add_strcpy(rdoc.get(), root, "name", name.c_str());
+        yyjson_mut_val* st = yyjson_mut_obj(rdoc.get());
+        yyjson_mut_obj_add_real(rdoc.get(), st, "x", 0.0);
+        yyjson_mut_obj_add_real(rdoc.get(), st, "y", 0.0);
+        yyjson_mut_obj_add_real(rdoc.get(), st, "z", 0.0);
+        yyjson_mut_obj_add_str(rdoc.get(), st, "heading", "+x");
+        yyjson_mut_obj_add_val(rdoc.get(), root, "start", st);
+        yyjson_mut_val* sectors = yyjson_mut_arr(rdoc.get());
+        yyjson_mut_val* sec0 = yyjson_mut_arr(rdoc.get());
+        yyjson_mut_val* p0 = yyjson_mut_obj(rdoc.get());
+        yyjson_mut_obj_add_real(rdoc.get(), p0, "road", 25.0);
+        yyjson_mut_arr_append(sec0, p0);
+        yyjson_mut_val* p1 = yyjson_mut_obj(rdoc.get());
+        yyjson_mut_val* area = yyjson_mut_arr(rdoc.get());
+        yyjson_mut_arr_add_real(rdoc.get(), area, 10.0);
+        yyjson_mut_arr_add_real(rdoc.get(), area, 10.0);
+        yyjson_mut_obj_add_val(rdoc.get(), p1, "area", area);
+        yyjson_mut_arr_append(sec0, p1);
+        yyjson_mut_val* p2 = yyjson_mut_obj(rdoc.get());
+        yyjson_mut_obj_add_real(rdoc.get(), p2, "road", 20.0);
+        yyjson_mut_arr_append(sec0, p2);
+        yyjson_mut_arr_append(sectors, sec0);
+        yyjson_mut_obj_add_val(rdoc.get(), root, "sectors", sectors);
+    }
+
+    btk::core::JsonMutDoc pdoc;
+    {
+        yyjson_mut_val* root = yyjson_mut_obj(pdoc.get());
+        yyjson_mut_doc_set_root(pdoc.get(), root);
+        yyjson_mut_obj_add_strcpy(pdoc.get(), root, "name", name.c_str());
+        yyjson_mut_obj_add_str(pdoc.get(), root, "route", "route.json");
+        yyjson_mut_obj_add_str(pdoc.get(), root, "out", "out");
+        yyjson_mut_val* pack = yyjson_mut_obj(pdoc.get());
+        const std::string pack_name = name + ".nmo";
+        yyjson_mut_obj_add_strcpy(pdoc.get(), pack, "out", pack_name.c_str());
+        yyjson_mut_obj_add_int(pdoc.get(), pack, "compress", 9);
+        yyjson_mut_obj_add_val(pdoc.get(), root, "pack", pack);
+        yyjson_mut_obj_add_bool(pdoc.get(), root, "shadow_check", true);
+        yyjson_mut_val* prev = yyjson_mut_obj(pdoc.get());
+        yyjson_mut_obj_add_str(pdoc.get(), prev, "out", "preview");
+        yyjson_mut_obj_add_val(pdoc.get(), root, "preview", prev);
+    }
+
+    write_text_file(route_path, rdoc.dump(true) + "\n");
+    write_text_file(pipe_path, pdoc.dump(true) + "\n");
 
     if (args.has_flag("--json")) {
         btk::core::JsonMutDoc doc;

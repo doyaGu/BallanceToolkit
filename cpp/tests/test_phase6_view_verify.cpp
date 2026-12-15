@@ -8,7 +8,9 @@
 #include "btk/view/diagnostic_export.hpp"
 #include "btk/view/render.hpp"
 
+#include <algorithm>
 #include <filesystem>
+#include <fstream>
 
 namespace {
 
@@ -97,4 +99,39 @@ TEST_CASE("verify::compare, shadow_geometry, and camera_occlusion detect hazards
     CHECK(orep.status == "failed");
     CHECK(orep.occluded_samples == 1);
     CHECK(orep.hits[0].blocker_object == "Wall_Blocker");
+
+    // Sloped lower mesh whose ymax is above hi.ymax - gap, while its low end bleeds into hi
+    btk::extract::SceneObject sloped_lo;
+    sloped_lo.name = "A01_Sloped_Lo";
+    sloped_lo.visible = true;
+    sloped_lo.groups = {"Shadow"};
+    sloped_lo.packed = btk::core::pack_triangles({
+        btk::core::Triangle{std::nullopt, {{{0.0, 0.0, 0.0}, {0.0, 0.0, 20.0}, {20.0, 6.0, 0.0}}}, std::nullopt, std::nullopt},
+    });
+    btk::extract::SceneObject deck_hi = make_quad_object("A01_Deck_Hi", {"Shadow"}, 0.0f, 8.0f, 3.5f, 0.0f, 8.0f);
+    const auto slope_rep = verify_shadow_geometry({sloped_lo, deck_hi}, 2.5, 4.0);
+    CHECK(slope_rep.status == "failed");
+    bool saw_cross = false;
+    for (const auto& f : slope_rep.findings) {
+        if (f.kind == "cross_mesh_bleed" && f.object == "A01_Deck_Hi" && f.other_object == "A01_Sloped_Lo") {
+            saw_cross = true;
+        }
+    }
+    CHECK(saw_cross);
+
+    // 18-column physics trace.csv with string ball name in col 2 and XYZ in cols 15..17
+    const auto tmp = std::filesystem::temp_directory_path() / "btk_test_phase6_trace";
+    std::filesystem::create_directories(tmp);
+    const auto trace_csv = tmp / "trace.csv";
+    {
+        std::ofstream tf(trace_csv);
+        tf << "frame,keys,ball,deaths,cp,fin,a,b,c,d,e,f,g,h,i,x,y,z\n";
+        tf << "10,1,Ball_Wood,0,0,0,0,0,0,0,0,0,0,0,0,5.0,1.0,6.0\n";
+        tf << "20,1,Ball_Wood,0,0,0,0,0,0,0,0,0,0,0,0,8.0,1.0,6.0\n";
+    }
+    btk::view::DiagnosticExportOptions topts;
+    topts.trace_csv = trace_csv;
+    const auto trep = btk::view::export_diagnostic_glb({deck_hi}, tmp / "trace.glb", topts);
+    CHECK(std::find(trep.emitted_layers.begin(), trep.emitted_layers.end(), "trace") != trep.emitted_layers.end());
+    std::filesystem::remove_all(tmp);
 }

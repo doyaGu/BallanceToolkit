@@ -19,16 +19,9 @@ target_compile_definitions(btk_tests
 target_link_libraries(btk_tests
     PRIVATE
         btk_build_options
-        btk::core
-        btk::game
-        btk::kit
-        btk::runtime
-        btk::extract
         btk::view
-        btk::route
         btk::rooms
         btk::plan
-        btk::autoplay
         btk::verify
         Catch2::Catch2WithMain
 )

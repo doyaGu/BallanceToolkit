@@ -143,10 +143,27 @@ TEST_CASE("Phase 7 CLI init -> build -> progression -> plan -> dev --once", "[ph
     REQUIRE(plan_r.exit_code == 0);
     REQUIRE(std::filesystem::exists(planned_route));
 
-    // Dev one-shot smoke check (builds route.json -> loads scene -> exports live GLB)
+    // Dev one-shot smoke check (builds route.json -> loads non-empty scene -> exports WebScene + GLB)
     auto dev_r = run_cli({"dev", (proj_dir / "route.json").string(), "--once", "--work", (tmp / "dev_work").string()});
     REQUIRE(dev_r.exit_code == 0);
     REQUIRE(dev_r.stdout_text.find("status=passed") != std::string::npos);
+    REQUIRE(dev_r.stdout_text.find("scene_bin_bytes=0 ") == std::string::npos);
+
+    // Built project directory must load non-empty geometry + markers via CLI summary
+    auto sum_r = run_cli({"summary", build_out.string(), "--json"});
+    REQUIRE(sum_r.exit_code == 0);
+    auto sdoc = btk::core::JsonDoc::parse(sum_r.stdout_text);
+    REQUIRE(btk::core::json_int(sdoc.root(), "objects").value_or(0) >= 3);
+    REQUIRE(btk::core::json_int(sdoc.root(), "triangles").value_or(0) > 0);
+
+    // init with quotes in --name must produce valid escaped JSON
+    auto qdir = tmp / "quoted_level";
+    auto qinit = run_cli({"init", qdir.string(), "--name", "Level \"Alpha\" \\ 1", "--json"});
+    REQUIRE(qinit.exit_code == 0);
+    std::ifstream qrf(qdir / "route.json");
+    std::string qtext((std::istreambuf_iterator<char>(qrf)), std::istreambuf_iterator<char>());
+    auto qdoc = btk::core::JsonDoc::parse(qtext);
+    REQUIRE(btk::core::json_str(qdoc.root(), "name").value_or("") == "Level \"Alpha\" \\ 1");
 
     std::filesystem::remove_all(tmp);
 }

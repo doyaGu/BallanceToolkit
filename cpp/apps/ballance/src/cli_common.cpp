@@ -1,6 +1,7 @@
 #include "cli_common.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <charconv>
 #include <chrono>
 #include <cstdlib>
@@ -8,6 +9,12 @@
 #include <iomanip>
 #include <sstream>
 #include <stdexcept>
+
+#if defined(_WIN32)
+#include <process.h>
+#else
+#include <unistd.h>
+#endif
 
 namespace btk::cli {
 
@@ -154,12 +161,6 @@ btk::core::Nmo resolve_nmo(const ParsedArgs& args) {
     if (auto v = args.get("--nmo"); v.has_value() && !v->empty()) {
         return btk::core::Nmo(*v);
     }
-    if (auto v = env_nonempty("NMO")) return btk::core::Nmo(*v);
-    if (auto v = env_nonempty("NMO_BIN")) return btk::core::Nmo(*v);
-    auto cfg = btk::core::resolved_config();
-    if (auto it = cfg.find("nmo"); it != cfg.end() && !it->second.value.empty()) {
-        return btk::core::Nmo(it->second.value);
-    }
     return btk::core::Nmo();
 }
 
@@ -182,12 +183,19 @@ std::filesystem::path resolve_work_dir(const ParsedArgs& args, std::string_view 
         std::filesystem::create_directories(p);
         return p;
     }
+    static std::atomic<uint64_t> s_work_seq{0};
+#if defined(_WIN32)
+    const auto pid = static_cast<long>(::_getpid());
+#else
+    const auto pid = static_cast<long>(::getpid());
+#endif
     auto now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
                       std::chrono::steady_clock::now().time_since_epoch())
                       .count();
     std::filesystem::path p =
         std::filesystem::temp_directory_path() /
-        ("btk_" + std::string(tag) + "_" + std::to_string(now_ms));
+        ("btk_" + std::string(tag) + "_" + std::to_string(pid) + "_" +
+         std::to_string(now_ms) + "_" + std::to_string(++s_work_seq));
     std::filesystem::create_directories(p);
     return p;
 }

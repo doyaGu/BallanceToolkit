@@ -1,5 +1,5 @@
-# Optional nanobind Python compatibility shim for BallanceMaps and hybrid Python scripts.
-# Disabled by default (-DBTK_BUILD_PYTHON_BINDINGS=OFF) so standalone C++ builds need zero Python.
+# Optional nanobind Python compatibility shim.
+# Disabled by default (-DBTK_BUILD_PYTHON_BINDINGS=OFF) so standalone builds need zero Python.
 
 include(FetchContent)
 
@@ -20,15 +20,6 @@ nanobind_add_module(_btk_native
 target_link_libraries(_btk_native
     PRIVATE
         btk_build_options
-        btk::core
-        btk::game
-        btk::kit
-        btk::runtime
-        btk::extract
-        btk::view
-        btk::route
-        btk::rooms
         btk::plan
-        btk::autoplay
         btk::verify
 )
