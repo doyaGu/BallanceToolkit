@@ -162,6 +162,10 @@ public:
         std::shared_ptr<SimPool> pool,
         btk::runtime::State initial_state,
         std::shared_ptr<PoolHandle> handle = nullptr);
+    ~PoolSim() noexcept;
+
+    PoolSim(const PoolSim&) = delete;
+    PoolSim& operator=(const PoolSim&) = delete;
 
     std::shared_ptr<SimPool> pool() const noexcept { return pool_; }
     const btk::runtime::State& state() const noexcept { return state_; }

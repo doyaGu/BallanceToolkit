@@ -49,7 +49,7 @@ ShadowVerifyReport verify_shadow_geometry(
             if (i == j) continue;
             const auto& hi = shadows[i];
             const auto& lo = shadows[j];
-            if (hi.ymax <= lo.ymax + vertical_gap) continue;
+            if (hi.ymax <= lo.ymin + vertical_gap) continue;
             if (hi.ymin > lo.ymax + ball_height) continue;
             if (std::min(hi.obj->packed.bbox_max.x, lo.obj->packed.bbox_max.x) -
                 std::max(hi.obj->packed.bbox_min.x, lo.obj->packed.bbox_min.x) <= 1e-4 ||
@@ -58,20 +58,47 @@ ShadowVerifyReport verify_shadow_geometry(
                 continue;
             }
             bool bleeds = false;
-            for (const auto& ut : hi.idx.up_tris) {
-                for (const auto& lt : lo.idx.up_tris) {
-                    if (std::min(ut.bbox[1], lt.bbox[1]) - std::max(ut.bbox[0], lt.bbox[0]) <= 1e-4 ||
-                        std::min(ut.bbox[5], lt.bbox[5]) - std::max(ut.bbox[4], lt.bbox[4]) <= 1e-4) {
-                        continue;
+            auto check_pair = [&](const btk::core::ShadowTriEntry& ut, const btk::core::ShadowTriEntry& lt) -> bool {
+                if (ut.bbox[3] <= lt.bbox[2] + vertical_gap) return false;
+                if (std::min(ut.bbox[1], lt.bbox[1]) - std::max(ut.bbox[0], lt.bbox[0]) <= 1e-4 ||
+                    std::min(ut.bbox[5], lt.bbox[5]) - std::max(ut.bbox[4], lt.bbox[4]) <= 1e-4) {
+                    return false;
+                }
+                const auto poly = btk::core::xz_tri_intersection(ut.tri, lt.tri);
+                return !poly.empty() &&
+                       btk::core::tris_bleed_upward(poly, ut.tri, lt.tri, hi.ymin, vertical_gap, ball_height);
+            };
+            // Use spatial grid intersection between hi.idx and lo.idx instead of O(T1 * T2)
+            for (const auto& [cell, hi_list] : hi.idx.tri_grid) {
+                auto lit = lo.idx.tri_grid.find(cell);
+                if (lit == lo.idx.tri_grid.end()) continue;
+                for (std::size_t ui : hi_list) {
+                    const auto& ut = hi.idx.up_tris[ui];
+                    for (std::size_t li : lit->second) {
+                        if (check_pair(ut, lo.idx.up_tris[li])) {
+                            bleeds = true;
+                            break;
+                        }
                     }
-                    const auto poly = btk::core::xz_tri_intersection(ut.tri, lt.tri);
-                    if (!poly.empty() &&
-                        btk::core::tris_bleed_upward(poly, ut.tri, lt.tri, hi.ymin, vertical_gap, ball_height)) {
-                        bleeds = true;
-                        break;
-                    }
+                    if (bleeds) break;
                 }
                 if (bleeds) break;
+            }
+            if (!bleeds && !hi.idx.oversized.empty()) {
+                for (std::size_t ui : hi.idx.oversized) {
+                    for (const auto& lt : lo.idx.up_tris) {
+                        if (check_pair(hi.idx.up_tris[ui], lt)) { bleeds = true; break; }
+                    }
+                    if (bleeds) break;
+                }
+            }
+            if (!bleeds && !lo.idx.oversized.empty()) {
+                for (const auto& ut : hi.idx.up_tris) {
+                    for (std::size_t li : lo.idx.oversized) {
+                        if (check_pair(ut, lo.idx.up_tris[li])) { bleeds = true; break; }
+                    }
+                    if (bleeds) break;
+                }
             }
             if (bleeds) {
                 rep.findings.push_back(ShadowFinding{"cross_mesh_bleed", hi.obj->name, lo.obj->name});

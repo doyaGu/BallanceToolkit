@@ -583,9 +583,11 @@ BuildRouteResult build_route_doc(
         yyjson_mut_val* o = yyjson_mut_obj(mdoc.get());
         yyjson_mut_obj_add_strcpy(mdoc.get(), o, "name", obj_name.c_str());
         yyjson_mut_obj_add_str(mdoc.get(), o, "class", "CK3dObject");
-        yyjson_mut_val* mo = yyjson_mut_obj(mdoc.get());
-        yyjson_mut_obj_add_strcpy(mdoc.get(), mo, "obj", mesh_file.c_str());
-        yyjson_mut_obj_add_val(mdoc.get(), o, "mesh", mo);
+        if (!mesh_file.empty()) {
+            yyjson_mut_val* mo = yyjson_mut_obj(mdoc.get());
+            yyjson_mut_obj_add_strcpy(mdoc.get(), mo, "obj", mesh_file.c_str());
+            yyjson_mut_obj_add_val(mdoc.get(), o, "mesh", mo);
+        }
         yyjson_mut_val* tr = yyjson_mut_obj(mdoc.get());
         yyjson_mut_val* pa = yyjson_mut_arr(mdoc.get());
         yyjson_mut_arr_add_real(mdoc.get(), pa, pos.x);
@@ -618,6 +620,11 @@ BuildRouteResult build_route_doc(
                 "A01_Floor_" + std::to_string(sec_idx) + "_" + std::to_string(k + 1),
                 sec.floor_files[k], {0, 0, 0}, {"Phys_Floors", "Shadow", sgrp});
         }
+        for (std::size_t k = 0; k < sec.block_files.size(); ++k) {
+            add_obj(
+                "A01_Block_" + std::to_string(sec_idx) + "_" + std::to_string(k + 1),
+                sec.block_files[k], {0, 0, 0}, {"Phys_Floors", "Shadow", sgrp});
+        }
         for (std::size_t k = 0; k < sec.rail_files.size(); ++k) {
             add_obj(
                 "A01_Rail_" + std::to_string(sec_idx) + "_" + std::to_string(k + 1),
@@ -637,6 +644,50 @@ BuildRouteResult build_route_doc(
     for (std::size_t fi = 0; fi < fall_files.size(); ++fi) {
         add_obj(fmt_sec("Quader", static_cast<int>(fi + 1)), fall_files[fi], {0, 0, 0}, {"DepthTestCubes"}, false);
     }
+
+    // Start, checkpoint, and finish markers
+    {
+        const double start_turn = btk::core::turn_of(layout.heading);
+        add_obj(
+            "PS_FourFlames_01", "",
+            {layout.start.first, layout.marker_y, layout.start.second},
+            {"PS_Levelstart", "Sector_01"}, true, start_turn);
+    }
+    for (std::size_t ci = 0; ci < layout.checkpoints.size(); ++ci) {
+        const auto& cp = layout.checkpoints[ci];
+        add_obj(
+            fmt_sec("PC_TwoFlames", static_cast<int>(ci + 1)), "",
+            cp.position, {"PC_Checkpoints", fmt_sec("Sector", static_cast<int>(ci + 2))},
+            true, btk::core::turn_of(cp.heading));
+    }
+    if (layout.balloon.has_value()) {
+        const auto& b = *layout.balloon;
+        const int last_sec = std::max(1, static_cast<int>(layout.sectors.size()));
+        add_obj(
+            "PE_Balloon_01", "",
+            b.position, {"PE_Levelende", fmt_sec("Sector", last_sec)},
+            true, btk::core::turn_of(b.heading));
+    }
+
+    // Placed native elements and modules (e.g., trafos, dynamic pieces)
+    std::map<std::string, int> elem_counts;
+    auto emit_placed = [&](const std::vector<PlacedElement>& list) {
+        for (const auto& el : list) {
+            const int num = ++elem_counts[el.kind];
+            std::string mesh_file;
+            if (opts.elements_dir.has_value()) {
+                auto candidate = *opts.elements_dir / (el.kind + ".obj");
+                if (std::filesystem::is_regular_file(candidate)) {
+                    mesh_file = candidate.string();
+                }
+            }
+            add_obj(
+                fmt_sec(el.kind.c_str(), num), mesh_file, el.position,
+                {fmt_sec("Sector", el.sector)}, true, el.turn);
+        }
+    };
+    emit_placed(layout.elements);
+    emit_placed(layout.modules);
 
     // Optional procedural props via SculptMesh
     if (yyjson_val* props_val = yyjson_obj_get(route_obj, "props"); props_val && yyjson_is_arr(props_val)) {
@@ -669,10 +720,13 @@ BuildRouteResult build_route_doc(
     yyjson_mut_obj_add_val(mdoc.get(), root, "scenes", scenes_arr);
 
     const auto manifest_path = out_dir / "manifest.json";
-    {
-        std::ofstream mf(manifest_path);
-        mf << mdoc.dump(true) << "\n";
-    }
+    auto write_checked = [](const std::filesystem::path& p, const std::string& body) {
+        std::ofstream f(p, std::ios::binary | std::ios::trunc);
+        if (!f || !(f << body)) {
+            throw std::runtime_error("failed to write output file: " + p.string());
+        }
+    };
+    write_checked(manifest_path, mdoc.dump(true) + "\n");
 
     // route_points.json
     {

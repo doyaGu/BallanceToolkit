@@ -13,6 +13,7 @@
 #include <cmath>
 #include <cstring>
 #include <limits>
+#include <memory>
 #include <stdexcept>
 
 namespace btk::view {
@@ -181,29 +182,49 @@ void Canvas::fill_triangle_z(
     if (std::abs(denom) < 1e-6f) return;
     const float inv_denom = 1.0f / denom;
 
-    const int min_x = std::max(0, static_cast<int>(std::floor(std::min({x0, x1, x2}))));
-    const int max_x = std::min(width_ - 1, static_cast<int>(std::ceil(std::max({x0, x1, x2}))));
-    const int min_y = std::max(0, static_cast<int>(std::floor(std::min({y0, y1, y2}))));
-    const int max_y = std::min(height_ - 1, static_cast<int>(std::ceil(std::max({y0, y1, y2}))));
+    const float f_min_x = std::floor(std::min({x0, x1, x2}));
+    const float f_max_x = std::ceil(std::max({x0, x1, x2}));
+    const float f_min_y = std::floor(std::min({y0, y1, y2}));
+    const float f_max_y = std::ceil(std::max({y0, y1, y2}));
+    if (!std::isfinite(f_min_x) || !std::isfinite(f_max_x) ||
+        !std::isfinite(f_min_y) || !std::isfinite(f_max_y)) {
+        return;
+    }
+    if (f_max_x < 0.0f || f_min_x > static_cast<float>(width_ - 1) ||
+        f_max_y < 0.0f || f_min_y > static_cast<float>(height_ - 1)) {
+        return;
+    }
+    const int min_x = static_cast<int>(std::clamp(f_min_x, 0.0f, static_cast<float>(width_ - 1)));
+    const int max_x = static_cast<int>(std::clamp(f_max_x, 0.0f, static_cast<float>(width_ - 1)));
+    const int min_y = static_cast<int>(std::clamp(f_min_y, 0.0f, static_cast<float>(height_ - 1)));
+    const int max_y = static_cast<int>(std::clamp(f_max_y, 0.0f, static_cast<float>(height_ - 1)));
     const bool use_z = !depth_.empty();
+    const bool write_z = use_z && (color.a == 255);
+
+    const float dx0 = (y1 - y2) * inv_denom;
+    const float dy0 = (x2 - x1) * inv_denom;
+    const float dx1 = (y2 - y0) * inv_denom;
+    const float dy1 = (x0 - x2) * inv_denom;
 
     for (int y = min_y; y <= max_y; ++y) {
         const float py = static_cast<float>(y) + 0.5f;
-        for (int x = min_x; x <= max_x; ++x) {
-            const float px = static_cast<float>(x) + 0.5f;
-            const float w0 = ((y1 - y2) * (px - x2) + (x2 - x1) * (py - y2)) * inv_denom;
-            const float w1 = ((y2 - y0) * (px - x2) + (x0 - x2) * (py - y2)) * inv_denom;
+        const float px0 = static_cast<float>(min_x) + 0.5f;
+        float w0 = ((y1 - y2) * (px0 - x2) + (x2 - x1) * (py - y2)) * inv_denom;
+        float w1 = ((y2 - y0) * (px0 - x2) + (x0 - x2) * (py - y2)) * inv_denom;
+        for (int x = min_x; x <= max_x; ++x, w0 += dx0, w1 += dx1) {
             const float w2 = 1.0f - w0 - w1;
             if (w0 < -1e-4f || w1 < -1e-4f || w2 < -1e-4f) continue;
             if (use_z) {
                 const float z = w0 * z0 + w1 * z1 + w2 * z2;
                 const std::size_t zi = static_cast<std::size_t>(y) * static_cast<std::size_t>(width_) + static_cast<std::size_t>(x);
                 if (z >= depth_[zi]) continue;
-                depth_[zi] = z;
+                if (write_z) depth_[zi] = z;
             }
             blend_pixel(x, y, color);
         }
     }
+    (void)dy0;
+    (void)dy1;
 }
 
 void Canvas::draw_text(int x, int y, std::string_view text, Rgba color, int scale) {
@@ -245,11 +266,12 @@ void Canvas::write_png(const std::filesystem::path& path) const {
 
 Canvas Canvas::read_png(const std::filesystem::path& path) {
     int w = 0, h = 0, comp = 0;
-    unsigned char* raw = stbi_load(path.string().c_str(), &w, &h, &comp, 4);
+    std::unique_ptr<unsigned char, decltype(&stbi_image_free)> raw(
+        stbi_load(path.string().c_str(), &w, &h, &comp, 4),
+        &stbi_image_free);
     if (!raw) throw std::runtime_error("stbi_load failed for: " + path.string());
     Canvas c(w, h);
-    std::memcpy(c.pixels_.data(), raw, static_cast<std::size_t>(w) * static_cast<std::size_t>(h) * 4u);
-    stbi_image_free(raw);
+    std::memcpy(c.pixels_.data(), raw.get(), static_cast<std::size_t>(w) * static_cast<std::size_t>(h) * 4u);
     return c;
 }
 

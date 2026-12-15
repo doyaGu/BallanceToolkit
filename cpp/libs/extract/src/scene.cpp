@@ -135,7 +135,18 @@ std::vector<SceneObject> load_manifest_project(
     oss << in.rdbuf();
     auto doc = btk::core::JsonDoc::parse(oss.str());
     yyjson_val* root = doc.root();
-    yyjson_val* objs = root ? yyjson_obj_get(root, "objects") : nullptr;
+    yyjson_val* objs = nullptr;
+    if (root && yyjson_is_obj(root)) {
+        if (yyjson_val* scenes = yyjson_obj_get(root, "scenes");
+            scenes && yyjson_is_arr(scenes) && yyjson_arr_size(scenes) > 0) {
+            if (yyjson_val* s0 = yyjson_arr_get(scenes, 0); s0 && yyjson_is_obj(s0)) {
+                objs = yyjson_obj_get(s0, "objects");
+            }
+        }
+        if (!objs || !yyjson_is_arr(objs)) {
+            objs = yyjson_obj_get(root, "objects");
+        }
+    }
     if (!objs || !yyjson_is_arr(objs)) {
         return {};
     }
@@ -160,15 +171,17 @@ std::vector<SceneObject> load_manifest_project(
             }
         }
 
-        double yaw_deg = 0.0;
+        double rot_x_deg = 0.0, rot_y_deg = 0.0, rot_z_deg = 0.0;
         if (yyjson_val* tr = yyjson_obj_get(item, "transform"); tr && yyjson_is_obj(tr)) {
             if (yyjson_val* pos = yyjson_obj_get(tr, "position"); pos && yyjson_is_arr(pos) && yyjson_arr_size(pos) >= 3) {
                 obj.at.x = yyjson_get_num(yyjson_arr_get(pos, 0));
                 obj.at.y = yyjson_get_num(yyjson_arr_get(pos, 1));
                 obj.at.z = yyjson_get_num(yyjson_arr_get(pos, 2));
             }
-            if (yyjson_val* rot = yyjson_obj_get(tr, "rotation_euler_deg"); rot && yyjson_is_arr(rot) && yyjson_arr_size(rot) >= 2) {
-                yaw_deg = yyjson_get_num(yyjson_arr_get(rot, 1));
+            if (yyjson_val* rot = yyjson_obj_get(tr, "rotation_euler_deg"); rot && yyjson_is_arr(rot) && yyjson_arr_size(rot) >= 3) {
+                rot_x_deg = yyjson_get_num(yyjson_arr_get(rot, 0));
+                rot_y_deg = yyjson_get_num(yyjson_arr_get(rot, 1));
+                rot_z_deg = yyjson_get_num(yyjson_arr_get(rot, 2));
             }
         }
 
@@ -180,23 +193,36 @@ std::vector<SceneObject> load_manifest_project(
         }
         if (obj_path.has_value() && std::filesystem::is_regular_file(*obj_path)) {
             auto tris = btk::core::read_obj(*obj_path);
-            const double rad = yaw_deg * (3.14159265358979323846 / 180.0);
-            const double cs = std::cos(rad);
-            const double sn = std::sin(rad);
-            const bool has_rot = std::abs(yaw_deg) > 1e-6;
+            constexpr double kDeg2Rad = 3.14159265358979323846 / 180.0;
+            const bool has_rot =
+                std::abs(rot_x_deg) > 1e-6 || std::abs(rot_y_deg) > 1e-6 || std::abs(rot_z_deg) > 1e-6;
             const bool has_trans = (obj.at.x != 0.0 || obj.at.y != 0.0 || obj.at.z != 0.0);
             if (has_rot || has_trans) {
+                const double cx = std::cos(rot_x_deg * kDeg2Rad), sx = std::sin(rot_x_deg * kDeg2Rad);
+                const double cy = std::cos(rot_y_deg * kDeg2Rad), sy = std::sin(rot_y_deg * kDeg2Rad);
+                const double cz = std::cos(rot_z_deg * kDeg2Rad), sz = std::sin(rot_z_deg * kDeg2Rad);
+                auto rotate_vec = [&](btk::core::Vec3d& v) {
+                    // Apply Rx -> Ry -> Rz
+                    double y1 = v.y * cx - v.z * sx;
+                    double z1 = v.y * sx + v.z * cx;
+                    double x2 = v.x * cy + z1 * sy;
+                    double z2 = -v.x * sy + z1 * cy;
+                    double x3 = x2 * cz - y1 * sz;
+                    double y3 = x2 * sz + y1 * cz;
+                    v = {x3, y3, z2};
+                };
                 for (auto& t : tris) {
                     for (auto& pt : t.points) {
-                        if (has_rot) {
-                            double rx = pt.x * cs + pt.z * sn;
-                            double rz = -pt.x * sn + pt.z * cs;
-                            pt.x = rx;
-                            pt.z = rz;
-                        }
+                        if (has_rot) rotate_vec(pt);
                         pt.x += obj.at.x;
                         pt.y += obj.at.y;
                         pt.z += obj.at.z;
+                    }
+                    if (has_rot && t.normals.has_value()) {
+                        for (auto& n : *t.normals) {
+                            rotate_vec(n);
+                            n = btk::core::obj_unit(n);
+                        }
                     }
                 }
             }
@@ -261,7 +287,16 @@ std::vector<SceneObject> load_level(
                     geom->tri_material_slot.begin() + static_cast<std::ptrdiff_t>(start),
                     geom->tri_material_slot.begin() + static_cast<std::ptrdiff_t>(end));
             }
-            obj.packed.material_names_by_id = geom->material_names_by_id;
+            if (!obj.packed.tri_material_id.empty() && !geom->material_names_by_id.empty()) {
+                for (uint32_t mid : obj.packed.tri_material_id) {
+                    if (obj.packed.material_names_by_id.find(mid) == obj.packed.material_names_by_id.end()) {
+                        if (auto mit = geom->material_names_by_id.find(mid);
+                            mit != geom->material_names_by_id.end()) {
+                            obj.packed.material_names_by_id.emplace(mid, mit->second);
+                        }
+                    }
+                }
+            }
             obj.packed.bbox_min = {
                 static_cast<double>(ent.bbox_min.x),
                 static_cast<double>(ent.bbox_min.y),

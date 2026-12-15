@@ -195,6 +195,8 @@ State read_state(yyjson_val* doc) {
     if (yyjson_val* bval = yyjson_obj_get(doc, "bodies"); bval && !yyjson_is_null(bval)) {
         if (yyjson_is_str(bval)) {
             st.raw_bodies = std::string(yyjson_get_str(bval), yyjson_get_len(bval));
+        } else if (yyjson_is_int(bval)) {
+            // Spliced raw_bodies_pool index populated by SimPool::parse_state_val; avoid wasted serialization.
         } else {
             std::size_t len = 0;
             char* raw = yyjson_val_write(bval, 0, &len);

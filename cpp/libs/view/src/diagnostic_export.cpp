@@ -22,18 +22,19 @@ struct GlbMesh {
 };
 
 void append_box_to_mesh(GlbMesh& m, const btk::core::Vec3d& lo, const btk::core::Vec3d& hi) {
+    // Convert Virtools LH (x, y, z) to glTF RH (x, y, -z) with outward CCW winding.
     const uint32_t base = static_cast<uint32_t>(m.positions.size() / 3);
-    const float x0 = static_cast<float>(lo.x), y0 = static_cast<float>(lo.y), z0 = static_cast<float>(lo.z);
-    const float x1 = static_cast<float>(hi.x), y1 = static_cast<float>(hi.y), z1 = static_cast<float>(hi.z);
+    const float x0 = static_cast<float>(lo.x), y0 = static_cast<float>(lo.y), z0 = static_cast<float>(-hi.z);
+    const float x1 = static_cast<float>(hi.x), y1 = static_cast<float>(hi.y), z1 = static_cast<float>(-lo.z);
     const float verts[24] = {
         x0, y0, z0,  x1, y0, z0,  x1, y0, z1,  x0, y0, z1,
         x0, y1, z0,  x1, y1, z0,  x1, y1, z1,  x0, y1, z1,
     };
     m.positions.insert(m.positions.end(), verts, verts + 24);
     const uint32_t tris[36] = {
-        0, 3, 2, 0, 2, 1,  4, 5, 6, 4, 6, 7,
-        0, 1, 5, 0, 5, 4,  2, 3, 7, 2, 7, 6,
-        1, 2, 6, 1, 6, 5,  3, 0, 4, 3, 4, 7,
+        0, 1, 2, 0, 2, 3,  4, 6, 5, 4, 7, 6,
+        0, 5, 1, 0, 4, 5,  2, 7, 3, 2, 6, 7,
+        1, 6, 2, 1, 5, 6,  3, 4, 0, 3, 7, 4,
     };
     for (uint32_t idx : tris) m.indices.push_back(base + idx);
 }
@@ -46,7 +47,7 @@ void write_glb_file(const std::filesystem::path& out_path, const std::vector<Glb
 
     yyjson_mut_val* asset = yyjson_mut_obj(jdoc.get());
     yyjson_mut_obj_add_str(jdoc.get(), asset, "version", "2.0");
-    yyjson_mut_obj_add_str(jdoc.get(), asset, "generator", "BallanceToolkit-Cpp");
+    yyjson_mut_obj_add_str(jdoc.get(), asset, "generator", "BallanceToolkit");
     yyjson_mut_obj_add_val(jdoc.get(), root, "asset", asset);
 
     yyjson_mut_val* bvs = yyjson_mut_arr(jdoc.get());
@@ -223,17 +224,28 @@ DiagnosticExportReport export_diagnostic_glb(
     DiagnosticExportReport rep;
     rep.glb_path = out_glb;
 
-    // 1. Level geometry
+    // 1. Level geometry (Virtools LH -> glTF RH: negate Z and flip triangle winding (i0, i2, i1))
     GlbMesh level_mesh;
     level_mesh.name = "LevelGeometry";
     level_mesh.rgba = {0.65, 0.70, 0.76, 1.0};
     for (const auto& obj : scene) {
         if (!obj.visible || obj.packed.empty()) continue;
         const uint32_t base = static_cast<uint32_t>(level_mesh.positions.size() / 3);
-        level_mesh.positions.insert(
-            level_mesh.positions.end(), obj.packed.positions.begin(), obj.packed.positions.end());
-        const uint32_t n_verts = static_cast<uint32_t>(obj.packed.positions.size() / 3);
-        for (uint32_t i = 0; i < n_verts; ++i) level_mesh.indices.push_back(base + i);
+        const auto& pos = obj.packed.positions;
+        const std::size_t n_verts = pos.size() / 3;
+        level_mesh.positions.reserve(level_mesh.positions.size() + pos.size());
+        for (std::size_t i = 0; i < n_verts; ++i) {
+            level_mesh.positions.push_back(pos[i * 3 + 0]);
+            level_mesh.positions.push_back(pos[i * 3 + 1]);
+            level_mesh.positions.push_back(-pos[i * 3 + 2]);
+        }
+        const uint32_t n_tris = static_cast<uint32_t>(n_verts / 3);
+        for (uint32_t t = 0; t < n_tris; ++t) {
+            const uint32_t v0 = base + t * 3;
+            level_mesh.indices.push_back(v0);
+            level_mesh.indices.push_back(v0 + 2);
+            level_mesh.indices.push_back(v0 + 1);
+        }
     }
     if (!level_mesh.indices.empty()) {
         rep.triangle_count += level_mesh.indices.size() / 3;
@@ -303,23 +315,62 @@ DiagnosticExportReport export_diagnostic_glb(
         tr.rgba = {1.0, 0.85, 0.1, 0.95};
         std::ifstream in(*opts.trace_csv);
         std::string line;
-        int row_idx = 0;
-        while (std::getline(in, line)) {
-            if (line.empty() || row_idx++ == 0) continue;
-            // Parse x,y,z columns (steer.csv cols 1,2,3 or trace cols 15,16,17)
+        int col_x = 1, col_y = 2, col_z = 3;
+        bool header_parsed = false;
+        auto split_row = [](const std::string& row) {
             std::vector<std::string> cols;
             std::size_t s = 0;
-            while (s <= line.size()) {
-                auto c = line.find(',', s);
-                if (c == std::string::npos) { cols.push_back(line.substr(s)); break; }
-                cols.push_back(line.substr(s, c - s));
+            while (s <= row.size()) {
+                auto c = row.find(',', s);
+                if (c == std::string::npos) { cols.push_back(row.substr(s)); break; }
+                cols.push_back(row.substr(s, c - s));
                 s = c + 1;
             }
-            if (cols.size() >= 4) {
+            for (auto& col : cols) {
+                while (!col.empty() && (col.back() == '\r' || col.back() == ' ')) col.pop_back();
+                while (!col.empty() && col.front() == ' ') col.erase(col.begin());
+            }
+            return cols;
+        };
+        while (std::getline(in, line)) {
+            if (line.empty()) continue;
+            auto cols = split_row(line);
+            if (!header_parsed) {
+                header_parsed = true;
+                // Detect named x/y/z columns (handles both physics trace.csv cols 15-17 and simple frame,x,y,z)
+                int fx = -1, fy = -1, fz = -1;
+                for (std::size_t i = 0; i < cols.size(); ++i) {
+                    if (cols[i] == "x" || cols[i] == "ball_x" || cols[i] == "pos_x") fx = static_cast<int>(i);
+                    else if (cols[i] == "y" || cols[i] == "ball_y" || cols[i] == "pos_y") fy = static_cast<int>(i);
+                    else if (cols[i] == "z" || cols[i] == "ball_z" || cols[i] == "pos_z") fz = static_cast<int>(i);
+                }
+                if (fx >= 0 && fy >= 0 && fz >= 0) {
+                    col_x = fx; col_y = fy; col_z = fz;
+                    continue;
+                }
+                if (cols.size() >= 18) {
+                    // Headerless physics trace.csv: x,y,z at 15,16,17
+                    col_x = 15; col_y = 16; col_z = 17;
+                }
+                // If first row looks like a header (non-numeric), skip it; otherwise parse it
+                bool is_hdr = false;
                 try {
-                    const double x = std::stod(cols[1]);
-                    const double y = std::stod(cols[2]);
-                    const double z = std::stod(cols[3]);
+                    if (static_cast<std::size_t>(std::max({col_x, col_y, col_z})) < cols.size()) {
+                        (void)std::stod(cols[static_cast<std::size_t>(col_x)]);
+                    } else {
+                        is_hdr = true;
+                    }
+                } catch (...) {
+                    is_hdr = true;
+                }
+                if (is_hdr) continue;
+            }
+            const std::size_t need = static_cast<std::size_t>(std::max({col_x, col_y, col_z})) + 1;
+            if (cols.size() >= need) {
+                try {
+                    const double x = std::stod(cols[static_cast<std::size_t>(col_x)]);
+                    const double y = std::stod(cols[static_cast<std::size_t>(col_y)]);
+                    const double z = std::stod(cols[static_cast<std::size_t>(col_z)]);
                     if (std::isfinite(x) && std::isfinite(y) && std::isfinite(z)) {
                         append_box_to_mesh(tr, {x - 0.3, y - 0.3, z - 0.3}, {x + 0.3, y + 0.3, z + 0.3});
                     }

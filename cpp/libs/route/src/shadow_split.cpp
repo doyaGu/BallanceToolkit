@@ -78,37 +78,103 @@ std::vector<btk::core::MeshBuilder> split_overlapping_triangles(
             if (ym.face_count() > 0) out.push_back(std::move(ym));
             continue;
         }
-        std::vector<std::vector<const btk::core::Triangle*>> layers_faces;
-        std::vector<std::vector<btk::core::ShadowTri3>> layers_up;
+        struct LayerState {
+            std::vector<const btk::core::Triangle*> faces;
+            std::vector<btk::core::ShadowTri3> up_tris;
+            std::map<std::pair<int, int>, std::vector<std::size_t>> grid;
+            std::vector<std::size_t> oversized;
+        };
+        constexpr double kCell = btk::core::kShadowDefaultCellSize;
+        std::vector<LayerState> layers;
         for (const auto* tp : group) {
             const bool up = is_upward_tri(tp->points);
+            int ix0 = 0, ix1 = 0, iz0 = 0, iz1 = 0;
+            bool is_oversized = false;
+            if (up) {
+                const double xmin = std::min({tp->points[0].x, tp->points[1].x, tp->points[2].x});
+                const double xmax = std::max({tp->points[0].x, tp->points[1].x, tp->points[2].x});
+                const double zmin = std::min({tp->points[0].z, tp->points[1].z, tp->points[2].z});
+                const double zmax = std::max({tp->points[0].z, tp->points[1].z, tp->points[2].z});
+                ix0 = static_cast<int>(std::floor(xmin / kCell));
+                ix1 = static_cast<int>(std::floor(xmax / kCell));
+                iz0 = static_cast<int>(std::floor(zmin / kCell));
+                iz1 = static_cast<int>(std::floor(zmax / kCell));
+                const int64_t sx = static_cast<int64_t>(ix1) - ix0 + 1;
+                const int64_t sz = static_cast<int64_t>(iz1) - iz0 + 1;
+                is_oversized = (sx <= 0 || sz <= 0 || sx > 64 || sz > 64 || sx * sz > 64);
+            }
             bool placed = false;
-            for (std::size_t li = 0; li < layers_faces.size(); ++li) {
+            for (auto& layer : layers) {
                 bool conflict = false;
                 if (up) {
-                    for (const auto& other : layers_up[li]) {
-                        if (btk::core::tris_vertical_overlap(tp->points, other, gap)) {
-                            conflict = true;
-                            break;
+                    if (is_oversized) {
+                        for (const auto& other : layer.up_tris) {
+                            if (btk::core::tris_vertical_overlap(tp->points, other, gap)) {
+                                conflict = true;
+                                break;
+                            }
+                        }
+                    } else {
+                        for (std::size_t oi : layer.oversized) {
+                            if (btk::core::tris_vertical_overlap(tp->points, layer.up_tris[oi], gap)) {
+                                conflict = true;
+                                break;
+                            }
+                        }
+                        for (int ix = ix0; !conflict && ix <= ix1; ++ix) {
+                            for (int iz = iz0; !conflict && iz <= iz1; ++iz) {
+                                auto it = layer.grid.find({ix, iz});
+                                if (it == layer.grid.end()) continue;
+                                for (std::size_t oi : it->second) {
+                                    if (btk::core::tris_vertical_overlap(tp->points, layer.up_tris[oi], gap)) {
+                                        conflict = true;
+                                        break;
+                                    }
+                                }
+                            }
                         }
                     }
                 }
                 if (!conflict) {
-                    layers_faces[li].push_back(tp);
-                    if (up) layers_up[li].push_back(tp->points);
+                    layer.faces.push_back(tp);
+                    if (up) {
+                        const std::size_t ui = layer.up_tris.size();
+                        layer.up_tris.push_back(tp->points);
+                        if (is_oversized) {
+                            layer.oversized.push_back(ui);
+                        } else {
+                            for (int ix = ix0; ix <= ix1; ++ix) {
+                                for (int iz = iz0; iz <= iz1; ++iz) {
+                                    layer.grid[{ix, iz}].push_back(ui);
+                                }
+                            }
+                        }
+                    }
                     placed = true;
                     break;
                 }
             }
             if (!placed) {
-                layers_faces.push_back({tp});
-                layers_up.emplace_back();
-                if (up) layers_up.back().push_back(tp->points);
+                LayerState nl;
+                nl.faces.push_back(tp);
+                if (up) {
+                    nl.up_tris.push_back(tp->points);
+                    if (is_oversized) {
+                        nl.oversized.push_back(0);
+                    } else {
+                        for (int ix = ix0; ix <= ix1; ++ix) {
+                            for (int iz = iz0; iz <= iz1; ++iz) {
+                                nl.grid[{ix, iz}].push_back(0);
+                            }
+                        }
+                    }
+                }
+                layers.push_back(std::move(nl));
             }
         }
-        for (const auto& lf : layers_faces) {
+        for (const auto& layer : layers) {
             btk::core::MeshBuilder lm;
-            for (const auto* tp : lf) append_tri(lm, *tp);
+            for (const auto* tp : layer.faces) append_tri(lm, *tp);
             if (lm.face_count() > 0) out.push_back(std::move(lm));
         }
     }

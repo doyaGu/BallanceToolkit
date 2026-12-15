@@ -24,7 +24,7 @@ std::string fmt_2f(double v) {
 
 bool has_rail(const Terrain& g, int32_t ci, int32_t cj, double h) noexcept {
     const RailNode rn{ci, cj, h};
-    return std::find(g.rails.begin(), g.rails.end(), rn) != g.rails.end();
+    return std::binary_search(g.rails.begin(), g.rails.end(), rn);
 }
 
 std::map<std::pair<int, int>, int> probe_key_axes(const std::shared_ptr<PoolSim>& sim) {

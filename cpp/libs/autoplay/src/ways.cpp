@@ -351,11 +351,22 @@ std::string part_kind(std::string_view name) {
     }
     std::string_view stripped = raw.substr(0, end);
     if (stripped == "P_Modul") {
-        static const std::regex re(R"(^(P_Modul_\d+)(?:_\d+)?$)");
-        std::string raw_s(raw);
-        std::smatch m;
-        if (std::regex_match(raw_s, m, re)) {
-            return m[1].str();
+        // Match ^(P_Modul_\d+)(?:_\d+)?$ without std::regex overhead
+        constexpr std::string_view kPrefix = "P_Modul_";
+        if (raw.size() > kPrefix.size() && raw.starts_with(kPrefix)) {
+            std::size_t p = kPrefix.size();
+            while (p < raw.size() && std::isdigit(static_cast<unsigned char>(raw[p]))) ++p;
+            if (p > kPrefix.size()) {
+                std::size_t q = p;
+                if (q < raw.size() && raw[q] == '_') {
+                    ++q;
+                    std::size_t d0 = q;
+                    while (q < raw.size() && std::isdigit(static_cast<unsigned char>(raw[q]))) ++q;
+                    if (q > d0 && q == raw.size()) return std::string(raw.substr(0, p));
+                } else if (q == raw.size()) {
+                    return std::string(raw.substr(0, p));
+                }
+            }
         }
     }
     return std::string(stripped);

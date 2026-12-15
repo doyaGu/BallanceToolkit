@@ -503,8 +503,17 @@ private:
 
     int moved_watch_ver_ = -1;
     std::vector<WatchEntry> moved_watch_;
+    struct TransparentStrHash {
+        using is_transparent = void;
+        std::size_t operator()(std::string_view sv) const noexcept {
+            return std::hash<std::string_view>{}(sv);
+        }
+        std::size_t operator()(const std::string& s) const noexcept {
+            return std::hash<std::string_view>{}(s);
+        }
+    };
     int moved_raw_ver_ = -1;
-    std::unordered_map<std::string, MovedSet> moved_by_raw_;
+    std::unordered_map<std::string, MovedSet, TransparentStrHash, std::equal_to<>> moved_by_raw_;
     bool stir_parts_ready_ = false;
     std::vector<std::pair<int, bool>> stir_parts_;
     ClearCache clear_cache_;

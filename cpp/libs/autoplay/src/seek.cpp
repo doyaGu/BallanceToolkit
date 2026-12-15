@@ -523,7 +523,7 @@ MovedSet Seeker::moved(const btk::runtime::State& state) {
             moved_by_raw_.clear();
             moved_raw_ver_ = ver;
         } else {
-            auto it = moved_by_raw_.find(std::string(*raw_key));
+            auto it = moved_by_raw_.find(*raw_key);
             if (it != moved_by_raw_.end()) return it->second;
         }
     }

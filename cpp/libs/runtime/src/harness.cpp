@@ -578,12 +578,20 @@ void write_harness(
     write_text_file(work / "plan.json", plan.doc.dump());
     run_nmo({"patch", "apply", (work / "plan.json").string()});
 
-    // Atomic publish
+    // Atomic publish with collision-free temp name and Windows-safe overwrite
     std::filesystem::create_directories(out.parent_path());
+    static std::atomic<uint64_t> s_seq{0};
     const auto tmp_out = out.parent_path() / (".harness-" + std::to_string(
-        std::chrono::steady_clock::now().time_since_epoch().count()) + ".cmo");
+        std::chrono::steady_clock::now().time_since_epoch().count()) + "-" +
+        std::to_string(++s_seq) + ".cmo");
     std::filesystem::copy_file(scripted, tmp_out, std::filesystem::copy_options::overwrite_existing);
-    std::filesystem::rename(tmp_out, out);
+    std::error_code ren_ec;
+    std::filesystem::rename(tmp_out, out, ren_ec);
+    if (ren_ec) {
+        std::error_code rm_ec;
+        std::filesystem::remove(out, rm_ec);
+        std::filesystem::rename(tmp_out, out);
+    }
 }
 
 std::filesystem::path ensure_harness(

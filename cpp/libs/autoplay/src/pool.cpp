@@ -588,11 +588,18 @@ std::vector<std::vector<btk::runtime::Probe>> SimPool::probe_many(
     std::unordered_map<int64_t, Meta> pending;
     for (std::size_t i = 0; i < job_ids.size(); ++i) pending[job_ids[i]] = meta[i];
 
+    auto cancel_pending = [&]() noexcept {
+        for (const auto& [jid, _] : pending) {
+            try { (void)request_cancel(jid); } catch (...) {}
+        }
+        pending.clear();
+    };
     while (!pending.empty()) {
         std::vector<int64_t> active;
         active.reserve(pending.size());
         for (const auto& [jid, _] : pending) active.push_back(jid);
         auto reply = wait_any(active);
+        std::size_t completed = 0;
         yyjson_val* res_arr = yyjson_obj_get(reply.root(), "results");
         if (res_arr && yyjson_is_arr(res_arr)) {
             std::size_t idx, max;
@@ -603,12 +610,18 @@ std::vector<std::vector<btk::runtime::Probe>> SimPool::probe_many(
                 if (pit == pending.end()) continue;
                 const Meta m = pit->second;
                 pending.erase(pit);
+                ++completed;
                 if (!btk::core::json_bool(item, "ok").value_or(false)) {
+                    cancel_pending();
                     throw std::runtime_error("probe_many job failed");
                 }
                 results[m.req_idx][m.key_idx] =
                     btk::runtime::Probe::from_json(m.mask, yyjson_obj_get(item, "sample"));
             }
+        }
+        if (completed == 0) {
+            cancel_pending();
+            throw std::runtime_error("probe_many wait_any returned no matching pending jobs");
         }
     }
     return results;
@@ -650,11 +663,18 @@ std::vector<btk::runtime::State> SimPool::probe_commands_many(
     std::unordered_map<int64_t, std::size_t> pending;
     for (std::size_t i = 0; i < job_ids.size(); ++i) pending[job_ids[i]] = i;
 
+    auto cancel_pending = [&]() noexcept {
+        for (const auto& [jid, _] : pending) {
+            try { (void)request_cancel(jid); } catch (...) {}
+        }
+        pending.clear();
+    };
     while (!pending.empty()) {
         std::vector<int64_t> active;
         active.reserve(pending.size());
         for (const auto& [jid, _] : pending) active.push_back(jid);
         auto reply = wait_any(active);
+        std::size_t completed = 0;
         yyjson_val* res_arr = yyjson_obj_get(reply.root(), "results");
         if (res_arr && yyjson_is_arr(res_arr)) {
             std::size_t idx, max;
@@ -665,11 +685,17 @@ std::vector<btk::runtime::State> SimPool::probe_commands_many(
                 if (pit == pending.end()) continue;
                 const std::size_t ri = pit->second;
                 pending.erase(pit);
+                ++completed;
                 if (!btk::core::json_bool(item, "ok").value_or(false)) {
+                    cancel_pending();
                     throw std::runtime_error("probe_commands_many job failed");
                 }
                 results[ri] = parse_state_val(yyjson_obj_get(item, "state"), reply);
             }
+        }
+        if (completed == 0) {
+            cancel_pending();
+            throw std::runtime_error("probe_commands_many wait_any returned no matching pending jobs");
         }
     }
     return results;
@@ -759,6 +785,13 @@ PoolSim::PoolSim(
       latest_(initial_state),
       state_(std::move(initial_state)) {
     pool_->branches_ += 1;
+}
+
+PoolSim::~PoolSim() noexcept {
+    try {
+        close();
+    } catch (...) {
+    }
 }
 
 void PoolSim::accept(int64_t node, btk::runtime::State st) {
@@ -853,8 +886,10 @@ std::vector<std::shared_ptr<PoolSim>> PoolSim::fork_and_submit_many_seqs(
         children.reserve(command_seqs.size());
         for (const auto& seq : command_seqs) {
             auto child = fork();
-            for (std::size_t i = 0; i + 1 < seq.size(); ++i) child->run(seq[i]);
-            child->send(seq.back());
+            if (!seq.empty()) {
+                for (std::size_t i = 0; i + 1 < seq.size(); ++i) child->run(seq[i]);
+                child->send(seq.back());
+            }
             children.push_back(std::move(child));
         }
         return children;
