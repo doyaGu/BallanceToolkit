@@ -1,11 +1,16 @@
 add_library(btk_route ${BTK_LIB_TYPE}
+    src/analysis.cpp
     src/falls.cpp
+    src/freeform.cpp
     src/layer.cpp
     src/layout.cpp
+    src/pieces.cpp
     src/progression.cpp
+    src/room_slice.cpp
     src/schema.cpp
     src/shadow_split.cpp
     src/specs.cpp
+    src/vertical.cpp
 )
 add_library(btk::route ALIAS btk_route)
 

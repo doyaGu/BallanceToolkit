@@ -1,31 +1,46 @@
 #include "btk/route/layout.hpp"
+#include "layout_internal.hpp"
 
 #include "btk/core/embedded_assets.hpp"
+#include "btk/core/project.hpp"
 #include "btk/game/catalog.hpp"
 #include "btk/kit/architecture.hpp"
 #include "btk/kit/pieces.hpp"
 #include "btk/kit/railings.hpp"
 #include "btk/kit/sculpt.hpp"
 #include "btk/kit/shapes.hpp"
+#include "btk/route/analysis.hpp"
 #include "btk/route/progression.hpp"
 #include "btk/route/shadow_split.hpp"
 #include "btk/route/specs.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdio>
 #include <fstream>
 #include <limits>
+#include <set>
 #include <sstream>
 #include <stdexcept>
 
 namespace btk::route {
 
-namespace {
-
-std::pair<double, double> step_pos(double x, double z, btk::core::Heading2 d, double dist) noexcept {
-    return {x + d.x * dist, z + d.y * dist};
+bool PortSection::is_standard_floor() const noexcept {
+    return kind == "floor" &&
+           std::abs(bank) <= 1e-4 &&
+           std::abs(width - btk::kit::kFloorNarrow) <= 1e-4 &&
+           profile == btk::kit::v_section();
 }
+
+bool PortSection::is_standard_rail() const noexcept {
+    return kind == "rail" &&
+           std::abs(bank) <= 1e-4 &&
+           std::abs(gauge - btk::kit::kRailGauge) <= 1e-4 &&
+           std::abs(radius - btk::kit::kRailTube) <= 1e-4;
+}
+
+namespace detail {
 
 btk::core::Heading2 parse_heading_str(std::string_view s) {
     if (s == "+x") return {1.0, 0.0};
@@ -35,35 +50,31 @@ btk::core::Heading2 parse_heading_str(std::string_view s) {
     throw std::invalid_argument("unknown heading: " + std::string(s));
 }
 
-btk::core::Heading2 turn_heading(btk::core::Heading2 d, std::string_view side) {
-    if (side == "right") return btk::core::right_of(d);
-    if (side == "left") return btk::core::left_of(d);
-    if (side == "back") return btk::core::back_of(d);
-    throw std::invalid_argument("unknown turn direction: " + std::string(side));
+double element_lift(std::string_view kind) {
+    if (kind == "P_Modul_18") return -kFanBelow;
+    if (kind == "P_Extra_Life") return 2.56;
+    if (kind == "P_Extra_Point") return 2.5;
+    if (kind == "P_Box") return 2.5;
+    if (kind == "P_Dome") return 0.0;
+    if (kind == "P_Ball_Paper" || kind == "P_Ball_Stone" || kind == "P_Ball_Wood") return kBallRadius;
+    if (kind.rfind("P_Trafo_", 0) == 0) return 0.1;
+    return 0.0;
 }
 
-std::pair<int, int> heading_i(btk::core::Heading2 d) noexcept {
-    return {static_cast<int>(std::llround(d.x)), static_cast<int>(std::llround(d.y))};
+void record_point(RouteLayout& layout, double x, double y, double z) {
+    layout.points.push_back({x, z});
+    layout.points3d.push_back({x, y, z});
 }
 
 void open_grid_edge(
-    btk::kit::Floors& grid,
-    double x, double z,
-    btk::core::Heading2 d,
-    double half_w) {
-    const double ax = std::abs(d.y) * half_w;
-    const double az = std::abs(d.x) * half_w;
-    grid.open_edge(x - ax, z - az, x + ax, z + az);
+    btk::kit::Floors& grid, double x, double z, btk::core::Heading2 d, double width) {
+    const auto seg = across_of(x, z, d, width);
+    grid.open_edge(seg[0], seg[1], seg[2], seg[3]);
 }
 
-void dock_grid_edge(
-    btk::kit::Floors& grid,
-    double x, double z,
-    btk::core::Heading2 d) {
-    const double half = btk::kit::kFloorNarrow / 2.0;
-    const double ax = std::abs(d.y) * half;
-    const double az = std::abs(d.x) * half;
-    grid.dock(x - ax, z - az, x + ax, z + az);
+void dock_grid_edge(btk::kit::Floors& grid, double x, double z, btk::core::Heading2 d) {
+    const auto seg = across_of(x, z, d, btk::kit::kFloorNarrow);
+    grid.dock(seg[0], seg[1], seg[2], seg[3]);
 }
 
 void flush_active_run(SectorData& sec, TrackCursor& tr) {
@@ -76,227 +87,435 @@ void flush_active_run(SectorData& sec, TrackCursor& tr) {
     }
 }
 
-void lay_single_piece(
+void prepare_grid(
+    RouteLayout&, int, SectorData& sec, TrackCursor& tr, std::string_view incoming_kind) {
+    if (!tr.free_port.has_value()) return;
+    const auto d = snap_cardinal(tr.d);
+    const auto& sec_info = tr.free_port->section;
+    if (sec_info.kind == "floor") {
+        if (!sec_info.is_standard_floor()) {
+            throw std::invalid_argument("cannot transition from non-standard freeform floor section back to grid");
+        }
+        if (incoming_kind == "area") {
+            throw std::invalid_argument("area cannot directly follow a freeform floor piece");
+        }
+        sec.add_grid(tr.x, tr.z);
+        tr.grid_idx = sec.grids.size() - 1;
+        open_grid_edge(sec.grids[tr.grid_idx], tr.x, tr.z, d, btk::kit::kFloorNarrow);
+        tr.width = btk::kit::kFloorNarrow;
+    } else if (sec_info.kind == "rail") {
+        if (!sec_info.is_standard_rail()) {
+            throw std::invalid_argument("cannot transition from non-standard freeform rail section back to grid");
+        }
+        sec.add_grid(tr.x, tr.z);
+        tr.grid_idx = sec.grids.size() - 1;
+    }
+    tr.d = d;
+    tr.free_port.reset();
+}
+
+void dock_wide_enter(RouteLayout& layout, int sec_idx, SectorData& sec, TrackCursor& tr) {
+    open_grid_edge(sec.grids[tr.grid_idx], tr.x, tr.z, tr.d, kFloorWide);
+    layout.module_floors.push_back(PlacedModuleFloor{
+        "RailDock", sec_idx, {tr.x, tr.h, tr.z}, btk::core::turn_of(btk::core::left_of(tr.d))});
+    const auto [nx, nz] = at_local(tr.x, tr.z, tr.d, 5.0);
+    tr.x = nx;
+    tr.z = nz;
+    tr.h -= (0.58 + btk::kit::kRailAboveV);
+    tr.active_run = std::vector<btk::kit::Ring>{
+        btk::kit::Ring{tr.x, tr.h + btk::kit::kRailAboveV, tr.z,
+                       tr.d.x, tr.d.y, 0.0, btk::kit::kRailGauge, btk::kit::kRailTube},
+    };
+    tr.active_beam = false;
+}
+
+void dock_wide_exit(RouteLayout& layout, int sec_idx, SectorData& sec, TrackCursor& tr) {
+    const auto end = tr.active_run->back();
+    flush_active_run(sec, tr);
+    const auto [nx, nz] = at_local(end.x, end.z, tr.d, 5.0);
+    tr.x = nx;
+    tr.z = nz;
+    tr.h = end.y + 0.58;
+    layout.module_floors.push_back(PlacedModuleFloor{
+        "RailDock", sec_idx, {tr.x, tr.h, tr.z}, btk::core::turn_of(btk::core::right_of(tr.d))});
+    sec.add_grid(tr.x, tr.z);
+    tr.grid_idx = sec.grids.size() - 1;
+    open_grid_edge(sec.grids[tr.grid_idx], tr.x, tr.z, tr.d, kFloorWide);
+    tr.width = kFloorWide;
+    tr.floor = FloorKind::Wide;
+}
+
+void lay_railing(
+    RouteLayout& layout,
+    int sec_idx,
+    SectorData& sec,
+    const std::vector<std::pair<double, double>>& posts,
+    const std::vector<double>& rims,
+    btk::core::Heading2 in0,
+    btk::core::Heading2 in1) {
+    if (posts.size() < 2 || posts.size() != rims.size()) return;
+    std::vector<btk::core::Vec3d> path;
+    path.reserve(posts.size());
+    for (std::size_t i = 0; i < posts.size(); ++i) {
+        path.push_back({posts[i].first, rims[i], posts[i].second});
+    }
+    sec.railings.push_back(std::move(path));
+    layout.module_floors.push_back(PlacedModuleFloor{
+        "Clamp", sec_idx, {posts.front().first, rims.front(), posts.front().second},
+        btk::core::turn_of(btk::core::right_of(in0))});
+    layout.module_floors.push_back(PlacedModuleFloor{
+        "Clamp", sec_idx, {posts.back().first, rims.back(), posts.back().second},
+        btk::core::turn_of(btk::core::right_of(in1))});
+}
+
+void lay_corner_railing(
+    RouteLayout& layout,
+    int sec_idx,
+    SectorData& sec,
+    std::pair<double, double> corner,
+    btk::core::Heading2 u,
+    btk::core::Heading2 v,
+    double rim) {
+    const std::pair<double, double> p0{
+        corner.first + kRailingArm * u.x - kRailingInset * v.x,
+        corner.second + kRailingArm * u.y - kRailingInset * v.y};
+    const std::pair<double, double> p1{
+        corner.first - kRailingInset * u.x - kRailingInset * v.x,
+        corner.second - kRailingInset * u.y - kRailingInset * v.y};
+    const std::pair<double, double> p2{
+        corner.first - kRailingInset * u.x + kRailingArm * v.x,
+        corner.second - kRailingInset * u.y + kRailingArm * v.y};
+    lay_railing(layout, sec_idx, sec, {p0, p1, p2}, {rim, rim, rim}, v, u);
+}
+
+void lay_side_railings(
+    RouteLayout& layout,
+    int sec_idx,
+    SectorData& sec,
+    std::pair<double, double> start,
+    btk::core::Heading2 d,
+    double len,
+    double width,
+    double rim0,
+    double rim1,
+    std::string_view sides,
+    double inset) {
+    auto emit_one = [&](double sign) {
+        const double aside = sign * (width * 0.5 + kRailingInset);
+        const auto p0 = at_local(start.first, start.second, d, inset, aside);
+        const auto p1 = at_local(start.first, start.second, d, len - inset, aside);
+        const auto inward = (sign > 0.0) ? btk::core::left_of(d) : btk::core::right_of(d);
+        lay_railing(layout, sec_idx, sec, {p0, p1}, {rim0, rim1}, inward, inward);
+    };
+    if (sides == "right" || sides == "both") emit_one(1.0);
+    if (sides == "left" || sides == "both") emit_one(-1.0);
+}
+
+void place_elements(
+    RouteLayout& layout,
+    int sec_idx,
+    SectorData& sec,
+    yyjson_val* elems,
+    std::pair<double, double> start_p,
+    btk::core::Heading2 start_d,
+    const RampSpec& ramp,
+    std::optional<std::size_t> area_grid_idx) {
+    if (!elems || !yyjson_is_arr(elems)) return;
+    std::size_t i = 0, m = 0;
+    yyjson_val* ev = nullptr;
+    yyjson_arr_foreach(elems, i, m, ev) {
+        if (!yyjson_is_obj(ev)) continue;
+        const std::string kind(btk::core::json_str(ev, "kind").value_or(""));
+        if (kind.empty()) continue;
+        double a = 0.0, c = 0.0;
+        if (yyjson_val* atv = yyjson_obj_get(ev, "at"); atv && yyjson_is_arr(atv) && yyjson_arr_size(atv) >= 2) {
+            a = yyjson_get_num(yyjson_arr_get(atv, 0));
+            c = yyjson_get_num(yyjson_arr_get(atv, 1));
+        }
+        const double up = btk::core::json_num(ev, "up").value_or(0.0);
+        const int pile = static_cast<int>(btk::core::json_int(ev, "pile").value_or(1));
+        if (pile > 1 && kind != "P_Box") {
+            throw std::invalid_argument("element pile > 1 is only allowed for P_Box");
+        }
+        const double frac = (ramp.len > 1e-9) ? std::clamp(a / ramp.len, 0.0, 1.0) : 0.0;
+        const double floor_y = ramp.y0 + (ramp.y1 - ramp.y0) * frac;
+        const auto [ex, ez] = at_local(start_p.first, start_p.second, start_d, a, c);
+        if (kind == "P_Modul_18") {
+            if (!area_grid_idx.has_value()) {
+                throw std::invalid_argument("P_Modul_18 element is only allowed on an area piece");
+            }
+            sec.grids[*area_grid_idx].hole(ex - 2.5, ez - 2.5, ex + 2.5, ez + 2.5);
+            layout.housings.push_back(HousingPlacement{sec_idx, {ex, floor_y - kFanBelow, ez}});
+        }
+        const double lift = element_lift(kind);
+        for (int p = 0; p < pile; ++p) {
+            layout.elements.push_back(PlacedElement{
+                kind, sec_idx, {ex, floor_y + lift + up + p * kBoxPile, ez}, btk::core::turn_of(start_d)});
+        }
+    }
+}
+
+void lay_branches(
+    RouteLayout& layout,
+    int sec_idx,
+    SectorData& sec,
+    yyjson_val* branches,
+    const std::map<std::string, std::pair<std::pair<double, double>, btk::core::Heading2>>& sides,
+    double base_h,
+    yyjson_val* defs) {
+    std::size_t bi = 0, bm = 0;
+    yyjson_val* br = nullptr;
+    yyjson_arr_foreach(branches, bi, bm, br) {
+        if (!yyjson_is_obj(br)) continue;
+        const std::string side(btk::core::json_str(br, "side").value_or(""));
+        auto sit = sides.find(side);
+        if (sit == sides.end()) {
+            throw std::invalid_argument("unknown branch side: " + side);
+        }
+        const double br_rise = btk::core::json_num(br, "rise").value_or(0.0);
+        const auto [sp, sd] = sit->second;
+        if (btk::core::json_bool(br, "push").value_or(false)) {
+            const auto [bx, bz] = at_local(sp.first, sp.second, sd, -5.0);
+            layout.elements.push_back(PlacedElement{"P_Ball_Stone", sec_idx, {bx, base_h + kBallRadius, bz}, 0.0});
+        }
+        TrackCursor btr;
+        btr.x = sp.first;
+        btr.z = sp.second;
+        btr.h = base_h + br_rise;
+        btr.d = sd;
+        btr.width = btk::kit::kFloorNarrow;
+        btr.floor = FloorKind::Area;
+        if (br_rise > 0.0 || sec.grids.empty()) {
+            sec.add_grid(btr.x, btr.z);
+            btr.grid_idx = sec.grids.size() - 1;
+        } else {
+            btr.grid_idx = sec.grids.size() - 1;
+        }
+        yyjson_val* bpieces = yyjson_obj_get(br, "route");
+        if (!bpieces) bpieces = yyjson_obj_get(br, "pieces");
+        if (bpieces && yyjson_is_arr(bpieces)) {
+            std::size_t pi = 0, pm = 0;
+            yyjson_val* bp = nullptr;
+            yyjson_arr_foreach(bpieces, pi, pm, bp) {
+                lay_piece_dispatch(layout, sec_idx, sec, bp, btr, defs);
+            }
+        }
+        flush_active_run(sec, btr);
+    }
+}
+
+std::string detect_piece_kind(yyjson_val* piece) {
+    static constexpr std::array<const char*, 31> kAllKinds = {
+        "road", "area", "turn", "rail", "beam", "rail_turn", "beam_turn",
+        "trafo", "node", "fall", "fan", "tower", "cradle", "log", "trough",
+        "walkway", "plank", "twist", "jump", "spiral", "connector",
+        "rail_path", "beam_path", "floor_path", "floor_polygon",
+        "fan_shaft", "helix", "switchback", "drop_shaft", "room", "module",
+    };
+    const bool suppress_turn =
+        yyjson_obj_get(piece, "log") != nullptr ||
+        yyjson_obj_get(piece, "trough") != nullptr ||
+        yyjson_obj_get(piece, "area") != nullptr;
+
+    std::string matched;
+    for (const char* k : kAllKinds) {
+        if (suppress_turn && std::string_view(k) == "turn") continue;
+        if (yyjson_obj_get(piece, k) != nullptr) {
+            if (!matched.empty()) {
+                throw std::invalid_argument(
+                    "route piece cannot specify multiple kinds: '" + matched + "' and '" + k + "'");
+            }
+            matched = k;
+        }
+    }
+    if (matched.empty()) {
+        // Legacy convenience aliases
+        if (yyjson_obj_get(piece, "gap")) return "gap";
+        if (yyjson_obj_get(piece, "strip")) return "strip";
+        if (yyjson_obj_get(piece, "use")) return "use";
+    }
+    return matched;
+}
+
+void lay_piece_dispatch(
     RouteLayout& layout,
     int sec_idx,
     SectorData& sec,
     yyjson_val* piece,
-    TrackCursor& tr) {
+    TrackCursor& tr,
+    yyjson_val* defs) {
     if (!piece || !yyjson_is_obj(piece)) {
         throw std::invalid_argument("route piece must be a JSON object");
     }
-    if (auto deck = btk::core::json_int(piece, "deck"); deck.has_value()) {
-        tr.deck = static_cast<int>(*deck);
-    }
 
-    auto& grid = sec.grids[tr.grid_idx];
-    const double half = tr.width / 2.0;
-
-    if (auto road_len = btk::core::json_num(piece, "road"); road_len.has_value()) {
-        flush_active_run(sec, tr);
-        const double len = *road_len;
-        const double drop = btk::core::json_num(piece, "drop").value_or(0.0);
-        const double rise = btk::core::json_num(piece, "rise").value_or(0.0);
-        const double w = btk::core::json_num(piece, "width").value_or(tr.width);
-        const double hw = w / 2.0;
-        const double y0 = tr.h;
-        const double y1 = tr.h + rise - drop;
-        const auto [nx, nz] = step_pos(tr.x, tr.z, tr.d, len);
-        const double cx = std::abs(tr.d.y) * hw;
-        const double cz = std::abs(tr.d.x) * hw;
-        const char along = (tr.d.x != 0.0) ? 'x' : 'z';
-        grid.road(tr.x - cx, tr.z - cz, nx + cx, nz + cz, y0, y1, along);
-        tr.x = nx; tr.z = nz; tr.h = y1; tr.width = w;
-        layout.points.push_back({tr.x, tr.z});
-        return;
-    }
-
-    if (yyjson_val* av = yyjson_obj_get(piece, "area"); av) {
-        flush_active_run(sec, tr);
-        double len = 10.0, wid = 10.0;
-        if (yyjson_is_num(av)) {
-            len = wid = yyjson_get_num(av);
-        } else if (yyjson_is_arr(av) && yyjson_arr_size(av) >= 2) {
-            len = yyjson_get_num(yyjson_arr_get(av, 0));
-            wid = yyjson_get_num(yyjson_arr_get(av, 1));
-        }
-        const double hw = wid / 2.0;
-        const auto [nx, nz] = step_pos(tr.x, tr.z, tr.d, len);
-        const double cx = std::abs(tr.d.y) * hw;
-        const double cz = std::abs(tr.d.x) * hw;
-        grid.area(tr.x - cx, tr.z - cz, nx + cx, nz + cz, tr.h);
-        if (auto turn = btk::core::json_str(piece, "turn"); turn.has_value()) {
-            const double mx = (tr.x + nx) / 2.0;
-            const double mz = (tr.z + nz) / 2.0;
-            tr.d = turn_heading(tr.d, *turn);
-            const auto [ex, ez] = step_pos(mx, mz, tr.d, wid / 2.0);
-            tr.x = ex; tr.z = ez;
-        } else {
-            tr.x = nx; tr.z = nz;
-        }
-        tr.width = btk::kit::kFloorNarrow;
-        layout.points.push_back({tr.x, tr.z});
-        return;
-    }
-
-    if (auto turn_dir = btk::core::json_str(piece, "turn"); turn_dir.has_value()) {
-        if (tr.active_run.has_value()) {
-            const auto side = turn_heading(tr.d, *turn_dir);
-            const double drop = btk::core::json_num(piece, "drop").value_or(0.0);
-            auto bend = btk::kit::rail_bend(tr.x, tr.h + btk::kit::kRailAboveV, tr.z, heading_i(tr.d), heading_i(side), drop);
-            for (std::size_t i = 1; i < bend.size(); ++i) tr.active_run->push_back(bend[i]);
-            const auto& last = bend.back();
-            tr.x = last.x; tr.z = last.z; tr.h = last.y - btk::kit::kRailAboveV;
-            tr.d = side;
-            layout.points.push_back({tr.x, tr.z});
+    // Macro / definition expansion ("use")
+    if (yyjson_obj_get(piece, "use") && defs && yyjson_is_obj(defs)) {
+        const auto def_name = btk::core::json_str(piece, "use").value_or("");
+        const int rep = static_cast<int>(btk::core::json_int(piece, "repeat").value_or(1));
+        yyjson_val* def_entry = yyjson_obj_get(defs, std::string(def_name).c_str());
+        yyjson_val* def_pieces = (def_entry && yyjson_is_obj(def_entry))
+            ? yyjson_obj_get(def_entry, "pieces")
+            : def_entry;
+        if (def_pieces && yyjson_is_arr(def_pieces)) {
+            for (int r = 0; r < rep; ++r) {
+                std::size_t di = 0, dm = 0;
+                yyjson_val* dp = nullptr;
+                yyjson_arr_foreach(def_pieces, di, dm, dp) {
+                    lay_piece_dispatch(layout, sec_idx, sec, dp, tr, defs);
+                }
+            }
             return;
         }
-        const double len = tr.width;
-        const auto [nx, nz] = step_pos(tr.x, tr.z, tr.d, len);
-        const double cx = std::abs(tr.d.y) * half;
-        const double cz = std::abs(tr.d.x) * half;
-        grid.area(tr.x - cx, tr.z - cz, nx + cx, nz + cz, tr.h);
-        const double mx = (tr.x + nx) / 2.0;
-        const double mz = (tr.z + nz) / 2.0;
-        tr.d = turn_heading(tr.d, *turn_dir);
-        const auto [ex, ez] = step_pos(mx, mz, tr.d, half);
-        tr.x = ex; tr.z = ez;
-        layout.points.push_back({tr.x, tr.z});
-        return;
     }
 
-    if (auto rail_len = btk::core::json_num(piece, "rail"); rail_len.has_value()) {
-        const double len = *rail_len;
-        const double drop = btk::core::json_num(piece, "drop").value_or(0.0);
-        const double rise = btk::core::json_num(piece, "rise").value_or(0.0);
-        const double bank = btk::core::json_num(piece, "bank").value_or(0.0);
-        if (!tr.active_run.has_value()) {
-            dock_grid_edge(grid, tr.x, tr.z, tr.d);
-            tr.active_run = std::vector<btk::kit::Ring>{
-                btk::kit::Ring{tr.x, tr.h + btk::kit::kRailAboveV, tr.z,
-                               tr.d.x, tr.d.y, bank}};
-            tr.active_beam = false;
-        }
-        const auto [nx, nz] = step_pos(tr.x, tr.z, tr.d, len);
-        const double ny = tr.h + rise - drop;
-        tr.active_run->push_back(btk::kit::Ring{
-            nx, ny + btk::kit::kRailAboveV, nz,
-            tr.d.x, tr.d.y, bank});
-        if (auto rib_sp = btk::core::json_num(piece, "ribs"); rib_sp.has_value() && *rib_sp > 0.0) {
-            btk::kit::add_rail_ribs(sec.decoration_mesh, *tr.active_run, *rib_sp, 2.5, false);
-        }
-        tr.x = nx; tr.z = nz; tr.h = ny;
-        layout.points.push_back({tr.x, tr.z});
-        if (btk::core::json_bool(piece, "land").value_or(true)) {
-            flush_active_run(sec, tr);
-            auto& ng = sec.add_grid(tr.x, tr.z);
+    const std::string kind = detect_piece_kind(piece);
+    if (kind.empty()) {
+        throw std::invalid_argument("route piece has no recognized piece kind");
+    }
+
+    // Optional deck change allocates a fresh Floors grid when on standard grid floors
+    if (auto deck_v = btk::core::json_int(piece, "deck"); deck_v.has_value()) {
+        const int new_deck = static_cast<int>(*deck_v);
+        if (tr.deck.has_value() && *tr.deck != new_deck &&
+            !tr.active_run.has_value() && !tr.free_port.has_value() &&
+            (tr.floor == FloorKind::Road || tr.floor == FloorKind::Wide ||
+             tr.floor == FloorKind::Area || tr.floor == FloorKind::Turn)) {
+            open_grid_edge(sec.grids[tr.grid_idx], tr.x, tr.z, tr.d, tr.width);
+            sec.add_grid(tr.x, tr.z);
             tr.grid_idx = sec.grids.size() - 1;
-            dock_grid_edge(ng, tr.x, tr.z, tr.d);
+            open_grid_edge(sec.grids[tr.grid_idx], tr.x, tr.z, tr.d, tr.width);
+        }
+        tr.deck = new_deck;
+    }
+
+    // Freeform family (5 kinds)
+    if (kind == "floor_path" || kind == "rail_path" || kind == "beam_path" ||
+        kind == "connector" || kind == "floor_polygon") {
+        lay_freeform(layout, sec_idx, sec, kind, piece, tr, defs);
+        return;
+    }
+
+    // Room family (1 kind)
+    if (kind == "room") {
+        lay_room(layout, sec_idx, sec, piece, tr);
+        return;
+    }
+
+    // Vertical family (4 kinds)
+    if (kind == "fan_shaft" || kind == "helix" || kind == "switchback" || kind == "drop_shaft") {
+        const std::pair<double, double> start_p{tr.x, tr.z};
+        const auto start_d = tr.d;
+        tr.element_grid_idx.reset();
+        const auto ramp = lay_vertical(layout, sec_idx, sec, kind, piece, tr, defs);
+        if (kind != "helix" && ramp.has_value()) {
+            place_elements(layout, sec_idx, sec, yyjson_obj_get(piece, "elements"),
+                           start_p, start_d, *ramp, tr.element_grid_idx);
         }
         return;
     }
 
-    if (auto beam_len = btk::core::json_num(piece, "beam"); beam_len.has_value()) {
-        const double len = *beam_len;
+    // Legacy gap / strip convenience pieces
+    if (kind == "gap") {
+        flush_active_run(sec, tr);
+        const double len = btk::core::json_num(piece, "gap").value_or(0.0);
         const double drop = btk::core::json_num(piece, "drop").value_or(0.0);
-        if (!tr.active_run.has_value()) {
-            dock_grid_edge(grid, tr.x, tr.z, tr.d);
-            tr.active_run = std::vector<btk::kit::Ring>{
-                btk::kit::Ring{tr.x, tr.h + btk::kit::kRailAboveV, tr.z,
-                               tr.d.x, tr.d.y}};
-            tr.active_beam = true;
-        }
-        const auto [nx, nz] = step_pos(tr.x, tr.z, tr.d, len);
-        const double ny = tr.h - drop;
-        tr.active_run->push_back(btk::kit::Ring{
-            nx, ny + btk::kit::kRailAboveV, nz,
-            tr.d.x, tr.d.y});
-        tr.x = nx; tr.z = nz; tr.h = ny;
-        layout.points.push_back({tr.x, tr.z});
-        flush_active_run(sec, tr);
-        auto& ng = sec.add_grid(tr.x, tr.z);
-        tr.grid_idx = sec.grids.size() - 1;
-        dock_grid_edge(ng, tr.x, tr.z, tr.d);
-        return;
-    }
-
-    if (auto trafo_ball = btk::core::json_str(piece, "trafo"); trafo_ball.has_value()) {
-        flush_active_run(sec, tr);
-        std::string ball(*trafo_ball);
-        if (!ball.empty()) ball[0] = static_cast<char>(std::toupper(static_cast<unsigned char>(ball[0])));
-        const double edge = tr.h + btk::kit::kFloorRise;
-        open_grid_edge(grid, tr.x, tr.z, tr.d, half);
-        const auto [f1x, f1z] = step_pos(tr.x, tr.z, tr.d, kFunnelLength);
-        const auto [idx_d, idz_d] = heading_i(tr.d);
-        btk::kit::add_funnel(sec.extras_mesh, f1x, f1z, {-idx_d, -idz_d}, edge, std::nullopt, false);
-        const auto [px, pz] = step_pos(f1x, f1z, tr.d, btk::kit::kFloorNarrow / 2.0);
-        const std::string mat = "Floor_Trafo_" + ball;
-        btk::kit::add_pad(sec.extras_mesh, px, pz, edge, mat);
-        layout.elements.push_back({"P_Trafo_" + ball, sec_idx, {px, edge, pz}, btk::core::turn_of(tr.d)});
-        layout.trafos.insert(ball);
-        layout.last_ball = ball;
-        const auto [f2x, f2z] = step_pos(px, pz, tr.d, btk::kit::kFloorNarrow / 2.0);
-        btk::kit::add_funnel(sec.extras_mesh, f2x, f2z, {idx_d, idz_d}, edge, std::nullopt, false);
-        const auto [nx, nz] = step_pos(f2x, f2z, tr.d, kFunnelLength);
-        auto& ng = sec.add_grid(nx, nz);
-        tr.grid_idx = sec.grids.size() - 1;
-        open_grid_edge(ng, nx, nz, tr.d, btk::kit::kFloorNarrow / 2.0);
-        tr.x = nx; tr.z = nz; tr.width = btk::kit::kFloorNarrow;
-        layout.points.push_back({px, pz});
-        layout.points.push_back({tr.x, tr.z});
-        return;
-    }
-
-    if (auto gap_len = btk::core::json_num(piece, "gap"); gap_len.has_value()) {
-        flush_active_run(sec, tr);
-        const double drop = btk::core::json_num(piece, "drop").value_or(0.0);
-        const auto [nx, nz] = step_pos(tr.x, tr.z, tr.d, *gap_len);
+        const auto [nx, nz] = at_local(tr.x, tr.z, tr.d, len);
         tr.x = nx; tr.z = nz; tr.h -= drop;
         sec.add_grid(tr.x, tr.z);
         tr.grid_idx = sec.grids.size() - 1;
-        layout.points.push_back({tr.x, tr.z});
+        record_point(layout, tr.x, tr.h, tr.z);
         return;
     }
-
-    if (auto strip_len = btk::core::json_num(piece, "strip"); strip_len.has_value()) {
+    if (kind == "strip") {
         flush_active_run(sec, tr);
+        const double len = btk::core::json_num(piece, "strip").value_or(0.0);
         const double edge = tr.h + btk::kit::kFloorRise;
-        btk::kit::add_strip(sec.extras_mesh, tr.x, tr.z, heading_i(tr.d), *strip_len, edge);
-        const auto [nx, nz] = step_pos(tr.x, tr.z, tr.d, *strip_len);
+        btk::kit::add_strip(sec.extras_mesh, tr.x, tr.z, heading_i(tr.d), len, edge);
+        const auto [nx, nz] = at_local(tr.x, tr.z, tr.d, len);
         tr.x = nx; tr.z = nz;
         sec.add_grid(tr.x, tr.z);
         tr.grid_idx = sec.grids.size() - 1;
-        layout.points.push_back({tr.x, tr.z});
+        record_point(layout, tr.x, tr.h, tr.z);
         return;
     }
 
-    if (auto mod_kind = btk::core::json_str(piece, "module"); mod_kind.has_value()) {
-        flush_active_run(sec, tr);
-        const double len = btk::core::json_num(piece, "length").value_or(10.0);
-        const auto [mx, mz] = step_pos(tr.x, tr.z, tr.d, len / 2.0);
-        layout.modules.push_back({std::string(*mod_kind), sec_idx, {mx, tr.h + btk::kit::kFloorRise, mz}, btk::core::turn_of(tr.d)});
-        const auto [nx, nz] = step_pos(tr.x, tr.z, tr.d, len);
-        tr.x = nx; tr.z = nz;
-        sec.add_grid(tr.x, tr.z);
-        tr.grid_idx = sec.grids.size() - 1;
-        layout.points.push_back({tr.x, tr.z});
-        return;
+    // Grid / Rail / Beam / Native Module pre-checks & automatic rail docking
+    prepare_grid(layout, sec_idx, sec, tr, kind);
+
+    const bool is_rail_family = (kind == "rail" || kind == "rail_turn" ||
+                                 kind == "beam" || kind == "beam_turn");
+    const bool stays_on_run = is_rail_family || kind == "fall" ||
+                              kind == "cradle" || kind == "fan" || kind == "tower";
+
+    if (tr.active_beam && kind != "beam" && kind != "beam_turn" && kind != "rail" && kind != "fall") {
+        throw std::invalid_argument("active beam can only transition to beam, beam_turn, rail, or fall");
     }
 
-    // Elements attached to any piece
-    if (yyjson_val* elems = yyjson_obj_get(piece, "elements"); elems && yyjson_is_arr(elems)) {
-        std::size_t ei, em;
-        yyjson_val* ev;
-        yyjson_arr_foreach(elems, ei, em, ev) {
-            if (yyjson_is_obj(ev)) {
-                const auto kind = btk::core::json_str(ev, "kind").value_or("");
-                if (!kind.empty()) {
-                    layout.elements.push_back({std::string(kind), sec_idx, {tr.x, tr.h + btk::kit::kFloorRise, tr.z}, btk::core::turn_of(tr.d)});
-                }
-            }
+    // Auto-dock entering rail from grid floor
+    if ((kind == "rail" || kind == "rail_turn") && !tr.active_run.has_value()) {
+        if (tr.floor == FloorKind::Wide) {
+            dock_wide_enter(layout, sec_idx, sec, tr);
+        } else {
+            dock_grid_edge(sec.grids[tr.grid_idx], tr.x, tr.z, tr.d);
+            tr.active_run = std::vector<btk::kit::Ring>{
+                btk::kit::Ring{tr.x, tr.h + btk::kit::kRailAboveV, tr.z,
+                               tr.d.x, tr.d.y, 0.0, btk::kit::kRailGauge, btk::kit::kRailTube},
+            };
+            tr.active_beam = false;
         }
     }
+
+    // Auto-dock leaving rail onto road or area
+    if (!stays_on_run && tr.active_run.has_value()) {
+        const bool wide_road = (kind == "road") &&
+            (btk::core::json_str(piece, "width").value_or("") == "wide" ||
+             std::abs(btk::core::json_num(piece, "width").value_or(0.0) - kFloorWide) < 1e-6);
+        if (wide_road) {
+            dock_wide_exit(layout, sec_idx, sec, tr);
+        } else {
+            flush_active_run(sec, tr);
+            sec.add_grid(tr.x, tr.z);
+            tr.grid_idx = sec.grids.size() - 1;
+            dock_grid_edge(sec.grids[tr.grid_idx], tr.x, tr.z, tr.d);
+        }
+    }
+
+    const std::pair<double, double> start_p{tr.x, tr.z};
+    const auto start_d = tr.d;
+    tr.element_grid_idx.reset();
+
+    std::optional<RampSpec> ramp;
+    if (kind == "road") ramp = lay_road(layout, sec_idx, sec, piece, tr);
+    else if (kind == "turn") ramp = lay_turn(layout, sec_idx, sec, piece, tr);
+    else if (kind == "area") ramp = lay_area(layout, sec_idx, sec, piece, tr, defs);
+    else if (kind == "trafo") ramp = lay_trafo(layout, sec_idx, sec, piece, tr);
+    else if (kind == "node") ramp = lay_node(layout, sec_idx, sec, piece, tr, defs);
+    else if (kind == "fall") ramp = lay_fall(layout, sec_idx, sec, piece, tr);
+    else if (kind == "rail") ramp = lay_rail(layout, sec_idx, sec, piece, tr);
+    else if (kind == "rail_turn") ramp = lay_rail_turn(layout, sec_idx, sec, piece, tr);
+    else if (kind == "beam") ramp = lay_beam(layout, sec_idx, sec, piece, tr);
+    else if (kind == "beam_turn") ramp = lay_beam_turn(layout, sec_idx, sec, piece, tr);
+    else if (kind == "module") ramp = lay_module(layout, sec_idx, sec, piece, tr);
+    else if (kind == "fan") ramp = lay_fan(layout, sec_idx, sec, piece, tr);
+    else if (kind == "tower") ramp = lay_tower(layout, sec_idx, sec, piece, tr);
+    else if (kind == "cradle") ramp = lay_cradle(layout, sec_idx, sec, piece, tr);
+    else if (kind == "log") ramp = lay_log(layout, sec_idx, sec, piece, tr);
+    else if (kind == "trough") ramp = lay_trough(layout, sec_idx, sec, piece, tr);
+    else if (kind == "walkway") ramp = lay_walkway(layout, sec_idx, sec, piece, tr);
+    else if (kind == "plank") ramp = lay_plank(layout, sec_idx, sec, piece, tr);
+    else if (kind == "twist") ramp = lay_twist(layout, sec_idx, sec, piece, tr);
+    else if (kind == "jump") ramp = lay_jump(layout, sec_idx, sec, piece, tr);
+    else if (kind == "spiral") ramp = lay_spiral(layout, sec_idx, sec, piece, tr);
+
+    if (ramp.has_value()) {
+        place_elements(layout, sec_idx, sec, yyjson_obj_get(piece, "elements"),
+                       start_p, start_d, *ramp, tr.element_grid_idx);
+    }
 }
+
+} // namespace detail
+
+namespace {
 
 std::string fmt_sec(const char* prefix, int n) {
     char buf[64];
@@ -323,6 +542,7 @@ double RouteLayout::min_y() const noexcept {
     if (balloon.has_value()) my = std::min(my, balloon->position.y);
     for (const auto& e : elements) my = std::min(my, e.position.y);
     for (const auto& m : modules) my = std::min(my, m.position.y);
+    for (const auto& p : points3d) my = std::min(my, p.y);
     return my;
 }
 
@@ -332,7 +552,7 @@ std::string RouteLayout::plan_summary() const {
     os << "Sectors: " << sectors.size() << "\n";
     os << "Start: (" << start.first << ", " << start.second << ") heading=(" << heading.x << "," << heading.y << ")\n";
     os << "Checkpoints: " << checkpoints.size() << ", Elements: " << elements.size()
-       << ", Modules: " << modules.size() << "\n";
+       << ", Modules: " << modules.size() << ", ModuleFloors: " << module_floors.size() << "\n";
     if (balloon.has_value()) {
         os << "Balloon: (" << balloon->position.x << ", " << balloon->position.y << ", " << balloon->position.z << ")\n";
     }
@@ -340,6 +560,7 @@ std::string RouteLayout::plan_summary() const {
 }
 
 RouteLayout layout_route(yyjson_val* route_obj) {
+    using namespace detail;
     if (!route_obj || !yyjson_is_obj(route_obj)) {
         throw std::invalid_argument("route must be a JSON object");
     }
@@ -358,14 +579,12 @@ RouteLayout layout_route(yyjson_val* route_obj) {
             layout.marker_y = *y - kRoadAboveMarker;
         }
     }
-    layout.points.push_back({layout.start.first, layout.start.second});
+    record_point(layout, layout.start.first, layout.marker_y, layout.start.second);
 
     yyjson_val* sectors_val = yyjson_obj_get(route_obj, "sectors");
     if (!sectors_val || !yyjson_is_arr(sectors_val) || yyjson_arr_size(sectors_val) == 0) {
         throw std::invalid_argument("route must contain at least one sector");
     }
-
-    // Optional definitions map for "use" expansion
     yyjson_val* defs = yyjson_obj_get(route_obj, "definitions");
 
     btk::core::Heading2 d = layout.heading;
@@ -381,69 +600,56 @@ RouteLayout layout_route(yyjson_val* route_obj) {
         }
         const double opening = (sec_idx == 1) ? kStartOpening : kCheckpointOpening;
         const double gap = (sec_idx == 1) ? kStartGap : kCheckpointGap;
-        const auto [px, pz] = step_pos(marker.first, marker.second, d, opening + kFunnelLength);
+        const auto [px, pz] = at_local(marker.first, marker.second, d, opening + kFunnelLength);
 
         layout.sectors.emplace_back();
         auto& sec = layout.sectors.back();
         layout.sector_starts.push_back(SectorStartInfo{layout.last_ball, layout.points.size() - 1});
 
         auto& grid = sec.add_grid(px, pz);
-        const auto [fx, fz] = step_pos(marker.first, marker.second, d, opening);
+        const auto [fx, fz] = at_local(marker.first, marker.second, d, opening);
         btk::kit::add_funnel(sec.extras_mesh, fx, fz, heading_i(d), edge, gap, false);
-        open_grid_edge(grid, px, pz, d, btk::kit::kFloorNarrow / 2.0);
-        layout.points.push_back({px, pz});
+        open_grid_edge(grid, px, pz, d, btk::kit::kFloorNarrow);
+        record_point(layout, px, edge - btk::kit::kFloorRise, pz);
 
         TrackCursor tr;
-        tr.x = px; tr.z = pz; tr.h = edge - btk::kit::kFloorRise; tr.d = d;
+        tr.x = px;
+        tr.z = pz;
+        tr.h = edge - btk::kit::kFloorRise;
+        tr.d = d;
         tr.width = btk::kit::kFloorNarrow;
         tr.grid_idx = 0;
 
-        std::size_t pi, pm;
-        yyjson_val* piece;
+        std::size_t pi = 0, pm = 0;
+        yyjson_val* piece = nullptr;
         yyjson_arr_foreach(pieces, pi, pm, piece) {
-            if (yyjson_is_obj(piece) && yyjson_obj_get(piece, "use") && defs && yyjson_is_obj(defs)) {
-                const auto def_name = btk::core::json_str(piece, "use").value_or("");
-                const int rep = static_cast<int>(btk::core::json_int(piece, "repeat").value_or(1));
-                yyjson_val* def_entry = yyjson_obj_get(defs, std::string(def_name).c_str());
-                yyjson_val* def_pieces = (def_entry && yyjson_is_obj(def_entry))
-                    ? yyjson_obj_get(def_entry, "pieces")
-                    : def_entry;
-                if (def_pieces && yyjson_is_arr(def_pieces)) {
-                    for (int r = 0; r < rep; ++r) {
-                        std::size_t di, dm;
-                        yyjson_val* dp;
-                        yyjson_arr_foreach(def_pieces, di, dm, dp) {
-                            lay_single_piece(layout, sec_idx, sec, dp, tr);
-                        }
-                    }
-                    continue;
-                }
-            }
-            lay_single_piece(layout, sec_idx, sec, piece, tr);
+            lay_piece_dispatch(layout, sec_idx, sec, piece, tr, defs);
         }
 
         flush_active_run(sec, tr);
-        d = tr.d;
+        const auto d_end = snap_cardinal(tr.d);
+        d = d_end;
         edge = tr.h + btk::kit::kFloorRise;
-        open_grid_edge(sec.grids[tr.grid_idx], tr.x, tr.z, d, btk::kit::kFloorNarrow / 2.0);
+        if (!tr.free_port.has_value()) {
+            open_grid_edge(sec.grids[tr.grid_idx], tr.x, tr.z, d, btk::kit::kFloorNarrow);
+        }
 
         const bool is_last = (s + 1 == n_sectors);
-        const auto [efx, efz] = step_pos(tr.x, tr.z, d, kFunnelLength);
-        const auto [edx, edz] = heading_i(d);
+        const auto [efx, efz] = at_local(tr.x, tr.z, d, kFunnelLength);
         btk::kit::add_funnel(
-            sec.extras_mesh, efx, efz, {-edx, -edz}, edge,
+            sec.extras_mesh, efx, efz, heading_i(btk::core::back_of(d)), edge,
             is_last ? std::nullopt : std::optional<double>(kCheckpointGap),
             is_last);
 
         if (is_last) {
-            const auto [bx, bz] = step_pos(tr.x, tr.z, d, kFunnelLength + kBalloonReach);
+            const auto [bx, bz] = at_local(tr.x, tr.z, d, kFunnelLength + kBalloonReach);
             layout.balloon = MarkerPlacement{{bx, edge - kBalloonBelowRoad, bz}, d};
-            layout.points.push_back({bx, bz});
+            record_point(layout, bx, edge - kBalloonBelowRoad, bz);
         } else {
-            const auto [cx, cz] = step_pos(tr.x, tr.z, d, kFunnelLength + kCheckpointOpening);
+            const auto [cx, cz] = at_local(tr.x, tr.z, d, kFunnelLength + kCheckpointOpening);
             marker = {cx, cz};
             layout.checkpoints.push_back(MarkerPlacement{{cx, edge - kRoadAboveMarker, cz}, d});
-            layout.points.push_back({cx, cz});
+            record_point(layout, cx, edge - kRoadAboveMarker, cz);
         }
     }
 
@@ -468,12 +674,30 @@ BuildRouteResult build_route_doc(
     const std::filesystem::path& out_dir,
     const BuildRouteOptions& opts) {
     std::filesystem::create_directories(out_dir);
-    auto layout = layout_route(route_obj);
+
+    // 1. Expand templates (`definitions` / `use` / `${param}` / `mirror`) before layout
+    const std::string expanded_json = expand_route_templates(route_obj);
+    auto expanded_doc = btk::core::JsonDoc::parse(expanded_json);
+    yyjson_val* eff_route = expanded_doc.root();
+
+    auto layout = layout_route(eff_route);
     if (!opts.name.empty()) layout.name = opts.name;
 
-    std::vector<btk::core::Vec3d> all_floor_pts;
+    // 2. Geometry clash warnings
+    for (const auto& cw : detect_clashes(layout)) {
+        layout.warnings.push_back(cw.message);
+    }
+
+    // 3. Sector mesh generation + incremental cache keys
+    std::vector<SupportLayerInput> support_layers;
+    btk::core::JsonMutDoc cache_doc;
+    yyjson_mut_val* cache_root = yyjson_mut_obj(cache_doc.get());
+    yyjson_mut_doc_set_root(cache_doc.get(), cache_root);
+    std::vector<int> rebuilt_sectors;
+
     for (std::size_t i = 0; i < layout.sectors.size(); ++i) {
         const int sec_idx = static_cast<int>(i + 1);
+        rebuilt_sectors.push_back(sec_idx);
         auto& sec = layout.sectors[i];
 
         std::vector<btk::core::MeshBuilder> floor_meshes;
@@ -484,13 +708,11 @@ BuildRouteResult build_route_doc(
         }
         if (sec.extras_mesh.face_count() > 0) floor_meshes.push_back(sec.extras_mesh);
 
-        // Split any mesh with intra-mesh vertical shadow overlap
         std::vector<btk::core::MeshBuilder> shadow_safe;
+        SupportLayerInput floor_layer{"sector_" + std::to_string(sec_idx), sec_idx, false, {}};
         for (auto& fm : floor_meshes) {
             const auto tris = btk::core::read_obj_text(fm.to_obj_text());
-            for (const auto& t : tris) {
-                for (const auto& p : t.points) all_floor_pts.push_back(p);
-            }
+            floor_layer.triangles.insert(floor_layer.triangles.end(), tris.begin(), tris.end());
             if (triangles_have_vertical_overlap(tris)) {
                 auto split = split_overlapping_triangles(tris);
                 for (auto& sm : split) shadow_safe.push_back(std::move(sm));
@@ -498,15 +720,20 @@ BuildRouteResult build_route_doc(
                 shadow_safe.push_back(std::move(fm));
             }
         }
+        if (!floor_layer.triangles.empty()) support_layers.push_back(std::move(floor_layer));
+
         sec.floor_files = write_chunked_meshes(shadow_safe, "sector", sec_idx, out_dir);
         if (sec.blocks_mesh.face_count() > 0) {
             sec.block_files = write_chunked_meshes({sec.blocks_mesh}, "blocks", sec_idx, out_dir);
         }
+        if (sec.stopper_mesh.face_count() > 0) {
+            sec.stopper_files = write_chunked_meshes({sec.stopper_mesh}, "stoppers", sec_idx, out_dir);
+        }
         if (!sec.rails.runs.empty()) {
             const auto rm = sec.rails.build_mesh();
-            for (const auto& t : btk::core::read_obj_text(rm.to_obj_text())) {
-                for (const auto& p : t.points) all_floor_pts.push_back(p);
-            }
+            SupportLayerInput rail_layer{"rails_" + std::to_string(sec_idx), sec_idx, true,
+                                         btk::core::read_obj_text(rm.to_obj_text())};
+            if (!rail_layer.triangles.empty()) support_layers.push_back(std::move(rail_layer));
             sec.rail_files = write_chunked_meshes({rm}, "rails", sec_idx, out_dir);
         }
         if (sec.decoration_mesh.face_count() > 0) {
@@ -517,21 +744,51 @@ BuildRouteResult build_route_doc(
             for (const auto& path : sec.railings) btk::kit::add_railing(rlm, path);
             sec.railing_files = write_chunked_meshes({rlm}, "railings", sec_idx, out_dir);
         }
+
+        // Record sector cache entry
+        yyjson_mut_val* centry = yyjson_mut_obj(cache_doc.get());
+        yyjson_mut_val* cfiles = yyjson_mut_obj(cache_doc.get());
+        std::string key_seed = std::to_string(sec_idx);
+        auto add_cached = [&](const std::vector<std::string>& files) {
+            for (const auto& f : files) {
+                const auto h = btk::core::sha256_file(out_dir / f);
+                yyjson_mut_obj_add(cfiles, yyjson_mut_strcpy(cache_doc.get(), f.c_str()),
+                                   yyjson_mut_strcpy(cache_doc.get(), h.c_str()));
+                key_seed += ":" + f + "=" + h;
+            }
+        };
+        add_cached(sec.floor_files);
+        add_cached(sec.block_files);
+        add_cached(sec.stopper_files);
+        add_cached(sec.rail_files);
+        add_cached(sec.rib_files);
+        add_cached(sec.railing_files);
+        const auto skey = btk::core::sha256_text(key_seed);
+        yyjson_mut_obj_add_strcpy(cache_doc.get(), centry, "key", skey.c_str());
+        yyjson_mut_obj_add_val(cache_doc.get(), centry, "files", cfiles);
+        const std::string sk = std::to_string(sec_idx);
+        yyjson_mut_obj_add(cache_root, yyjson_mut_strcpy(cache_doc.get(), sk.c_str()), centry);
     }
 
-    // Write fall zones
+    // 4. Death zones (legacy or layered)
+    const auto fall_policy = parse_fall_policy(eff_route, false);
+    const auto fall_res = compute_layered_fall_boxes(support_layers, {}, fall_policy);
     std::vector<std::string> fall_files;
-    if (!all_floor_pts.empty()) {
-        const auto fboxes = compute_fall_boxes(all_floor_pts);
-        for (std::size_t fi = 0; fi < fboxes.size(); ++fi) {
-            char buf[64];
-            std::snprintf(buf, sizeof(buf), "fall_%02zu.obj", fi + 1);
-            write_box_obj(out_dir / buf, fboxes[fi]);
-            fall_files.emplace_back(buf);
-        }
+    for (std::size_t fi = 0; fi < fall_res.boxes.size(); ++fi) {
+        char buf[64];
+        std::snprintf(buf, sizeof(buf), "fall_%02zu.obj", fi + 1);
+        write_box_obj(out_dir / buf, fall_res.boxes[fi]);
+        fall_files.emplace_back(buf);
     }
 
-    // Build manifest.json
+    // 5. Props, glTF imports, scripts & physics elevators
+    const std::filesystem::path rdir = opts.route_dir.value_or(out_dir);
+    const auto props_res = import_props_and_gltf(eff_route, rdir, out_dir);
+    const auto scripts_res = compile_scripts_and_elevators(eff_route, out_dir);
+
+    // 6. Proximity hazard scan & witness
+    const auto prox = scan_proximity_hazards(layout, opts.fail_on_proximity_hazard);
+
     btk::core::JsonMutDoc mdoc;
     yyjson_mut_val* root = yyjson_mut_obj(mdoc.get());
     yyjson_mut_doc_set_root(mdoc.get(), root);
@@ -542,14 +799,13 @@ BuildRouteResult build_route_doc(
     yyjson_mut_obj_add_str(mdoc.get(), doc_info, "kind", "objects");
     yyjson_mut_obj_add_val(mdoc.get(), root, "document", doc_info);
 
-    // Materials from embedded data/level_materials.json
     yyjson_mut_val* mats_arr = yyjson_mut_arr(mdoc.get());
     if (auto txt = btk::core::load_asset_text("data/level_materials.json"); txt.has_value()) {
         try {
             auto pdoc = btk::core::JsonDoc::parse(*txt);
             if (yyjson_val* proot = pdoc.root(); proot && yyjson_is_arr(proot)) {
-                std::size_t mi, mm;
-                yyjson_val* mv;
+                std::size_t mi = 0, mm = 0;
+                yyjson_val* mv = nullptr;
                 yyjson_arr_foreach(proot, mi, mm, mv) {
                     yyjson_mut_arr_append(mats_arr, yyjson_val_mut_copy(mdoc.get(), mv));
                 }
@@ -588,21 +844,21 @@ BuildRouteResult build_route_doc(
             yyjson_mut_obj_add_strcpy(mdoc.get(), mo, "obj", mesh_file.c_str());
             yyjson_mut_obj_add_val(mdoc.get(), o, "mesh", mo);
         }
-        yyjson_mut_val* tr = yyjson_mut_obj(mdoc.get());
+        yyjson_mut_val* tr_o = yyjson_mut_obj(mdoc.get());
         yyjson_mut_val* pa = yyjson_mut_arr(mdoc.get());
         yyjson_mut_arr_add_real(mdoc.get(), pa, pos.x);
         yyjson_mut_arr_add_real(mdoc.get(), pa, pos.y);
         yyjson_mut_arr_add_real(mdoc.get(), pa, pos.z);
-        yyjson_mut_obj_add_val(mdoc.get(), tr, "position", pa);
+        yyjson_mut_obj_add_val(mdoc.get(), tr_o, "position", pa);
         const double tmod = std::fmod(turn, 360.0);
         if (std::abs(tmod) > 1e-6) {
             yyjson_mut_val* ra = yyjson_mut_arr(mdoc.get());
             yyjson_mut_arr_add_real(mdoc.get(), ra, 0.0);
             yyjson_mut_arr_add_real(mdoc.get(), ra, tmod < 0.0 ? tmod + 360.0 : tmod);
             yyjson_mut_arr_add_real(mdoc.get(), ra, 0.0);
-            yyjson_mut_obj_add_val(mdoc.get(), tr, "rotation_euler_deg", ra);
+            yyjson_mut_obj_add_val(mdoc.get(), tr_o, "rotation_euler_deg", ra);
         }
-        yyjson_mut_obj_add_val(mdoc.get(), o, "transform", tr);
+        yyjson_mut_obj_add_val(mdoc.get(), o, "transform", tr_o);
         yyjson_mut_val* ga = yyjson_mut_arr(mdoc.get());
         for (const auto& g : groups) yyjson_mut_arr_add_strcpy(mdoc.get(), ga, g.c_str());
         yyjson_mut_obj_add_val(mdoc.get(), o, "groups", ga);
@@ -616,29 +872,28 @@ BuildRouteResult build_route_doc(
         const auto& sec = layout.sectors[i];
         const auto sgrp = fmt_sec("Sector", sec_idx);
         for (std::size_t k = 0; k < sec.floor_files.size(); ++k) {
-            add_obj(
-                "A01_Floor_" + std::to_string(sec_idx) + "_" + std::to_string(k + 1),
-                sec.floor_files[k], {0, 0, 0}, {"Phys_Floors", "Shadow", sgrp});
+            add_obj("A01_Floor_" + std::to_string(sec_idx) + "_" + std::to_string(k + 1),
+                    sec.floor_files[k], {0, 0, 0}, {"Phys_Floors", "Shadow", sgrp});
         }
         for (std::size_t k = 0; k < sec.block_files.size(); ++k) {
-            add_obj(
-                "A01_Block_" + std::to_string(sec_idx) + "_" + std::to_string(k + 1),
-                sec.block_files[k], {0, 0, 0}, {"Phys_Floors", "Shadow", sgrp});
+            add_obj("A01_Block_" + std::to_string(sec_idx) + "_" + std::to_string(k + 1),
+                    sec.block_files[k], {0, 0, 0}, {"Phys_Floors", "Shadow", sgrp});
+        }
+        for (std::size_t k = 0; k < sec.stopper_files.size(); ++k) {
+            add_obj("A01_Stopper_" + std::to_string(sec_idx) + "_" + std::to_string(k + 1),
+                    sec.stopper_files[k], {0, 0, 0}, {"Phys_FloorStopper", sgrp});
         }
         for (std::size_t k = 0; k < sec.rail_files.size(); ++k) {
-            add_obj(
-                "A01_Rail_" + std::to_string(sec_idx) + "_" + std::to_string(k + 1),
-                sec.rail_files[k], {0, 0, 0}, {"Phys_FloorRails", sgrp});
+            add_obj("A01_Rail_" + std::to_string(sec_idx) + "_" + std::to_string(k + 1),
+                    sec.rail_files[k], {0, 0, 0}, {"Phys_FloorRails", sgrp});
         }
         for (std::size_t k = 0; k < sec.rib_files.size(); ++k) {
-            add_obj(
-                "A01_Rib_" + std::to_string(sec_idx) + "_" + std::to_string(k + 1),
-                sec.rib_files[k], {0, 0, 0}, {sgrp});
+            add_obj("A01_Rib_" + std::to_string(sec_idx) + "_" + std::to_string(k + 1),
+                    sec.rib_files[k], {0, 0, 0}, {sgrp});
         }
         for (std::size_t k = 0; k < sec.railing_files.size(); ++k) {
-            add_obj(
-                "A01_Railing_" + std::to_string(sec_idx) + "_" + std::to_string(k + 1),
-                sec.railing_files[k], {0, 0, 0}, {"Phys_FloorStopper", sgrp});
+            add_obj("A01_Railing_" + std::to_string(sec_idx) + "_" + std::to_string(k + 1),
+                    sec.railing_files[k], {0, 0, 0}, {"Phys_FloorStopper", sgrp});
         }
     }
     for (std::size_t fi = 0; fi < fall_files.size(); ++fi) {
@@ -647,29 +902,23 @@ BuildRouteResult build_route_doc(
 
     // Start, checkpoint, and finish markers
     {
-        const double start_turn = btk::core::turn_of(layout.heading);
-        add_obj(
-            "PS_FourFlames_01", "",
-            {layout.start.first, layout.marker_y, layout.start.second},
-            {"PS_Levelstart", "Sector_01"}, true, start_turn);
+        add_obj("PS_FourFlames_01", "",
+                {layout.start.first, layout.marker_y, layout.start.second},
+                {"PS_Levelstart", "Sector_01"}, true, btk::core::turn_of(layout.heading));
     }
     for (std::size_t ci = 0; ci < layout.checkpoints.size(); ++ci) {
         const auto& cp = layout.checkpoints[ci];
-        add_obj(
-            fmt_sec("PC_TwoFlames", static_cast<int>(ci + 1)), "",
-            cp.position, {"PC_Checkpoints", fmt_sec("Sector", static_cast<int>(ci + 2))},
-            true, btk::core::turn_of(cp.heading));
+        add_obj(fmt_sec("PC_TwoFlames", static_cast<int>(ci + 1)), "",
+                cp.position, {"PC_Checkpoints", fmt_sec("Sector", static_cast<int>(ci + 2))},
+                true, btk::core::turn_of(cp.heading));
     }
     if (layout.balloon.has_value()) {
         const auto& b = *layout.balloon;
         const int last_sec = std::max(1, static_cast<int>(layout.sectors.size()));
-        add_obj(
-            "PE_Balloon_01", "",
-            b.position, {"PE_Levelende", fmt_sec("Sector", last_sec)},
-            true, btk::core::turn_of(b.heading));
+        add_obj("PE_Balloon_01", "", b.position,
+                {"PE_Levelende", fmt_sec("Sector", last_sec)}, true, btk::core::turn_of(b.heading));
     }
 
-    // Placed native elements and modules (e.g., trafos, dynamic pieces)
     std::map<std::string, int> elem_counts;
     auto emit_placed = [&](const std::vector<PlacedElement>& list) {
         for (const auto& el : list) {
@@ -677,39 +926,31 @@ BuildRouteResult build_route_doc(
             std::string mesh_file;
             if (opts.elements_dir.has_value()) {
                 auto candidate = *opts.elements_dir / (el.kind + ".obj");
-                if (std::filesystem::is_regular_file(candidate)) {
-                    mesh_file = candidate.string();
-                }
+                if (std::filesystem::is_regular_file(candidate)) mesh_file = candidate.string();
             }
-            add_obj(
-                fmt_sec(el.kind.c_str(), num), mesh_file, el.position,
-                {fmt_sec("Sector", el.sector)}, true, el.turn);
+            add_obj(fmt_sec(el.kind.c_str(), num), mesh_file, el.position,
+                    {fmt_sec("Sector", el.sector)}, true, el.turn);
         }
     };
     emit_placed(layout.elements);
     emit_placed(layout.modules);
 
-    // Optional procedural props via SculptMesh
-    if (yyjson_val* props_val = yyjson_obj_get(route_obj, "props"); props_val && yyjson_is_arr(props_val)) {
-        std::size_t pi, pm;
-        yyjson_val* pv;
-        yyjson_arr_foreach(props_val, pi, pm, pv) {
-            if (!yyjson_is_obj(pv)) continue;
-            yyjson_val* parts = yyjson_obj_get(pv, "parts");
-            if (!parts || !yyjson_is_arr(parts)) continue;
-            const std::string pname = std::string(
-                btk::core::json_str(pv, "name").value_or("Prop_" + std::to_string(pi + 1)));
-            auto sculpt = btk::kit::build_sculpt_from_spec(parts);
-            const std::string fname = "prop_" + std::to_string(pi + 1) + ".obj";
-            sculpt.write(out_dir / fname);
-            btk::core::Vec3d pos{0, 0, 0};
-            if (yyjson_val* posv = yyjson_obj_get(pv, "position"); posv && yyjson_is_arr(posv) && yyjson_arr_size(posv) == 3) {
-                pos = {yyjson_get_num(yyjson_arr_get(posv, 0)),
-                       yyjson_get_num(yyjson_arr_get(posv, 1)),
-                       yyjson_get_num(yyjson_arr_get(posv, 2))};
-            }
-            add_obj(pname, fname, pos, {}, true, btk::core::json_num(pv, "turn").value_or(0.0));
+    for (const auto& mf : layout.module_floors) {
+        const int num = ++elem_counts[mf.kind];
+        std::string mesh_file;
+        if (opts.elements_dir.has_value()) {
+            auto candidate = *opts.elements_dir / (mf.kind + ".obj");
+            if (std::filesystem::is_regular_file(candidate)) mesh_file = candidate.string();
         }
+        add_obj(fmt_sec(mf.kind.c_str(), num), mesh_file, mf.position,
+                {"Phys_Floors", "Shadow", fmt_sec("Sector", mf.sector)}, true, mf.turn);
+    }
+
+    for (const auto& go : props_res.objects) {
+        add_obj(go.name, go.mesh_file, go.position, go.groups, go.visible, go.turn);
+    }
+    for (const auto& go : scripts_res.generated_objects) {
+        add_obj(go.name, go.mesh_file, go.position, go.groups, go.visible, go.turn);
     }
 
     yyjson_mut_val* scenes_arr = yyjson_mut_arr(mdoc.get());
@@ -728,7 +969,6 @@ BuildRouteResult build_route_doc(
     };
     write_checked(manifest_path, mdoc.dump(true) + "\n");
 
-    // route_points.json
     {
         btk::core::JsonMutDoc pdoc;
         yyjson_mut_val* parr = yyjson_mut_arr(pdoc.get());
@@ -739,11 +979,8 @@ BuildRouteResult build_route_doc(
             yyjson_mut_arr_add_real(pdoc.get(), p, pt[1]);
             yyjson_mut_arr_append(parr, p);
         }
-        std::ofstream pf(out_dir / "route_points.json");
-        pf << pdoc.dump(false) << "\n";
+        write_checked(out_dir / "route_points.json", pdoc.dump(false) + "\n");
     }
-
-    // route_sectors.json
     {
         btk::core::JsonMutDoc sdoc;
         yyjson_mut_val* sarr = yyjson_mut_arr(sdoc.get());
@@ -754,17 +991,9 @@ BuildRouteResult build_route_doc(
             yyjson_mut_obj_add_uint(sdoc.get(), so, "point", ss.point_index);
             yyjson_mut_arr_append(sarr, so);
         }
-        std::ofstream sf(out_dir / "route_sectors.json");
-        sf << sdoc.dump(false) << "\n";
+        write_checked(out_dir / "route_sectors.json", sdoc.dump(false) + "\n");
     }
-
-    // route_plan.txt
-    {
-        std::ofstream pl(out_dir / "route_plan.txt");
-        pl << layout.plan_summary();
-    }
-
-    // build_warnings.json
+    write_checked(out_dir / "route_plan.txt", layout.plan_summary());
     {
         btk::core::JsonMutDoc wdoc;
         yyjson_mut_val* warr = yyjson_mut_arr(wdoc.get());
@@ -775,9 +1004,44 @@ BuildRouteResult build_route_doc(
             yyjson_mut_obj_add_null(wdoc.get(), wo, "pointer");
             yyjson_mut_arr_append(warr, wo);
         }
-        std::ofstream wf(out_dir / "build_warnings.json");
-        wf << wdoc.dump(true) << "\n";
+        write_checked(out_dir / "build_warnings.json", wdoc.dump(true) + "\n");
     }
+
+    // Side files matching ballance/route/build.py
+    write_checked(out_dir / "death_zones.json", fall_res.death_zones_json + "\n");
+    write_checked(out_dir / "source_map.json", compile_source_map_json(layout) + "\n");
+    write_checked(out_dir / "connections.json", compile_connections_json(layout) + "\n");
+    write_checked(out_dir / "gameplay_contracts.json", compile_gameplay_contracts_json(eff_route, layout) + "\n");
+    write_checked(out_dir / "scenery_placement.json", compile_scenery_placement_json(eff_route, layout) + "\n");
+    write_checked(out_dir / "spatial_constraints.json", compile_spatial_constraints_json(eff_route, layout) + "\n");
+    write_checked(out_dir / "resources.json", compile_resources_json(layout, opts.elements_dir.has_value()) + "\n");
+    write_checked(out_dir / "sector_cache.json", cache_doc.dump(true) + "\n");
+    {
+        btk::core::JsonMutDoc rdoc;
+        yyjson_mut_val* rroot = yyjson_mut_obj(rdoc.get());
+        yyjson_mut_doc_set_root(rdoc.get(), rroot);
+        yyjson_mut_obj_add_val(rdoc.get(), rroot, "reused_sectors", yyjson_mut_arr(rdoc.get()));
+        yyjson_mut_val* rarr = yyjson_mut_arr(rdoc.get());
+        for (int s : rebuilt_sectors) yyjson_mut_arr_add_int(rdoc.get(), rarr, s);
+        yyjson_mut_obj_add_val(rdoc.get(), rroot, "rebuilt_sectors", rarr);
+        yyjson_mut_obj_add_str(rdoc.get(), rroot, "reason", "full");
+        write_checked(out_dir / "rebuild.json", rdoc.dump(true) + "\n");
+    }
+    if (!props_res.props_json.empty()) {
+        write_checked(out_dir / "props.json", props_res.props_json + "\n");
+    }
+    if (!props_res.gltf_anchors_json.empty()) {
+        write_checked(out_dir / "gltf_anchors.json", props_res.gltf_anchors_json + "\n");
+    }
+    if (scripts_res.has_scripts) {
+        write_checked(out_dir / "scripts.json", scripts_res.scripts_json + "\n");
+        write_checked(out_dir / "script_keyframes.json", scripts_res.keyframes_json + "\n");
+    }
+    if (btk::core::json_bool(eff_route, "routes_witness").value_or(false) || !prox.hazards.empty()) {
+        write_checked(out_dir / "routes_witness.json", compile_routes_witness_json(layout, prox) + "\n");
+    }
+    write_checked(out_dir / "route.json", expanded_json + "\n");
+    btk::core::record_project_build(out_dir, expanded_json, layout.warnings, opts.elements_dir.has_value());
 
     return BuildRouteResult{0, manifest_path, std::move(layout.warnings), layout.sectors.size(), obj_count};
 }
@@ -790,7 +1054,11 @@ BuildRouteResult build_route_file(
     if (!in) throw std::runtime_error("cannot open route file: " + route_json_path.string());
     std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
     auto doc = btk::core::JsonDoc::parse(text);
-    return build_route_doc(doc.root(), out_dir, opts);
+    BuildRouteOptions eff_opts = opts;
+    if (!eff_opts.route_dir.has_value() && route_json_path.has_parent_path()) {
+        eff_opts.route_dir = route_json_path.parent_path();
+    }
+    return build_route_doc(doc.root(), out_dir, eff_opts);
 }
 
 } // namespace btk::route
