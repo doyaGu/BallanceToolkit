@@ -5,6 +5,7 @@ add_library(btk_view ${BTK_LIB_TYPE}
     src/overlays.cpp
     src/preview.cpp
     src/render.cpp
+    src/sheet.cpp
     src/web3d.cpp
 )
 add_library(btk::view ALIAS btk_view)

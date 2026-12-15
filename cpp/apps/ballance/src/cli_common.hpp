@@ -79,6 +79,7 @@ std::size_t pack_project_dir(
 // Registration hooks implemented in each command module
 void register_build_plan_commands(std::vector<CommandSpec>& out);
 void register_play_verify_commands(std::vector<CommandSpec>& out);
+void register_specialized_commands(std::vector<CommandSpec>& out);
 void register_studio_extra_commands(std::vector<CommandSpec>& out);
 void register_tools_dev_commands(std::vector<CommandSpec>& out, const std::vector<CommandSpec>& all_commands);
 

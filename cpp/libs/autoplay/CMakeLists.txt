@@ -5,8 +5,11 @@ add_library(btk_autoplay ${BTK_LIB_TYPE}
     src/graph_algo.cpp
     src/guide.cpp
     src/layer.cpp
+    src/learn.cpp
+    src/level.cpp
     src/modules.cpp
     src/objectives.cpp
+    src/plan.cpp
     src/pool.cpp
     src/refine.cpp
     src/regions.cpp

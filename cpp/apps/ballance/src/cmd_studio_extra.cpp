@@ -757,30 +757,6 @@ void register_studio_extra_commands(std::vector<CommandSpec>& out) {
         {"--product", "--json"},
         cmd_verify_tolerance,
     });
-
-    // Aliases / direct subcommands for remaining workflow script verbs
-    auto forward_to = [&](std::string name, std::string summary, std::string target_verb) {
-        out.push_back(CommandSpec{
-            std::move(name),
-            std::move(summary),
-            "ballance " + target_verb + " [options]",
-            {"--game", "--nmo", "--json"},
-            [target_verb](const std::vector<std::string>& r) -> int {
-                if (target_verb == "analyze") return cmd_analyze(r);
-                if (target_verb == "verify-tolerance") return cmd_verify_tolerance(r);
-                return cmd_try(r);
-            },
-        });
-    };
-    forward_to("seek", "Seek solutions through difficult level sectors", "try");
-    forward_to("autopilot", "Run autonomous level playback", "try");
-    forward_to("explore", "Explore terrain patches and gap transitions", "analyze");
-    forward_to("learn", "Run solver with persistent sector book", "try");
-    forward_to("view", "Render and inspect 3D level overview", "analyze");
-    forward_to("verify-scenarios", "Run local gameplay scenario verification suite", "try");
-    forward_to("verify-shortcuts", "Verify same-sector speedrun shortcuts", "try");
-    forward_to("verify-native-motion", "Run native mechanism motion probes", "analyze");
-    forward_to("verify-pool-search", "Verify checkpoint-pool search determinism across worker counts", "verify-tolerance");
 }
 
 } // namespace btk::cli

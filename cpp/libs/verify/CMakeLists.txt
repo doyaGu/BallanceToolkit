@@ -5,6 +5,7 @@ add_library(btk_verify ${BTK_LIB_TYPE}
     src/layer.cpp
     src/report.cpp
     src/shadow_render.cpp
+    src/specialized.cpp
     src/suites.cpp
     src/traces.cpp
 )
