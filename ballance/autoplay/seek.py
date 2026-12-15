@@ -2301,6 +2301,65 @@ class Seeker:
                 ))
         return found
 
+    def _braced_rail(self, state: State) -> tuple[str, ...] | None:
+        """Lean into a high parallel guard until a straight rail turns off to its side."""
+        ground = self.guide.ground
+        if not ground.rails:
+            return None
+        path = self.guide.ahead(state.at, state.ball, 80.0)
+
+        def beam(point: Point3) -> bool:
+            x, y, z = point
+            return (math.floor(x), math.floor(z), y) in ground.rails
+
+        start = next((i for i, p in enumerate(path) if beam(p)), None)
+        if start is None or start + 1 >= len(path):
+            return None
+        x, _, z = path[start]
+        dx, dz = path[start + 1][0] - x, path[start + 1][2] - z
+        if (dx, dz) not in ((1, 0), (-1, 0), (0, 1), (0, -1)):
+            return None
+        end = start
+        while end + 1 < len(path) and beam(path[end + 1]):
+            end += 1
+            if (path[end][0], path[end][2]) != (x + dx * (end - start), z + dz * (end - start)):
+                return None
+        if end - start < 8 or end + 1 == len(path):
+            return None
+
+        # The guard is about one ball radius to the side and one diameter
+        # above the running rail. Check the entire stretch before leaning.
+        def guarded(p: Point3, nx: float, nz: float) -> bool:
+            i, j = math.floor(p[0] + nx * BALL_UP), math.floor(p[2] + nz * BALL_UP)
+            return any(
+                abs(h - p[1] - 2 * BALL_UP) <= 1 and (i, j, h) in ground.rails
+                for h in ground.layers.get((i, j), ())
+            )
+
+        # The guide may jump the last cells. Aim as far along the rail
+        # as the first landing, even when it lies diagonally off the end.
+        ex, _, ez = path[end + 1]
+        along = (ex - x) * dx + (ez - z) * dz
+        if along <= end - start:
+            return None
+        for nx, nz in ((-dz, dx), (dz, -dx)):
+            if not any(
+                (u - x) * nx + (v - z) * nz >= BALL_UP
+                for u, _, v in path[end + 1:end + 7]
+            ):
+                continue
+            if not all(guarded(p, nx, nz) for p in path[start:end + 1]):
+                continue
+            # A target beyond the guard maintains lateral pressure. Let the
+            # ball coast onto the landing before scoring this branch.
+            ax, _, az = path[max(0, start - 1)]
+            points = [
+                SteerPoint(ax, az, hold=-1),
+                SteerPoint(x + along * dx + 5 * nx, z + along * dz + 5 * nz, hold=-1),
+            ]
+            return f'steer {WAIT_FRAMES} 0 {format_points(points)}', f'step {2 * SETTLE} 0'
+        return None
+
     def _narrow_ahead(self, state: State, cells: float = NARROW_LOOKAHEAD) -> bool:
         """Whether the guide's way ahead enters a narrow rail or ledge."""
         for _, _, _, kind_idx in self.guide.steps(state.at, state.ball, cells):
@@ -2518,6 +2577,10 @@ class Seeker:
                 keys, frames = self.random.choice(KEYS), self.random.randint(10, 90)
                 found.append((f'keys {keys} {frames}', (f'step {frames} {keys}',), 0.0, '', ()))
         if need_mech:
+            if narrow or node is self.root:
+                crossing = self._braced_rail(state)
+                if crossing:
+                    found.append(('brace rail', crossing, 0.0, '', ()))
             found += [
                 (label, given, 0.0, '', ()) for label, given in self.wait_crossings(state)
             ]

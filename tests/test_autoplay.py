@@ -849,6 +849,31 @@ class SearchTests(unittest.TestCase):
         open_labels = [o[0] for o in open_seeker.options(open_seeker.root)]
         self.assertEqual(open_labels[:4], ['go 32', 'go 16', 'go 8', 'rush 16'])
 
+    def test_guarded_rail_pushes_toward_the_high_side_until_the_exit(self):
+        # A straight single rail with a high guide on one side, followed by
+        # a turn toward that side. Mirror it to exercise either steering sign.
+        for side in (-1, 1):
+            floor = ground((0, 6, -2, 3, 0), (6, 24, 0, 1, 0), (24, 30, -8, 9, 0))
+            for i in range(6, 24):
+                floor.rails.add((i, 0, 0.0))
+                floor.layers[i, side * 2] = [4.0]
+                floor.rails.add((i, side * 2, 4.0))
+            guide = Guide(floor, (25.5, 0.0, 0.5 + side * 7))
+            state = State(0, 0, 0, False, 'Wood', (1.5, 2.0, 0.5), (0., 0., 0.), {}, None)
+            seeker = Seeker(guide, SimpleNamespace(state=state), restless=set(), oscillators={})
+            options = seeker.options(seeker.root)
+            crossings = [seq for label, seq, *_ in options if label == 'brace rail']
+            self.assertEqual(len(crossings), 1)
+            start, end = parse(crossings[0][0].split(' ', 3)[3])
+            self.assertLess(start.x, 6)
+            self.assertGreater(end.x, 24)
+            self.assertGreater((end.z - start.z) * side, 2)
+            self.assertEqual((start.hold, end.hold), (-1, -1))
+            self.assertIn('careful 16', [opt[0] for opt in options])
+            # A break in the guard would send the ball off the side.
+            floor.rails.remove((15, side * 2, 4.0))
+            self.assertNotIn('brace rail', [opt[0] for opt in seeker.options(seeker.root)])
+
     def test_seesaw_bridges_connect_high_end_one_way_to_far_floor(self):
         # Low floor (0..6), tilted seesaw (6..18, y=0.5..3.8), 2-cell gap (18..20), far floor (20..26).
         terrain = ground((0, 6, 0, 5, 0.0), (20, 26, 0, 5, 0.0))
