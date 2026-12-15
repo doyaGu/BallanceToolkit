@@ -4530,5 +4530,846 @@ class RouteOptimizationTests(unittest.TestCase):
         self.assertAlmostEqual(c_limited, c_py, places=6)
 
 
+class GenericAutoplayMechanismTests(unittest.TestCase):
+    """Unit coverage for generic terrain, guide, objective, and handoff fixes."""
+
+    @staticmethod
+    def _mk_state(
+        at=(0.0, 2.0, 0.0), ball='Wood', vel=(0.0, 0.0, 0.0), *,
+        frame=100, deaths=0, checkpoints=0, finished=False, bodies=None, turns=None,
+    ) -> State:
+        return State(
+            frame=frame,
+            deaths=deaths,
+            checkpoints=checkpoints,
+            finished=finished,
+            ball=ball,
+            at=tuple(float(v) for v in at),
+            velocity=tuple(float(v) for v in vel),
+            bodies=bodies,
+            next=None,
+            turns=turns,
+        )
+
+    def test_placeholder_suffix_and_non_physical_template_parts(self):
+        from ballance.autoplay.modules import NO_GROUND_PARTS, PLACEHOLDER
+
+        self.assertIsNotNone(PLACEHOLDER.match('P_Modul_18_01'))
+        self.assertIsNotNone(PLACEHOLDER.match('P_Modul_18_01a'))
+        self.assertIsNotNone(PLACEHOLDER.match('P_Ball_Paper_02B'))
+        self.assertIsNone(PLACEHOLDER.match('P_Modul_18_01_Extra'))
+        self.assertIn('P_Modul_19_Axis', NO_GROUND_PARTS)
+        self.assertIn('P_Modul_08_Fix', NO_GROUND_PARTS)
+
+    def test_holding_preserves_offcenter_monorail_crest_and_rejects_outer_skirt(self):
+        # Single-tube rail along +X (j=5 is crest at h=10.0, j=4 drops 0.12 < SLIDE,
+        # j=6 drops 0.50 > SLIDE, j=3 drops sharply > SLIDE+0.15).
+        layers = {}
+        faces = {}
+        for i in range(0, 8):
+            layers[(i, 5)] = [10.0]
+            layers[(i, 4)] = [9.88]
+            layers[(i, 6)] = [9.50]
+            layers[(i, 3)] = [8.50]
+            for j in (3, 4, 5, 6):
+                faces[(i, j)] = [-0.5]
+        beams: set = set()
+        kept = _holding(layers, faces, beams)
+        self.assertIn((4, 5), kept)
+        self.assertIn((4, 5, 10.0), beams)
+        # Outer rail flank next to a rising wall should be excluded as non-holding.
+        flank_layers = {}
+        flank_faces = {}
+        for i in range(0, 8):
+            flank_layers[(i, 5)] = [10.0]
+            flank_layers[(i, 6)] = [11.2]
+            flank_layers[(i, 7)] = [12.0]
+            for j in (5, 6, 7):
+                flank_faces[(i, j)] = [-0.5]
+        flank_beams: set = set()
+        flank_kept = _holding(flank_layers, flank_faces, flank_beams)
+        self.assertNotIn((4, 5, 10.0), flank_beams)
+        self.assertNotIn((4, 5), flank_kept)
+
+    def test_guide_cliff_trap_flap_flight_wall_skirt_and_fan_path(self):
+        from ballance.autoplay.guide import (
+            _fan_path_clear, _is_smooth_curved_ramp, _is_wall_skirt_climb,
+            _trafo_is_cliff_trap, _unstable_flight_endpoint,
+        )
+
+        # Cliff-trap trafo: steep downhill slope (> Stone limit) ending abruptly in void.
+        slope_layers = {(i, 5): [20.0 - 0.8 * i] for i in range(0, 9)}
+        self.assertTrue(_trafo_is_cliff_trap(slope_layers, 5.5, 16.0, 5.5, 'Stone'))
+        flat_layers = {(i, 5): [20.0] for i in range(0, 16)}
+        self.assertFalse(_trafo_is_cliff_trap(flat_layers, 5.5, 20.0, 5.5, 'Stone'))
+
+        # Unstable flight endpoint rejects active launch/landing on flap blades,
+        # while allowing near-zero-speed vertical drops through opened trapdoors.
+        on_top = {(1, 1, 0): 'P_Modul_19_Flaps_01'}
+        self.assertTrue(_unstable_flight_endpoint(on_top, (1, 1, 0), (5, 1, 0), speed=0.4, fall=1.0))
+        self.assertFalse(_unstable_flight_endpoint(on_top, (1, 1, 0), (1, 1, 1), speed=0.05, fall=5.0))
+
+        # 2-cell vertical wall Minkowski skirt vs smooth >= 5-cell curved ramp.
+        wall = {(4, 5): [0.0], (5, 5): [0.0], (6, 5): [0.9], (7, 5): [1.8], (8, 5): [1.8]}
+        self.assertTrue(_is_wall_skirt_climb(wall.get, 5, 5, 1, 0, 0.0, 0.9, 1.0))
+        ramp = {
+            (i, 5): [0.02 * (i * i)]
+            for i in range(0, 14)
+        }
+        self.assertTrue(_is_smooth_curved_ramp(ramp.get, 10, 5, 1, 0, ramp[(10, 5)][0], ramp[(11, 5)][0]))
+
+        # Extended fan glide path clearance: open air passes, solid mid-span wall fails.
+        open_t = Terrain({(0, 0): [0.0], (20, 0): [5.0]}, set(), {}, set(), {})
+        self.assertTrue(_fan_path_clear(open_t, 0.5, 0.5, 12.0, 20.5, 0.5, 7.0))
+        walled_t = Terrain(
+            {(0, 0): [0.0], (20, 0): [5.0]},
+            set(),
+            {},
+            set(),
+            {},
+            spans={(10, 0): [(0.0, 20.0)]},
+        )
+        self.assertFalse(_fan_path_clear(walled_t, 0.5, 0.5, 12.0, 20.5, 0.5, 7.0))
+
+    def test_objectives_reached_and_actions_contracts(self):
+        from ballance.autoplay.seek import (
+            ClearFan, ClimbHelix, EscortChute, EscortConvoy, FlipFlaps, RideRaft,
+            SurfBall, TipSeesaw,
+        )
+
+        # PressSwitch default with weight keeps material=None and 3 actions;
+        # weight_ball overrides material for dual-ball switches.
+        sw = BridgeSwitch('P_Modul_37_01', (10.0, 0.0, 0.0), (1.0, 0.0))
+        ps_def = PressSwitch(sw, body=1, weight=(2, (6.0, 0.0, 0.0)))
+        self.assertIsNone(ps_def.material)
+        st_ps = self._mk_state(
+            at=(4.0, 2.0, 0.0), ball='Wood', bodies={2: ('P_Box_01', (6.0, 0.0, 0.0))},
+        )
+        self.assertEqual(len(ps_def.actions(st_ps)), 3)
+        ps_dual = PressSwitch(sw, body=1, weight=(2, (6.0, 0.0, 0.0)), weight_ball='Stone')
+        self.assertEqual(ps_dual.material, 'Stone')
+
+        # ClearFan reaches when body pushed >= 4.2u away or dropped below fan base.
+        cf = ClearFan('P_Modul_18_01', 10, (0.0, 0.0, 0.0), (-5.0, 0.0, 0.0), (1.0, 0.0))
+        self.assertFalse(cf.reached(self._mk_state(bodies={10: ('P_Box_01', (1.0, 0.0, 0.0))})))
+        self.assertTrue(cf.reached(self._mk_state(bodies={10: ('P_Box_01', (5.0, 0.0, 0.0))})))
+        self.assertTrue(cf.reached(self._mk_state(bodies={10: ('P_Box_01', (0.0, -3.0, 0.0))})))
+
+        # FlipFlaps includes exit brake and suppresses back variant when through=True.
+        ident = (1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0)
+        rot90 = (0.0, -1.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0)
+        ff = FlipFlaps('P_Modul_19_01', 20, (0.0, 0.0, 0.0), (1.0, 0.0), ident, through=True)
+        acts = ff.actions(self._mk_state(at=(-6.0, 2.0, 0.0), ball='Stone'))
+        self.assertTrue(acts and all(lbl == 'flip flaps through' for lbl, _ in acts))
+        self.assertFalse(ff.reached(self._mk_state(at=(0.0, 2.0, 0.0), turns={20: rot90})))
+        self.assertTrue(ff.reached(self._mk_state(at=(6.0, 2.0, 0.0), turns={20: rot90})))
+
+        # TipSeesaw latches when local axis tilts below -0.10 in world Y.
+        ts = TipSeesaw(
+            'P_Modul_30_01', 30, (0.0, 0.0, 0.0), (8.0, 2.0, 0.0),
+            (1.0, 0.0), (1.0, 0.0, 0.0), through=True,
+        )
+        self.assertFalse(ts.reached(self._mk_state(at=(9.0, 2.0, 0.0), turns={30: ident})))
+        tipped = (0.9, -0.4, 0.0, 0.4, 0.9, 0.0, 0.0, 0.0, 1.0)
+        self.assertTrue(ts.reached(self._mk_state(at=(9.0, 2.0, 0.0), turns={30: tipped})))
+
+        # SurfBall, ClimbHelix upper/exit bounds, RideRaft lateral check, EscortChute, EscortConvoy.
+        sb = SurfBall('P_Ball_Paper_01', 40, (0.0, 0.0, 0.0), (4.0, 0.0, 0.0), (1.0, 0.0), 20.0, (32.0, 1.0, 0.0))
+        self.assertTrue(sb.reached(self._mk_state(at=(31.0, 0.0, 0.0), ball='Paper')))
+        self.assertFalse(sb.reached(self._mk_state(at=(31.0, 0.0, 0.0), ball='Wood')))
+
+        hx = ClimbHelix(
+            'Helix_0_0', (0.0, 0.0), 4.0, 3.6, 1.0,
+            (4.0, 0.0, -10.0), (4.0, 0.0), 40.0, ((4.0, 15.0), (0.0, 25.0)),
+        )
+        self.assertTrue(hx.reached(self._mk_state(at=(0.0, 42.0, 22.0), ball='Wood')))
+        self.assertFalse(hx.reached(self._mk_state(at=(0.0, 65.0, 22.0), ball='Wood')))
+        self.assertFalse(hx.reached(self._mk_state(at=(0.0, 42.0, 4.0), ball='Wood')))
+
+        rr = RideRaft('Raft_0_0', (1.0, 0.0), (0.0, 0.0, 0.0), ((1, 2, 3, 4),), 50.0, (60.0, 0.0, 0.0))
+        self.assertEqual(rr.hurdle_fans, ())
+        self.assertTrue(rr.reached(self._mk_state(at=(55.0, 0.0, 2.0))))
+        self.assertFalse(rr.reached(self._mk_state(at=(55.0, 0.0, 8.0))))
+
+        ec = EscortChute(
+            'Escort_0_0', (0.0, 0.0, 0.0), 50, (1.0, 0.0), (5.0, 0.0, 0.0),
+            ((10.0, -5.0, 0.0),), (), None, (40.0, -20.0, 0.0),
+        )
+        self.assertTrue(ec.reached(self._mk_state(at=(38.0, -18.0, 0.0), ball='Paper')))
+        self.assertFalse(ec.reached(self._mk_state(at=(38.0, -18.0, 0.0), ball='Stone')))
+
+        cv = EscortConvoy(
+            'Convoy_0_0', (0.0, 0.0, 0.0), (0.0, -1.0), 0.0, (1, 2, 3, 4, 5, 6),
+            None, None, (5.0, -50.0, -100.0), (5.0, -50.0, -110.0), 1, 100.0,
+            (0.0, -55.0, -120.0), (0.0, -40.0, -150.0),
+        )
+        self.assertEqual(cv.approach, (0.0, 0.0, 0.0))
+        self.assertTrue(cv.reached(self._mk_state(at=(2.0, -42.0, -148.0), ball='Paper')))
+        self.assertFalse(cv.reached(self._mk_state(at=(2.0, -42.0, -148.0), ball='Stone')))
+        self.assertTrue(cv.reached(self._mk_state(at=(99.0, -99.0, 99.0), ball='Stone', finished=True)))
+
+        # RaiseLift accepts exit_to and DropBridge accepts back/retreat.
+        rl = RaiseLift('P_Modul_03_01', 60, (0.0, 0.0, 0.0), ((3.0, 0.0),), (-6.0, 0.0, 0.0), exit_to=(8.0, 0.0))
+        self.assertEqual(rl.exit_to, (8.0, 0.0))
+        db = DropBridge('P_Modul_25_01', 70, (0.0, 0.0, 0.0), (1.0, 0.0), back=4.0, retreat=(0.0, 5.0))
+        self.assertEqual(db.back, 4.0)
+        self.assertEqual(db.retreat, (0.0, 5.0))
+
+    def test_checkpoint_entry_lost_accepts_airborne_landing_on_solid_deck(self):
+        sv = object.__new__(Solver)
+        layers = {(i, j): [-50.0] for i in range(-4, 5) for j in range(-4, 5)}
+        sv.ground = Terrain(layers, set(), {}, set(), {})
+        # Floating off an exit fan at y=-44 (6u above floor -50) settling onto y=-48.
+        before = self._mk_state(at=(0.5, -44.0, 0.5), ball='Paper', vel=(0.0, -0.33, 0.0), checkpoints=1)
+        landed = self._mk_state(at=(0.5, -48.0, 0.5), ball='Paper', vel=(0.0, 0.0, 0.0), checkpoints=1)
+        self.assertFalse(sv._checkpoint_entry_lost(before, landed))
+        # Still falling fast -> lost.
+        falling = self._mk_state(at=(0.5, -48.0, 0.5), ball='Paper', vel=(0.0, -0.4, 0.0), checkpoints=1)
+        self.assertTrue(sv._checkpoint_entry_lost(before, falling))
+        # Genuine drop from a solid upper pad onto a lower ledge > 4u below -> lost.
+        upper_before = self._mk_state(at=(0.5, -48.0, 0.5), ball='Paper', vel=(0.0, 0.0, 0.0), checkpoints=1)
+        layers[(3, 3)] = [-56.0]
+        dropped = self._mk_state(at=(3.5, -54.0, 3.5), ball='Paper', vel=(0.0, 0.0, 0.0), checkpoints=1)
+        self.assertTrue(sv._checkpoint_entry_lost(upper_before, dropped))
+
+    def test_helix_runway_offset_and_convoy_detection_guards(self):
+        sv = object.__new__(Solver)
+        # Straight runway centered at x=343 along +Z feeding entry at x=344.5, with a jump gap at z=-710.
+        layers = {}
+        for z in range(-990, -630):
+            if -730 <= z <= -690:
+                continue
+            for x in range(339, 348):
+                layers[(x, z)] = [-600.0]
+        sv.ground = Terrain(layers, set(), {}, set(), {'PE_Balloon_01': (0.0, -40.0, -150.0)})
+        # Tangent +Z -> perp is (-1, 0), so offset from 344.5 to ~343.0 is +1.5.
+        off = sv._helix_runway_offset(344.5, -674.0, -628.0, 0.0, 1.0, -1.0, 0.0)
+        self.assertAlmostEqual(off, 1.5, delta=0.5)
+
+        # _convoy_pockets detects >=22-cell wide side pockets at ±7u and ignores short stubs.
+        pk_layers = {}
+        for z in range(0, 60):
+            pk_layers[(0, z)] = [0.0]
+            if 10 <= z <= 37:
+                pk_layers[(7, z)] = [0.2]
+            if 44 <= z <= 53:
+                pk_layers[(-7, z)] = [0.2]
+        pockets = Solver._convoy_pockets(pk_layers.get, 0.0, 1.0, -1.0, 0.0, 0.0, 0.0, 59.0)
+        self.assertEqual(len(pockets), 1)
+        self.assertEqual(pockets[0][:2], (9.0, 31.0))
+
+        # _escort_convoys rejects < 6 loose stones and twin-rail 2x4 parallel raft clusters.
+        sv.fans = [FanField((0.0, -10.0, -100.0), (0.0, 10.0, -100.0))]
+        sv.trafos = {}
+        sv.goals = ['PE_Balloon_01']
+        st_few = self._mk_state(
+            bodies={i: (f'P_Ball_Stone_0{i}', (0.0, 0.0, -float(i * 4))) for i in range(1, 6)},
+        )
+        ways = Ways(Terrain({(0, 0): [0.0]}, set(), {}, set(), {}))
+        self.assertEqual(sv._escort_convoys(1, st_few, st_few, ways), [])
+        # Twin-rail 2x4 parallel stones (4u apart laterally) must be rejected as non-single-lane.
+        twin_bodies = {}
+        bid = 1
+        for k in range(4):
+            twin_bodies[bid] = (f'P_Ball_Stone_0{bid}', (-2.0, 0.0, -float(k * 4)))
+            bid += 1
+            twin_bodies[bid] = (f'P_Ball_Stone_0{bid}', (2.0, 0.0, -float(k * 4)))
+            bid += 1
+        st_twin = self._mk_state(bodies=twin_bodies)
+        self.assertEqual(sv._escort_convoys(1, st_twin, st_twin, ways), [])
+
+    def test_root_goal_skips_race_and_preserves_shortened_sim(self):
+        from ballance.autoplay.solve import _Attempt
+
+        class _FakeSim:
+            def __init__(self, state):
+                self.state = state
+                self.closed = False
+
+            def fork(self):
+                return _FakeSim(self.state)
+
+            def step(self, frames, keys):
+                del frames, keys
+                return self.state
+
+            def close(self):
+                self.closed = True
+
+        st = self._mk_state(at=(2.5, 2.0, 2.5), ball='Wood', frame=500, finished=True)
+        root_sim = _FakeSim(st)
+        t = ground((0, 6, 0, 6, 0))
+        sk = Seeker(Guide(t, (4.5, 0.0, 4.5)), root_sim)
+        raced_called = False
+
+        def _boom(*_args, **_kwargs):
+            nonlocal raced_called
+            raced_called = True
+            return sk.root
+
+        sk.race = _boom  # type: ignore[method-assign]
+        att = _Attempt(sk, goal=sk.root, approach=['step 10 0'], approach_labels=['escort'], entry=root_sim)
+        sv = object.__new__(Solver)
+        leg = sv._make_leg(1, self._mk_state(frame=400), att, race=True, shorten=True)
+        self.assertFalse(raced_called)
+        self.assertEqual(leg.frames, 100)
+        self.assertFalse(root_sim.closed)
+        taken = att.take_game()
+        self.assertIsNotNone(taken)
+        self.assertFalse(taken.closed)
+        self.assertIsNot(taken, root_sim)
+        taken.close()
+        att.close()
+        self.assertTrue(root_sim.closed)
+
+
+class AutoplayRegressionAndOptimizationTests(unittest.TestCase):
+    @staticmethod
+    def _mk_state(
+        *, at=(0.0, 2.0, 0.0), ball='Wood', frame=0, checkpoints=0, deaths=0,
+        finished=False, bodies=None, turns=None,
+    ) -> State:
+        return State(
+            frame=frame, ball=ball, at=at, velocity=(0.0, 0.0, 0.0),
+            checkpoints=checkpoints, next=checkpoints + 1, deaths=deaths,
+            finished=finished, bodies=bodies, turns=turns,
+        )
+
+    def test_early_stop_prefix_rules(self):
+        from ballance.autoplay.seek import EARLY_STOP_DROP, EARLY_STOP_STALL
+        from ballance.autoplay.steer import SteerPoint
+
+        sk = object.__new__(Seeker)
+        sk.early_stop = False
+        seg = [(0.0, 10.0, 0.0), (5.0, 7.0, 0.0)]
+        plain_pts = [SteerPoint(5.0, 0.0)]
+        self.assertEqual(sk._early_stop_prefix(12.0, seg, 300, plain_pts), '')
+
+        sk.early_stop = True
+        prefix = sk._early_stop_prefix(12.0, seg, EARLY_STOP_STALL + 20, plain_pts)
+        self.assertEqual(prefix, f'miny={7.0 - EARLY_STOP_DROP:.1f} stall={EARLY_STOP_STALL} ')
+
+        # Short steer suppresses stall=
+        short_prefix = sk._early_stop_prefix(12.0, seg, EARLY_STOP_STALL + 10, plain_pts)
+        self.assertEqual(short_prefix, f'miny={7.0 - EARLY_STOP_DROP:.1f} ')
+
+        # Any vertical/wait/push/hold point suppresses stall=
+        for special in (
+            SteerPoint(5.0, 0.0, y=9.0),
+            SteerPoint(5.0, 0.0, wait=20),
+            SteerPoint(5.0, 0.0, push=True),
+            SteerPoint(5.0, 0.0, hold=15),
+        ):
+            out = sk._early_stop_prefix(12.0, seg, EARLY_STOP_STALL + 50, [special])
+            self.assertEqual(out, f'miny={7.0 - EARLY_STOP_DROP:.1f} ')
+
+    def test_attempt_take_goal_game_aliasing_and_dedup_close(self):
+        from ballance.autoplay.solve import _Attempt
+
+        class _FakeSim:
+            def __init__(self, state):
+                self.state = state
+                self.close_calls = 0
+
+            def fork(self):
+                return _FakeSim(self.state)
+
+            def step(self, frames, keys):
+                del frames, keys
+                return self.state
+
+            def close(self):
+                self.close_calls += 1
+
+        st = self._mk_state(at=(2.5, 2.0, 2.5), ball='Wood', frame=100)
+        t = ground((0, 6, 0, 6, 0))
+
+        # Case 1: goal.sim is entry -> transferred directly, entry cleared, close() doesn't close it
+        entry_sim = _FakeSim(st)
+        sk1 = Seeker(Guide(t, (4.5, 0.0, 4.5)), entry_sim)
+        att1 = _Attempt(sk1, goal=sk1.root, entry=entry_sim)
+        taken1 = att1.take_goal_game(sk1.root)
+        self.assertIs(taken1, entry_sim)
+        self.assertIsNone(att1.entry)
+        att1.close()
+        self.assertEqual(entry_sim.close_calls, 0)
+        taken1.close()
+        self.assertEqual(entry_sim.close_calls, 1)
+
+        # Case 2: goal.sim is root_sim with entry=None -> forks so caller keeps root_sim intact
+        root_sim = _FakeSim(st)
+        sk2 = Seeker(Guide(t, (4.5, 0.0, 4.5)), root_sim)
+        att2 = _Attempt(sk2, goal=sk2.root, entry=None)
+        taken2 = att2.take_goal_game(sk2.root)
+        self.assertIsNot(taken2, root_sim)
+        att2.close()
+        self.assertEqual(root_sim.close_calls, 0)
+        self.assertEqual(taken2.close_calls, 0)
+
+        # Case 3: shared sim across goal and extra_goals -> first take forks, close() deduplicates
+        shared_sim = _FakeSim(st)
+        sk3 = Seeker(Guide(t, (4.5, 0.0, 4.5)), _FakeSim(st))
+        n_a = SimpleNamespace(sim=shared_sim)
+        n_b = SimpleNamespace(sim=shared_sim)
+        att3 = _Attempt(sk3, goal=n_a, extra_goals=[n_b])
+        taken3 = att3.take_goal_game(n_a)
+        self.assertIsNot(taken3, shared_sim)
+        self.assertIs(n_b.sim, shared_sim)
+        att3.close()
+        self.assertEqual(shared_sim.close_calls, 1)
+
+    def test_seeker_check_stagnant_objective_and_plateau(self):
+        st_far = self._mk_state(at=(0.0, 2.0, 0.0))
+        t = ground((0, 60, 0, 6, 0))
+        guide = Guide(t, (55.5, 0.0, 2.5))
+
+        # Objective closed-island stagnation
+        sk_obj = object.__new__(Seeker)
+        sk_obj.racing = False
+        sk_obj.objective = ReachFloor('test', (50.0, 0.0, 2.0))
+        sk_obj.base = guide
+        sk_obj.plateau_tries = 0
+        sk_obj.tries = 900
+        sk_obj._stag_tries = 0
+        sk_obj._stag_nodes = 0
+        sk_obj._stag_best_left = math.inf
+        sk_obj._stagnant = False
+        sk_obj.nodes = {i: SimpleNamespace(left=100.0, state=st_far) for i in range(10)}
+        self.assertFalse(sk_obj._check_stagnant())
+        self.assertEqual(sk_obj._stag_tries, 900)
+        sk_obj.tries = 1800
+        sk_obj.nodes[10] = SimpleNamespace(left=98.0, state=st_far)
+        self.assertTrue(sk_obj._check_stagnant())
+        self.assertTrue(sk_obj._stagnant)
+
+        # Sector plateau requires 2 consecutive flat ticks (growth <= 15) and best_d > 35.0
+        sk_sec = object.__new__(Seeker)
+        sk_sec.racing = False
+        sk_sec.objective = None
+        sk_sec.base = guide
+        sk_sec.plateau_tries = 500
+        sk_sec.tries = 1000
+        sk_sec._stag_tries = 0
+        sk_sec._stag_nodes = 0
+        sk_sec._stag_prev_nodes = 10
+        sk_sec._stag_best_dist = 55.0
+        sk_sec._stag_best_left = 100.0
+        sk_sec._stag_dist_tries = 400
+        sk_sec._stag_flat_ticks = 0
+        sk_sec._stagnant = False
+        sk_sec.nodes = {i: SimpleNamespace(left=95.0, state=st_far) for i in range(12)}
+        # Tick 1: flat_ticks becomes 1 -> not stagnant yet
+        self.assertFalse(sk_sec._check_stagnant())
+        self.assertEqual(sk_sec._stag_flat_ticks, 1)
+        # Surge of > 15 nodes resets flat_ticks
+        for i in range(12, 35):
+            sk_sec.nodes[i] = SimpleNamespace(left=95.0, state=st_far)
+        self.assertFalse(sk_sec._check_stagnant())
+        self.assertEqual(sk_sec._stag_flat_ticks, 0)
+        # Two consecutive flat ticks trigger stagnation
+        self.assertFalse(sk_sec._check_stagnant())
+        self.assertTrue(sk_sec._check_stagnant())
+        self.assertTrue(sk_sec._stagnant)
+
+    def test_refiner_strips_early_stop_and_pace_prefixes(self):
+        from ballance.autoplay.refine import Refiner
+
+        ref = object.__new__(Refiner)
+        ref.road = [(float(i), 2.0, 0.0) for i in range(25)]
+        ref.steer_guides = []
+        ref.cmd_spans = []
+        spans = [
+            ((0.0, 2.0, 0.0), (10.0, 2.0, 0.0), 'steer 120 0 miny=-12.0 stall=180 pace=0.8 5,0;10,0'),
+            ((10.0, 2.0, 0.0), (20.0, 2.0, 0.0), 'steer 120 0 pace=0.9 miny=-8.0 15,0;20,0'),
+        ]
+        ref._build_steer_guides(spans)
+        self.assertEqual(len(ref.steer_guides), 2)
+        self.assertEqual([(p.x, p.z) for p in ref.steer_guides[0][2]], [(5.0, 0.0), (10.0, 0.0)])
+        self.assertEqual([(p.x, p.z) for p in ref.steer_guides[1][2]], [(15.0, 0.0), (20.0, 0.0)])
+
+    def test_seek_level_cli_speedrun_flag_parsing(self):
+        import importlib.util
+
+        spec = importlib.util.spec_from_file_location(
+            'ballance_seek_level_cli', ROOT / 'scripts' / 'ballance_seek_level.py',
+        )
+        assert spec is not None and spec.loader is not None
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+
+        args_default = mod._parse_args(['1', '--game', 'g', '--work', 'w'])
+        self.assertFalse(args_default.speedrun)
+        self.assertFalse(args_default.quick)
+        self.assertFalse(args_default.speedrun and not args_default.quick)
+
+        args_speed = mod._parse_args(['1', '--game', 'g', '--work', 'w', '--speedrun'])
+        self.assertTrue(args_speed.speedrun and not args_speed.quick)
+
+        args_both = mod._parse_args(['1', '--game', 'g', '--work', 'w', '--speedrun', '--quick'])
+        self.assertFalse(args_both.speedrun and not args_both.quick)
+
+    def test_backtrack_sector_ball_overrides_and_restores(self):
+        from ballance.autoplay.solve import Leg, _SectorCandidate
+
+        class _FakeSim:
+            def __init__(self, state):
+                self.state = state
+                self.closed = False
+
+            def fork(self):
+                return _FakeSim(self.state)
+
+            def step(self, frames, keys):
+                del frames, keys
+                return self.state
+
+            def close(self):
+                self.closed = True
+
+        t = ground((0, 20, 0, 6, 0))
+        t.marks = {'CP1': (15.5, 0.0, 2.5), 'END': (18.5, 0.0, 2.5)}
+        ways = Ways(t, trafos={'P_Trafo_Stone_01': (8.5, 0.0, 2.5)})
+        sv = object.__new__(Solver)
+        sv.ground = t
+        sv.goals = ['CP1', 'END']
+        sv._goal_ball_overrides = {}
+        sv._dp_min_sector = 1
+        sv.log = lambda _msg: None
+        sv._sector_goal_balls = lambda _sec: frozenset(('Wood', 'Stone'))
+        sv._ball_plan = lambda **_kw: None
+        sv._bodies = lambda sim: sim.state
+        sv.ways = lambda _st: ways
+        sv._next_sector_dir = lambda _sec: None
+
+        seen_overrides: list[frozenset[str] | None] = []
+        st_start = self._mk_state(at=(2.5, 2.0, 2.5), ball='Wood', frame=10)
+        st_mid_stone = self._mk_state(at=(15.5, 2.0, 2.5), ball='Stone', frame=100, checkpoints=1)
+        st_end = self._mk_state(at=(18.5, 2.0, 2.5), ball='Stone', frame=220, checkpoints=1, finished=True)
+        mid_sims: list[_FakeSim] = []
+
+        def fake_find_leg(sector, sim, *_args, **_kwargs):
+            seen_overrides.append(sv._goal_ball_overrides.get(sector))
+            if sector == 1:
+                ms = _FakeSim(st_mid_stone)
+                mid_sims.append(ms)
+                return [(Leg(1, ['step 90 0'], 90, 10, st_start, st_mid_stone, []), ms)]
+            return [(Leg(2, ['step 120 0'], 120, 10, st_mid_stone, st_end, []), _FakeSim(st_end))]
+
+        sv._find_leg_candidates = fake_find_leg
+        entry_sim = _FakeSim(st_start)
+        prev_cand = _SectorCandidate(
+            legs=[], sim=entry_sim, frame=10, finished=False, final_state=st_start,
+        )
+        out = sv._backtrack_sector_ball(
+            2, prev_cand, {'Wood'},
+            tries=100, seeds=1, again_times=1, shorten=False, sure=False, race=False,
+            keep_k=1, next_dir=None, shortcuts=0,
+        )
+        self.assertEqual(len(out), 1)
+        self.assertEqual(seen_overrides, [frozenset({'Stone'}), None])
+        self.assertEqual(sv._goal_ball_overrides, {})
+        self.assertTrue(mid_sims[0].closed)
+        self.assertTrue(out[0].finished)
+        out[0].sim.close()
+
+    def test_return_flap_queues_twin_only_when_route_blocked(self):
+        from ballance.autoplay.seek import FlipFlaps
+
+        t = ground((0, 32, 0, 8, 0))
+        t.marks = {'END': (2.5, 0.0, 4.0)}
+        ways = Ways(t)
+        sv = object.__new__(Solver)
+        sv.ground = t
+        sv.goals = ['END']
+        sv.ways = lambda _st: ways
+
+        class _FakeGuide:
+            def __init__(self, steps, kinds):
+                self._steps = steps
+                self.ways = SimpleNamespace(kinds=kinds)
+
+            def start_from(self, _at, _ball):
+                pass
+
+            def steps(self, _at, _ball, _cells):
+                return self._steps
+
+            @staticmethod
+            def place(node):
+                return (float(node[0]) + 0.5, float(node[2]), float(node[1]) + 0.5)
+
+        class _FakeSeeker:
+            def __init__(self, lg):
+                self._lg = lg
+                self.closed = False
+
+            def live_guide(self):
+                return self._lg
+
+            def close(self):
+                self.closed = True
+
+        flap = FlipFlaps(
+            'P_Modul_19_01:P_Modul_19_Klappe', 7, (10.0, 0.0, 4.0), (1.0, 0.0),
+            (1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0), material='Stone',
+        )
+        st = self._mk_state(
+            at=(28.5, 2.0, 4.0), ball='Stone',
+            bodies={7: ('P_Modul_19_Klappe', (15.0, 0.0, 4.0))},
+            turns={7: (1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0)},
+        )
+        entry = SimpleNamespace(state=st)
+
+        # Twin at x=20, z=4; unknown break near twin triggers return flap
+        sk_unk = _FakeSeeker(_FakeGuide([((19, 4, 0), (22, 4, 0), 'Stone', 0)], [('unknown', '')]))
+        sv._seeker = lambda *_a, **_k: sk_unk
+        ret = sv._return_flap(flap, st, entry, 1)
+        self.assertIsNotNone(ret)
+        self.assertTrue(sk_unk.closed)
+        assert ret is not None
+        self.assertEqual(ret.towards, (-1.0, 0.0))
+
+        # Route dropping cleanly through opened trapdoor below twin returns None
+        sk_drop = _FakeSeeker(_FakeGuide([((19, 4, 0), (20, 4, -8), 'Stone', 0)], [('unknown', '')]))
+        sv._seeker = lambda *_a, **_k: sk_drop
+        self.assertIsNone(sv._return_flap(flap, st, entry, 1))
+        self.assertTrue(sk_drop.closed)
+
+    def test_room_and_tops_matches_separate_room_and_tops(self):
+        from ballance.autoplay.space import room, room_and_tops, tops
+
+        tris = [
+            ((0.0, 0.0, 0.0), (4.0, 0.0, 0.0), (4.0, 0.0, 4.0)),
+            ((0.0, 0.0, 0.0), (4.0, 0.0, 4.0), (0.0, 0.0, 4.0)),
+            ((1.0, 0.0, 1.0), (1.0, 5.0, 1.0), (3.0, 5.0, 1.0)),
+            ((2.0, 3.0, 0.5), (5.0, 4.0, 0.5), (5.0, 3.5, 3.5)),
+        ]
+        r_comb, t_comb = room_and_tops(tris)
+        self.assertEqual(r_comb, room(tris))
+        self.assertEqual(t_comb, tops(tris))
+
+    def test_ways_regular_incremental_index_and_csr_parity(self):
+        t = ground((0, 18, 0, 6, 0), (22, 34, 0, 6, 0))
+        w = Ways(t, trafos={'P_Trafo_Stone_01': (6.5, 0.0, 2.5)})
+        # Warm full index and CSR on w so w.regular() uses incremental patching
+        w._graph_index().ensure_csr()
+        reg1 = w.regular()
+        self.assertIs(reg1, w.regular())
+        self.assertIs(reg1.regular(), reg1)
+
+        # Fresh uncached regular without parent _index
+        w_fresh = Ways(t, trafos={'P_Trafo_Stone_01': (6.5, 0.0, 2.5)})
+        reg_ref = w_fresh.regular()
+
+        idx_inc = reg1._graph_index()
+        idx_ref = reg_ref._graph_index()
+        self.assertEqual(idx_inc.id_to_node, idx_ref.id_to_node)
+        self.assertEqual(idx_inc.switch_bidx, idx_ref.switch_bidx)
+        self.assertEqual(idx_inc.back_adj, idx_ref.back_adj)
+        self.assertEqual(idx_inc.lift_adj, idx_ref.lift_adj)
+
+        csr_inc = idx_inc.ensure_csr()
+        csr_ref = idx_ref.ensure_csr()
+        np.testing.assert_array_equal(csr_inc.indptr, csr_ref.indptr)
+        np.testing.assert_array_equal(csr_inc.indices, csr_ref.indices)
+        np.testing.assert_allclose(csr_inc.base_len, csr_ref.base_len)
+        np.testing.assert_array_equal(csr_inc.edge_kb, csr_ref.edge_kb)
+        np.testing.assert_array_equal(csr_inc.edge_sb, csr_ref.edge_sb)
+
+    def test_forward_tree_exact_parity_including_parallel_edges(self):
+        # Two floors joined by a jump gap PLUS a fan lift creating parallel edges on the same pair
+        t = ground((0, 12, 0, 6, 0), (16, 28, 0, 6, 0), (0, 6, 6, 16, 0), (6, 20, 12, 16, 0))
+        fan = FanField((2.0, -1.0, 1.0), (5.0, 12.0, 4.0))
+        w = Ways(t, fans=[fan], trafos={'P_Trafo_Stone_01': (4.5, 0.0, 2.5)})
+        # Inject an explicit parallel cheaper edge between two adjacent nodes to verify parallel-edge min semantics
+        n_a = (1, 2, 0)
+        n_b = (2, 2, 0)
+        w.back[n_b].append((n_a, 0.1, w.kind(('roll', 'open'))))
+        w._index = None
+
+        start = (1.5, 2.0, 2.5)
+        ft = w.forward_tree(start, 'Wood')
+        self.assertIsNotNone(ft)
+        assert ft is not None
+
+        for target, gball in (
+            ((10.5, 0.0, 2.5), None),
+            ((10.5, 0.0, 2.5), 'Stone'),
+            ((24.5, 0.0, 2.5), 'Wood'),
+            ((24.5, 0.0, 2.5), 'Stone'),
+            ((18.5, 0.0, 14.5), 'Wood'),
+        ):
+            g = Guide(w, target, goal_ball=gball)
+            g.start_from(start, 'Wood')
+            g_cost = g.remaining(start, 'Wood')
+            ft_cost = ft.cost(target, goal_ball=gball)
+            if math.isfinite(ft_cost):
+                self.assertAlmostEqual(ft_cost, g_cost, places=9)
+                steps = ft.steps_to(target, goal_ball=gball)
+                self.assertTrue(len(steps) > 0)
+                self.assertEqual(steps[0][0], (1, 2, 0))
+                self.assertEqual(steps[0][2], 'Wood')
+                self.assertEqual(steps[-1][1], g.goal_node)
+                st = self._mk_state(at=start, ball='Wood')
+                self.assertEqual(
+                    Solver._target_unreachable(w, target, st, goal_ball=gball),
+                    Solver._mechanism_unreachable(g, st),
+                )
+
+    def test_safe_single_cells_with_parts_incremental_parity(self):
+        t = ground((0, 14, 0, 14, 0))
+        w = Ways(t)
+        base_safe = w.safe_single_cells(1.5)
+        self.assertIn((5, 5), base_safe)
+        self.assertNotIn((0, 0), base_safe)
+
+        # Add a raised box patch on top of (5..8, 5..8)
+        patch_tris = [
+            ((5.0, 3.0, 5.0), (9.0, 3.0, 5.0), (9.0, 3.0, 9.0)),
+            ((5.0, 3.0, 5.0), (9.0, 3.0, 9.0), (5.0, 3.0, 9.0)),
+        ]
+        w2 = w.with_parts(set(), [('P_Box_01', patch_tris)])
+        inc_safe = w2.safe_single_cells(1.5)
+        w2._safe_single_cache = None
+        fresh_safe = w2.safe_single_cells(1.5)
+        self.assertEqual(inc_safe, fresh_safe)
+        self.assertNotIn((6, 6), inc_safe)
+
+    def test_guide_start_from_skip_and_book_version_invalidation(self):
+        # >= 256 nodes exercises _settle_scipy's unlimited initial settle
+        t = ground((0, 30, 0, 10, 0))
+        book = Book()
+        g = Guide(t, (28.5, 0.0, 4.5), book=book)
+        start = (2.5, 2.0, 4.5)
+        g.start_from(start, 'Wood')
+        ver0 = g._settled_book_ver
+        self.assertEqual(ver0, book.version)
+        c0 = g.remaining(start, 'Wood')
+
+        # Second start_from on same unlimited settle without book changes skips _settle
+        orig_settle = g._settle
+        settle_calls = 0
+
+        def counted_settle():
+            nonlocal settle_calls
+            settle_calls += 1
+            orig_settle()
+
+        g._settle = counted_settle  # type: ignore[method-assign]
+        g.start_from((4.5, 2.0, 4.5), 'Wood')
+        self.assertEqual(settle_calls, 0)
+        self.assertLess(g.remaining((4.5, 2.0, 4.5), 'Wood'), c0)
+
+        # Mutating book increments version and forces re-settle on start_from
+        book.step('Wood', ('roll', 'open'), False)
+        self.assertGreater(book.version, ver0)
+        g.start_from(start, 'Wood')
+        self.assertEqual(settle_calls, 1)
+
+    def test_static_ways_pickle_and_holding_cache_round_trip(self):
+        import pickle
+        from ballance.autoplay.space import (
+            export_holding_cache, ground as space_ground, ground_with, restore_holding_cache,
+        )
+        from ballance.core.obj import Triangle
+        from ballance.extract.scene import SceneObject
+
+        floor_tris = [
+            Triangle(None, [(0.0, 0.0, 0.0), (16.0, 0.0, 0.0), (16.0, 0.0, 8.0)], None, None),
+            Triangle(None, [(0.0, 0.0, 0.0), (16.0, 0.0, 8.0), (0.0, 0.0, 8.0)], None, None),
+        ]
+        part_tris = [
+            Triangle(None, [(6.0, 1.5, 2.0), (10.0, 1.5, 2.0), (10.0, 1.5, 6.0)], None, None),
+            Triangle(None, [(6.0, 1.5, 2.0), (10.0, 1.5, 6.0), (6.0, 1.5, 6.0)], None, None),
+        ]
+        scene = [SceneObject('Phys_Floor_01', ['Phys_Floors'], floor_tris, (8.0, 0.0, 4.0))]
+        part = SceneObject('P_Box_01', ['Phys_Floor'], part_tris, (8.0, 1.5, 4.0))
+        full = space_ground(scene, [part])
+        fan = FanField((2.0, -1.0, 2.0), (4.0, 12.0, 5.0))
+        static_ways = Ways(full, fans=[fan], trafos={'P_Trafo_Stone_01': (12.5, 0.0, 4.0)})
+
+        holding_payload = export_holding_cache(full)
+        self.assertIsNotNone(holding_payload)
+        raw = pickle.dumps((full, holding_payload, static_ways), protocol=pickle.HIGHEST_PROTOCOL)
+        full2, holding2, static_ways2 = pickle.loads(raw)
+        restore_holding_cache(full2, holding2)
+        self.assertIs(static_ways2.ground, full2)
+
+        # Build Ways with loose part from unpickled static_ways2 (new FanField instance by value!)
+        fan_copy = FanField((2.0, -1.0, 2.0), (4.0, 12.0, 5.0))
+        t_ref, iw_ref, ot_ref = ground_with(scene, [], [part], full=full)
+        t_rt, iw_rt, ot_rt = ground_with(scene, [], [part], full=full2)
+        self.assertEqual(t_rt.layers, t_ref.layers)
+        self.assertEqual(iw_rt, iw_ref)
+        self.assertEqual(ot_rt, ot_ref)
+
+        w_ref = Ways(t_ref, fans=[fan], trafos={'P_Trafo_Stone_01': (12.5, 0.0, 4.0)},
+                     in_way=iw_ref, on_top=ot_ref, base_ways=static_ways)
+        w_rt = Ways(t_rt, fans=[fan_copy], trafos={'P_Trafo_Stone_01': (12.5, 0.0, 4.0)},
+                    in_way=iw_rt, on_top=ot_rt, base_ways=static_ways2)
+        self.assertEqual(w_rt.back, w_ref.back)
+        self.assertEqual(w_rt.lifts, w_ref.lifts)
+        self.assertEqual(w_rt.kinds, w_ref.kinds)
+
+    def test_static_disk_cache_opt_out_and_corrupt_fallback(self):
+        with TemporaryDirectory() as td:
+            root = Path(td)
+            game = root / 'game'
+            lvl_dir = game / '3D Entities' / 'Level'
+            lvl_dir.mkdir(parents=True)
+            lvl_file = lvl_dir / 'Level_01.NMO'
+            lvl_file.write_bytes(b'fake-nmo-v1')
+            work = root / 'work'
+            sv = Solver(Nmo(sys.executable), game, 1, work, log=lambda _m: None)
+            p1 = sv._static_cache_path()
+            self.assertIsNotNone(p1)
+            assert p1 is not None
+
+            # Changing level content changes the content-addressed cache key
+            lvl_file.write_bytes(b'fake-nmo-v2')
+            sv2 = Solver(Nmo(sys.executable), game, 1, work, log=lambda _m: None)
+            p2 = sv2._static_cache_path()
+            self.assertIsNotNone(p2)
+            self.assertNotEqual(p1, p2)
+
+            # Corrupt cache file degrades gracefully to None without raising
+            p2.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            p2.write_bytes(b'not-a-valid-pickle')
+            try:
+                self.assertIsNone(sv2._load_static_cache())
+            finally:
+                p2.unlink(missing_ok=True)
+
+            # BALLANCE_NO_STATIC_CACHE=1 disables cache path resolution
+            old = os.environ.get('BALLANCE_NO_STATIC_CACHE')
+            os.environ['BALLANCE_NO_STATIC_CACHE'] = '1'
+            try:
+                sv3 = Solver(Nmo(sys.executable), game, 1, work, log=lambda _m: None)
+                self.assertIsNone(sv3._static_cache_path())
+            finally:
+                if old is None:
+                    os.environ.pop('BALLANCE_NO_STATIC_CACHE', None)
+                else:
+                    os.environ['BALLANCE_NO_STATIC_CACHE'] = old
+
+    def test_supports_steer_early_stop_caches_and_clears(self):
+        from unittest.mock import patch
+        from ballance.runtime import control
+
+        control.clear_capability_cache()
+        fake_nmo = Nmo(sys.executable)
+        fake_proc = SimpleNamespace(stderr='usage: steer ... [miny=Y] [stall=N]\n')
+        with (
+            patch.object(control.harness, 'ensure', return_value=Path('/tmp/scene.nmo')),
+            patch.object(control.subprocess, 'run', return_value=fake_proc) as mock_run,
+        ):
+            self.assertTrue(control.supports_steer_early_stop(fake_nmo))
+            self.assertTrue(control.supports_steer_early_stop(fake_nmo))
+            self.assertEqual(mock_run.call_count, 1)
+            control.clear_capability_cache()
+            self.assertTrue(control.supports_steer_early_stop(fake_nmo))
+            self.assertEqual(mock_run.call_count, 2)
+
+
 if __name__ == '__main__':
     unittest.main()
