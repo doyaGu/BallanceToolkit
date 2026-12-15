@@ -3,8 +3,12 @@
 #include "btk/autoplay/pool.hpp"
 #include "btk/autoplay/solve.hpp"
 #include "btk/core/json_util.hpp"
+#include "btk/core/project.hpp"
+#include "btk/extract/check.hpp"
 #include "btk/extract/scene.hpp"
 #include "btk/runtime/control.hpp"
+#include "btk/verify/camera_occlusion.hpp"
+#include "btk/verify/geometry.hpp"
 #include "btk/verify/shadow_render.hpp"
 
 #include <sstream>
@@ -174,11 +178,41 @@ VerificationReport verify_level(
     VerificationReport rep;
     rep.source = level_nmo.string();
 
+    if (std::filesystem::is_directory(level_nmo)) {
+        const auto insp = btk::core::inspect_project(level_nmo);
+        rep.gates.push_back(VerifyGateResult{
+            "build",
+            insp.status,
+            insp.status == "passed" ? "project build record verified" : insp.reason,
+        });
+        const auto res = check_resources(level_nmo, opts.game);
+        rep.gates.push_back(VerifyGateResult{
+            "resources",
+            res.status,
+            std::to_string(res.instance_count) + " instances, " + std::to_string(res.findings.size()) + " findings",
+        });
+    } else if (std::filesystem::is_regular_file(level_nmo)) {
+        const auto chk = btk::extract::check_level(level_nmo, opts.nmo);
+        const auto sum = chk.to_summary();
+        rep.gates.push_back(VerifyGateResult{
+            "level",
+            sum.errors == 0 ? "passed" : "failed",
+            std::to_string(sum.errors) + " errors, " + std::to_string(sum.warnings) + " warnings",
+        });
+    }
+
     auto scene = btk::extract::load_scene(level_nmo, opts.nmo, true);
     rep.gates.push_back(VerifyGateResult{
         "scene_load",
         scene.empty() ? "failed" : "passed",
         std::to_string(scene.size()) + " objects extracted",
+    });
+
+    const auto geom_rep = check_geometry(scene, false);
+    rep.gates.push_back(VerifyGateResult{
+        "geometry",
+        geom_rep.status,
+        std::to_string(geom_rep.findings.size()) + " geometry finding(s)",
     });
 
     const auto shadow_rep = verify_shadow_geometry(scene);
@@ -187,6 +221,15 @@ VerificationReport verify_level(
         shadow_rep.status,
         std::to_string(shadow_rep.shadow_objects) + " shadow receivers, " +
         std::to_string(shadow_rep.findings.size()) + " findings",
+    });
+
+    const auto cam_rep = analyze_camera_occlusion_4way(scene);
+    rep.gates.push_back(VerifyGateResult{
+        "camera_occlusion",
+        cam_rep.status,
+        std::to_string(cam_rep.samples_tested) + " samples, " +
+        std::to_string(cam_rep.blind_spots) + " blind spots, " +
+        std::to_string(cam_rep.forced_switches) + " forced switches",
     });
 
     if (opts.run_play && opts.game.has_value()) {
@@ -212,9 +255,12 @@ VerificationReport verify_level(
         rep.gates.push_back(VerifyGateResult{"autoplay_solve", "skipped", "live play not requested"});
     }
 
+    bool any_review = false;
     for (const auto& g : rep.gates) {
         if (g.status == "failed") { rep.status = "failed"; break; }
+        if (g.status == "review" || g.status == "unavailable") any_review = true;
     }
+    if (rep.status != "failed" && any_review) rep.status = "review";
     return rep;
 }
 

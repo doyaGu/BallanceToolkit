@@ -58,4 +58,21 @@ CompareReport compare_nmo_files(
     const std::filesystem::path& path_b,
     double pos_tol = 1e-4);
 
+/// Human-friendly change summary matching `ballance.studio.describe_changes` / `change_lines`
+/// (pairs uniquely matched removed+added objects sharing groups & position <= 1e-3u as renames).
+struct HumanChange {
+    std::string verb; // added, removed, renamed, moved, turned, reshaped, shown, hidden, regrouped
+    std::string name;
+    std::string detail;
+};
+
+std::vector<HumanChange> describe_changes(
+    const SceneSnapshot& a,
+    const SceneSnapshot& b,
+    const CompareReport& rep);
+
+std::vector<std::string> format_change_lines(
+    const std::vector<HumanChange>& changes,
+    std::size_t max_objects = 60);
+
 } // namespace btk::verify

@@ -3,8 +3,11 @@
 #include "btk/core/json_util.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <limits>
+#include <set>
+#include <tuple>
 
 namespace btk::verify {
 
@@ -227,7 +230,267 @@ std::string CameraOcclusionReport::to_json(bool pretty) const {
         yyjson_mut_arr_append(ha, ho);
     }
     yyjson_mut_obj_add_val(doc.get(), root, "hits", ha);
-    return doc.dump(pretty);
+    return doc.dump(pretty ? YYJSON_WRITE_PRETTY : 0);
+}
+
+std::vector<TrackCameraSample> extract_camera_samples(
+    const std::vector<btk::extract::SceneObject>& scene,
+    double sample_step) {
+    std::vector<TrackCameraSample> out;
+    const double cell = std::max(2.0, sample_step);
+    std::set<std::tuple<int64_t, int64_t, int64_t>> seen;
+
+    for (const auto& obj : scene) {
+        if (!obj.visible || obj.packed.empty()) continue;
+        const bool is_track =
+            std::find(obj.groups.begin(), obj.groups.end(), "Phys_Floors") != obj.groups.end() ||
+            std::find(obj.groups.begin(), obj.groups.end(), "Phys_FloorRails") != obj.groups.end();
+        if (!is_track) continue;
+        const auto& pos = obj.packed.positions;
+        for (std::size_t t = 0; t + 8 < pos.size(); t += 9) {
+            const btk::core::Vec3d a{pos[t], pos[t + 1], pos[t + 2]};
+            const btk::core::Vec3d b{pos[t + 3], pos[t + 4], pos[t + 5]};
+            const btk::core::Vec3d c{pos[t + 6], pos[t + 7], pos[t + 8]};
+            const double ux = b.x - a.x, uy = b.y - a.y, uz = b.z - a.z;
+            const double vx = c.x - a.x, vy = c.y - a.y, vz = c.z - a.z;
+            const double nx = uy * vz - uz * vy;
+            const double ny = uz * vx - ux * vz;
+            const double nz = ux * vy - uy * vx;
+            const double nlen = std::sqrt(nx * nx + ny * ny + nz * nz);
+            if (nlen * 0.5 < 0.35 || std::abs(ny / std::max(1e-9, nlen)) <= 0.5) continue;
+            const btk::core::Vec3d ctr{(a.x + b.x + c.x) / 3.0, (a.y + b.y + c.y) / 3.0, (a.z + b.z + c.z) / 3.0};
+            const auto key = std::make_tuple(
+                static_cast<int64_t>(std::llround(ctr.x / cell)),
+                static_cast<int64_t>(std::llround(ctr.y / cell)),
+                static_cast<int64_t>(std::llround(ctr.z / cell)));
+            if (seen.insert(key).second) {
+                out.push_back(TrackCameraSample{ctr, obj.name, "track", std::nullopt, 0.0});
+            }
+        }
+    }
+    return out;
+}
+
+CameraOcclusion4WayReport analyze_camera_occlusion_4way(
+    const std::vector<btk::extract::SceneObject>& scene,
+    const std::vector<TrackCameraSample>& input_samples,
+    const CameraOcclusion4WayOptions& opts) {
+    CameraOcclusion4WayReport rep;
+    const auto samples = input_samples.empty() ? extract_camera_samples(scene, opts.sample_step) : input_samples;
+    rep.samples_tested = samples.size();
+    if (samples.empty()) return rep;
+
+    std::vector<TriRef> tris;
+    for (const auto& obj : scene) {
+        if (!obj.visible || obj.packed.empty()) continue;
+        if (obj.name.rfind("SkyLayer", 0) == 0) continue;
+        const auto& pos = obj.packed.positions;
+        for (std::size_t t = 0; t + 8 < pos.size(); t += 9) {
+            const btk::core::Vec3d a{pos[t], pos[t + 1], pos[t + 2]};
+            const btk::core::Vec3d b{pos[t + 3], pos[t + 4], pos[t + 5]};
+            const btk::core::Vec3d c{pos[t + 6], pos[t + 7], pos[t + 8]};
+            TriRef tr;
+            tr.obj_name = &obj.name;
+            tr.a = a; tr.b = b; tr.c = c;
+            tr.bmin = {std::min({a.x, b.x, c.x}), std::min({a.y, b.y, c.y}), std::min({a.z, b.z, c.z})};
+            tr.bmax = {std::max({a.x, b.x, c.x}), std::max({a.y, b.y, c.y}), std::max({a.z, b.z, c.z})};
+            tr.centroid = {(a.x + b.x + c.x) / 3.0, (a.y + b.y + c.y) / 3.0, (a.z + b.z + c.z) / 3.0};
+            tris.push_back(tr);
+        }
+    }
+    if (tris.empty()) return rep;
+
+    std::vector<BvhNode> nodes;
+    const int root = build_bvh(tris, nodes, 0, tris.size());
+    std::vector<int> stack;
+    stack.reserve(64);
+
+    auto cast_ray = [&](btk::core::Vec3d orig, btk::core::Vec3d target, double t_max_margin) -> const std::string* {
+        const btk::core::Vec3d delta{target.x - orig.x, target.y - orig.y, target.z - orig.z};
+        const double dist = std::sqrt(delta.x * delta.x + delta.y * delta.y + delta.z * delta.z);
+        if (dist <= t_max_margin + 0.1) return nullptr;
+        const btk::core::Vec3d dir{delta.x / dist, delta.y / dist, delta.z / dist};
+        const btk::core::Vec3d inv_dir{
+            std::abs(dir.x) > 1e-12 ? (1.0 / dir.x) : 1e30,
+            std::abs(dir.y) > 1e-12 ? (1.0 / dir.y) : 1e30,
+            std::abs(dir.z) > 1e-12 ? (1.0 / dir.z) : 1e30,
+        };
+        double best_t = dist - t_max_margin;
+        const std::string* hit = nullptr;
+        stack.clear();
+        stack.push_back(root);
+        while (!stack.empty()) {
+            const BvhNode& node = nodes[static_cast<std::size_t>(stack.back())];
+            stack.pop_back();
+            if (!ray_aabb_hit(orig, inv_dir, best_t, node.bmin, node.bmax)) continue;
+            if (node.count > 0) {
+                for (std::size_t i = node.first; i < node.first + node.count; ++i) {
+                    double t = 0.0;
+                    if (ray_tri_hit(orig, dir, tris[i].a, tris[i].b, tris[i].c, 0.05, best_t, t)) {
+                        best_t = t;
+                        hit = tris[i].obj_name;
+                    }
+                }
+            } else {
+                if (node.left >= 0) stack.push_back(node.left);
+                if (node.right >= 0) stack.push_back(node.right);
+            }
+        }
+        return hit;
+    };
+
+    static constexpr std::array<btk::core::Vec3d, 4> kDirOffsets = {{
+        {22.0, 35.0, 0.0},
+        {0.0, 35.0, 22.0},
+        {-22.0, 35.0, 0.0},
+        {0.0, 35.0, -22.0},
+    }};
+    const double ray_r = 2.0 * opts.ball_ray_radius_scale; // 1.4u
+
+    std::vector<uint8_t> clear_masks(samples.size(), 0);
+    for (std::size_t si = 0; si < samples.size(); ++si) {
+        const auto& s = samples[si];
+        const btk::core::Vec3d ball{s.position.x, s.position.y + 2.0, s.position.z};
+        int occ_dirs = 0;
+        std::string primary_occ;
+
+        for (int di = 0; di < 4; ++di) {
+            const btk::core::Vec3d cam{ball.x + kDirOffsets[di].x, ball.y + kDirOffsets[di].y, ball.z + kDirOffsets[di].z};
+            // Perpendicular right vector in XZ for 5-ray bundle
+            const double hl = std::hypot(kDirOffsets[di].x, kDirOffsets[di].z);
+            const btk::core::Vec3d rx{-kDirOffsets[di].z / hl * ray_r, 0.0, kDirOffsets[di].x / hl * ray_r};
+            const std::array<btk::core::Vec3d, 5> targets = {{
+                ball,
+                {ball.x + rx.x, ball.y, ball.z + rx.z},
+                {ball.x - rx.x, ball.y, ball.z - rx.z},
+                {ball.x, ball.y + ray_r, ball.z},
+                {ball.x, ball.y - ray_r, ball.z},
+            }};
+            int blocked = 0;
+            bool center_blocked = false;
+            for (int r = 0; r < 5; ++r) {
+                if (const std::string* h = cast_ray(cam, targets[r], opts.self_clearance)) {
+                    ++blocked;
+                    if (r == 0) center_blocked = true;
+                    if (primary_occ.empty()) primary_occ = *h;
+                }
+            }
+            const bool dir_occ = (static_cast<double>(blocked) / 5.0 >= opts.occluded_ray_fraction) ||
+                                 (center_blocked && blocked >= 2);
+            if (dir_occ) ++occ_dirs;
+            else clear_masks[si] |= static_cast<uint8_t>(1u << di);
+        }
+
+        if (occ_dirs == 4) {
+            ++rep.blind_spots;
+            ++rep.occluded_samples;
+            rep.blind_spot_positions.push_back(s.position);
+            rep.all_findings.push_back(CameraHotspot{"blind_spot", s.position, s.label, primary_occ, 1.0});
+        } else if (occ_dirs > 0) {
+            ++rep.occluded_samples;
+            rep.partial_occlusion_positions.push_back(s.position);
+            rep.all_findings.push_back(CameraHotspot{
+                "partial_occlusion", s.position, s.label, primary_occ, static_cast<double>(occ_dirs) / 4.0});
+        }
+
+        // Lookahead check when heading is known and at least one clear direction exists
+        if (s.heading.has_value() && clear_masks[si] != 0) {
+            const btk::core::Vec3d ahead{
+                ball.x + s.heading->x * opts.lookahead_distance,
+                ball.y + s.slope * opts.lookahead_distance,
+                ball.z + s.heading->y * opts.lookahead_distance};
+            bool any_clear_lookahead = false;
+            for (int di = 0; di < 4; ++di) {
+                if (!(clear_masks[si] & (1u << di))) continue;
+                const btk::core::Vec3d cam{ball.x + kDirOffsets[di].x, ball.y + kDirOffsets[di].y, ball.z + kDirOffsets[di].z};
+                if (!cast_ray(cam, ahead, opts.self_clearance)) {
+                    any_clear_lookahead = true;
+                    break;
+                }
+            }
+            if (!any_clear_lookahead) {
+                ++rep.lookahead_blocked_samples;
+                rep.all_findings.push_back(CameraHotspot{"lookahead_blocked", s.position, s.label, primary_occ, 1.0});
+            }
+        }
+    }
+
+    // Chain continuity: forced switches + exact DP min_switches
+    for (std::size_t i = 1; i < samples.size(); ++i) {
+        if (samples[i].chain_id != samples[i - 1].chain_id) continue;
+        const double d = btk::core::v_dist(samples[i].position, samples[i - 1].position);
+        if (d <= opts.max_chain_gap && clear_masks[i - 1] != 0 && clear_masks[i] != 0 &&
+            (clear_masks[i - 1] & clear_masks[i]) == 0) {
+            ++rep.forced_switches;
+            rep.all_findings.push_back(CameraHotspot{"forced_switch", samples[i].position, samples[i].label, "", 1.0});
+        }
+    }
+
+    std::array<int, 4> dp{0, 0, 0, 0};
+    constexpr int kInf = 1000000000;
+    for (std::size_t i = 0; i < samples.size(); ++i) {
+        if (clear_masks[i] == 0) continue;
+        std::array<int, 4> next{kInf, kInf, kInf, kInf};
+        for (int d = 0; d < 4; ++d) {
+            if (!(clear_masks[i] & (1u << d))) continue;
+            for (int pd = 0; pd < 4; ++pd) {
+                if (dp[pd] < kInf) next[d] = std::min(next[d], dp[pd] + (d == pd ? 0 : 1));
+            }
+        }
+        dp = next;
+    }
+    const int best = *std::min_element(dp.begin(), dp.end());
+    rep.min_switches = (best < kInf) ? best : 0;
+
+    if (rep.blind_spots > 0 || rep.forced_switches > 0 ||
+        (opts.strict && (rep.occluded_samples > 0 || rep.lookahead_blocked_samples > 0))) {
+        rep.status = "failed";
+    } else if (rep.occluded_samples > 0 || rep.lookahead_blocked_samples > 0) {
+        rep.status = "review";
+    }
+    return rep;
+}
+
+std::vector<CameraHotspot> hotspot_points(
+    const CameraOcclusion4WayReport& report,
+    std::size_t limit,
+    double min_separation) {
+    auto rank_of = [](const std::string& k) {
+        if (k == "blind_spot") return 0;
+        if (k == "forced_switch" || k == "lookahead_blocked" || k == "head_on_only") return 1;
+        return 2;
+    };
+    auto sorted = report.all_findings;
+    std::stable_sort(sorted.begin(), sorted.end(), [&](const CameraHotspot& a, const CameraHotspot& b) {
+        return rank_of(a.kind) < rank_of(b.kind);
+    });
+    std::vector<CameraHotspot> out;
+    for (const auto& h : sorted) {
+        if (out.size() >= limit) break;
+        bool too_close = false;
+        for (const auto& prev : out) {
+            if (btk::core::v_dist(h.position, prev.position) < min_separation) {
+                too_close = true;
+                break;
+            }
+        }
+        if (!too_close) out.push_back(h);
+    }
+    return out;
+}
+
+std::string CameraOcclusion4WayReport::to_json(bool pretty) const {
+    btk::core::JsonMutDoc doc;
+    yyjson_mut_val* root = yyjson_mut_obj(doc.get());
+    yyjson_mut_doc_set_root(doc.get(), root);
+    yyjson_mut_obj_add_strcpy(doc.get(), root, "status", status.c_str());
+    yyjson_mut_obj_add_uint(doc.get(), root, "samples_tested", samples_tested);
+    yyjson_mut_obj_add_uint(doc.get(), root, "occluded_samples", occluded_samples);
+    yyjson_mut_obj_add_uint(doc.get(), root, "blind_spots", blind_spots);
+    yyjson_mut_obj_add_uint(doc.get(), root, "forced_switches", forced_switches);
+    yyjson_mut_obj_add_uint(doc.get(), root, "lookahead_blocked_samples", lookahead_blocked_samples);
+    yyjson_mut_obj_add_int(doc.get(), root, "min_switches", min_switches);
+    return doc.dump(pretty ? YYJSON_WRITE_PRETTY : 0);
 }
 
 } // namespace btk::verify

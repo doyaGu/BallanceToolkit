@@ -1,9 +1,12 @@
 #include "btk/verify/shadow_render.hpp"
 
 #include "btk/core/json_util.hpp"
+#include "btk/core/process.hpp"
 #include "btk/core/shadow.hpp"
 
 #include <algorithm>
+#include <cmath>
+#include <stdexcept>
 
 namespace btk::verify {
 
@@ -127,7 +130,139 @@ std::string ShadowVerifyReport::to_json(bool pretty) const {
         yyjson_mut_arr_append(fa, fo);
     }
     yyjson_mut_obj_add_val(doc.get(), root, "findings", fa);
-    return doc.dump(pretty);
+    return doc.dump(pretty ? YYJSON_WRITE_PRETTY : 0);
+}
+
+std::optional<std::array<double, 3>> project_world_point(
+    btk::core::Vec3d world_point,
+    const std::array<double, 16>& cam_matrix,
+    int width,
+    int height,
+    double fov_rad) {
+    const double dx = world_point.x - cam_matrix[12];
+    const double dy = world_point.y - cam_matrix[13];
+    const double dz = world_point.z - cam_matrix[14];
+    const double cx = dx * cam_matrix[0] + dy * cam_matrix[1] + dz * cam_matrix[2];
+    const double cy = dx * cam_matrix[4] + dy * cam_matrix[5] + dz * cam_matrix[6];
+    const double cz = dx * cam_matrix[8] + dy * cam_matrix[9] + dz * cam_matrix[10];
+    if (cz <= 1e-4) return std::nullopt;
+    const double half_w = 0.5 * static_cast<double>(width);
+    const double half_h = 0.5 * static_cast<double>(height);
+    const double fx = half_w / std::tan(0.5 * fov_rad);
+    const double sx = half_w + (cx / cz) * fx;
+    const double sy = half_h - (cy / cz) * fx;
+    return std::array<double, 3>{sx, sy, cz};
+}
+
+std::string ShadowDifferentialReport::to_json(bool pretty) const {
+    btk::core::JsonMutDoc doc;
+    yyjson_mut_val* root = yyjson_mut_obj(doc.get());
+    yyjson_mut_doc_set_root(doc.get(), root);
+    yyjson_mut_obj_add_strcpy(doc.get(), root, "status", status.c_str());
+    yyjson_mut_obj_add_bool(doc.get(), root, "active_shadow_ok", active_shadow_ok);
+    yyjson_mut_obj_add_bool(doc.get(), root, "bleed_checked", bleed_checked);
+    yyjson_mut_obj_add_bool(doc.get(), root, "bleed_detected", bleed_detected);
+    yyjson_mut_val* ca = yyjson_mut_arr(doc.get());
+    for (const auto& c : codes) yyjson_mut_arr_add_strcpy(doc.get(), ca, c.c_str());
+    yyjson_mut_obj_add_val(doc.get(), root, "codes", ca);
+    auto add_m = [&](const char* k, const ShadowDiffMetrics& m) {
+        yyjson_mut_val* o = yyjson_mut_obj(doc.get());
+        yyjson_mut_obj_add_int(doc.get(), o, "roi_pixels", m.roi_pixels);
+        yyjson_mut_obj_add_real(doc.get(), o, "peak_delta", m.peak_delta);
+        yyjson_mut_obj_add_real(doc.get(), o, "mean_delta", m.mean_delta);
+        yyjson_mut_obj_add_int(doc.get(), o, "changed_pixels", m.changed_pixels);
+        yyjson_mut_obj_add_val(doc.get(), root, k, o);
+    };
+    add_m("active_shadow", active_shadow);
+    add_m("upper_bleed", upper_bleed);
+    return doc.dump(pretty ? YYJSON_WRITE_PRETTY : 0);
+}
+
+ShadowDifferentialReport evaluate_shadow_differential(
+    const std::vector<uint8_t>& subject_rgb,
+    const std::vector<uint8_t>& shadow_off_rgb,
+    const std::vector<uint8_t>& lower_mask,
+    const std::vector<uint8_t>& upper_mask,
+    double pixel_delta_threshold,
+    double active_min_peak,
+    int active_min_pixels,
+    double bleed_max_peak,
+    int bleed_max_pixels) {
+    ShadowDifferentialReport rep;
+    const std::size_t n_px = lower_mask.size();
+    if (subject_rgb.size() < n_px * 3 || shadow_off_rgb.size() < n_px * 3) {
+        rep.status = "failed";
+        rep.codes.push_back("image_size_mismatch");
+        return rep;
+    }
+
+    double low_sum = 0.0, up_sum = 0.0;
+    for (std::size_t i = 0; i < n_px; ++i) {
+        const double dr = std::abs(static_cast<int>(subject_rgb[i * 3 + 0]) - static_cast<int>(shadow_off_rgb[i * 3 + 0]));
+        const double dg = std::abs(static_cast<int>(subject_rgb[i * 3 + 1]) - static_cast<int>(shadow_off_rgb[i * 3 + 1]));
+        const double db = std::abs(static_cast<int>(subject_rgb[i * 3 + 2]) - static_cast<int>(shadow_off_rgb[i * 3 + 2]));
+        const double delta = std::max({dr, dg, db});
+
+        if (lower_mask[i]) {
+            ++rep.active_shadow.roi_pixels;
+            low_sum += delta;
+            rep.active_shadow.peak_delta = std::max(rep.active_shadow.peak_delta, delta);
+            if (delta > pixel_delta_threshold) ++rep.active_shadow.changed_pixels;
+        } else if (i < upper_mask.size() && upper_mask[i]) {
+            ++rep.upper_bleed.roi_pixels;
+            up_sum += delta;
+            rep.upper_bleed.peak_delta = std::max(rep.upper_bleed.peak_delta, delta);
+            if (delta > pixel_delta_threshold) ++rep.upper_bleed.changed_pixels;
+        }
+    }
+    if (rep.active_shadow.roi_pixels > 0) {
+        rep.active_shadow.mean_delta = low_sum / static_cast<double>(rep.active_shadow.roi_pixels);
+    }
+    if (rep.upper_bleed.roi_pixels > 0) {
+        rep.bleed_checked = true;
+        rep.upper_bleed.mean_delta = up_sum / static_cast<double>(rep.upper_bleed.roi_pixels);
+    }
+
+    rep.active_shadow_ok = (rep.active_shadow.changed_pixels >= active_min_pixels &&
+                            rep.active_shadow.peak_delta >= active_min_peak);
+    if (!rep.active_shadow_ok) {
+        rep.codes.push_back("shadow_system_inactive");
+    }
+    if (rep.bleed_checked &&
+        (rep.upper_bleed.changed_pixels > bleed_max_pixels || rep.upper_bleed.peak_delta > bleed_max_peak)) {
+        rep.bleed_detected = true;
+        rep.codes.push_back("shadow_bleed_detected");
+    }
+    rep.status = rep.codes.empty() ? "passed" : "failed";
+    return rep;
+}
+
+std::filesystem::path render_headless_shot(
+    const std::filesystem::path& level_nmo,
+    const btk::core::Nmo& nmo,
+    const std::filesystem::path& game_dir,
+    const std::filesystem::path& shot_path,
+    int frame,
+    int seed) {
+    if (shot_path.has_parent_path()) std::filesystem::create_directories(shot_path.parent_path());
+    std::vector<std::string> args = {
+        nmo.executable(), "-f", "json", "behavior", "run",
+        "--headless", "--physics", "ivp",
+        "--delta", "16",
+        "--frames", std::to_string(frame),
+        "--seed", std::to_string(seed),
+        "--path", game_dir.string(),
+        "--observe", "InGameCam,Ball_Wood,Ball_Stone,Ball_Paper",
+        "--shot", shot_path.string() + "@" + std::to_string(frame),
+        level_nmo.string(),
+    };
+    btk::core::ProcessOptions popts;
+    popts.cwd = shot_path.parent_path();
+    const auto proc = btk::core::run_process(args, popts);
+    if (proc.exit_code != 0) {
+        throw std::runtime_error("nmo headless shot failed: " + proc.stderr_text);
+    }
+    return shot_path;
 }
 
 } // namespace btk::verify

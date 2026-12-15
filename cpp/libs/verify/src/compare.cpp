@@ -102,7 +102,75 @@ std::string CompareReport::to_json(bool pretty) const {
         yyjson_mut_arr_append(mod, mo);
     }
     yyjson_mut_obj_add_val(doc.get(), root, "modified", mod);
-    return doc.dump(pretty);
+    return doc.dump(pretty ? YYJSON_WRITE_PRETTY : 0);
+}
+
+std::vector<HumanChange> describe_changes(
+    const SceneSnapshot& a,
+    const SceneSnapshot& b,
+    const CompareReport& rep) {
+    std::vector<HumanChange> out;
+    std::set<std::string> paired_a, paired_b;
+
+    // Pair uniquely matched removed + added objects with identical groups and position <= 1e-3u as renames
+    for (const auto& old_nm : rep.only_in_a) {
+        auto ait = a.objects.find(old_nm);
+        if (ait == a.objects.end()) continue;
+        std::vector<std::string> matches;
+        for (const auto& new_nm : rep.only_in_b) {
+            if (paired_b.contains(new_nm)) continue;
+            auto bit = b.objects.find(new_nm);
+            if (bit == b.objects.end()) continue;
+            if (ait->second.groups == bit->second.groups &&
+                btk::core::v_dist(ait->second.position, bit->second.position) <= 1e-3) {
+                matches.push_back(new_nm);
+            }
+        }
+        if (matches.size() == 1) {
+            paired_a.insert(old_nm);
+            paired_b.insert(matches[0]);
+            out.push_back(HumanChange{"renamed", matches[0], "was " + old_nm});
+        }
+    }
+
+    for (const auto& nm : rep.only_in_b) {
+        if (!paired_b.contains(nm)) out.push_back(HumanChange{"added", nm, ""});
+    }
+    for (const auto& nm : rep.only_in_a) {
+        if (!paired_a.contains(nm)) out.push_back(HumanChange{"removed", nm, ""});
+    }
+    for (const auto& m : rep.modified) {
+        if (m.position_diff > 1e-3) {
+            out.push_back(HumanChange{"moved", m.name, std::to_string(m.position_diff) + "u"});
+        }
+        if (m.geometry_changed) out.push_back(HumanChange{"reshaped", m.name, ""});
+        if (m.visibility_changed) {
+            const bool now_vis = b.objects.contains(m.name) ? b.objects.at(m.name).visible : true;
+            out.push_back(HumanChange{now_vis ? "shown" : "hidden", m.name, ""});
+        }
+        if (m.groups_changed) out.push_back(HumanChange{"regrouped", m.name, ""});
+    }
+    return out;
+}
+
+std::vector<std::string> format_change_lines(
+    const std::vector<HumanChange>& changes,
+    std::size_t max_objects) {
+    std::vector<std::string> lines;
+    if (changes.empty()) {
+        lines.push_back("No differences.");
+        return lines;
+    }
+    std::size_t shown = 0;
+    for (const auto& ch : changes) {
+        if (shown >= max_objects) {
+            lines.push_back("... and " + std::to_string(changes.size() - shown) + " more change(s)");
+            break;
+        }
+        lines.push_back("  " + ch.verb + ": " + ch.name + (ch.detail.empty() ? "" : (" (" + ch.detail + ")")));
+        ++shown;
+    }
+    return lines;
 }
 
 } // namespace btk::verify

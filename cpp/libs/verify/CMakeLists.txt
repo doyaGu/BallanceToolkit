@@ -1,9 +1,12 @@
 add_library(btk_verify ${BTK_LIB_TYPE}
     src/camera_occlusion.cpp
     src/compare.cpp
+    src/geometry.cpp
     src/layer.cpp
     src/report.cpp
     src/shadow_render.cpp
+    src/suites.cpp
+    src/traces.cpp
 )
 add_library(btk::verify ALIAS btk_verify)
 

@@ -3,7 +3,10 @@
 #include "btk/extract/scene.hpp"
 #include "btk/verify/camera_occlusion.hpp"
 #include "btk/verify/compare.hpp"
+#include "btk/verify/geometry.hpp"
 #include "btk/verify/shadow_render.hpp"
+#include "btk/verify/suites.hpp"
+#include "btk/verify/traces.hpp"
 #include "btk/view/canvas.hpp"
 #include "btk/view/diagnostic_export.hpp"
 #include "btk/view/overlays.hpp"
@@ -199,4 +202,94 @@ TEST_CASE("verify::compare, shadow_geometry, and camera_occlusion detect hazards
     const auto trep = btk::view::export_diagnostic_glb({deck_hi}, tmp / "trace.glb", topts);
     CHECK(std::find(trep.emitted_layers.begin(), trep.emitted_layers.end(), "trace") != trep.emitted_layers.end());
     std::filesystem::remove_all(tmp);
+}
+
+TEST_CASE("verify::geometry, 4-way camera, shadow differential, compare changes, pacing, routes, and client", "[phase6][verify][full]") {
+    using namespace btk::verify;
+
+    // 1. Geometry overlap detection between two coplanar Phys_Floors
+    const auto f1 = make_quad_object("Floor_A", {"Phys_Floors"}, 0, 10, 0.0f, 0, 10);
+    const auto f2 = make_quad_object("Floor_B", {"Phys_Floors"}, 4, 14, 0.1f, 0, 10);
+    const auto grep = check_geometry({f1, f2}, true);
+    CHECK(grep.status == "failed");
+    CHECK(!grep.findings.empty());
+
+    // 2. Human change summary with rename pairing
+    auto f1_renamed = f1;
+    f1_renamed.name = "Floor_A_Renamed";
+    const auto sa = snapshot_scene({f1}, "a");
+    const auto sb = snapshot_scene({f1_renamed}, "b");
+    const auto cr = compare_snapshots(sa, sb);
+    const auto changes = describe_changes(sa, sb, cr);
+    REQUIRE(changes.size() == 1);
+    CHECK(changes[0].verb == "renamed");
+    CHECK(changes[0].detail == "was Floor_A");
+
+    // 3. 4-way InGameCam occlusion + blind spot + hotspot ranking
+    const auto roof = make_quad_object("BigRoof", {"Phys_Floors"}, -40, 60, 10.0f, -40, 60);
+    const auto cam4 = analyze_camera_occlusion_4way(
+        {f1, roof},
+        {TrackCameraSample{{5.0, 0.0, 5.0}, "Floor_A", "c1", std::nullopt, 0.0}});
+    CHECK(cam4.status == "failed");
+    CHECK(cam4.blind_spots == 1);
+    const auto hps = hotspot_points(cam4, 3, 18.0);
+    REQUIRE(hps.size() == 1);
+    CHECK(hps[0].kind == "blind_spot");
+
+    // 4. Positive-control shadow differential check (active OK + upper bleed caught)
+    const int n_px = 100;
+    std::vector<uint8_t> subj(n_px * 3, 100);
+    std::vector<uint8_t> off(n_px * 3, 100);
+    std::vector<uint8_t> low_mask(n_px, 0);
+    std::vector<uint8_t> up_mask(n_px, 0);
+    for (int i = 0; i < 50; ++i) { low_mask[i] = 1; subj[i * 3] = 60; } // delta=40 on 50 pixels -> active OK
+    for (int i = 50; i < 80; ++i) { up_mask[i] = 1; subj[i * 3] = 70; } // delta=30 on 30 upper pixels -> bleed!
+    const auto sdiff = evaluate_shadow_differential(subj, off, low_mask, up_mask);
+    CHECK(sdiff.active_shadow_ok);
+    CHECK(sdiff.bleed_detected);
+    CHECK(sdiff.status == "failed");
+
+    // 5. Pacing trace + offline HTML timeline + landings + Phase 2A decoy route evaluation
+    const auto tmp = std::filesystem::temp_directory_path() / "btk_test_verify_full";
+    std::error_code ec;
+    std::filesystem::remove_all(tmp, ec);
+    std::filesystem::create_directories(tmp);
+    const auto scsv = tmp / "steer.csv";
+    {
+        std::ofstream f(scsv);
+        f << "frame,x,y,z,object_id,object_name,keys\n";
+        for (int fr = 1; fr <= 300; ++fr) {
+            f << fr << "," << (fr * 0.1) << ",2.0,0.0,1,Ball_Wood,1\n";
+        }
+    }
+    PacingOptions popts;
+    popts.minimum_seconds = 1.0;
+    popts.html_out = tmp / "timeline.html";
+    const auto prep = inspect_trace(scsv, popts);
+    CHECK(prep.samples == 300);
+    CHECK(!prep.spans.empty());
+    CHECK(std::filesystem::is_regular_file(tmp / "timeline.html"));
+
+    // Phase 2A winning route & decoy gate
+    RouteTrace rt;
+    rt.nmo_sha256 = "abc";
+    rt.finished_frame = 250;
+    rt.checkpoints = {120};
+    for (int fr = 1; fr <= 250; ++fr) {
+        rt.ball_trace.push_back(TraceRow{fr, {fr * 0.2, 2.0, 0.0}, 1, "Ball_Wood", "", 1});
+    }
+    SectionPlane req_sec{"s1", {10.0, 0.0, 0.0}, {1.0, 0.0}, 4.0, -1.5, 5.5, "Wood"};
+    const auto wv = evaluate_winning_route("p1", {req_sec}, {}, 1, 1000, rt, "abc");
+    CHECK(wv.verdict == "PASS");
+    CHECK(routes_exit_code({wv}) == 0);
+
+    // Tolerance 4-axis grid & Ballanced milestone classifier
+    const auto tgrid = sample_tolerance_grid({-5.0, 5.0}, {-1.0, 1.0}, {-2, 2}, {0, 10}, false);
+    CHECK(tgrid.size() == 8);
+    const auto cls = classify_ballanced_log(
+        "probe_ready\nlevel_menu\nmap_requested\nmap_loaded\nlevel_started\ncontrol_enabled\nmenus_closed\nball_active\n", 0);
+    CHECK(cls.status == "review");
+    CHECK(cls.milestones.size() == 8);
+
+    std::filesystem::remove_all(tmp, ec);
 }
