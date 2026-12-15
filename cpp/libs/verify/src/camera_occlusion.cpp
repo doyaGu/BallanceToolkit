@@ -240,12 +240,46 @@ std::vector<TrackCameraSample> extract_camera_samples(
     const double cell = std::max(2.0, sample_step);
     std::set<std::tuple<int64_t, int64_t, int64_t>> seen;
 
+    auto has_any = [](const std::vector<std::string>& groups, std::initializer_list<const char*> targets) {
+        for (const auto& g : groups) {
+            for (const char* t : targets) {
+                if (g == t) return true;
+            }
+        }
+        return false;
+    };
+    auto is_drivable = [](const std::vector<std::string>& groups) {
+        for (const auto& g : groups) {
+            if (g == "Shadow" || g.rfind("Sound_RollID_", 0) == 0) return true;
+        }
+        return false;
+    };
+
+    for (const auto& obj : scene) {
+        if (has_any(obj.groups, {"PS_Levelstart", "PC_Checkpoints", "PR_Resetpoints", "PE_Levelende"})) {
+            const auto key = std::make_tuple(
+                static_cast<int64_t>(std::llround(obj.at.x / cell)),
+                static_cast<int64_t>(std::llround(obj.at.y / cell)),
+                static_cast<int64_t>(std::llround(obj.at.z / cell)));
+            if (seen.insert(key).second) {
+                out.push_back(TrackCameraSample{obj.at, obj.name, "track", std::nullopt, 0.0});
+            }
+        }
+    }
+
+    bool has_drivable_tags = false;
+    for (const auto& obj : scene) {
+        if (obj.visible && has_any(obj.groups, {"Phys_Floors", "Phys_FloorRails"}) && is_drivable(obj.groups)) {
+            has_drivable_tags = true;
+            break;
+        }
+    }
+
     for (const auto& obj : scene) {
         if (!obj.visible || obj.packed.empty()) continue;
-        const bool is_track =
-            std::find(obj.groups.begin(), obj.groups.end(), "Phys_Floors") != obj.groups.end() ||
-            std::find(obj.groups.begin(), obj.groups.end(), "Phys_FloorRails") != obj.groups.end();
+        const bool is_track = has_any(obj.groups, {"Phys_Floors", "Phys_FloorRails"});
         if (!is_track) continue;
+        if (has_drivable_tags && !is_drivable(obj.groups)) continue;
         const auto& pos = obj.packed.positions;
         for (std::size_t t = 0; t + 8 < pos.size(); t += 9) {
             const btk::core::Vec3d a{pos[t], pos[t + 1], pos[t + 2]};
@@ -257,7 +291,7 @@ std::vector<TrackCameraSample> extract_camera_samples(
             const double ny = uz * vx - ux * vz;
             const double nz = ux * vy - uy * vx;
             const double nlen = std::sqrt(nx * nx + ny * ny + nz * nz);
-            if (nlen * 0.5 < 0.35 || std::abs(ny / std::max(1e-9, nlen)) <= 0.5) continue;
+            if (nlen * 0.5 < 0.35 || (ny / std::max(1e-9, nlen)) <= 0.5) continue;
             const btk::core::Vec3d ctr{(a.x + b.x + c.x) / 3.0, (a.y + b.y + c.y) / 3.0, (a.z + b.z + c.z) / 3.0};
             const auto key = std::make_tuple(
                 static_cast<int64_t>(std::llround(ctr.x / cell)),
@@ -283,7 +317,18 @@ CameraOcclusion4WayReport analyze_camera_occlusion_4way(
     std::vector<TriRef> tris;
     for (const auto& obj : scene) {
         if (!obj.visible || obj.packed.empty()) continue;
-        if (obj.name.rfind("SkyLayer", 0) == 0) continue;
+        if (obj.name.rfind("SkyLayer", 0) == 0 || obj.name.rfind("DepthTestCube", 0) == 0 ||
+            obj.name.rfind("PS_", 0) == 0 || obj.name.rfind("PC_", 0) == 0 ||
+            obj.name.rfind("PR_", 0) == 0 || obj.name.rfind("PE_", 0) == 0) {
+            continue;
+        }
+        bool is_ignored_grp = false;
+        bool is_track_grp = false;
+        for (const auto& g : obj.groups) {
+            if (g == "DepthTestCubes" || g == "Phys_FloorStopper") is_ignored_grp = true;
+            if (g == "Phys_Floors" || g == "Phys_FloorRails") is_track_grp = true;
+        }
+        if (is_ignored_grp && !is_track_grp) continue;
         const auto& pos = obj.packed.positions;
         for (std::size_t t = 0; t + 8 < pos.size(); t += 9) {
             const btk::core::Vec3d a{pos[t], pos[t + 1], pos[t + 2]};

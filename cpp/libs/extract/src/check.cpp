@@ -929,9 +929,17 @@ LevelCheckReport check_level(const std::filesystem::path& level, const btk::core
         rec.name = eo.name;
         rec.current_mesh = static_cast<uint32_t>(field_int_val(eo, "current_mesh", 0));
         rec.moveable_flags = field_str_val(eo, "moveable_flags");
-        const std::string vis = field_str_val(eo, "visibility_flags");
-        rec.visible = vis.empty() || vis.find("CK_OBJECT_INTERFACEOBJ") != std::string::npos ||
-                      (field_int_val(eo, "visibility_flags", 1) & static_cast<int>(btk::core::kNmoCkObjectVisible)) != 0;
+        rec.visible = true;
+        if (auto vit = eo.fields.find("visibility_flags"); vit != eo.fields.end() && vit->second) {
+            if (yyjson_val* fv = yyjson_obj_get(vit->second, "value"); fv && !yyjson_is_null(fv)) {
+                if (yyjson_is_str(fv)) {
+                    std::string_view sv(yyjson_get_str(fv), yyjson_get_len(fv));
+                    rec.visible = (sv.find("CK_OBJECT_INTERFACEOBJ") != std::string_view::npos);
+                } else if (yyjson_is_int(fv)) {
+                    rec.visible = (yyjson_get_uint(fv) & btk::core::kNmoCkObjectVisible) != 0;
+                }
+            }
+        }
         rec.world_matrix_str = field_str_val(eo, "world_matrix");
         if (!rec.world_matrix_str.empty()) {
             rec.matrix = parse_matrix_text(rec.world_matrix_str);

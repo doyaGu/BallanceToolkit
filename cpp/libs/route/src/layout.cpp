@@ -818,7 +818,10 @@ BuildRouteResult build_route_doc(
     yyjson_mut_val* groups_arr = yyjson_mut_arr(mdoc.get());
     for (const char* g : {"Phys_Floors", "Phys_FloorRails", "Phys_FloorStopper",
                           "Shadow", "DepthTestCubes", "PS_Levelstart",
-                          "PC_Checkpoints", "PE_Levelende"}) {
+                          "PC_Checkpoints", "PR_Resetpoints", "PE_Levelende",
+                          "Sound_RollID_01", "Sound_HitID_01",
+                          "Sound_RollID_02", "Sound_HitID_02",
+                          "Sound_RollID_03", "Sound_HitID_03"}) {
         yyjson_mut_val* go = yyjson_mut_obj(mdoc.get());
         yyjson_mut_obj_add_str(mdoc.get(), go, "name", g);
         yyjson_mut_arr_append(groups_arr, go);

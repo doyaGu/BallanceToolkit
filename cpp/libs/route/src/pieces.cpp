@@ -98,7 +98,6 @@ std::optional<RampSpec> lay_road(
     const double len = btk::core::json_num(piece, "road").value_or(0.0);
     if (len <= 0.0) throw std::invalid_argument("road length must be > 0");
     const double drop = btk::core::json_num(piece, "drop").value_or(0.0);
-    const double rise = btk::core::json_num(piece, "rise").value_or(0.0);
     const double w = resolve_road_width(piece, tr.width);
 
     if (tr.railed > 0.0) {
@@ -110,7 +109,7 @@ std::optional<RampSpec> lay_road(
 
     auto& grid = sec.grids[tr.grid_idx];
     const double h0 = tr.h;
-    const double h1 = h0 + rise - drop;
+    const double h1 = h0 - drop;
     const auto r = rect_of(tr.x, tr.z, tr.d, len, w);
     grid.road(r[0], r[1], r[2], r[3], h0, h1, axis_of(tr.d));
 
