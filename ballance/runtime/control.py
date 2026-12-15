@@ -429,11 +429,13 @@ def replay_control_commands(
 
 
 _POOL_CAPABILITY_CACHE: dict[tuple[str, int, int], bool] = {}
+_EARLY_STOP_CAPABILITY_CACHE: dict[tuple[str, int, int], bool] = {}
 
 
 def clear_capability_cache() -> None:
-    """Clear the per-executable checkpoint-pool capability cache (primarily for tests)."""
+    """Clear the per-executable CLI capability caches (primarily for tests)."""
     _POOL_CAPABILITY_CACHE.clear()
+    _EARLY_STOP_CAPABILITY_CACHE.clear()
 
 
 def _executable_cache_key(executable: str) -> tuple[str, int, int] | None:
@@ -501,6 +503,43 @@ def supports_checkpoint_pool(nmo: Nmo, *, timeout: float = 5.0) -> bool:
         return False
     if cache_key is not None:
         _POOL_CAPABILITY_CACHE[cache_key] = supported
+    return supported
+
+
+def supports_steer_early_stop(nmo: Nmo, *, timeout: float = 5.0) -> bool:
+    """Whether the nmo CLI control parser accepts optional miny= and stall= steer modifiers."""
+    cache_key = _executable_cache_key(nmo.executable)
+    if cache_key is not None and cache_key in _EARLY_STOP_CAPABILITY_CACHE:
+        return _EARLY_STOP_CAPABILITY_CACHE[cache_key]
+    try:
+        scene = harness.ensure(nmo)
+        with tempfile.TemporaryDirectory(prefix='steer-capability-') as td:
+            proc = subprocess.run(
+                [
+                    nmo.executable,
+                    'behavior',
+                    'run',
+                    '--control',
+                    '--physics',
+                    'ivp',
+                    '--observe',
+                    'Ball_Wood',
+                    str(scene),
+                ],
+                input='steer 0 0\nquit\n',
+                cwd=td,
+                capture_output=True,
+                text=True,
+                encoding='utf-8',
+                errors='replace',
+                timeout=timeout,
+                check=False,
+            )
+        supported = '[miny=Y]' in proc.stderr and '[stall=N' in proc.stderr
+    except (OSError, RuntimeError, subprocess.SubprocessError, ValueError):
+        return False
+    if cache_key is not None:
+        _EARLY_STOP_CAPABILITY_CACHE[cache_key] = supported
     return supported
 
 

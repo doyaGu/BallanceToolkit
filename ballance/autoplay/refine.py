@@ -474,7 +474,7 @@ class Refiner:
             if len(parts) < 4:
                 continue
             body = parts[3].strip()
-            if body.startswith('pace='):
+            while body.startswith(('pace=', 'miny=', 'stall=')):
                 _, _, body = body.partition(' ')
                 body = body.strip()
             if not body:

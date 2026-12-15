@@ -56,6 +56,10 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument('--book', type=Path, help='What tries taught, kept across levels')
     parser.add_argument('--on', action='store_true', help='Past a sector with no way, try the next')
     parser.add_argument('--quick', action='store_true', help='Keep each way as first found')
+    parser.add_argument(
+        '--speedrun', action='store_true',
+        help='Run full post-solve race, shorten, and sure optimization passes across beam entries',
+    )
     parser.add_argument('--again', type=int, default=1, help='Times each sector is sought')
     parser.add_argument(
         '--seeds', type=int, default=SEEDS,
@@ -226,9 +230,10 @@ def main() -> int:
             turn=args.turn, at_once=args.at_once,
             pipeline=args.pipeline, sector_beam=args.sector_beam, run_input=run_input,
         )
+        optimize = args.speedrun and not args.quick
         solution = solver.solve(
             tries=args.tries, first=args.first, last=args.last, on=args.on,
-            shorten=not args.quick, sure=not args.quick, race=not args.quick,
+            shorten=optimize, sure=optimize, race=optimize,
             again_times=args.again, seeds=args.seeds, shortcuts=args.shortcuts,
         )
         opening, commands = solution.opening, solution.commands()[len(solution.opening):]
