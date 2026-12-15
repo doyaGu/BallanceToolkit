@@ -1,11 +1,13 @@
 add_library(btk_core ${BTK_LIB_TYPE}
     src/config.cpp
     src/embedded_assets_loader.cpp
+    src/jsonlines.cpp
     src/libnmo_bridge.cpp
     src/libnmo_locator.cpp
     src/nmo.cpp
     src/obj.cpp
     src/process.cpp
+    src/project.cpp
     src/registry.cpp
     src/shadow.cpp
     "${BTK_EMBEDDED_GENERATED_CPP}"

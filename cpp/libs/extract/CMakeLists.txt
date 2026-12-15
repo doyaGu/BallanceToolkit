@@ -1,6 +1,14 @@
 add_library(btk_extract ${BTK_LIB_TYPE}
+    src/check.cpp
+    src/elements.cpp
     src/layer.cpp
+    src/materials.cpp
+    src/motion.cpp
+    src/release.cpp
     src/scene.cpp
+    src/summary.cpp
+    src/surfaces.cpp
+    src/unpack.cpp
 )
 add_library(btk::extract ALIAS btk_extract)
 

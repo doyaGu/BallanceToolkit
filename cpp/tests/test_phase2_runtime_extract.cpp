@@ -1,7 +1,12 @@
 #include <catch2/catch_approx.hpp>
 #include <catch2/catch_test_macros.hpp>
 
+#include "btk/core/jsonlines.hpp"
+#include "btk/core/project.hpp"
+#include "btk/extract/check.hpp"
+#include "btk/extract/materials.hpp"
 #include "btk/extract/scene.hpp"
+#include "btk/extract/surfaces.hpp"
 #include "btk/runtime/control.hpp"
 
 using Catch::Approx;
@@ -67,4 +72,41 @@ TEST_CASE("extract::parse_matrix_text parses Virtools 16-float strings", "[phase
     CHECK(m[13] == Approx(-3.25));
     CHECK(m[14] == Approx(44.0));
     CHECK(m[15] == Approx(1.0));
+}
+
+TEST_CASE("core::jsonlines, core::project, extract::check rules, materials, and surfaces", "[phase2][extract]") {
+    const std::string jtext = "{\n  \"sectors\": [\n    [\n      {\"road\": 20}\n    ]\n  ]\n}\n";
+    auto lines = btk::core::json_pointer_lines(jtext);
+    CHECK(lines[""] == 1);
+    CHECK(lines["/sectors"] == 2);
+    CHECK(lines["/sectors/0/0"] == 4);
+    CHECK(lines["/sectors/0/0/road"] == 4);
+
+    auto doc = btk::core::JsonDoc::parse(jtext);
+    yyjson_val* road_val = btk::core::json_pointer_value(doc.root(), "/sectors/0/0/road");
+    REQUIRE(road_val != nullptr);
+    CHECK(yyjson_get_int(road_val) == 20);
+
+    // Canonical SHA-256 must be key-order independent
+    auto d1 = btk::core::JsonDoc::parse(R"({"b": 2, "a": 1})");
+    auto d2 = btk::core::JsonDoc::parse(R"({"a":1,"b":2})");
+    CHECK(btk::core::canonical_json_sha256(d1.root()) == btk::core::canonical_json_sha256(d2.root()));
+
+    // All 13 LEVEL_CHECK_RULES registered
+    CHECK(btk::extract::level_check_rule_names().size() == 13);
+    CHECK(btk::extract::texture_file_stem("Textures\\Floor_Top.bmp") == "Floor_Top");
+
+    // Surface inspection detects missing Shadow receiver on walking Phys_Floors
+    btk::extract::SceneObject floor;
+    floor.name = "A01_Floor_01";
+    floor.visible = true;
+    floor.groups = {"Phys_Floors"};
+    floor.packed = btk::core::pack_triangles({
+        btk::core::Triangle{std::nullopt, {{{0, 0, 0}, {0, 0, 10}, {10, 0, 0}}}, std::nullopt, std::nullopt},
+    });
+    auto srep = btk::extract::inspect_surfaces({floor});
+    CHECK(srep.receivers == 1);
+    CHECK(srep.status == "review");
+    REQUIRE(srep.findings.size() == 1);
+    CHECK(srep.findings[0].kind == "missing_receiver");
 }
