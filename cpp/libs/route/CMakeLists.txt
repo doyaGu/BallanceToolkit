@@ -1,0 +1,23 @@
+add_library(btk_route ${BTK_LIB_TYPE}
+    src/falls.cpp
+    src/layer.cpp
+    src/layout.cpp
+    src/progression.cpp
+    src/schema.cpp
+    src/shadow_split.cpp
+    src/specs.cpp
+)
+add_library(btk::route ALIAS btk_route)
+
+target_include_directories(btk_route
+    PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include"
+)
+
+target_link_libraries(btk_route
+    PUBLIC
+        btk_build_options
+        btk::core
+        btk::game
+        btk::kit
+        btk::extract
+)
