@@ -349,7 +349,10 @@ public:
     };
 
     explicit FlightGrid(const Terrain& ground) : terrain_(ground) {
-        if (ground.cell_count() < 64) return;
+        constexpr std::size_t min_cells = 64;
+        constexpr uint64_t max_cells = (8u << 20) / sizeof(Column);
+        if (ground.cell_count() < min_cells) return;
+
         Cell lo = unpack_cell(ground.layers.cell_keys.front()), hi = lo;
         for (uint64_t key : ground.layers.cell_keys) {
             const auto c = unpack_cell(key);
@@ -362,7 +365,6 @@ public:
         // sparse maps keep using the original hash indexes.
         constexpr int pad = std::max(kFlightRange, kRunUp);
         static_assert(kCellSize == 1.0 && pad >= 2);
-        constexpr uint64_t max_cells = (8u << 20) / sizeof(Column);
         left_ = int64_t{lo.i} - pad;
         front_ = int64_t{lo.j} - pad;
         const uint64_t width = hi.i - left_ + pad + 1;
@@ -1405,14 +1407,14 @@ void Ways::build_near_flights(uint32_t beam_k) {
             // No cell beyond the last possible landing can affect a
             // preceding one. Retain intermediate wall-only columns.
             std::array<FlightGrid::Column, kFlightRange> forward;
-            int last = 0;
+            int last_landing = 0;
             for (int rc = 1; rc <= kFlightRange; ++rc) {
                 const int32_t ti = static_cast<int32_t>(std::floor((px + dx * rc) / kCellSize));
                 const int32_t tj = static_cast<int32_t>(std::floor((pz + dz * rc) / kCellSize));
                 forward[rc - 1] = grid.column(ti, tj);
-                if (forward[rc - 1].layer) last = rc;
+                if (forward[rc - 1].layer) last_landing = rc;
             }
-            if (last < 2) continue;
+            if (last_landing < 2) continue;
 
             // Backward run-up & launch lip trace (1..kRunUp)
             double prev = ph;
@@ -1474,20 +1476,18 @@ void Ways::build_near_flights(uint32_t beam_k) {
             double over0 = -kInf;
             bool any_cand = false;
 
-            for (int c_idx = 0; c_idx < last; ++c_idx) {
+            for (int c_idx = 0; c_idx < last_landing; ++c_idx) {
                 const double rc = static_cast<double>(c_idx + 1);
                 const double arc_lift = lip_slope * rc * kCellSize;
                 const auto [layer, span] = forward[c_idx];
 
-                // Compute over_eff at reach rc
+                // Both clearance and landing use the same range of terrain nodes.
+                const uint32_t first_node = layer ? ground.layers.offsets[layer - 1] : 0;
+                const uint32_t end_node = layer ? ground.layers.offsets[layer] : 0;
                 double over_max = -kInf;
-                if (layer) {
-                    const uint32_t oa = ground.layers.offsets[layer - 1];
-                    const uint32_t ob = ground.layers.offsets[layer];
-                    for (uint32_t f = oa; f < ob; ++f) {
-                        const double fall = ph - ground.layers.values[f];
-                        if (fall > -kOverhead && -fall > over_max) over_max = -fall;
-                    }
+                for (uint32_t f = first_node; f < end_node; ++f) {
+                    const double fall = ph - ground.layers.values[f];
+                    if (fall > -kOverhead && -fall > over_max) over_max = -fall;
                 }
                 if (c_idx == 0) over0 = over_max;
                 const double over_eff = over_max - arc_lift;
@@ -1523,11 +1523,9 @@ void Ways::build_near_flights(uint32_t beam_k) {
                 land_ok[c_idx] = 0;
                 if (c_idx == 0 || !layer || !wall_clear) continue;
 
-                const uint32_t oa = ground.layers.offsets[layer - 1];
-                const uint32_t ob = ground.layers.offsets[layer];
                 double best_h = -kInf;
                 uint32_t best_nid = 0;
-                for (uint32_t f = oa; f < ob; ++f) {
+                for (uint32_t f = first_node; f < end_node; ++f) {
                     const double lh = ground.layers.values[f];
                     const double fall = ph - lh;
                     const double fall_eff = fall + arc_lift;
@@ -1555,7 +1553,7 @@ void Ways::build_near_flights(uint32_t beam_k) {
             double deep_ref = -kInf;
             for (int pass_i = 0; pass_i < 4; ++pass_i) {
                 int hit_c = -1;
-                for (int c_idx = 1; c_idx < last; ++c_idx) {
+                for (int c_idx = 1; c_idx < last_landing; ++c_idx) {
                     if (!land_ok[c_idx]) continue;
                     if (pass_i >= 2 && (ph - land_top[c_idx]) < (deep_ref + kDropBandStep)) continue;
                     hit_c = c_idx;

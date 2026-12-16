@@ -14,30 +14,30 @@ std::map<SectorTransitionKey, TransitionCost> sector_transitions_for(
     btk::core::Vec3d goal_at,
     const std::vector<int>& active_exits,
     bool use_join) {
-    std::map<SectorTransitionKey, TransitionCost> res;
-    for (int eb = 0; eb < 3; ++eb) {
-        for (int xb = 0; xb < 3; ++xb) {
-            res[{eb, xb}] = TransitionCost{kInfBreaks, std::numeric_limits<double>::infinity()};
+    // Inactive exits and unreachable pairs retain the default infinite cost.
+    std::map<SectorTransitionKey, TransitionCost> costs;
+    for (int entry : kCameAll) {
+        for (int exit : kCameAll) {
+            costs.try_emplace(SectorTransitionKey{entry, exit});
         }
     }
-    for (int xb : active_exits) {
-        Guide g(graph, goal_at, nullptr, kFlightDoubt, xb);
-        g.settle();
-        for (int eb = 0; eb < 3; ++eb) {
-            const auto bc = g.break_count(start_at, kBallsLex[static_cast<std::size_t>(eb)], true);
-            if (bc.breaks == 0 && std::isfinite(bc.cost)) {
-                res[{eb, xb}] = bc;
+    for (int exit : active_exits) {
+        Guide settled(graph, goal_at, nullptr, kFlightDoubt, exit);
+        settled.settle();
+        for (int entry = 0; entry < 3; ++entry) {
+            const auto ball = kBallsLex[static_cast<std::size_t>(entry)];
+            const auto direct = settled.break_count(start_at, ball, true);
+            if (direct.breaks == 0 && std::isfinite(direct.cost)) {
+                costs[{entry, exit}] = direct;
             } else if (use_join) {
-                // All origins for this exit start from the same unrestricted
-                // shortest paths. Join on a private copy so any added edges
-                // and updated distances stay local to this origin.
-                Guide gj = g;
-                gj.start_from(start_at, kBallsLex[static_cast<std::size_t>(eb)]);
-                res[{eb, xb}] = gj.break_count(start_at, kBallsLex[static_cast<std::size_t>(eb)], true);
+                // Reuse the exit's shortest paths, but keep joins local to this origin.
+                Guide joined = settled;
+                joined.start_from(start_at, ball);
+                costs[{entry, exit}] = joined.break_count(start_at, ball, true);
             }
         }
     }
-    return res;
+    return costs;
 }
 
 constexpr std::array<char, 3> kBallPrefixLex = {'P', 'S', 'W'};
@@ -165,19 +165,19 @@ SectorBallPlan plan_level_balls(
         }
 
         if (!graph) graph = std::make_shared<Ways>(ways);
-        auto sec_trans = sector_transitions_for(graph, start_at, goal_at, active_exits, use_join);
+        auto& transitions = plan.transitions[sector];
+        transitions = sector_transitions_for(graph, start_at, goal_at, active_exits, use_join);
         std::array<TransitionCost, 3> sec_tail;
         for (int xb : active_exits) {
             const auto d_val = downstream[xb];
             for (int eb : kCameAll) {
-                const auto val = sec_trans[{eb, xb}];
+                const auto val = transitions.at({eb, xb});
                 if (val.breaks < kInfBreaks) {
                     const auto cand = add_val(val, d_val);
                     if (cand < sec_tail[eb]) sec_tail[eb] = cand;
                 }
             }
         }
-        plan.transitions[sector] = sec_trans;
 
         std::array<double, 3> imm_zero = {
             std::numeric_limits<double>::infinity(),
@@ -187,7 +187,7 @@ SectorBallPlan plan_level_balls(
         bool has_imm_zero = false;
         for (int eb = 0; eb < 3; ++eb) {
             for (int xb = 0; xb < 3; ++xb) {
-                const auto val = sec_trans[{eb, xb}];
+                const auto val = transitions.at({eb, xb});
                 if (val.breaks == 0 && std::isfinite(val.cost) && val.cost < imm_zero[eb]) {
                     imm_zero[eb] = val.cost;
                     has_imm_zero = true;
