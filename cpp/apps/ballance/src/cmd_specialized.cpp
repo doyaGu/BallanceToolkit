@@ -1,5 +1,6 @@
 #include "btk/extract/release.hpp"
 #include "cli_common.hpp"
+#include "tas_records.hpp"
 
 #include "btk/autoplay/learn.hpp"
 #include "btk/autoplay/level.hpp"
@@ -105,7 +106,25 @@ int cmd_seek(const std::vector<std::string>& raw) {
     if (!game.has_value()) throw std::runtime_error("seek requires --game or $BALLANCE");
     auto level = resolve_level(args.require_positional(0, "level"), game);
     auto nmo = resolve_nmo(args);
-    const auto work = resolve_work_dir(args, "seek");
+    using btk::autoplay::TasMode;
+    const std::string mode_name = args.get_or("--mode", "frames");
+    const auto mode = mode_name == "sr" ? TasMode::sr : mode_name == "hr" ? TasMode::hr : TasMode::frames;
+    const bool ranked = mode != TasMode::frames;
+    if (!ranked && mode_name != "frames") throw std::invalid_argument("--mode must be sr, hr or frames");
+    const auto route_input = args.get("--route-in");
+    if (route_input && (!ranked || args.has_flag("--route")))
+        throw std::invalid_argument("use --route-in with --mode sr or hr, without --route");
+    const bool replay_input = args.has_flag("--route") || route_input.has_value();
+    if (ranked && (!level.official_level || args.get_int("--first", 1) != 1 ||
+                   args.has_flag("--on") || (args.has_value("--ball") &&
+                   *args.get("--ball") != btk::runtime::retail_start_ball(*level.official_level))))
+        throw std::invalid_argument("SR/HR records require a retail level from sector 1 with its original start ball");
+    if (mode == TasMode::hr && args.has_flag("--speedrun"))
+        throw std::invalid_argument("--speedrun conflicts with --mode hr");
+    const auto base_dir = resolve_work_dir(args, "seek");
+    const auto work = ranked ? base_dir / mode_name / std::to_string(*level.official_level) : base_dir;
+    const int level_bonus = ranked ? retail_level_bonus(nmo, *game, *level.official_level) : 0;
+    nmo.observe_energy = ranked;
     std::filesystem::create_directories(work);
 
     const bool best_preset = args.has_flag("--best");
@@ -123,7 +142,7 @@ int cmd_seek(const std::vector<std::string>& raw) {
         args.get_int("--last", first) < first) throw std::invalid_argument("invalid seek settings");
     const bool multiscale = best_preset || args.has_flag("--multiscale");
     const bool diagonal = !args.has_flag("--no-diagonal");
-    const bool optimize = args.has_flag("--speedrun") && !args.has_flag("--quick");
+    const bool optimize = (ranked || args.has_flag("--speedrun")) && !args.has_flag("--quick");
 
     const std::string ball = args.get_or(
         "--ball",
@@ -149,12 +168,17 @@ int cmd_seek(const std::vector<std::string>& raw) {
                   << ", " << seeds << " seeds\n";
     }
 
+    btk::runtime::State result;
     auto write_best = [&](int frame) {
         btk::core::JsonMutDoc d;
         yyjson_mut_val* r = yyjson_mut_obj(d.get());
         yyjson_mut_doc_set_root(d.get(), r);
         yyjson_mut_obj_add_strcpy(d.get(), r, "level", level_key.c_str());
         yyjson_mut_obj_add_int(d.get(), r, "frame", frame);
+        if (ranked) {
+            add_tas_result(d.get(), r, mode_name, result, level_bonus);
+            yyjson_mut_obj_add_bool(d.get(), r, "replay_ok", true);
+        }
         write_text_file(best_json, d.dump(false) + "\n");
     };
 
@@ -165,13 +189,15 @@ int cmd_seek(const std::vector<std::string>& raw) {
     bool finished = false;
     bool replay_ok = false;
 
-    if (args.has_flag("--route")) {
+    if (replay_input) {
         auto probe = btk::autoplay::PoolSim::start(nmo, *game, level.path, work / "refine", first, ball, 1);
         opening = probe->opening();
         probe->close();
-        commands = read_route_ctl_body(route_ctl, opening);
+        const auto input = route_input ? std::filesystem::path(*route_input) : route_ctl;
+        commands = read_route_ctl_body(input, opening);
         if (commands.empty()) throw std::invalid_argument("empty saved route");
         const auto replay = btk::autoplay::replay_route(nmo, *game, level.path, work / "saved-replay", first, ball, commands);
+        result = replay;
         final_frame = replay.frame;
         finished = replay.finished;
         replay_ok = replay.finished && replay.deaths == 0 && replay.frame > 0;
@@ -179,6 +205,7 @@ int cmd_seek(const std::vector<std::string>& raw) {
     } else {
         btk::autoplay::SolverConfig scfg;
         scfg.nmo = nmo;
+        scfg.mode = mode;
         scfg.game = *game;
         scfg.level_nmo = level.path;
         scfg.official_level = level.official_level;
@@ -199,7 +226,8 @@ int cmd_seek(const std::vector<std::string>& raw) {
         sopts.first = first;
         if (args.has_value("--last")) sopts.last = args.get_int("--last", first);
         sopts.on = args.has_flag("--on");
-        sopts.shorten = optimize;
+        // The shortening pass optimizes frames alone and may skip pickups.
+        sopts.shorten = optimize && mode != TasMode::hr;
         sopts.sure = optimize;
         sopts.race = optimize;
         sopts.again_times = again;
@@ -225,6 +253,7 @@ int cmd_seek(const std::vector<std::string>& raw) {
         if (sol.legs.empty() || !sol.missed.empty()) return 1;
 
         auto rep_state = solver.replay(sol, first);
+        result = rep_state;
         replay_ok = sol.matches_replay(rep_state) && rep_state.deaths == 0;
         if (!args.has_flag("--json")) {
             std::cout << "played again: frame " << rep_state.frame << ", " << rep_state.deaths
@@ -233,7 +262,7 @@ int cmd_seek(const std::vector<std::string>& raw) {
         if (!replay_ok || (!sol.finished && !args.has_value("--last"))) return 1;
 
         bool kept_existing = false;
-        if (sol.finished && first == 1 && std::filesystem::is_regular_file(best_json) &&
+        if (!ranked && sol.finished && first == 1 && std::filesystem::is_regular_file(best_json) &&
             std::filesystem::is_regular_file(route_ctl)) {
             try {
                 auto bd = btk::core::JsonDoc::parse_file(best_json);
@@ -250,14 +279,34 @@ int cmd_seek(const std::vector<std::string>& raw) {
             } catch (...) {
             }
         }
-        if (!kept_existing) {
+        if (!ranked && !kept_existing) {
             write_route_ctl(route_ctl, opening, commands);
             if (sol.finished && first == 1) write_best(rep_state.frame);
         }
     }
 
+    if (ranked) {
+        btk::autoplay::require_energy(result);
+        if (!replay_ok) return 1;
+        if (!finished) {
+            // A sector benchmark must never replace a verified full route.
+            write_route_ctl(work / "partial.ctl", opening, commands);
+        } else if (!args.has_flag("--route") && std::filesystem::is_regular_file(route_ctl)) {
+            // Re-score the incumbent on this engine. Never trust a stale JSON score.
+            auto prior = read_route_ctl_body(route_ctl, opening);
+            auto incumbent = btk::autoplay::replay_route(
+                nmo, *game, level.path, work, first, ball, prior);
+            if (incumbent.finished && !incumbent.deaths &&
+                !btk::autoplay::better_run(mode, result, incumbent)) {
+                commands = std::move(prior);
+                result = std::move(incumbent);
+                final_frame = result.frame;
+            }
+        }
+    }
+
     const std::vector<int> hold_schedule = multiscale ? std::vector<int>{8, 4, 2, 1} : std::vector<int>{8, 4};
-    for (int r = 0; r < refine_rounds; ++r) {
+    for (int r = 0; r < refine_rounds && (!ranked || finished); ++r) {
         const int hold = hold_schedule[std::min<std::size_t>(static_cast<std::size_t>(r), hold_schedule.size() - 1)];
         btk::autoplay::RefinerConfig rcfg;
         rcfg.commands = commands;
@@ -291,15 +340,33 @@ int cmd_seek(const std::vector<std::string>& raw) {
             std::cerr << "refined route failed independent replay at frame " << rep.frame << "\n";
             return 1;
         }
+        // Refinement proposes faster inputs. Only promote an improvement
+        // after checking the objective on a fresh, independent simulation.
+        if (ranked && !btk::autoplay::better_run(mode, rep, result)) break;
+        result = rep;
         final_frame = rep.frame;
         replay_ok = finished = true;
         if (rres.commands == commands) break;
         commands = std::move(rres.commands);
         final_frame = *rres.frame;
-        write_route_ctl(route_ctl, opening, commands);
-        if (first == 1) write_best(final_frame);
+        if (!ranked) {
+            write_route_ctl(route_ctl, opening, commands);
+            if (first == 1) write_best(final_frame);
+        }
     }
 
+    const auto output_route = ranked && !finished ? work / "partial.ctl" : route_ctl;
+    if (ranked && finished) {
+        write_route_ctl(route_ctl, opening, commands);
+        write_best(final_frame);
+        if (!args.has_flag("--json")) {
+            const auto& e = btk::autoplay::require_energy(result);
+            std::cout << mode_name << " time " << std::fixed << std::setprecision(3)
+                      << e.elapsed_ms / 1000.0 << " s, score " << e.score() + level_bonus
+                      << " (" << e.points << " + " << e.lives << " x " << e.life_bonus
+                      << " + " << level_bonus << ")\n";
+        }
+    }
     if (args.has_flag("--json")) {
         btk::core::JsonMutDoc doc;
         yyjson_mut_val* root = yyjson_mut_obj(doc.get());
@@ -308,7 +375,8 @@ int cmd_seek(const std::vector<std::string>& raw) {
         yyjson_mut_obj_add_bool(doc.get(), root, "finished", finished);
         yyjson_mut_obj_add_bool(doc.get(), root, "replay_ok", replay_ok);
         yyjson_mut_obj_add_int(doc.get(), root, "frame", final_frame);
-        auto rc = route_ctl.string();
+        if (ranked && finished) add_tas_result(doc.get(), root, mode_name, result, level_bonus);
+        auto rc = output_route.string();
         yyjson_mut_obj_add_strcpy(doc.get(), root, "route_ctl", rc.c_str());
         std::cout << doc.dump(true) << "\n";
     } else {
@@ -317,7 +385,7 @@ int cmd_seek(const std::vector<std::string>& raw) {
         const auto harness = watch / "control-harness.cmo";
         std::filesystem::copy_file(btk::runtime::ensure_harness(nmo, first, ball), harness,
                                    std::filesystem::copy_options::overwrite_existing);
-        std::filesystem::copy_file((args.has_flag("--route") ? work / "refine" : work) / "Level_01.NMO", watch / "Level_01.NMO",
+        std::filesystem::copy_file(level.path, watch / "Level_01.NMO",
                                    std::filesystem::copy_options::overwrite_existing);
         auto quoted_path = [](const std::filesystem::path& path) {
             std::string result = "'";
@@ -333,7 +401,7 @@ int cmd_seek(const std::vector<std::string>& raw) {
         std::cout << quoted_path(nmo.executable()) << " behavior run --control --window --delta 16.666666 --physics ivp"
                   << " --write " << quoted_path(watch) << " --path " << quoted_path(*game) << " --observe Ball_" << ball
                   << " --steer-object Ball_Wood,Ball_Stone,Ball_Paper " << quoted_path(harness)
-                  << " < " << quoted_path(route_ctl) << "\n";
+                  << " < " << quoted_path(output_route) << "\n";
     }
     return replay_ok ? 0 : 1;
 }
@@ -697,10 +765,17 @@ int cmd_verify_pool_search(const std::vector<std::string>& raw) {
 
 void register_specialized_commands(std::vector<CommandSpec>& out) {
     out.push_back(CommandSpec{
+        "records",
+        "Display replayed SR times and HR scores for all 13 retail levels",
+        "ballance records --work DIR [--json]",
+        {"--work", "--json"},
+        cmd_records,
+    });
+    out.push_back(CommandSpec{
         "seek",
-        "Seek a full level solution into WORK/route.ctl with best-route tracking and frame-level refinement",
-        "ballance seek <level|1..13> --game DIR --work DIR [--ball Wood] [--tries 20000] [--first 1] [--last N] [--book PATH] [--on] [--quick] [--speedrun] [--again 1] [--seeds 3] [--refine N] [--beam N] [--multiscale] [--no-diagonal] [--sector-beam 3] [--best] [--route] [-w N] [--turn N] [--at-once N] [--nmo PATH] [--json]",
-        {"--pipeline", "--no-pipeline", "--backend", "--diagonal", "--game", "--work", "--ball", "--tries", "--first", "--last", "--book", "--on", "--quick", "--speedrun", "--again", "--seeds", "--refine", "--beam", "--multiscale", "--no-diagonal", "--sector-beam", "--best", "--route", "-w", "--workers", "--turn", "--at-once", "--nmo", "--json", "--quiet"},
+        "Seek a route. --mode sr minimizes active time, hr maximizes score. Records go to WORK/MODE/LEVEL.",
+        "ballance seek <level|1..13> --game DIR --work DIR [--mode sr|hr|frames] [--route-in FILE] [--ball Wood] [--tries 20000] [--first 1] [--last N] [--book PATH] [--on] [--quick] [--speedrun] [--again 1] [--seeds 3] [--refine N] [--beam N] [--multiscale] [--no-diagonal] [--sector-beam 3] [--best] [--route] [-w N] [--turn N] [--at-once N] [--nmo PATH] [--json]",
+        {"--mode", "--route-in", "--pipeline", "--no-pipeline", "--backend", "--diagonal", "--game", "--work", "--ball", "--tries", "--first", "--last", "--book", "--on", "--quick", "--speedrun", "--again", "--seeds", "--refine", "--beam", "--multiscale", "--no-diagonal", "--sector-beam", "--best", "--route", "-w", "--workers", "--turn", "--at-once", "--nmo", "--json", "--quiet"},
         cmd_seek,
     });
     out.push_back(CommandSpec{

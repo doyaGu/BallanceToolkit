@@ -10,6 +10,7 @@ add_executable(ballance
     src/cmd_build_plan.cpp
     src/cmd_play_verify.cpp
     src/cmd_specialized.cpp
+    src/tas_records.cpp
     src/cmd_studio_extra.cpp
     src/cmd_tools_dev.cpp
 )

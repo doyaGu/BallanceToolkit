@@ -219,8 +219,27 @@ TEST_CASE("verify::specialized compiles scenarios/shortcuts, checks native probe
     REQUIRE_THROWS(btk::verify::compare_pool_search_outcomes(oa, ob));
 }
 
+TEST_CASE("TAS records keep modes separate and leave unplayed levels empty", "[specialized][cli]") {
+    const auto tmp = make_temp_dir("records");
+    const auto folder = tmp / "hr" / "2";
+    std::filesystem::create_directories(folder);
+    std::ofstream(folder / "route.ctl") << "step 1 0\n";
+    std::ofstream(folder / "best.json") << R"({"level":"2","mode":"hr","score":2345,"elapsed_ms":135.5,"replay_ok":true})";
+    const auto result = run_cli({"records", "--work", tmp.string(), "--json"});
+    REQUIRE(result.exit_code == 0);
+    const auto doc = btk::core::JsonDoc::parse(result.stdout_text);
+    REQUIRE(yyjson_arr_size(doc.root()) == 13);
+    auto* row = yyjson_arr_get(doc.root(), 1);
+    CHECK(yyjson_is_null(yyjson_obj_get(row, "sr")));
+    CHECK(btk::core::json_int(yyjson_obj_get(row, "hr"), "score") == 2345);
+    CHECK(yyjson_is_null(yyjson_obj_get(yyjson_arr_get(doc.root(), 12), "hr")));
+    std::ofstream(folder / "best.json") << R"({"level":"2","mode":"sr","score":3000,"elapsed_ms":42})";
+    CHECK(run_cli({"records", "--work", tmp.string()}).exit_code != 0);
+    std::filesystem::remove_all(tmp);
+}
+
 TEST_CASE("CLI specialized commands: distinct help pages and view/autopilot execution", "[specialized][cli]") {
-    for (const char* cmd : {"seek", "autopilot", "explore", "learn", "view",
+    for (const char* cmd : {"seek", "records", "autopilot", "explore", "learn", "view",
                             "verify-scenarios", "verify-shortcuts",
                             "verify-native-motion", "verify-pool-search"}) {
         auto h = run_cli({"help", cmd});
