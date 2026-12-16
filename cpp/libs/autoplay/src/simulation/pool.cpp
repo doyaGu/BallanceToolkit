@@ -1,6 +1,6 @@
 #include "btk/autoplay/pool.hpp"
 #include "fork_session.hpp"
-#include "btk/autoplay/objectives.hpp"
+#include "btk/autoplay/actions.hpp"
 
 #include <algorithm>
 #include <unordered_map>

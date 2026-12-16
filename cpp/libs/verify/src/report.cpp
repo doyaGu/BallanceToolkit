@@ -2,6 +2,7 @@
 #include "btk/extract/release.hpp"
 #include "btk/verify/report.hpp"
 
+#include "btk/autoplay/actions.hpp"
 #include "btk/autoplay/pool.hpp"
 #include "btk/autoplay/solve.hpp"
 #include "btk/core/json_util.hpp"

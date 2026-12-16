@@ -2,6 +2,7 @@
 
 #include "btk/autoplay/book.hpp"
 #include "btk/autoplay/guide.hpp"
+#include "btk/autoplay/level_analysis.hpp"
 #include "btk/autoplay/modules.hpp"
 #include "btk/autoplay/pool.hpp"
 #include "btk/autoplay/regions.hpp"
@@ -118,13 +119,6 @@ struct SolveOptions {
     std::optional<int> sector_beam;
 };
 
-struct MarkerInfo {
-    std::string id;
-    std::string kind; // "checkpoint" or "finish"
-    btk::core::Vec3d target{};
-    int sector = 1;
-};
-
 struct Attempt {
     std::unique_ptr<Seeker> seeker;
     SeekNode* goal = nullptr;
@@ -162,20 +156,20 @@ class Solver {
 public:
     explicit Solver(SolverConfig cfg);
 
-    const std::filesystem::path& level_path() const noexcept { return level_path_; }
+    const std::filesystem::path& level_path() const noexcept { return level_.path(); }
     std::string start_ball() const;
 
-    const std::vector<btk::extract::SceneObject>& scene();
-    const std::vector<btk::extract::SceneObject>& parts();
-    const std::vector<FanField>& fans();
-    const std::map<std::string, BridgeSwitch>& bridge_switches();
-    const std::map<std::string, Pusher>& pushers();
-    const std::map<std::string, std::pair<double, double>>& stack_axes();
-    const Terrain& ground();
-    const std::shared_ptr<Ways>& static_ways();
-    const std::map<std::string, btk::core::Vec3d>& trafos();
-    const std::vector<MarkerInfo>& markers();
-    const std::vector<std::string>& goals();
+    const std::vector<btk::extract::SceneObject>& scene() { return level_.scene(); }
+    const std::vector<btk::extract::SceneObject>& parts() { return level_.parts(); }
+    const std::vector<FanField>& fans() { return level_.fans(); }
+    const std::map<std::string, BridgeSwitch>& bridge_switches() { return level_.bridge_switches(); }
+    const std::map<std::string, Pusher>& pushers() { return level_.pushers(); }
+    const std::map<std::string, std::pair<double, double>>& stack_axes() { return level_.stack_axes(); }
+    const Terrain& ground() { return level_.ground(); }
+    const std::shared_ptr<Ways>& static_ways() { return level_.static_ways(); }
+    const std::map<std::string, btk::core::Vec3d>& trafos() { return level_.trafos(); }
+    const std::vector<MarkerInfo>& markers() { return level_.markers(); }
+    const std::vector<std::string>& goals() { return level_.goals(); }
 
     std::map<int, btk::extract::SceneObject> loose(const btk::runtime::State& state);
     std::shared_ptr<Ways> ways(const btk::runtime::State& state);
@@ -486,9 +480,7 @@ private:
         int tries,
         std::unordered_set<SeekNode*>& tried);
 
-    btk::core::Nmo nmo_;
-    std::filesystem::path game_;
-    std::filesystem::path level_path_;
+    LevelAnalysis level_;
     std::optional<int> official_level_;
     std::optional<std::string> start_ball_override_;
     std::filesystem::path work_;
@@ -500,19 +492,7 @@ private:
     int sector_beam_ = 1;
     std::shared_ptr<Book> book_;
 
-    // Lazy cached static level analysis
-    std::optional<std::vector<btk::extract::SceneObject>> scene_cache_;
-    std::optional<std::vector<btk::extract::SceneObject>> parts_cache_;
-    std::optional<std::vector<FanField>> fans_cache_;
-    std::optional<std::map<std::string, BridgeSwitch>> switches_cache_;
-    std::optional<std::map<std::string, Pusher>> pushers_cache_;
-    std::optional<std::map<std::string, std::pair<double, double>>> stack_axes_cache_;
     std::optional<bool> early_stop_cache_;
-    std::optional<Terrain> ground_cache_;
-    std::shared_ptr<Ways> static_ways_cache_;
-    std::optional<std::map<std::string, btk::core::Vec3d>> trafos_cache_;
-    std::optional<std::vector<MarkerInfo>> markers_cache_;
-    std::optional<std::vector<std::string>> goals_cache_;
 
     std::map<std::set<std::string>, std::shared_ptr<Ways>> ways_cache_;
     std::map<std::set<std::string>, std::shared_ptr<Ways>> regular_ways_cache_;

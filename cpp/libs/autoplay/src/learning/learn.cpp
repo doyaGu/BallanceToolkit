@@ -1,16 +1,16 @@
-#include <cstring>
-#include <map>
 #include "btk/autoplay/learn.hpp"
 
-#include "btk/autoplay/solve.hpp"
+#include "btk/autoplay/level_analysis.hpp"
 #include "btk/core/json_util.hpp"
 
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <cstring>
 #include <fstream>
 #include <iomanip>
 #include <limits>
+#include <map>
 #include <numeric>
 #include <sstream>
 #include <stdexcept>
@@ -645,17 +645,10 @@ LearnSummary run_learn_session(const LearnConfig& cfg) {
         }
     }
 
-    SolverConfig scfg;
-    scfg.nmo = cfg.nmo;
-    scfg.game = cfg.game;
-    scfg.level_nmo = cfg.level_nmo;
-    scfg.start_ball = cfg.start_ball;
-    scfg.work = cfg.work / "ground";
-    scfg.workers = std::max(1, cfg.workers);
-    Solver solver(std::move(scfg));
-    const auto& ground = solver.ground();
-    const auto& static_w = solver.static_ways();
-    const auto& goals = solver.goals();
+    LevelAnalysis level(cfg.nmo, cfg.game, cfg.level_nmo, cfg.work / "ground");
+    const auto& ground = level.ground();
+    const auto& static_w = level.static_ways();
+    const auto& goals = level.goals();
 
     std::vector<std::string> resets;
     for (const auto& [k, _] : ground.marks) {
@@ -674,7 +667,7 @@ LearnSummary run_learn_session(const LearnConfig& cfg) {
     if (guides.empty()) throw std::runtime_error("no sector goals found for learn session");
 
     auto sim0 = PoolSim::start(
-        cfg.nmo, cfg.game, cfg.level_nmo, cfg.work / "game", 1, cfg.start_ball, std::max(1, cfg.workers));
+        cfg.nmo, cfg.game, level.path(), cfg.work / "game", 1, cfg.start_ball, std::max(1, cfg.workers));
     const auto opening = sim0->opening();
     const int base_frame = sim0->state().frame;
     const int base_marks = sim0->state().checkpoints;

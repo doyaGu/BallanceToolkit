@@ -1,4 +1,3 @@
-#include "btk/extract/release.hpp"
 #include "btk/autoplay/solve.hpp"
 
 #include <algorithm>
@@ -232,13 +231,18 @@ void SectorCandidate::close() {
 }
 
 // ---------------------------------------------------------------------------
-// Solver construction & lazy level analysis
+// Solver construction
 // ---------------------------------------------------------------------------
 
+static std::filesystem::path resolve_level_path(const SolverConfig& cfg) {
+    if (!cfg.level_nmo.empty() || !cfg.official_level) return cfg.level_nmo;
+    char fname[32];
+    std::snprintf(fname, sizeof(fname), "Level_%02d.NMO", *cfg.official_level);
+    return cfg.game / "3D Entities" / "Level" / fname;
+}
+
 Solver::Solver(SolverConfig cfg)
-    : nmo_(std::move(cfg.nmo)),
-      game_(std::move(cfg.game)),
-      level_path_(std::move(cfg.level_nmo)),
+    : level_(std::move(cfg.nmo), cfg.game, resolve_level_path(cfg), cfg.work),
       official_level_(cfg.official_level),
       start_ball_override_(std::move(cfg.start_ball)),
       work_(std::move(cfg.work)),
@@ -248,19 +252,7 @@ Solver::Solver(SolverConfig cfg)
       at_once_(cfg.at_once.value_or(cfg.workers > 8 ? std::max(kDefaultAtOnce, cfg.workers * 4) : kDefaultAtOnce)),
       pipeline_(cfg.pipeline.value_or(cfg.workers > 8)),
       sector_beam_(std::max(1, cfg.sector_beam)),
-      book_(std::make_shared<Book>(cfg.book_path)) {
-    if (level_path_.empty() && official_level_.has_value()) {
-        char fname[32];
-        std::snprintf(fname, sizeof(fname), "Level_%02d.NMO", *official_level_);
-        level_path_ = game_ / "3D Entities" / "Level" / fname;
-    }
-    if (std::filesystem::is_directory(level_path_)) {
-        std::filesystem::create_directories(work_);
-        const auto packed = std::filesystem::absolute(work_ / "solver-input.nmo");
-        btk::extract::pack_release(level_path_, packed, nmo_);
-        level_path_ = packed;
-    }
-}
+      book_(std::make_shared<Book>(cfg.book_path)) {}
 
 void Solver::log_msg(const std::string& msg) const {
     if (log_) log_(msg);
@@ -276,119 +268,11 @@ std::string Solver::start_ball() const {
     return "Wood";
 }
 
-const std::vector<btk::extract::SceneObject>& Solver::scene() {
-    if (!scene_cache_.has_value()) {
-        scene_cache_ = btk::extract::load_scene(level_path_, nmo_, true);
-    }
-    return *scene_cache_;
-}
-
-const std::vector<btk::extract::SceneObject>& Solver::parts() {
-    if (!parts_cache_.has_value()) {
-        parts_cache_ = ground_parts(level_path_, game_, nmo_, {}, true);
-    }
-    return *parts_cache_;
-}
-
-const std::vector<FanField>& Solver::fans() {
-    if (!fans_cache_.has_value()) {
-        fans_cache_ = fan_fields(level_path_, game_, nmo_);
-    }
-    return *fans_cache_;
-}
-
-const std::map<std::string, BridgeSwitch>& Solver::bridge_switches() {
-    if (!switches_cache_.has_value()) {
-        switches_cache_ = btk::autoplay::bridge_switches(level_path_, nmo_);
-    }
-    return *switches_cache_;
-}
-
-const std::map<std::string, Pusher>& Solver::pushers() {
-    if (!pushers_cache_.has_value()) {
-        pushers_cache_ = module_pushers(level_path_, nmo_);
-    }
-    return *pushers_cache_;
-}
-
-const std::map<std::string, std::pair<double, double>>& Solver::stack_axes() {
-    if (!stack_axes_cache_.has_value()) {
-        stack_axes_cache_ = btk::autoplay::stack_axes(level_path_, nmo_);
-    }
-    return *stack_axes_cache_;
-}
-
 bool Solver::early_stop() {
     if (!early_stop_cache_.has_value()) {
-        early_stop_cache_ = btk::runtime::supports_steer_early_stop(nmo_);
+        early_stop_cache_ = btk::runtime::supports_steer_early_stop(level_.nmo());
     }
     return *early_stop_cache_;
-}
-
-const Terrain& Solver::ground() {
-    if (!ground_cache_.has_value()) {
-        ground_cache_ = build_ground(scene(), parts());
-    }
-    return *ground_cache_;
-}
-
-const std::shared_ptr<Ways>& Solver::static_ways() {
-    if (!static_ways_cache_) {
-        static_ways_cache_ = std::make_shared<Ways>(Ways::build(ground(), fans(), trafos()));
-    }
-    return static_ways_cache_;
-}
-
-const std::map<std::string, btk::core::Vec3d>& Solver::trafos() {
-    if (!trafos_cache_.has_value()) {
-        std::map<std::string, btk::core::Vec3d> out;
-        for (const auto& [name, at] : ground().marks) {
-            if (name.starts_with("P_Trafo_")) out[name] = at;
-        }
-        trafos_cache_ = std::move(out);
-    }
-    return *trafos_cache_;
-}
-
-const std::vector<MarkerInfo>& Solver::markers() {
-    if (!markers_cache_.has_value()) {
-        const auto& objs = scene();
-        std::vector<const btk::extract::SceneObject*> cps;
-        std::vector<const btk::extract::SceneObject*> ends;
-        for (const auto& obj : objs) {
-            if (obj.has_group("PC_Checkpoints") || obj.name.starts_with("PC_TwoFlames_")) {
-                cps.push_back(&obj);
-            }
-            if (obj.has_group("PE_Levelende") || obj.name.starts_with("PE_Balloon_")) {
-                ends.push_back(&obj);
-            }
-        }
-        std::sort(cps.begin(), cps.end(), [](const auto* a, const auto* b) { return a->name < b->name; });
-        if (ends.size() != 1) {
-            throw std::runtime_error("level requires a unique PE_Levelende finish marker");
-        }
-        std::vector<MarkerInfo> ms;
-        for (std::size_t i = 0; i < cps.size(); ++i) {
-            ms.push_back(MarkerInfo{cps[i]->name, "checkpoint", cps[i]->at, static_cast<int>(i + 1)});
-        }
-        ms.push_back(MarkerInfo{ends[0]->name, "finish", ends[0]->at, static_cast<int>(cps.size() + 1)});
-        markers_cache_ = std::move(ms);
-    }
-    return *markers_cache_;
-}
-
-const std::vector<std::string>& Solver::goals() {
-    if (!goals_cache_.has_value()) {
-        // Ensure ground is built and register markers in ground.marks
-        (void)ground();
-        std::vector<std::string> gs;
-        for (const auto& m : markers()) {
-            ground_cache_->marks[m.id] = m.target;
-            gs.push_back(m.id);
-        }
-        goals_cache_ = std::move(gs);
-    }
-    return *goals_cache_;
 }
 
 std::map<int, btk::extract::SceneObject> Solver::loose(const btk::runtime::State& state) {
@@ -529,7 +413,7 @@ bool Solver::needs_material_change(int sector, const std::shared_ptr<PoolSim>& s
 }
 
 std::shared_ptr<PoolSim> Solver::start_sim(int sector, std::string_view ball) {
-    return PoolSim::start(nmo_, game_, level_path_, work_, sector, ball, workers_);
+    return PoolSim::start(level_.nmo(), level_.game(), level_path(), work_, sector, ball, workers_);
 }
 
 std::optional<std::pair<double, double>> Solver::next_sector_dir(
@@ -566,7 +450,7 @@ std::optional<std::pair<double, double>> Solver::next_sector_dir(
 
 Solution Solver::solve(const SolveOptions& opts) {
     Solution sol;
-    sol.level_nmo = level_path_;
+    sol.level_nmo = level_path();
     sol.official_level = official_level_;
     if (opts.tries == 0) {
         sol.missed.push_back(opts.first);
@@ -2034,7 +1918,7 @@ btk::runtime::State Solver::replay(
     if (all.size() > sol.opening.size()) {
         cmds.assign(all.begin() + static_cast<std::ptrdiff_t>(sol.opening.size()), all.end());
     }
-    return replay_route(nmo_, game_, level_path_, work_ / "replay", first, start_ball(), cmds, states_out, physics_log);
+    return replay_route(level_.nmo(), level_.game(), level_path(), work_ / "replay", first, start_ball(), cmds, states_out, physics_log);
 }
 
 btk::runtime::State replay_route(

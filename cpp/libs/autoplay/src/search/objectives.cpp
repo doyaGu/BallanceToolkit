@@ -1,5 +1,6 @@
 #include "btk/autoplay/objectives.hpp"
 
+#include "btk/autoplay/actions.hpp"
 #include "btk/autoplay/space.hpp"
 #include "btk/autoplay/steer.hpp"
 #include "btk/runtime/bodies.hpp"
