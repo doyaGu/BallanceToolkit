@@ -19,13 +19,18 @@ set(search_headers explore level objectives seek seek_objectives)
 set(search_deps navigation simulation)
 set(search_layers core runtime extract)
 
-set(solver_sources solve solve_mechanisms solve_specials)
-set(solver_headers solve)
+set(solver_sources
+    goal_policy sector_policy solve solve_sectors solve_legs solve_transplant solve_portfolio detect_mechanisms
+    order_mechanisms mechanism_actions mechanism_search solve_mechanisms solve_surf
+    solve_helix solve_raft solve_chute solve_convoy solve_detail)
+set(solver_headers goal_policy sector_policy solve)
 set(solver_deps navigation simulation search)
 set(solver_layers core game runtime extract)
 
-set(refinement_sources refine)
-set(refinement_headers refine)
+set(refinement_sources
+    beam_policy refine_road refine refine_bridges refine_beam refine_drive refine_sectors refine_polish
+    refine_stretches refine_detail)
+set(refinement_headers beam_policy refine)
 set(refinement_deps navigation simulation)
 set(refinement_layers core runtime)
 

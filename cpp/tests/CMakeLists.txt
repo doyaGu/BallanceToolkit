@@ -4,6 +4,7 @@ add_executable(btk_tests
     test_phase2_runtime_extract.cpp
     test_phase3_autoplay_core.cpp
     test_phase4_autoplay_solver.cpp
+    test_autoplay_policy.cpp
     test_phase5_kit.cpp
     test_phase5_route_rooms_plan.cpp
     test_phase6_view_verify.cpp

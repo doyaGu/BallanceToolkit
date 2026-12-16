@@ -1,6 +1,7 @@
 #pragma once
 
 #include "btk/autoplay/book.hpp"
+#include "btk/autoplay/goal_policy.hpp"
 #include "btk/autoplay/guide.hpp"
 #include "btk/autoplay/level_analysis.hpp"
 #include "btk/autoplay/modules.hpp"
@@ -38,11 +39,6 @@ inline constexpr int kMaxRaceTries = 4500;
 inline constexpr std::array<double, 5> kGreeds = {2.5, 1.8, 3.5, 1.4, 5.0};
 inline constexpr int kRaces = 2;
 inline constexpr int kRaceGain = 15;
-inline constexpr int kPortfolioSlice = 400;
-inline constexpr int kRetryTries = 3 * kPortfolioSlice;
-inline constexpr int kLazySeedAt = 2 * kRetryTries;
-inline constexpr int kTerrainProbeTries = 2 * kRetryTries;
-inline constexpr int kWorldRetryAt = 3 * kRetryTries;
 inline constexpr double kRegularCostRatio = 3.0;
 inline constexpr int kSwitchTries = 8000;
 inline constexpr int kWeightTries = 2100;

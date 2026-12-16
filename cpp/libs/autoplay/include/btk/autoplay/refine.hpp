@@ -1,5 +1,6 @@
 #pragma once
 
+#include "btk/autoplay/beam_policy.hpp"
 #include "btk/autoplay/pool.hpp"
 #include "btk/autoplay/steer.hpp"
 #include "btk/core/types.hpp"
@@ -186,26 +187,6 @@ private:
         std::string cmd;
     };
 
-    struct ProbeScore {
-        bool reached = false;
-        double primary = 0.0;
-        double secondary = 0.0;
-        bool operator<(const ProbeScore& o) const noexcept {
-            if (reached != o.reached) return !reached && o.reached;
-            if (primary != o.primary) return primary < o.primary;
-            return secondary < o.secondary;
-        }
-        bool operator>(const ProbeScore& o) const noexcept { return o < *this; }
-    };
-
-    struct ScoredChoice {
-        ProbeScore score;
-        double offset = 0.0;
-        int branch_idx = 0;
-        int key_mask = 0;
-        btk::runtime::Probe probe;
-    };
-
     struct DriveLegResult {
         std::shared_ptr<PoolSim> sim;
         std::vector<std::string> commands;
@@ -254,7 +235,7 @@ private:
     std::string seen(double k, bool rush, double pace = kRefinePace, bool precision = false) const;
     std::string seam_road(double end_k, btk::core::Vec3d target_at, bool rush) const;
     std::optional<std::pair<double, double>> road_tangent(double k) const;
-    ProbeScore score_probe(
+    BeamProbeScore score_probe(
         const btk::runtime::Probe& probe,
         double k,
         double end_k,
@@ -283,14 +264,12 @@ private:
         double end_k,
         btk::core::Vec3d target_at,
         const std::vector<std::string>& rest) const;
-    std::vector<std::tuple<int, int, btk::runtime::Probe>> pick_beam_candidates(
-        const std::vector<ScoredChoice>& scored) const;
     static std::vector<Branch> advance_beam(
         std::vector<Branch>& branches,
         const std::vector<std::tuple<int, int, btk::runtime::Probe>>& picks,
         int step_hold,
         bool bump_handoff = false);
-    std::vector<ScoredChoice> score_branch_probes(
+    std::vector<BeamChoice> score_branch_probes(
         int bi,
         const Branch& branch,
         const std::vector<btk::runtime::Probe>& tries,
