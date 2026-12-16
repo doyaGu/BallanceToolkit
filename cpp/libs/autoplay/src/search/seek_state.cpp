@@ -105,6 +105,10 @@ void MovedSet::finalize() {
 
 std::size_t StateKeyHash::operator()(const StateKey& k) const noexcept {
     uint64_t h = k.moved.hash;
+    if (k.collected.hit) {
+        h = hash_mix(h, k.collected.hit);
+        for (auto plane : k.collected.pieces) h = hash_mix(h, plane);
+    }
     h = hash_mix(h, static_cast<uint64_t>(static_cast<uint32_t>(k.cx)));
     h = hash_mix(h, static_cast<uint64_t>(static_cast<uint32_t>(k.cy)));
     h = hash_mix(h, static_cast<uint64_t>(static_cast<uint32_t>(k.cz)));
@@ -118,6 +122,10 @@ std::size_t StateKeyHash::operator()(const StateKey& k) const noexcept {
 
 std::size_t SpotStateKeyHash::operator()(const SpotStateKey& k) const noexcept {
     uint64_t h = k.moved.hash;
+    if (k.collected.hit) {
+        h = hash_mix(h, k.collected.hit);
+        for (auto plane : k.collected.pieces) h = hash_mix(h, plane);
+    }
     h = hash_mix(h, static_cast<uint64_t>(static_cast<uint32_t>(k.sx)));
     h = hash_mix(h, static_cast<uint64_t>(static_cast<uint32_t>(k.sy)));
     h = hash_mix(h, static_cast<uint64_t>(static_cast<uint32_t>(k.sz)));
@@ -137,7 +145,8 @@ Seeker::Seeker(SeekerConfig cfg)
       seed_(cfg.seed),
       rng_(search_rng(cfg.seed)),
       mode_(cfg.mode),
-      pickups_(std::move(cfg.pickups)),
+      rewards_(std::move(cfg.rewards)),
+      target_(cfg.target),
       greed_(cfg.greed),
       turn_(cfg.turn),
       at_once_(cfg.at_once),
@@ -715,6 +724,7 @@ StateKey Seeker::make_cell(const btk::runtime::State& state) {
     k.cy = static_cast<int32_t>(std::floor(state.at.y / kSeekCellY));
     k.cz = static_cast<int32_t>(std::floor(state.at.z / kSeekCellXZ));
     k.ball_idx = static_cast<int8_t>(ball_to_lex(state.ball));
+    if (mode_ == TasMode::hr) k.collected = rewards_.mask(state);
     k.moved = moved(state);
     return k;
 }
@@ -725,6 +735,7 @@ SpotStateKey Seeker::make_spot(const btk::runtime::State& state) {
     k.sy = static_cast<int32_t>(std::floor(state.at.y / kSpotY));
     k.sz = static_cast<int32_t>(std::floor(state.at.z / kSpotXZ));
     k.ball_idx = static_cast<int8_t>(ball_to_lex(state.ball));
+    if (mode_ == TasMode::hr) k.collected = rewards_.mask(state);
     k.moved = moved(state);
     return k;
 }

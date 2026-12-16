@@ -163,6 +163,21 @@ State read_state(yyjson_val* doc) {
     st.deaths = static_cast<int>(btk::core::json_int(play, "deaths").value_or(0));
     st.checkpoints = static_cast<int>(btk::core::json_int(play, "checkpoints").value_or(0));
     st.finished = btk::core::json_bool(play, "finished").value_or(false);
+    if (auto* hits = yyjson_obj_get(play, "pickups"); yyjson_is_arr(hits)) {
+        auto& pickups = st.pickups.emplace();
+        size_t i, count;
+        yyjson_val* hit;
+        yyjson_arr_foreach(hits, i, count, hit) {
+            auto* life = yyjson_arr_get(hit, 3);
+            auto* pieces = yyjson_arr_get(hit, 4);
+            if (yyjson_arr_size(hit) != 5 || !yyjson_is_num(yyjson_arr_get(hit, 0)) ||
+                !yyjson_is_num(yyjson_arr_get(hit, 1)) || !yyjson_is_num(yyjson_arr_get(hit, 2)) ||
+                !yyjson_is_bool(life) || !yyjson_is_uint(pieces) ||
+                yyjson_get_uint(pieces) > (yyjson_get_bool(life) ? 0u : 6u))
+                throw std::runtime_error("invalid gameplay.pickups observation");
+            pickups.push_back({parse_vec3_arr(hit), yyjson_get_bool(life), static_cast<int>(yyjson_get_uint(pieces))});
+        }
+    }
     if (auto* energy = yyjson_obj_get(play, "energy")) {
         const auto clock = btk::core::json_num(energy, "elapsed_ms");
         const auto points = btk::core::json_int(energy, "points");

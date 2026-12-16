@@ -220,6 +220,11 @@ private:
         Fn&& search,
         std::optional<int> probe_tries = std::nullopt);
 
+    const RewardPlan& rewards();
+    std::unique_ptr<Attempt> collect_sector(int sector, const std::shared_ptr<PoolSim>& sim, int tries, int seeds);
+    std::unique_ptr<Attempt> follow_rewards(int sector, const std::shared_ptr<PoolSim>& sim,
+        const std::vector<Reward>& route, int tries, std::optional<int64_t> floor, int& spent, int& pruned);
+    std::optional<RewardPlan> reward_plan_;
     std::unique_ptr<Attempt> run_sector_attempt(
         int sector,
         const btk::runtime::State& there,
@@ -295,7 +300,8 @@ private:
         int n,
         bool retry = false,
         std::shared_ptr<Guide> custom_guide = nullptr,
-        std::optional<Objective> objective = std::nullopt);
+        std::optional<Objective> objective = std::nullopt,
+        uint64_t target = 0);
 
     bool direct_route_possible(
         int sector, const btk::runtime::State& there, const btk::runtime::State& start);

@@ -82,7 +82,7 @@ std::vector<SeekNode*> Seeker::take(int limit) {
         queue_.pop();
         SeekNode* node = item.node;
         if (!node->held || node->spent || taken_set.count(node)) continue;
-        if (racing_ && hopeless(node)) continue;
+        if ((racing_ || score_floor_) && hopeless(node)) continue;
         fit_guide(node);
         if (node->version != node->guide->version()) ask(node);
         if (worth(node) > item.worth + 1e-6) {
@@ -177,6 +177,7 @@ void Seeker::by_itself(SeekNode* parent, SeekNode* node) {
 }
 
 bool Seeker::arrived(const btk::runtime::State& state) const {
+    if (target_) return (rewards_.mask(state).hit & target_) != 0;
     if (objective_.has_value() && objective_reached(*objective_, state)) return true;
     if (state.finished) {
         return objective_.has_value() || base_->ball_allowed_at_goal(state.ball);
@@ -213,6 +214,11 @@ SeekNode* Seeker::end_attempt(
         }
     };
 
+    // A missed target cannot be reached after the active sector is unloaded.
+    if (target_ && (state.finished || state.checkpoints != root_->state.checkpoints)) {
+        drop_sim(attempt.sim);
+        return nullptr;
+    }
     if (state.deaths > root_->state.deaths) {
         learn(kDeathBlame, false, "lost", state.grounded.value_or(state.at));
         drop_sim(attempt.sim);
@@ -297,7 +303,16 @@ SeekNode* Seeker::end_attempt(
 
 bool Seeker::hopeless(SeekNode* node) {
     // The fastest arrival cannot bound future pickup rewards or paused time.
-    if (mode_ == TasMode::hr) return false;
+    if (mode_ == TasMode::hr) {
+        if (goal_pool_ != 1 || objective_) return false;
+        auto floor = score_floor_;
+        if (racing_ && best_ && !target_) floor = require_energy(best_->state).score();
+        if (!floor) return false;
+        const auto bound = rewards_.upper(node->state, root_->state.checkpoints + 1);
+        if (!bound || *bound >= *floor) return false;
+        ++pruned_;
+        return true;
+    }
     if (mode_ == TasMode::sr)
         return goal_pool_ == 1 && require_energy(node->state).elapsed_ms >= require_energy(best_->state).elapsed_ms;
     Guide& g = node->guide ? *node->guide : *guide_;

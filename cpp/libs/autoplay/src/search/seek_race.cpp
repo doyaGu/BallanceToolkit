@@ -27,6 +27,7 @@ SeekNode* Seeker::race(SeekNode* goal, int budget) {
     seeded_.clear();
     for (std::size_t i = 0; i + 1 < way.size(); ++i) seeded_.emplace_back(way[i], way[i + 1]);
 
+    const auto before_pruned = pruned_;
     racing_ = true;
     best_ = goal;
     if (goal_pool_ > 1) {
@@ -73,6 +74,8 @@ SeekNode* Seeker::race(SeekNode* goal, int budget) {
         "    race: " + std::to_string(nodes_.size()) + " states, nearest " + fmt_0f(nearest_l) +
         " left; best " + std::to_string(best_->state.frame - base_f) +
         " (the way found: " + std::to_string(goal->state.frame - base_f) + ")");
+    if (mode_ == TasMode::hr)
+        log_msg("    HR race pruned " + std::to_string(pruned_ - before_pruned));
     return best_;
 }
 

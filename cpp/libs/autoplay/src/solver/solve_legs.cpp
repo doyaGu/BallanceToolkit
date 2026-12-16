@@ -150,6 +150,9 @@ std::unique_ptr<Attempt> Solver::run_sector_attempt(
     int again,
     bool at_checkpoint) {
     if (again == 0) {
+        if (mode_ == TasMode::hr && sim->state().pickups) {
+            if (auto planned = collect_sector(sector, sim, tries, seeds)) return planned;
+        }
         return portfolio(sector, there, sim, tries, std::max(1, seeds), at_checkpoint);
     }
     auto att = std::make_unique<Attempt>();

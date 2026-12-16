@@ -14,13 +14,13 @@ set(simulation_deps navigation)
 set(simulation_layers core runtime)
 
 set(search_sources
-    explore level objectives seek seek_actions seek_objectives seek_race seek_state seek_tree)
-set(search_headers explore level objectives seek seek_objectives tas)
+    explore level objectives rewards seek seek_actions seek_objectives seek_race seek_state seek_tree)
+set(search_headers explore level objectives rewards seek seek_objectives tas)
 set(search_deps navigation simulation)
 set(search_layers core runtime extract)
 
 set(solver_sources
-    goal_policy sector_policy solve solve_sectors solve_legs solve_transplant solve_portfolio detect_mechanisms
+    goal_policy sector_policy solve solve_rewards solve_sectors solve_legs solve_transplant solve_portfolio detect_mechanisms
     order_mechanisms mechanism_actions mechanism_search solve_mechanisms solve_surf
     solve_helix solve_raft solve_chute solve_convoy solve_detail)
 set(solver_headers goal_policy sector_policy solve)

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "btk/autoplay/guide.hpp"
+#include "btk/autoplay/rewards.hpp"
 #include "btk/autoplay/modules.hpp"
 #include "btk/autoplay/pool.hpp"
 #include "btk/autoplay/seek_objectives.hpp"
@@ -156,6 +157,7 @@ struct StateKey {
     uint8_t slot_tag = 0; // 0=plain, 1=base, 2=fast, 3..6=race band 0..3
     std::vector<std::pair<int, int8_t>> phase;
 
+    RewardMask collected{};
     bool is_fast_slot() const noexcept { return slot_tag == 2; }
     bool operator==(const StateKey&) const noexcept = default;
 };
@@ -171,6 +173,7 @@ struct SpotStateKey {
     int8_t ball_idx = -1;
     MovedSet moved;
 
+    RewardMask collected{};
     bool operator==(const SpotStateKey&) const noexcept = default;
 };
 
@@ -241,7 +244,8 @@ struct SeekerConfig {
     bool early_stop = false;
     int plateau_tries = 0;
     TasMode mode = TasMode::frames;
-    std::vector<btk::core::Vec3d> pickups;
+    RewardPlan rewards;
+    uint64_t target = 0;
 };
 
 /// Steering and coast commands for an uninterrupted, straight guarded rail.
@@ -301,6 +305,8 @@ public:
     const std::optional<Objective>& objective() const noexcept { return objective_; }
     void set_objective(std::optional<Objective> obj) { objective_ = std::move(obj); }
     void set_plateau_tries(int p) noexcept { plateau_tries_ = p; }
+    void set_score_floor(int64_t score) noexcept { score_floor_ = score; }
+    int pruned() const noexcept { return pruned_; }
     void set_goal_pool(int gp) noexcept { goal_pool_ = gp; }
     bool has_queue() const noexcept { return !queue_.empty(); }
     int seed() const noexcept { return seed_; }
@@ -492,7 +498,10 @@ private:
     int seed_ = 1;
     std::mt19937 rng_;
     TasMode mode_;
-    std::vector<btk::core::Vec3d> pickups_;
+    RewardPlan rewards_;
+    uint64_t target_;
+    int pruned_ = 0;
+    std::optional<int64_t> score_floor_;
     double greed_ = kDefaultGreed;
     int turn_ = kDefaultTurn;
     int at_once_ = kDefaultAtOnce;

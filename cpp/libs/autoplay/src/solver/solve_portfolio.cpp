@@ -75,7 +75,7 @@ std::unique_ptr<Seeker> Solver::make_seeker(
     int n,
     bool retry,
     std::shared_ptr<Guide> custom_guide,
-    std::optional<Objective> objective) {
+    std::optional<Objective> objective, uint64_t target) {
     sim->rebase();
     auto parts_map = loose(there);
     auto [restless, oscs] = idle_motion(sector, there, sim);
@@ -86,10 +86,8 @@ std::unique_ptr<Seeker> Solver::make_seeker(
     cfg.seed = n + 1;
     cfg.mode = mode_;
     if (mode_ == TasMode::hr && !objective) {
-        for (const auto& [name, pos] : ground().marks) {
-            if (name.starts_with("P_Extra_Point") || name.starts_with("P_Extra_Life"))
-                cfg.pickups.push_back(pos);
-        }
+        cfg.rewards = rewards();
+        cfg.target = target;
     }
     cfg.bodies = there.bodies();
     cfg.turns = there.turns();

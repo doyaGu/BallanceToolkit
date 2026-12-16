@@ -31,6 +31,12 @@ struct BodyState {
 
 using BodyAxes = std::array<double, 9>;
 
+struct Pickup {
+    btk::core::Vec3d at;
+    bool life;
+    int pieces;
+};
+
 struct Energy {
     double elapsed_ms;
     int points;
@@ -55,6 +61,8 @@ struct State {
     std::optional<std::array<double, 4>> camera;
     int keys = 0;
     std::optional<Energy> energy;
+    // Absent on old hosts or when the host cannot identify every pickup.
+    std::optional<std::vector<Pickup>> pickups;
 
     // Raw JSON string for lazy bodies/turns decoding and fast non-ball identity hashing.
     std::optional<std::string> raw_bodies;

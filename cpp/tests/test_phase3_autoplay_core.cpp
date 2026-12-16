@@ -7,6 +7,7 @@
 #include "btk/autoplay/guide.hpp"
 #include "btk/autoplay/modules.hpp"
 #include "btk/autoplay/regions.hpp"
+#include "btk/autoplay/rewards.hpp"
 #include "btk/autoplay/seek.hpp"
 #include "btk/autoplay/space.hpp"
 #include "btk/autoplay/steer.hpp"
@@ -19,6 +20,7 @@
 #include <cstdlib>
 #include <filesystem>
 #include <limits>
+#include <unordered_set>
 
 using Catch::Approx;
 
@@ -378,6 +380,8 @@ TEST_CASE("Checkpoint siblings retain independent replies through pruning", "[ph
         btk::core::Nmo nmo{std::string(cli)};
         nmo.observe_energy = true;
         auto root = PoolSim::start(nmo, game, level, work, 1, "Wood", 2);
+        REQUIRE(root->state().pickups);
+        CHECK(root->state().pickups->empty());
         const auto start = root->state().energy;
         REQUIRE(start);
         auto a = root->fork();
@@ -452,4 +456,55 @@ TEST_CASE("Discarding a branch releases its checkpoint exactly once", "[phase3][
     CHECK(pool->live_branches() == 0);
     CHECK(handle->references == 1);
     CHECK(pool->closed());
+}
+
+TEST_CASE("HR plans through sector rewards and bounds only proven income", "[phase3][autoplay][tas]") {
+    using namespace btk::autoplay;
+    std::vector<btk::extract::SceneObject> scene(3);
+    scene[0].name = "P_Extra_Point_01";
+    scene[0].at = {9, 0, 0};
+    scene[1].name = "P_Extra_Life_01";
+    scene[1].at = {2, 0, 0};
+    scene[2].name = "P_Extra_Point_02";
+    scene[2].at = {1, 0, 0};
+    for (auto& obj : scene) obj.groups = {"Sector_01"};
+    scene[2].groups = {"Sector_02"};
+    const auto plan = RewardPlan::from_scene(scene);
+    auto state = btk::runtime::read_state(std::string_view{R"({"gameplay":{"pickups":[],
+        "energy":{"points":1000,"lives":3,"life_bonus":200,"elapsed_ms":0}}})"});
+    const auto route = plan.order(1, state, {10, 0, 0});
+    REQUIRE(route.size() == 2);
+    CHECK(route.front().life);
+    CHECK(plan.upper(state, 1) == 2020);
+    state.pickups->push_back({scene[0].at, false, 2});
+    state.energy->points += 140;
+    const auto partial = plan.mask(state);
+    CHECK(partial.hit == 1);
+    CHECK(plan.upper(state, 1) == 2020);
+    state.pickups->front().pieces = 6;
+    state.energy->points += 80;
+    StateKey a, b;
+    a.collected = partial;
+    b.collected = plan.mask(state);
+    CHECK(a != b);
+    std::unordered_set<StateKey, StateKeyHash> visited{a, b};
+    CHECK(visited.size() == 2);
+    CHECK(plan.upper(state, 1) == 2020);
+    state.pickups->push_back({scene[1].at, true, 0});
+    ++state.energy->lives;
+    CHECK(plan.order(1, state, {10, 0, 0}).empty());
+    CHECK(plan.upper(state, 1) == 2020);
+    CHECK_FALSE(plan.upper(state, 2));
+    ++state.checkpoints;
+    CHECK(plan.upper(state, 2) == 2240);
+    state.pickups->front().at.x = 100;
+    CHECK_FALSE(plan.upper(state, 2));
+    state.pickups.reset();
+    CHECK_FALSE(plan.upper(state, 2));
+    scene[0].groups.push_back("Sector_02");
+    CHECK_FALSE(RewardPlan::from_scene(scene).complete);
+    const auto life = scene[1];
+    scene.assign(65, life);
+    CHECK_FALSE(RewardPlan::from_scene(scene).complete);
+    CHECK_THROWS(btk::runtime::read_state(std::string_view{R"({"gameplay":{"pickups":[[2,0,0,false,7]]}})"}));
 }

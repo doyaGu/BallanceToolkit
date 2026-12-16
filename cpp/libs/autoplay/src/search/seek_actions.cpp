@@ -738,8 +738,10 @@ std::vector<Seeker::OptionRec> Seeker::options(SeekNode* node) {
     std::vector<OptionRec> found;
     // Propose short collection detours. Only the simulated Energy change
     // counts: a marker may already be collected or on another floor.
-    if (node->rounds == 0 && !pickups_.empty()) {
-        for (const auto& pos : pickups_) {
+    if (node->rounds == 0 && !rewards_.items.empty()) {
+        for (const auto& reward : rewards_.items) {
+            if ((target_ && reward.bit != target_) || (node->key.collected.hit & reward.bit)) continue;
+            const auto& pos = reward.at;
             const double dist = std::hypot(pos.x - state.at.x, pos.z - state.at.z);
             if (dist < 2.0 || dist > 24.0 || std::abs(pos.y - state.at.y) > 5.0) continue;
             const auto target = fmt_2f(pos.x) + "," + fmt_2f(pos.z);

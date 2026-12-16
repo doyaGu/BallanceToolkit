@@ -1,0 +1,131 @@
+#include "btk/autoplay/rewards.hpp"
+
+#include <algorithm>
+#include <charconv>
+#include <cmath>
+#include <limits>
+
+namespace btk::autoplay {
+
+using btk::core::Vec3d;
+
+namespace {
+double distance(Vec3d a, Vec3d b) {
+    return std::hypot(a.x - b.x, a.y - b.y, a.z - b.z);
+}
+} // namespace
+
+RewardPlan RewardPlan::from_scene(const std::vector<btk::extract::SceneObject>& scene) {
+    RewardPlan plan;
+    for (const auto& obj : scene) {
+        const bool life = obj.name.starts_with("P_Extra_Life");
+        if (!life && !obj.name.starts_with("P_Extra_Point")) continue;
+        int sector = 0;
+        for (const auto& group : obj.groups) {
+            if (!group.starts_with("Sector_")) continue;
+            if (sector != 0) plan.complete = false;
+            const auto end = group.data() + group.size();
+            const auto result = std::from_chars(group.data() + 7, end, sector);
+            if (result.ec != std::errc{} || result.ptr != end) sector = 0;
+            if (sector <= 0) plan.complete = false;
+        }
+        if (sector <= 0 || plan.items.size() >= 64) plan.complete = false;
+        const auto bit = plan.items.size() < 64 ? uint64_t{1} << plan.items.size() : 0;
+        plan.items.push_back({obj.at, sector, life, bit});
+    }
+    return plan;
+}
+
+RewardMask RewardPlan::mask(const runtime::State& state) const {
+    RewardMask result;
+    if (!complete || !state.pickups) return result;
+    for (const auto& hit : *state.pickups) {
+        uint64_t bit = 0;
+        for (const auto& r : items) {
+            if (r.life != hit.life || distance(r.at, hit.at) > 0.1) continue;
+            if (bit) return {};
+            bit = r.bit;
+        }
+        if (!bit || (result.hit & bit)) return {};
+        result.hit |= bit;
+        for (unsigned i = 0; i < result.pieces.size(); ++i)
+            if (hit.pieces & (1 << i)) result.pieces[i] |= bit;
+    }
+    result.valid = true;
+    return result;
+}
+
+std::optional<int64_t> RewardPlan::upper(const runtime::State& state, int sector) const {
+    if (!state.energy || state.deaths || state.checkpoints != sector - 1) return std::nullopt;
+    const auto got = mask(state);
+    if (!got.valid) return std::nullopt;
+    // A sector stops at checkpoint activation. Assume free movement and
+    // every outstanding follower paid out, even if already out of reach.
+    // A single Pieces message may cover simultaneous payments, so this can
+    // overestimate remaining income. Never infer the actual score from hits.
+    auto score = state.energy->score();
+    for (const auto& r : items) {
+        if (r.sector != sector) continue;
+        if (!(got.hit & r.bit)) score += r.life ? state.energy->life_bonus : 220;
+    }
+    for (const auto& hit : *state.pickups)
+        if (!hit.life) score += 20 * (6 - hit.pieces);
+    return score;
+}
+
+std::vector<Reward> RewardPlan::order(int sector, const runtime::State& start, Vec3d exit) const {
+    const auto got = mask(start);
+    if (!got.valid) return {};
+    std::vector<Reward> todo;
+    for (const auto& r : items)
+        if (r.sector == sector && !(got.hit & r.bit)) todo.push_back(r);
+    const auto n = todo.size();
+    if (n < 2) return todo;
+    // Checkpoints impose the inter-sector order. Minimize the complete
+    // start -> pickups -> exit polyline within each sector. Distances guide
+    // expansion only and are never used as an admissible time bound.
+    if (n > 14) {
+        Vec3d at = start.at;
+        for (auto i = todo.begin(); i != todo.end(); ++i) {
+            std::iter_swap(i, std::min_element(i, todo.end(), [&](const Reward& a, const Reward& b) {
+                return distance(at, a.at) < distance(at, b.at);
+            }));
+            at = i->at;
+        }
+        return todo;
+    }
+    struct Path { double cost = std::numeric_limits<double>::infinity(); size_t prev = 0; };
+    const size_t count = size_t{1} << n;
+    std::vector<Path> dp(count * n);
+    for (size_t i = 0; i < n; ++i)
+        dp[(size_t{1} << i) * n + i].cost = distance(start.at, todo[i].at);
+    for (size_t set = 1; set < count; ++set) {
+        for (size_t i = 0; i < n; ++i) {
+            if (!(set & (size_t{1} << i))) continue;
+            for (size_t j = 0; j < n; ++j) {
+                const size_t next = set | (size_t{1} << j);
+                if (next == set) continue;
+                auto& path = dp[next * n + j];
+                const auto cost = dp[set * n + i].cost + distance(todo[i].at, todo[j].at);
+                if (cost < path.cost) path = {cost, i};
+            }
+        }
+    }
+    size_t set = count - 1;
+    Path best;
+    for (size_t i = 0; i < n; ++i) {
+        const auto cost = dp[set * n + i].cost + distance(todo[i].at, exit);
+        if (cost < best.cost) best = {cost, i};
+    }
+    std::vector<Reward> route;
+    while (set) {
+        const auto i = best.prev;
+        route.push_back(todo[i]);
+        best = dp[set * n + i];
+        set ^= size_t{1} << i;
+    }
+    std::reverse(route.begin(), route.end());
+    return route;
+}
+
+} // namespace btk::autoplay
