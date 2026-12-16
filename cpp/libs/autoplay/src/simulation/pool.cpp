@@ -572,30 +572,19 @@ std::vector<SimPool::WaitSimResult> SimPool::wait_sims(
 }
 
 void SimPool::close_many(const std::vector<std::shared_ptr<PoolSim>>& sims, bool defer) {
-    std::vector<std::pair<std::optional<int64_t>, std::shared_ptr<PoolHandle>>> closing;
-    for (const auto& sim : sims) {
-        if (!sim || sim->closed_) continue;
-        sim->closed_ = true;
-        auto job = sim->job_;
-        auto handle = std::move(sim->handle_);
-        sim->job_.reset();
-        sim->replies_.clear();
-        sim->queued_.clear();
-        closing.emplace_back(job, std::move(handle));
-    }
-    if (closing.empty()) return;
-
-    const bool defer_rel = defer && (branches_ > static_cast<int>(closing.size()));
     std::vector<std::shared_ptr<PoolHandle>> handles;
-    handles.reserve(closing.size());
-    for (auto& [job, handle] : closing) {
-        if (job.has_value() && !broken_) {
-            try { request_cancel(*job); } catch (...) { broken_ = true; }
-        }
-        handles.push_back(std::move(handle));
+    handles.reserve(sims.size());
+    for (const auto& sim : sims) {
+        if (sim && !sim->closed_) handles.push_back(sim->detach());
     }
-    try { release_many(handles, defer_rel); } catch (...) { broken_ = true; }
-    branches_ -= static_cast<int>(closing.size());
+    const auto count = static_cast<int>(handles.size());
+    if (count == 0) return;
+    try { release_many(handles, defer && branches_ > count); } catch (...) { broken_ = true; }
+    retire_branches(count);
+}
+
+void SimPool::retire_branches(int count) noexcept {
+    branches_ -= count;
     if (branches_ <= 0 && !retain_for_stats_) {
         try { close(); } catch (...) {}
     }
@@ -1157,8 +1146,23 @@ std::vector<btk::runtime::Probe> PoolSim::probe(
     return pool_->probe_many({SimPool::ProbeRequest{shared_from_this(), hold, after, keys, points}})[0];
 }
 
+std::shared_ptr<PoolHandle> PoolSim::detach() noexcept {
+    closed_ = true;
+    replies_.clear();
+    queued_.clear();
+    if (job_ && !pool_->broken_) {
+        try { pool_->request_cancel(*job_); } catch (...) { pool_->broken_ = true; }
+    }
+    job_.reset();
+    return std::move(handle_);
+}
+
 void PoolSim::close() {
-    pool_->close_many({shared_from_this()});
+    // The last owner may already be gone when the destructor closes a branch.
+    if (closed_) return;
+    auto handle = detach();
+    try { pool_->release_handle(handle); } catch (...) { pool_->broken_ = true; }
+    pool_->retire_branches(1);
 }
 
 } // namespace btk::autoplay

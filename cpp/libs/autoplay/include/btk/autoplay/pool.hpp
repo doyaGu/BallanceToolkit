@@ -125,6 +125,7 @@ public:
 
 private:
     friend class PoolSim;
+    void retire_branches(int count) noexcept;
     int64_t next_seq() noexcept { return ++sequence_; }
     void ensure_ok(const Reply& reply, std::string_view op_name);
 
@@ -235,6 +236,7 @@ public:
 
 private:
     friend class SimPool;
+    std::shared_ptr<PoolHandle> detach() noexcept;
     void accept(int64_t node, btk::runtime::State st);
     void finish_job();
     void submit_next();

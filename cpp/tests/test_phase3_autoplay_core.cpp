@@ -278,20 +278,62 @@ TEST_CASE("Checkpoint siblings retain independent replies through pruning", "[ph
         fs::path dir;
         ~Cleanup() { std::error_code ec; fs::remove_all(dir, ec); }
     } cleanup{work};
-    auto root = PoolSim::start(btk::core::Nmo(std::string(cli)), game, level, work, 1, "Wood", 1);
-    const auto start = root->state().frame;
-    CHECK(root->try_fork_tree({"step 2 0"}).empty());
-    auto children = root->try_fork_tree({"step 5 1", "step 2 0", "step 5 1"});
-    REQUIRE(children.size() == 3);
-    for (auto& child : children) CHECK(child->waiting() == 1);
-    CHECK(children[0]->receive().frame == start + 5);
-    children[0]->close();
-    CHECK(children[1]->receive().frame == start + 2);
-    CHECK(children[2]->receive().frame == start + 5);
-    CHECK(children[2]->step(3).frame == start + 8);
-    CHECK(root->state().frame == start);
-    CHECK(children[1]->state().frame == start + 2);
-    root->pool()->close_many(children);
-    CHECK(root->step(1).frame == start + 1);
-    CHECK_FALSE(root->pool()->broken());
+    SECTION("An abandoned worker job does not keep its parent alive") {
+        auto root = PoolSim::start(btk::core::Nmo(std::string(cli)), game, level, work, 1, "Wood", 4);
+        auto pool = root->pool();
+        const int start = root->state().frame;
+        {
+            auto child = root->fork();
+            child->send_step(5, 1);
+            child->send_step(2, 0);
+            REQUIRE(child->has_job());
+            REQUIRE(child->has_queued());
+        }
+        CHECK(pool->live_branches() == 1);
+        CHECK(root->step(1).frame == start + 1);
+        CHECK_FALSE(pool->broken());
+        root.reset();
+        CHECK(pool->live_branches() == 0);
+        CHECK(pool->closed());
+        return;
+    }
+    SECTION("Tree siblings can be consumed and closed in any order") {
+        auto root = PoolSim::start(btk::core::Nmo(std::string(cli)), game, level, work, 1, "Wood", 1);
+        const auto start = root->state().frame;
+        CHECK(root->try_fork_tree({"step 2 0"}).empty());
+        auto children = root->try_fork_tree({"step 5 1", "step 2 0", "step 5 1"});
+        REQUIRE(children.size() == 3);
+        for (auto& child : children) CHECK(child->waiting() == 1);
+        CHECK(children[0]->receive().frame == start + 5);
+        children[0]->close();
+        CHECK(children[1]->receive().frame == start + 2);
+        CHECK(children[2]->receive().frame == start + 5);
+        CHECK(children[2]->step(3).frame == start + 8);
+        CHECK(root->state().frame == start);
+        CHECK(children[1]->state().frame == start + 2);
+        root->pool()->close_many(children);
+        CHECK(root->pool()->live_branches() == 1);
+        CHECK(root->step(1).frame == start + 1);
+        CHECK_FALSE(root->pool()->broken());
+    }
+}
+
+TEST_CASE("Discarding a branch releases its checkpoint exactly once", "[phase3][autoplay][pool]") {
+    using namespace btk::autoplay;
+    auto pool = std::make_shared<SimPool>(btk::core::PipeProcess{}, 1);
+    // One external owner keeps the handle live without requiring a backend.
+    auto handle = std::make_shared<PoolHandle>(PoolHandle{42, 2});
+    auto root = std::make_shared<PoolSim>(pool, btk::runtime::State{}, handle);
+    {
+        auto child = root->fork();
+        REQUIRE(pool->live_branches() == 2);
+        REQUIRE(handle->references == 3);
+    }
+    CHECK(pool->live_branches() == 1);
+    CHECK(handle->references == 2);
+    root->close();
+    root.reset();
+    CHECK(pool->live_branches() == 0);
+    CHECK(handle->references == 1);
+    CHECK(pool->closed());
 }
