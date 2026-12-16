@@ -23,6 +23,7 @@ namespace btk::verify {
 struct CompiledScenario {
     std::string id;
     std::string mechanism;
+    std::string kind;
     std::string ball;      // Wood | Stone | Paper
     std::string expect;    // complete | blocked | recover
     std::string start;     // probe | checkpoint
@@ -32,7 +33,26 @@ struct CompiledScenario {
     std::vector<std::array<double, 2>> steering_xz;
     std::vector<std::string> condition_descriptions;
     std::string guard_description;
+    btk::core::Vec3d origin{};
+    double yaw = 0;
+    struct Frame {
+        btk::core::Vec3d origin;
+        double yaw;
+        std::string kind;
+    };
+    std::map<std::string,Frame> mechanisms;
+    struct Landing {
+        btk::core::Vec3d departure, target;
+        double radius;
+    };
+    std::optional<Landing> landing;
+    bool resolved = false;
 };
+
+/// Run reference steering and replay the same key transitions on the authored grid.
+bool verify_tolerance(const std::filesystem::path& source, const std::filesystem::path& spec,
+                      const std::filesystem::path& out, const btk::core::Nmo& nmo,
+                      const std::filesystem::path& game, const std::optional<std::string>& selected);
 
 struct ScenarioCaseReport {
     std::string id;
@@ -57,6 +77,10 @@ struct ScenarioSuiteReport {
 std::vector<CompiledScenario> compile_scenarios(
     yyjson_val* spec_root,
     const btk::route::RouteLayout& layout);
+
+ScenarioSuiteReport run_compiled_scenarios(const std::filesystem::path& source,
+    const std::filesystem::path& out, const btk::core::Nmo& nmo, const std::filesystem::path& game,
+    const btk::route::RouteLayout& layout, const std::vector<CompiledScenario>& cases);
 
 /// Replays authored gameplay scenarios against a built project folder and writes `<out>/scenarios.json`.
 ScenarioSuiteReport run_scenario_suite(
@@ -221,6 +245,7 @@ struct PoolWidthRun {
     int workers = 1;
     PoolSearchOutcome outcome;
     std::vector<std::vector<int>> completion_barriers;
+    std::string before, after;
     int migrations_requested = 0;
     int replay_frame = 0;
     std::string replay_digest;

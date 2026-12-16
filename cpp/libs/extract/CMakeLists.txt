@@ -1,6 +1,7 @@
 add_library(btk_extract ${BTK_LIB_TYPE}
     src/check.cpp
     src/elements.cpp
+    src/resource_cuts.cpp
     src/layer.cpp
     src/materials.cpp
     src/motion.cpp

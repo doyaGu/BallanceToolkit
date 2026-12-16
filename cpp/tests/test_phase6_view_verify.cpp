@@ -100,6 +100,12 @@ TEST_CASE("view::Canvas PNG round-trip, software 3D render, and GLB diagnostic e
     const auto web = build_web_scene(scene);
     CHECK(web.triangle_count == 4);
     CHECK(web.meta_json.find("\"format\":1") != std::string::npos);
+    const auto meta = btk::core::JsonDoc::parse(web.meta_json);
+    auto* material = yyjson_arr_get(yyjson_obj_get(meta.root(), "batches"),0);
+    CHECK(yyjson_arr_size(yyjson_obj_get(material,"diffuse"))==4);
+    CHECK(yyjson_arr_size(yyjson_obj_get(material,"emissive"))==3);
+    CHECK(yyjson_arr_size(yyjson_obj_get(material,"specular"))==3);
+    CHECK(yyjson_is_num(yyjson_obj_get(material,"power")));
     CHECK(web.bin_bytes.size() == 4 * (9 + 9 + 6) * sizeof(float));
 
     // overlays: trace_overlays, occlusion_overlays, mechanism_labels, draw_overlays
@@ -286,10 +292,19 @@ TEST_CASE("verify::geometry, 4-way camera, shadow differential, compare changes,
     // Tolerance 4-axis grid & Ballanced milestone classifier
     const auto tgrid = sample_tolerance_grid({-5.0, 5.0}, {-1.0, 1.0}, {-2, 2}, {0, 10}, false);
     CHECK(tgrid.size() == 8);
-    const auto cls = classify_ballanced_log(
-        "probe_ready\nlevel_menu\nmap_requested\nmap_loaded\nlevel_started\ncontrol_enabled\nmenus_closed\nball_active\n", 0);
+    const std::string events =
+        "[ToolkitProbe] probe-ready\n[ToolkitProbe] activated Menu_Main Start\n"
+        "[ToolkitProbe] map-command 0 0\nCustom map load #1 completed: Maps/Toolkit.nmo (level 2)\n"
+        "On Message StartLevel\nOn Message BallNavActive\n[ToolkitProbe] menus-closed\n"
+        "[ToolkitProbe] active-ball Ball_Wood\n";
+    const auto cls = classify_ballanced_log(events, 0);
     CHECK(cls.status == "review");
+    CHECK(cls.active_ball == "Ball_Wood");
     CHECK(cls.milestones.size() == 8);
+    CHECK(classify_ballanced_log(events, 1).status == "failed");
+    CHECK(classify_ballanced_log(events + "[BML/ERROR] failed\n", 0).status == "failed");
+    CHECK(classify_ballanced_log(events.substr(events.find('\n')) + "[ToolkitProbe] probe-ready\n", 0).status == "failed");
+    CHECK(classify_ballanced_log("probe_ready\nlevel_menu\nmap_requested\nmap_loaded\nlevel_started\ncontrol_enabled\nmenus_closed\nball_active\n", 0).status == "failed");
 
     std::filesystem::remove_all(tmp, ec);
 }

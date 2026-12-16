@@ -1,0 +1,132 @@
+{
+  "schema_version": 1,
+  "geometry": {
+    "tile": 7.5,
+    "wall_thickness": 0.5,
+    "wall_height": 6.0,
+    "floor_depth": 5.0,
+    "lintel_bottom": 4.45,
+    "lintel_top": 6.5,
+    "box_size": 5.0,
+    "pit_width": 6.2,
+    "pit_depth": 5.08,
+    "pit_well_len": 6.8,
+    "pit_slot_len": 6.8,
+    "deck_height": 12.0,
+    "stopper_thickness": 0.3,
+    "stopper_y_bottom": 0.1,
+    "stopper_y_top": 4.5,
+    "default_push_balls": ["Wood", "Stone"]
+  },
+  "links": {
+    "open": {
+      "directed": false,
+      "opens_u": true,
+      "opens_v": true,
+      "sets_can_fall": false,
+      "is_open_passage": true,
+      "free_ball_passable": true,
+      "box_passable": true,
+      "edge_kind": "open"
+    },
+    "lintel": {
+      "directed": false,
+      "opens_u": true,
+      "opens_v": true,
+      "adds_lintel": true,
+      "sets_can_fall": false,
+      "is_open_passage": true,
+      "free_ball_passable": true,
+      "box_passable": false,
+      "edge_kind": "open"
+    },
+    "plates": {
+      "directed": false,
+      "opens_u": true,
+      "opens_v": true,
+      "sets_can_fall": true,
+      "edge_kind": "plates",
+      "module": "P_Modul_29",
+      "corridor_width": 5.0
+    },
+    "paper_slabs": {
+      "directed": false,
+      "opens_u": true,
+      "opens_v": true,
+      "sets_can_fall": true,
+      "edge_kind": "paper_slabs",
+      "module": "P_Modul_41",
+      "corridor_width": 5.0
+    },
+    "paper_lift": {
+      "directed": true,
+      "opens_u": false,
+      "opens_v": true,
+      "creates_fan_hole": true,
+      "sets_can_fall": false,
+      "edge_kind": "paper_lift",
+      "module": "P_Modul_18",
+      "corridor_width": 6.5
+    },
+    "drawbridge": {
+      "directed": false,
+      "opens_u": true,
+      "opens_v": true,
+      "sets_can_fall": true,
+      "is_latch_bridge": true,
+      "free_ball_passable": true,
+      "requires_latch": true,
+      "edge_kind": "drawbridge",
+      "module": "P_Modul_25",
+      "span": 20.0,
+      "corridor_width": 5.0
+    },
+    "switch_bridge": {
+      "directed": false,
+      "opens_u": true,
+      "opens_v": true,
+      "sets_can_fall": true,
+      "is_latch_bridge": true,
+      "free_ball_passable": true,
+      "requires_latch": true,
+      "edge_kind": "switch_bridge",
+      "module": "P_Modul_37",
+      "corridor_width": 5.0
+    },
+    "box_pit": {
+      "directed": false,
+      "opens_u": true,
+      "opens_v": true,
+      "sets_can_fall": true,
+      "free_ball_passable": true,
+      "requires_pit": true,
+      "edge_kind": "box_pit"
+    },
+    "drop": {
+      "directed": true,
+      "opens_u": true,
+      "opens_v": false,
+      "sets_can_fall": false,
+      "edge_kind": "drop",
+      "corridor_width": 5.6
+    }
+  },
+  "chutes": {
+    "ball": {
+      "wall_thickness": 0.45,
+      "sh_along": 2.65,
+      "sh_far": 3.55,
+      "sh_cross": 2.8,
+      "top_height": 4.5,
+      "entity_kind": "free_ball"
+    },
+    "box": {
+      "wall_thickness": 0.45,
+      "sh_along": 2.65,
+      "sh_far": 3.55,
+      "sh_cross": 2.8,
+      "top_height": 4.5,
+      "entity_kind": "box"
+    }
+  }
+}

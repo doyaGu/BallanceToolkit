@@ -1,3 +1,5 @@
+#include "btk/runtime/harness.hpp"
+#include "btk/runtime/control.hpp"
 #include "btk/verify/suites.hpp"
 
 #include "btk/core/process.hpp"
@@ -59,8 +61,9 @@ PlayRunResult read_play_run(
     res.total_frames = frames;
 
     std::vector<int> all_falls;
-    if (std::filesystem::is_regular_file(folder / "run.log")) {
-        std::ifstream in(folder / "run.log");
+    const auto log = folder / (std::filesystem::is_regular_file(folder / "run.log") ? "run.log" : "runtime.log");
+    if (std::filesystem::is_regular_file(log)) {
+        std::ifstream in(log);
         std::string line;
         std::regex ev_re(R"(^\[(\d+)\]\s+.+?#\d+\s+sends\s+\"([^\"]+)\"\s+to\s+All_Gameplay)");
         std::smatch m;
@@ -117,7 +120,7 @@ PlayRunResult run_headless_play(
     const std::filesystem::path& game_dir,
     int sector) {
     // Pack manifest.json -> level.nmo if needed
-    std::filesystem::path level_nmo = folder / "level.nmo";
+    std::filesystem::path level_nmo = folder / "Level_01.NMO";
     if (std::filesystem::is_regular_file(folder / "manifest.json")) {
         btk::core::pack_project_release(folder, level_nmo, nmo);
     }
@@ -134,7 +137,7 @@ PlayRunResult run_headless_play(
                 if (i > 0) os << ";";
                 os << yyjson_get_num(yyjson_arr_get(pt, 0)) << "," << yyjson_get_num(yyjson_arr_get(pt, 1));
             }
-            steer_arg = os.str() + "@370";
+            steer_arg = os.str() + "@" + std::to_string(10 + btk::runtime::steer_from(sector));
         }
     }
 
@@ -158,15 +161,19 @@ PlayRunResult run_headless_play(
         args.push_back("--steer");
         args.push_back(steer_arg);
     }
-    args.push_back((game_dir / "3D Entities" / "Gameplay.nmo").string());
+    if (!std::filesystem::is_regular_file(level_nmo)) throw std::invalid_argument("missing staged level");
+    const auto ball = btk::runtime::project_sector_ball(folder, sector);
+    args.push_back(btk::runtime::ensure_harness(nmo, sector, ball).string());
 
     btk::core::ProcessOptions popts;
-    popts.cwd = folder;
+    popts.cwd = game_dir;
+    popts.env_overrides = btk::runtime::harness_run_env(nmo);
     const auto proc = btk::core::run_process(args, popts);
     {
         std::ofstream lf(folder / "run.log");
         lf << proc.stdout_text << "\n" << proc.stderr_text;
     }
+    if (proc.exit_code != 0) throw std::runtime_error("headless play failed: " + proc.stderr_text);
     return read_play_run(folder, frames, sector);
 }
 
@@ -510,24 +517,37 @@ BallancedSmokeClassification classify_ballanced_log(std::string_view log_text, i
         "probe_ready", "level_menu", "map_requested", "map_loaded",
         "level_started", "control_enabled", "menus_closed", "ball_active",
     };
-    std::size_t search_from = 0;
-    for (const char* ms : kMilestones) {
-        auto pos = log_text.find(ms, search_from);
-        if (pos != std::string_view::npos) {
-            out.milestones.emplace_back(ms);
-            out.stage = ms;
-            search_from = pos + std::strlen(ms);
-        }
-    }
+    static const std::array<std::regex, 8> patterns = {
+        std::regex(R"(\[ToolkitProbe\] probe-ready$)"),
+        std::regex(R"(\[ToolkitProbe\] activated Menu_Main Start$)"),
+        std::regex(R"(\[ToolkitProbe\] map-command 0 0$)"),
+        std::regex(R"(Custom map load #\d+ completed: .*[\\/]Toolkit\.nmo \(level 2\)$)"),
+        std::regex("On Message StartLevel$"),
+        std::regex("On Message BallNavActive$"),
+        std::regex(R"(\[ToolkitProbe\] menus-closed$)"),
+        std::regex(R"(\[ToolkitProbe\] active-ball (Ball_(Wood|Paper|Stone))$)"),
+    };
     std::istringstream iss{std::string(log_text)};
     std::string line;
     while (std::getline(iss, line)) {
-        if (line.find("/ERROR]") != std::string::npos || line.find("/FATAL]") != std::string::npos) {
-            out.engine_errors.push_back(line);
+        line.erase(line.find_last_not_of(" \r\t") + 1);
+        if (out.engine_errors.size() < 8 &&
+            (line.find("/ERROR]") != std::string::npos || line.find("/FATAL]") != std::string::npos)) {
+            out.engine_errors.push_back(line.size() > 500 ? line.substr(line.size() - 500) : line);
+        }
+        const auto i = out.milestones.size();
+        std::smatch match;
+        if (i < patterns.size() && std::regex_search(line, match, patterns[i])) {
+            out.stage = kMilestones[i];
+            out.milestones.push_back(out.stage);
+            if (i + 1 == patterns.size()) out.active_ball = match[1].str();
         }
     }
-    const bool all_ms = (out.milestones.size() == kMilestones.size());
-    out.status = (exit_code == 0 && all_ms && out.engine_errors.empty()) ? "review" : "failed";
+    if (exit_code) out.diagnostics += "Player exited with code " + std::to_string(exit_code) + "\n";
+    if (!out.engine_errors.empty()) out.diagnostics += "BML+ reported errors\n";
+    if (out.active_ball.empty())
+        out.diagnostics += std::string("Missing BML+ evidence: ") + kMilestones[out.milestones.size()];
+    out.status = out.diagnostics.empty() ? "review" : "failed";
     return out;
 }
 

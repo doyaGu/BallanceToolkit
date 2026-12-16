@@ -1,6 +1,7 @@
 #pragma once
 
 #include "btk/core/nmo.hpp"
+#include "btk/core/types.hpp"
 
 #include <filesystem>
 #include <map>
@@ -29,12 +30,21 @@ std::filesystem::path ensure_harness(
     int sector = 1,
     std::string_view ball = "Wood");
 
+struct ProbePlacement {
+    std::filesystem::path game;
+    btk::core::Vec3d position;
+    btk::core::Vec3d velocity{};
+    int delay_frames = 0;
+    std::optional<btk::core::Vec3d> rehearsal;
+};
+
 /// Writes a fresh harness `.cmo` to `out`.
 void write_harness(
     const std::filesystem::path& out,
     const btk::core::Nmo& nmo,
     int sector = 1,
     std::string_view ball = "Wood",
-    const std::optional<std::filesystem::path>& data_dir = std::nullopt);
+    const std::optional<std::filesystem::path>& data_dir = std::nullopt,
+    const std::optional<ProbePlacement>& probe = std::nullopt);
 
 } // namespace btk::runtime

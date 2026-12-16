@@ -127,7 +127,12 @@ GeometryReport check_geometry(const std::vector<btk::extract::SceneObject>& scen
     constexpr double kHoleLevel = 1.5;
     constexpr double kOverlap = 0.3;
 
+    using Point = btk::core::Vec3d;
+    struct Wall { Point a, b, c; };
+    std::vector<Wall> walls;
     struct UprightEdge {
+        std::size_t face;
+        Point lo, hi;
         double y0, y1;
         double x, z;
         std::string obj;
@@ -154,10 +159,15 @@ GeometryReport check_geometry(const std::vector<btk::extract::SceneObject>& scen
             const double nz = ux * vy - uy * vx;
             const double nlen = std::sqrt(nx * nx + ny * ny + nz * nz);
             if (nlen <= 1e-9) continue;
-            const double uny = ny / nlen;
+            double uny = ny / nlen;
+            if (obj.packed.normals.size() == pos.size()) {
+                const float* ns = obj.packed.normals.data() + t * 9;
+                if (nx * (ns[0]+ns[3]+ns[6]) + ny * (ns[1]+ns[4]+ns[7]) + nz * (ns[2]+ns[5]+ns[8]) < 0)
+                    uny = -uny;
+            }
 
             if (std::abs(uny) <= kUpright) {
-                // Wall face: collect upright edges
+                walls.push_back({a, b, c});
                 const std::array<std::pair<btk::core::Vec3d, btk::core::Vec3d>, 3> edges = {{
                     {a, b}, {b, c}, {c, a},
                 }};
@@ -168,10 +178,10 @@ GeometryReport check_geometry(const std::vector<btk::extract::SceneObject>& scen
                         const double mz = 0.5 * (e0.z + e1.z);
                         const int64_t cx = static_cast<int64_t>(std::llround(mx / kSameSpot));
                         const int64_t cz = static_cast<int64_t>(std::llround(mz / kSameSpot));
-                        wall_cols[{cx, cz}].push_back({std::min(e0.y, e1.y), std::max(e0.y, e1.y), mx, mz, obj.name});
+                        wall_cols[{cx, cz}].push_back({walls.size() - 1, e0.y < e1.y ? e0 : e1, e0.y < e1.y ? e1 : e0, std::min(e0.y, e1.y), std::max(e0.y, e1.y), mx, mz, obj.name});
                     }
                 }
-            } else if (std::abs(uny) >= kUpright) {
+            } else if (uny >= kUpright) {
                 // Upward/horizontal floor face: rasterize onto 0.25u XZ cells (cap huge tris)
                 const double x0 = std::min({a.x, b.x, c.x}), x1 = std::max({a.x, b.x, c.x});
                 const double z0 = std::min({a.z, b.z, c.z}), z1 = std::max({a.z, b.z, c.z});
@@ -210,40 +220,62 @@ GeometryReport check_geometry(const std::vector<btk::extract::SceneObject>& scen
         }
     }
 
-    // 1. Open walls check
-    for (const auto& [col, edges] : wall_cols) {
-        if (edges.size() == 1) {
-            const auto& e = edges[0];
-            rep.findings.push_back(GeometryFinding{
-                "open wall", {e.x, 0.5 * (e.y0 + e.y1), e.z}, e.obj});
-        } else {
-            for (std::size_t i = 0; i < edges.size(); ++i) {
-                const auto& e = edges[i];
-                std::vector<std::pair<double, double>> spans;
-                for (std::size_t j = 0; j < edges.size(); ++j) {
-                    if (i == j) continue;
-                    const double lo = std::max(e.y0, edges[j].y0);
-                    const double hi = std::min(e.y1, edges[j].y1);
-                    if (hi > lo) spans.emplace_back(lo, hi);
-                }
-                std::sort(spans.begin(), spans.end());
-                double covered = 0.0;
-                double cur_lo = 0.0, cur_hi = -1e30;
-                for (const auto& [lo, hi] : spans) {
-                    if (lo > cur_hi) {
-                        if (cur_hi > cur_lo) covered += cur_hi - cur_lo;
-                        cur_lo = lo; cur_hi = hi;
-                    } else {
-                        cur_hi = std::max(cur_hi, hi);
-                    }
-                }
-                if (cur_hi > cur_lo) covered += cur_hi - cur_lo;
-                if (covered <= kCovered * (e.y1 - e.y0)) {
-                    rep.findings.push_back(GeometryFinding{
-                        "open wall", {e.x, 0.5 * (e.y0 + e.y1), e.z}, e.obj});
-                    break;
-                }
+    // A wall may meet the middle of a wider face at a T-junction. Clip the
+    // upright segment against the other faces, as in verify/geometry.py.
+    using Intervals = std::vector<std::pair<double, double>>;
+    auto covered = [](Intervals& spans) {
+        std::sort(spans.begin(), spans.end());
+        double total = 0, end = -std::numeric_limits<double>::infinity();
+        for (auto [lo, hi] : spans) {
+            total += std::max(0.0, hi - std::max(lo, end));
+            end = std::max(end, hi);
+        }
+        return total;
+    };
+    auto sub = [](Point a, Point b) { return Point{a.x-b.x, a.y-b.y, a.z-b.z}; };
+    auto dot = [](Point a, Point b) { return a.x*b.x + a.y*b.y + a.z*b.z; };
+    for (const auto& [_, edges] : wall_cols) {
+        for (const auto& e : edges) {
+            Intervals spans;
+            bool stacked = false;
+            for (const auto& other : edges) {
+                if (&other == &e) continue;
+                if (std::abs(other.y1 - e.y0) < kSameSpot || std::abs(other.y0 - e.y1) < kSameSpot) stacked = true;
+                const auto lo = std::max(e.y0, other.y0), hi = std::min(e.y1, other.y1);
+                if (lo < hi) spans.emplace_back(lo, hi);
             }
+            if (stacked || covered(spans) > kCovered * (e.y1 - e.y0)) continue;
+            spans.clear();
+            for (const auto& f : walls) {
+                if (&f == &walls[e.face]) continue;
+                const auto [a, b, c] = f;
+                if (std::min({a.x,b.x,c.x}) > e.x + 2*kSameSpot || std::max({a.x,b.x,c.x}) < e.x - 2*kSameSpot ||
+                    std::min({a.z,b.z,c.z}) > e.z + 2*kSameSpot || std::max({a.z,b.z,c.z}) < e.z - 2*kSameSpot ||
+                    std::min({a.y,b.y,c.y}) > e.y1 || std::max({a.y,b.y,c.y}) < e.y0) continue;
+                const auto u = sub(b,a), v = sub(c,a);
+                const Point n{u.y*v.z-u.z*v.y, u.z*v.x-u.x*v.z, u.x*v.y-u.y*v.x};
+                const double uu = dot(u,u), uv = dot(u,v), vv = dot(v,v);
+                const double den = uu*vv - uv*uv;
+                if (den <= 1e-12) continue;
+                const double distance = kSameSpot * std::sqrt(dot(n,n));
+                auto limits = [&](Point p) {
+                    const auto w = sub(p,a);
+                    const double s = (dot(w,u)*vv-dot(w,v)*uv)/den;
+                    const double r = (dot(w,v)*uu-dot(w,u)*uv)/den;
+                    return std::array{s+1e-7, r+1e-7, 1-s-r+1e-7, distance-dot(w,n), distance+dot(w,n)};
+                };
+                const auto l = limits(e.lo), h = limits(e.hi);
+                double lo = 0, hi = 1;
+                for (std::size_t k = 0; k < l.size(); ++k) {
+                    if (l[k] < 0 && h[k] < 0) { hi = 0; break; }
+                    if (l[k] < 0) lo = std::max(lo, -l[k] / (h[k] - l[k]));
+                    else if (h[k] < 0) hi = std::min(hi, l[k] / (l[k] - h[k]));
+                }
+                if (lo < hi) spans.emplace_back(lo,hi);
+            }
+            if (covered(spans) > kCovered) continue;
+            rep.findings.push_back({"open wall", {e.x, 0.5*(e.y0+e.y1), e.z}, e.obj});
+            break;
         }
     }
 

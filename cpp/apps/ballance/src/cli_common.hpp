@@ -15,8 +15,17 @@
 
 namespace btk::cli {
 
+inline std::string cli_executable;
+void open_page(const std::string& url);
+struct ParsedArgs;
+int build_gallery(const ParsedArgs&,const std::filesystem::path&);
+int shadow_check_render(const ParsedArgs&,const std::filesystem::path&,const std::filesystem::path&);
+int cmd_editor(const std::vector<std::string>& raw);
+int cmd_client(const std::vector<std::string>& raw);
+
 struct ParsedArgs {
     std::vector<std::string> positionals;
+    std::vector<std::pair<std::string, std::string>> ordered_values;
     std::map<std::string, std::string> values;
     std::map<std::string, std::vector<std::string>> multi_values;
     std::set<std::string> flags;
@@ -77,6 +86,7 @@ std::size_t pack_project_dir(
     int compress = 9);
 
 // Registration hooks implemented in each command module
+int cmd_history(const std::vector<std::string>& raw);
 void register_build_plan_commands(std::vector<CommandSpec>& out);
 void register_play_verify_commands(std::vector<CommandSpec>& out);
 void register_specialized_commands(std::vector<CommandSpec>& out);

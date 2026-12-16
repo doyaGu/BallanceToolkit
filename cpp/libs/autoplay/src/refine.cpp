@@ -389,6 +389,8 @@ std::map<int, btk::core::Vec3d> parse_trace_places(const std::filesystem::path& 
             start = comma + 1;
         }
         if (cols.size() < 18 || cols[0] == "frame") continue;
+        if (cols[2].size() >= 2 && cols[2].front() == '"' && cols[2].back() == '"')
+            cols[2] = cols[2].substr(1, cols[2].size() - 2);
         if (cols[2] != "Ball_Wood" && cols[2] != "Ball_Stone" && cols[2] != "Ball_Paper") continue;
         try {
             const int frame = std::stoi(cols[0]);
@@ -2208,38 +2210,43 @@ RefineResult Refiner::polish(
 Refiner::TraceRouteResult Refiner::trace_route() {
     TraceRouteResult out;
     const auto trace_path = cfg_.work / "refine.csv";
-    auto sim = cfg_.start(trace_path);
-    int first = 0;
-    int ended = 0;
-    std::vector<GuideSpan> spans;
-    try {
-        first = sim->state().frame;
-        for (std::size_t idx = 0; idx < cfg_.commands.size(); ++idx) {
-            const auto before = sim->state();
-            const auto after = sim->run(cfg_.commands[idx]);
-            spans.push_back(GuideSpan{before.at, after.at, cfg_.commands[idx]});
-            if (after.checkpoints > before.checkpoints) {
-                out.cp_frames.push_back(after.frame);
-                out.cp_splits.push_back(static_cast<int>(idx + 1));
-                out.cp_positions.push_back(after.at);
-            }
-            out.absorbable.push_back(
-                is_idle_settle(cfg_.commands[idx]) &&
-                !before.ball.empty() && before.ball == after.ball &&
-                before.checkpoints == after.checkpoints &&
-                before.deaths == after.deaths &&
-                !after.finished);
+    std::vector<btk::runtime::State> states;
+    if (cfg_.record) {
+        states = cfg_.record(cfg_.commands, trace_path);
+    } else {
+        auto sim = cfg_.start(trace_path);
+        try {
+            states.push_back(sim->state());
+            for (const auto& cmd : cfg_.commands) states.push_back(sim->run(cmd));
+        } catch (...) {
+            sim->close();
+            throw;
         }
-        ended = sim->state().frame;
-        if (sim->state().finished) out.best = ended;
-    } catch (...) {
         sim->close();
-        throw;
     }
-    sim->close();
+    if (states.size() != cfg_.commands.size() + 1) throw std::runtime_error("incomplete refinement trace");
+    const int first = states.front().frame;
+    const int ended = states.back().frame;
+    std::vector<GuideSpan> spans;
+    for (std::size_t idx = 0; idx < cfg_.commands.size(); ++idx) {
+        const auto& before = states[idx];
+        const auto& after = states[idx+1];
+        spans.push_back(GuideSpan{before.at, after.at, cfg_.commands[idx]});
+        if (after.checkpoints > before.checkpoints) {
+            out.cp_frames.push_back(after.frame);
+            out.cp_splits.push_back(static_cast<int>(idx + 1));
+            out.cp_positions.push_back(after.at);
+        }
+        out.absorbable.push_back(is_idle_settle(cfg_.commands[idx]) && !before.ball.empty() &&
+            before.ball == after.ball && before.checkpoints == after.checkpoints &&
+            before.deaths == after.deaths && !after.finished);
+    }
+    if (states.back().finished && !states.back().deaths) out.best = ended;
 
     if (!out.best.has_value()) return out;
-    road_ = build_road(parse_trace_places(trace_path), first, ended);
+    auto poses = parse_trace_places(trace_path);
+    if (poses.empty()) throw std::runtime_error("refinement replay produced no ball poses");
+    road_ = build_road(poses, first, ended);
     build_steer_guides(spans);
     guide_spans_ = spans;
 
@@ -2255,7 +2262,7 @@ Refiner::TraceRouteResult Refiner::trace_route() {
                 cmd_spans_ = std::move(saved_spans);
                 guide_spans_ = *cfg_.guide_spans;
             } else {
-                auto gsim = cfg_.start(cfg_.work / "refine_guide.csv");
+                auto gsim = cfg_.start(std::nullopt);
                 std::vector<GuideSpan> gspans;
                 try {
                     for (const auto& gcmd : *cfg_.guide_commands) {

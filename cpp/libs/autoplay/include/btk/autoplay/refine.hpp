@@ -117,6 +117,8 @@ struct GuideSpan {
 struct RefinerConfig {
     using StartFn = std::function<std::shared_ptr<PoolSim>(const std::optional<std::filesystem::path>& trace)>;
     StartFn start;
+    std::function<std::vector<btk::runtime::State>(const std::vector<std::string>&,
+                                                    const std::filesystem::path&)> record;
     std::vector<std::string> commands;
     std::filesystem::path work;
     std::function<void(const std::string&)> log;

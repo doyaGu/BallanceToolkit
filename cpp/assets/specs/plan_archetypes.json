@@ -1,0 +1,98 @@
+{
+  "schema_version": 1,
+  "node_kinds": {
+    "start": { "emits_piece": false, "role": "sector_start" },
+    "hub": { "emits_piece": true, "default_area": [15, 15], "default_railings": "none" },
+    "chamber": { "emits_piece": true, "default_area": [20, 20], "default_railings": "both" },
+    "trafo": { "emits_piece": true, "default_ball": "Paper" },
+    "checkpoint": { "emits_piece": false, "role": "sector_end" },
+    "goal": { "emits_piece": false, "role": "level_end" }
+  },
+  "edge_roles": [
+    "main",
+    "alt_main",
+    "optional",
+    "decoy_deadend",
+    "decoy_trap",
+    "decoy_loopback",
+    "decoy_gate"
+  ],
+  "edge_kinds": {
+    "road": { "allowed_roles": ["main", "alt_main", "optional"], "category": "main" },
+    "routed_3d": { "allowed_roles": ["main", "alt_main", "optional"], "category": "routed" },
+    "drop_shaft": { "allowed_roles": ["main", "alt_main", "optional", "decoy_loopback"], "category": "vertical" },
+    "fan_shaft": { "allowed_roles": ["main", "alt_main", "optional"], "category": "vertical" },
+    "helix": { "allowed_roles": ["main", "alt_main", "optional"], "category": "vertical" },
+    "switchback": { "allowed_roles": ["main", "alt_main", "optional"], "category": "vertical" },
+    "deadend": { "allowed_roles": ["decoy_deadend", "optional"], "category": "branch" },
+    "trap_rail": { "allowed_roles": ["decoy_trap"], "category": "branch" },
+    "loopback_drop": { "allowed_roles": ["decoy_loopback"], "category": "branch" },
+    "gate_plates": { "allowed_roles": ["decoy_gate", "main", "alt_main"], "category": "branch" },
+    "trafo_alcove": { "allowed_roles": ["optional", "decoy_deadend"], "category": "branch" }
+  },
+  "branch_archetypes": {
+    "alt_main": {
+      "defaults": {
+        "out_length": 15.0,
+        "mid_length": 40.0
+      }
+    },
+    "trafo_alcove": {
+      "defaults": {
+        "approach": 5.0,
+        "trafo": "Stone",
+        "turnaround": [15, 15]
+      }
+    },
+    "decoy_deadend": {
+      "defaults": {
+        "approach": 10.0,
+        "chamber": [25, 15],
+        "blocks": [[17.5, -2.5, 5.0], [17.5, 2.5, 5.0]],
+        "end_wall_offset": -3.0
+      }
+    },
+    "decoy_trap": {
+      "defaults": {
+        "approach": 5.0,
+        "rail_length": 15.0,
+        "trap_mode": "death"
+      }
+    },
+    "decoy_gate": {
+      "defaults": {
+        "approach": 10.0,
+        "module": "P_Modul_29",
+        "far_length": 15.0,
+        "gate_kind": "ball_kind",
+        "blocked_ball": "Stone",
+        "allowed_ball": "Wood"
+      }
+    },
+    "decoy_loopback": {
+      "defaults": {
+        "approach": 10.0,
+        "drop": 15.0,
+        "lip": 5.0,
+        "landing_area": [15, 15],
+        "landing_radius": 5.5,
+        "drop_landing_radius": 4.5,
+        "min_stable_frames": 15,
+        "post_length": 15.0
+      }
+    }
+  },
+  "router_profile": {
+    "grid_step": 5.0,
+    "vertical_step": 2.5,
+    "max_expansions": 4000,
+    "max_local_undos": 1,
+    "turn_penalty": 1.5,
+    "vertical_heuristic_weight": 2.0,
+    "detour_window": 60.0,
+    "close_window": 35.0,
+    "handle_scales": [0.3333333333333333, 0.3905, 0.25, 0.5, 0.75, 0.2, 1.0],
+    "default_min_radius": 8.0,
+    "default_max_grade": 0.35
+  }
+}

@@ -114,6 +114,7 @@ struct LaunchControlOptions {
     int pool = 0;
     std::optional<int> pool_cache;
     std::optional<std::filesystem::path> trace;
+    std::optional<std::filesystem::path> harness_override;
     std::optional<std::filesystem::path> steer_log;
     std::vector<std::pair<std::string, std::filesystem::path>> runtime_files;
 };
@@ -142,6 +143,8 @@ ControlReplayResult replay_control_commands(
     const std::vector<std::string>& commands,
     int sector = 1,
     std::string_view ball = "Wood",
-    bool enable_bodies = true);
+    bool enable_bodies = true,
+    const std::optional<std::filesystem::path>& physics_log = std::nullopt,
+    std::vector<State>* states_out = nullptr);
 
 } // namespace btk::runtime

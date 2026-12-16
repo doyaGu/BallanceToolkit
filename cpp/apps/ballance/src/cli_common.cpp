@@ -1,3 +1,4 @@
+#include <cmath>
 #include "cli_common.hpp"
 
 #include <algorithm>
@@ -16,7 +17,19 @@
 #include <unistd.h>
 #endif
 
+#include "btk/core/process.hpp"
 namespace btk::cli {
+void open_page(const std::string& url) {
+#ifdef __APPLE__
+    auto res = btk::core::run_process({"open",url});
+#elif defined(_WIN32)
+    auto res = btk::core::run_process({"explorer.exe",url});
+#else
+    auto res = btk::core::run_process({"xdg-open",url});
+#endif
+    if (res.exit_code) throw std::runtime_error("failed to open "+url+": "+res.stderr_text);
+}
+
 
 namespace {
 
@@ -61,9 +74,12 @@ int ParsedArgs::get_int(std::string_view name, int fallback) const {
     auto v = get(name);
     if (!v.has_value()) return fallback;
     try {
-        return std::stoi(*v);
+        std::size_t used = 0;
+        const auto value = std::stoi(*v, &used);
+        if (used != v->size()) throw std::invalid_argument("invalid value");
+        return value;
     } catch (...) {
-        throw std::runtime_error("invalid integer for " + std::string(name) + ": " + *v);
+        throw std::invalid_argument("invalid integer for " + std::string(name) + ": " + *v);
     }
 }
 
@@ -71,9 +87,12 @@ double ParsedArgs::get_double(std::string_view name, double fallback) const {
     auto v = get(name);
     if (!v.has_value()) return fallback;
     try {
-        return std::stod(*v);
+        std::size_t used = 0;
+        const auto value = std::stod(*v, &used);
+        if (used != v->size() || !std::isfinite(value)) throw std::invalid_argument("invalid value");
+        return value;
     } catch (...) {
-        throw std::runtime_error("invalid number for " + std::string(name) + ": " + *v);
+        throw std::invalid_argument("invalid number for " + std::string(name) + ": " + *v);
     }
 }
 
@@ -81,9 +100,12 @@ uint64_t ParsedArgs::get_u64(std::string_view name, uint64_t fallback) const {
     auto v = get(name);
     if (!v.has_value()) return fallback;
     try {
-        return static_cast<uint64_t>(std::stoull(*v, nullptr, 0));
+        std::size_t used = 0;
+        const auto value = static_cast<uint64_t>(std::stoull(*v, &used, 0));
+        if (used != v->size() || v->starts_with("-")) throw std::invalid_argument("invalid value");
+        return value;
     } catch (...) {
-        throw std::runtime_error("invalid integer for " + std::string(name) + ": " + *v);
+        throw std::invalid_argument("invalid integer for " + std::string(name) + ": " + *v);
     }
 }
 
@@ -96,7 +118,7 @@ std::vector<std::string> ParsedArgs::get_all(std::string_view name) const {
 
 std::string ParsedArgs::require_positional(std::size_t idx, std::string_view label) const {
     if (idx >= positionals.size()) {
-        throw std::runtime_error("missing required argument: <" + std::string(label) + ">");
+        throw std::invalid_argument("missing required argument: <" + std::string(label) + ">");
     }
     return positionals[idx];
 }
@@ -104,7 +126,7 @@ std::string ParsedArgs::require_positional(std::size_t idx, std::string_view lab
 std::string ParsedArgs::require_value(std::string_view name) const {
     auto v = get(name);
     if (!v.has_value()) {
-        throw std::runtime_error("missing required option: " + std::string(name));
+        throw std::invalid_argument("missing required option: " + std::string(name));
     }
     return *v;
 }
@@ -135,6 +157,8 @@ ParsedArgs parse_args(
             if (eq != std::string::npos) {
                 std::string key = canonical_opt(tok.substr(0, eq), short_aliases);
                 std::string val = tok.substr(eq + 1);
+                if (bool_flags.count(key)) throw std::invalid_argument(key + " does not accept a value");
+                out.ordered_values.emplace_back(key, val);
                 out.values[key] = val;
                 out.multi_values[key].push_back(val);
                 continue;
@@ -145,9 +169,11 @@ ParsedArgs parse_args(
                 continue;
             }
             if (i + 1 >= raw.size()) {
-                throw std::runtime_error("option requires a value: " + tok);
+                throw std::invalid_argument("option requires a value: " + tok);
             }
             const std::string& val = raw[++i];
+            if (val.starts_with("--")) throw std::invalid_argument(key + " requires a value");
+            out.ordered_values.emplace_back(key, val);
             out.values[key] = val;
             out.multi_values[key].push_back(val);
             continue;
@@ -159,6 +185,7 @@ ParsedArgs parse_args(
 
 btk::core::Nmo resolve_nmo(const ParsedArgs& args) {
     if (auto v = args.get("--nmo"); v.has_value() && !v->empty()) {
+        if (std::filesystem::path(*v).has_parent_path()) return btk::core::Nmo(std::filesystem::absolute(*v).string());
         return btk::core::Nmo(*v);
     }
     return btk::core::Nmo();
@@ -166,13 +193,13 @@ btk::core::Nmo resolve_nmo(const ParsedArgs& args) {
 
 std::optional<std::filesystem::path> resolve_game(const ParsedArgs& args) {
     if (auto v = args.get("--game"); v.has_value() && !v->empty()) {
-        return std::filesystem::path(*v);
+        return std::filesystem::absolute(*v);
     }
-    if (auto v = env_nonempty("BALLANCE")) return std::filesystem::path(*v);
-    if (auto v = env_nonempty("BALLANCE_GAME_DIR")) return std::filesystem::path(*v);
+    if (auto v = env_nonempty("BALLANCE")) return std::filesystem::absolute(*v);
+    if (auto v = env_nonempty("BALLANCE_GAME_DIR")) return std::filesystem::absolute(*v);
     auto cfg = btk::core::resolved_config();
     if (auto it = cfg.find("game"); it != cfg.end() && !it->second.value.empty()) {
-        return std::filesystem::path(it->second.value);
+        return std::filesystem::absolute(it->second.value);
     }
     return std::nullopt;
 }

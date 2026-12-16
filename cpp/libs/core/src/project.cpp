@@ -1,3 +1,4 @@
+#include "btk/core/embedded_assets.hpp"
 #include "btk/core/project.hpp"
 
 #include <algorithm>
@@ -314,6 +315,11 @@ void record_project_build(
     yyjson_mut_val* warr = yyjson_mut_arr(doc.get());
     for (const auto& w : warnings) yyjson_mut_arr_add_strcpy(doc.get(), warr, w.c_str());
     yyjson_mut_obj_add_val(doc.get(), root, "warnings", warr);
+    auto* tools = yyjson_mut_obj_add_obj(doc.get(), root, "tools");
+    for (const auto* name : {"data/level_materials.json", "data/resource_catalog.json", "data/motion_catalog.json"}) {
+        if (auto asset = load_asset_text(name))
+            yyjson_mut_obj_add_strcpy(doc.get(), tools, name, sha256_text(*asset).c_str());
+    }
     yyjson_mut_val* fobj = yyjson_mut_obj(doc.get());
     for (const auto& n : names) {
         std::string h = sha256_file(folder / n);

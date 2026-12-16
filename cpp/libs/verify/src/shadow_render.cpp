@@ -5,6 +5,8 @@
 #include "btk/core/shadow.hpp"
 
 #include <algorithm>
+#include <random>
+#include "btk/runtime/harness.hpp"
 #include <cmath>
 #include <stdexcept>
 
@@ -243,26 +245,36 @@ std::filesystem::path render_headless_shot(
     const std::filesystem::path& game_dir,
     const std::filesystem::path& shot_path,
     int frame,
-    int seed) {
-    if (shot_path.has_parent_path()) std::filesystem::create_directories(shot_path.parent_path());
-    std::vector<std::string> args = {
-        nmo.executable(), "-f", "json", "behavior", "run",
-        "--headless", "--physics", "ivp",
-        "--delta", "16",
-        "--frames", std::to_string(frame),
-        "--seed", std::to_string(seed),
-        "--path", game_dir.string(),
-        "--observe", "InGameCam,Ball_Wood,Ball_Stone,Ball_Paper",
-        "--shot", shot_path.string() + "@" + std::to_string(frame),
-        level_nmo.string(),
-    };
-    btk::core::ProcessOptions popts;
-    popts.cwd = shot_path.parent_path();
-    const auto proc = btk::core::run_process(args, popts);
-    if (proc.exit_code != 0) {
+    int seed,
+    std::string* observations) {
+    namespace fs = std::filesystem;
+    if (frame < 1) throw std::invalid_argument("shot frame must be positive");
+    const auto path = fs::absolute(shot_path);
+    fs::create_directories(path.parent_path());
+    const auto base = btk::runtime::ensure_harness(nmo);
+    const auto work = path.parent_path() / (".btk-shot-" + std::to_string(std::random_device{}()));
+    if (!fs::create_directory(work)) throw std::runtime_error("cannot create shot workspace");
+    struct Cleanup {
+        fs::path dir;
+        ~Cleanup() { std::error_code ec; fs::remove_all(dir, ec); }
+    } cleanup{work};
+    fs::copy_file(level_nmo, work / "Level_01.NMO");
+    const auto temp = work / "shot.png";
+    const auto game = fs::absolute(game_dir);
+    btk::core::ProcessOptions opts;
+    opts.cwd = game;
+    opts.env_overrides = btk::runtime::harness_run_env(nmo);
+    auto proc = btk::core::run_process({
+        nmo.executable(), "-f", "json", "behavior", "run", "--headless", "--physics", "ivp",
+        "--delta", "16", "--frames", std::to_string(frame), "--seed", std::to_string(seed),
+        "--write", work.string(), "--path", game.string(), "--observe", "InGameCam,Ball_Wood,Ball_Stone,Ball_Paper",
+        "--shot", temp.string() + "@" + std::to_string(frame), fs::absolute(base).string()
+    }, opts);
+    if (proc.exit_code != 0 || !fs::is_regular_file(temp) || !fs::file_size(temp))
         throw std::runtime_error("nmo headless shot failed: " + proc.stderr_text);
-    }
-    return shot_path;
+    if (observations) *observations = proc.stdout_text;
+    fs::rename(temp, path);
+    return path;
 }
 
 } // namespace btk::verify

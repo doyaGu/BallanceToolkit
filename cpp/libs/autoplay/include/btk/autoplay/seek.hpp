@@ -241,6 +241,10 @@ struct SeekerConfig {
     int plateau_tries = 0;
 };
 
+/// Steering and coast commands for an uninterrupted, straight guarded rail.
+std::vector<std::string> braced_rail_commands(const Terrain& ground,
+                                              const std::vector<btk::core::Vec3d>& path);
+
 class Seeker {
 public:
     explicit Seeker(SeekerConfig cfg);
@@ -250,7 +254,18 @@ public:
     Seeker& operator=(const Seeker&) = delete;
 
     // Core search operations
-    SeekNode* seek(int tries = 20000);
+    // Verification uses the normal round merge with distinct submission barriers.
+    struct Observer {
+        int rotation = 0;
+        int migrations = 0;
+        std::function<void(std::vector<int>)> wave;
+        std::function<void()> begin_round;
+        std::function<void(SeekNode*, const std::string&, const std::vector<std::string>&,
+                           const btk::runtime::State&)> candidate;
+        std::function<void(SeekNode*)> merged;
+        std::function<void()> end_round;
+    };
+    SeekNode* seek(int tries = 20000, Observer* observer = nullptr);
     SeekNode* drive_first(int budget, int max_rounds = 36, SeekNode* start = nullptr);
     SeekNode* race(SeekNode* goal, int tries);
     SeekNode* shorten(SeekNode* goal, int passes = 3);
@@ -419,6 +434,7 @@ private:
     std::optional<std::pair<std::string, std::string>> run_back(SeekNode* node, double back);
     std::vector<std::pair<std::string, std::string>> pushes(const btk::runtime::State& state);
     std::vector<ObjectiveAction> side_pushes(const btk::runtime::State& state);
+    std::vector<std::string> braced_rail(const btk::runtime::State& state);
     std::vector<ObjectiveAction> wait_crossings(const btk::runtime::State& state);
 
     struct LookaheadInfo {
@@ -471,7 +487,7 @@ private:
     std::shared_ptr<PoolSim> root_sim_;
     std::function<void(const std::string&)> log_;
     int seed_ = 1;
-    std::mt19937_64 rng_;
+    std::mt19937 rng_;
     double greed_ = kDefaultGreed;
     int turn_ = kDefaultTurn;
     int at_once_ = kDefaultAtOnce;

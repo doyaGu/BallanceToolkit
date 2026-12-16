@@ -1,6 +1,8 @@
+#include <set>
 #include "btk/route/layout.hpp"
 #include "layout_internal.hpp"
 
+#include "btk/core/obj.hpp"
 #include "btk/core/embedded_assets.hpp"
 #include "btk/core/project.hpp"
 #include "btk/game/catalog.hpp"
@@ -623,7 +625,29 @@ RouteLayout layout_route(yyjson_val* route_obj) {
         std::size_t pi = 0, pm = 0;
         yyjson_val* piece = nullptr;
         yyjson_arr_foreach(pieces, pi, pm, piece) {
+            NamedLocation pose;
+            pose.name = "route/sectors/" + std::to_string(sec_idx-1) + "/" + std::to_string(pi);
+            if (auto id = btk::core::json_str(piece, "id")) pose.name = "route/id/" + std::string(*id);
+            pose.position = {tr.x,tr.h,tr.z};
+            pose.heading = tr.d;
+            pose.sector = sec_idx;
+            pose.width = tr.width;
+            layout.entry_poses.emplace(pose.name,pose);
+            const auto before = layout.modules.size();
             lay_piece_dispatch(layout, sec_idx, sec, piece, tr, defs);
+            pose.position = {tr.x,tr.h,tr.z};
+            pose.heading = tr.d;
+            layout.exit_poses.emplace(pose.name,pose);
+            {
+                std::map<std::string, int> counts;
+                for (auto j = before; j < layout.modules.size(); ++j) {
+                    const auto& kind = layout.modules[j].kind;
+                    auto key = pose.name + "/mechanism/" + kind + "/" +
+                               std::to_string(counts[kind]++);
+                    if (!layout.mechanism_ids.emplace(key, j).second)
+                        throw std::invalid_argument("duplicate mechanism: " + key);
+                }
+            }
         }
 
         flush_active_run(sec, tr);
@@ -873,80 +897,172 @@ BuildRouteResult build_route_doc(
     for (std::size_t i = 0; i < layout.sectors.size(); ++i) {
         const int sec_idx = static_cast<int>(i + 1);
         const auto& sec = layout.sectors[i];
-        const auto sgrp = fmt_sec("Sector", sec_idx);
         for (std::size_t k = 0; k < sec.floor_files.size(); ++k) {
             add_obj("A01_Floor_" + std::to_string(sec_idx) + "_" + std::to_string(k + 1),
-                    sec.floor_files[k], {0, 0, 0}, {"Phys_Floors", "Shadow", sgrp});
+                    sec.floor_files[k], {0, 0, 0}, {"Phys_Floors", "Shadow", "Sound_RollID_01", "Sound_HitID_01"});
         }
         for (std::size_t k = 0; k < sec.block_files.size(); ++k) {
             add_obj("A01_Block_" + std::to_string(sec_idx) + "_" + std::to_string(k + 1),
-                    sec.block_files[k], {0, 0, 0}, {"Phys_Floors", "Shadow", sgrp});
+                    sec.block_files[k], {0, 0, 0}, {"Phys_Floors", "Sound_RollID_01", "Sound_HitID_01"});
         }
         for (std::size_t k = 0; k < sec.stopper_files.size(); ++k) {
             add_obj("A01_Stopper_" + std::to_string(sec_idx) + "_" + std::to_string(k + 1),
-                    sec.stopper_files[k], {0, 0, 0}, {"Phys_FloorStopper", sgrp});
+                    sec.stopper_files[k], {0, 0, 0}, {"Phys_FloorStopper"});
         }
         for (std::size_t k = 0; k < sec.rail_files.size(); ++k) {
             add_obj("A01_Rail_" + std::to_string(sec_idx) + "_" + std::to_string(k + 1),
-                    sec.rail_files[k], {0, 0, 0}, {"Phys_FloorRails", sgrp});
+                    sec.rail_files[k], {0, 0, 0}, {"Phys_FloorRails", "Sound_RollID_03", "Sound_HitID_03"});
         }
         for (std::size_t k = 0; k < sec.rib_files.size(); ++k) {
             add_obj("A01_Rib_" + std::to_string(sec_idx) + "_" + std::to_string(k + 1),
-                    sec.rib_files[k], {0, 0, 0}, {sgrp});
+                    sec.rib_files[k], {0, 0, 0}, {});
         }
         for (std::size_t k = 0; k < sec.railing_files.size(); ++k) {
             add_obj("A01_Railing_" + std::to_string(sec_idx) + "_" + std::to_string(k + 1),
-                    sec.railing_files[k], {0, 0, 0}, {"Phys_FloorStopper", sgrp});
+                    sec.railing_files[k], {0, 0, 0}, {"Phys_FloorStopper"});
         }
     }
     for (std::size_t fi = 0; fi < fall_files.size(); ++fi) {
         add_obj(fmt_sec("Quader", static_cast<int>(fi + 1)), fall_files[fi], {0, 0, 0}, {"DepthTestCubes"}, false);
     }
 
-    // Start, checkpoint, and finish markers
-    {
-        add_obj("PS_FourFlames_01", "",
-                {layout.start.first, layout.marker_y, layout.start.second},
-                {"PS_Levelstart", "Sector_01"}, true, btk::core::turn_of(layout.heading));
-    }
+    // Keep each project self-contained, including imported marker meshes.
+    auto mesh = [&](const std::string& kind) -> std::string {
+        if (!opts.elements_dir) return {};
+        const auto file = kind + ".obj";
+        if (!std::filesystem::is_regular_file(*opts.elements_dir / file)) return {};
+        for (const auto* ext : {".obj", ".mtl"}) {
+            const auto src = *opts.elements_dir / (kind + ext);
+            const auto dst = out_dir / src.filename();
+            if (std::filesystem::is_regular_file(src) &&
+                std::filesystem::weakly_canonical(src) != std::filesystem::weakly_canonical(dst))
+                std::filesystem::copy_file(src, dst, std::filesystem::copy_options::overwrite_existing);
+        }
+        return file;
+    };
+    // Native floor tops are open from below. Supply a visual bottom without
+    // registering a second collision surface (route/manifest.py: underside_mesh).
+    std::set<std::string> bottoms;
+    auto underside = [&](const std::string& name, const std::string& file, btk::core::Vec3d pos, double yaw) {
+        if (file.empty() || file == "Floor_Modul_18.obj") return;
+        const auto under = std::filesystem::path(file).stem().string() + "_Under.obj";
+        if (!bottoms.contains(file)) {
+            btk::core::MeshBuilder bottom;
+            for (const auto& tri : btk::core::read_obj(out_dir / file)) {
+                const auto mat = tri.material.value_or("");
+                if (!mat.starts_with("Floor_Top") && !mat.starts_with("Floor_Trafo") &&
+                    !mat.starts_with("Modul01_Floor")) continue;
+                const auto& p = tri.points;
+                const auto normal = v_cross(v_sub(p[1], p[0]), v_sub(p[2], p[0]));
+                if (v_dot(normal,normal) <= 1e-12) continue;
+                const auto up = tri.normals ? ((*tri.normals)[0].y + (*tri.normals)[1].y +
+                                               (*tri.normals)[2].y) / 3 : btk::core::obj_unit(normal).y;
+                if (up <= 0.5) continue;
+                auto corner = [](btk::core::Vec3d v) -> btk::core::MeshCorner {
+                    return {{v.x, v.y - 5, v.z}, {v.x/5, v.z/5}, btk::core::Vec3d{0,-1,0}};
+                };
+                bottom.add_triangle("Floor_Side", {0,-1,0}, corner(p[0]),corner(p[2]),corner(p[1]));
+            }
+            if (!bottom.face_count()) return;
+            bottom.write_obj(out_dir / under);
+            bottoms.insert(file);
+        }
+        add_obj(name + "_Under", under, pos, {}, true, yaw);
+    };
+    const auto reset_mesh = mesh("PR_Resetpoint");
+    auto reset = [&](int index, btk::core::Vec3d pos, double yaw) {
+        const bool first = index == 1;
+        auto pad = mesh(first ? "Floor_Start" : "Floor_Checkpoint");
+        const bool native = !pad.empty();
+        if (!native) {
+            const auto half = first ? kStartOpening : kCheckpointOpening;
+            pad = first ? "start_pad.obj" : "checkpoint_pad.obj";
+            write_box_obj(out_dir / pad, {-half, half, -btk::kit::kFloorWall, kRoadAboveMarker, -half, half});
+        }
+        add_obj(std::string("A") + (index < 10 ? "0" : "") + std::to_string(index) + "_Floor_01",
+                pad, pos, {"Phys_Floors", "Sound_RollID_01", "Sound_HitID_01", "Shadow"}, true, native ? yaw : 0);
+        if (native) underside(std::string("A") + (index < 10 ? "0" : "") +
+                              std::to_string(index) + "_Floor_01", pad, pos, yaw);
+        pos.y += index == 1 ? kFirstResetAbove : kResetAbove;
+        add_obj(fmt_sec("PR_Resetpoint", index), reset_mesh, pos, {"PR_Resetpoints"}, true, yaw + 180);
+    };
+    const btk::core::Vec3d start_pos{layout.start.first, layout.marker_y, layout.start.second};
+    const double start_yaw = btk::core::turn_of(layout.heading);
+    add_obj("PS_FourFlames_01", mesh("PS_FourFlames"), start_pos, {"PS_Levelstart"}, true, start_yaw - 90);
+    reset(1, start_pos, start_yaw);
     for (std::size_t ci = 0; ci < layout.checkpoints.size(); ++ci) {
         const auto& cp = layout.checkpoints[ci];
-        add_obj(fmt_sec("PC_TwoFlames", static_cast<int>(ci + 1)), "",
-                cp.position, {"PC_Checkpoints", fmt_sec("Sector", static_cast<int>(ci + 2))},
-                true, btk::core::turn_of(cp.heading));
+        const double yaw = btk::core::turn_of(cp.heading);
+        add_obj(fmt_sec("PC_TwoFlames", static_cast<int>(ci + 1)), mesh("PC_TwoFlames"),
+                cp.position, {"PC_Checkpoints"}, true, yaw);
+        reset(static_cast<int>(ci + 2), cp.position, yaw);
     }
-    if (layout.balloon.has_value()) {
+    if (layout.balloon) {
         const auto& b = *layout.balloon;
-        const int last_sec = std::max(1, static_cast<int>(layout.sectors.size()));
-        add_obj("PE_Balloon_01", "", b.position,
-                {"PE_Levelende", fmt_sec("Sector", last_sec)}, true, btk::core::turn_of(b.heading));
+        add_obj("PE_Balloon_01", mesh("PE_Balloon"), b.position,
+                {"PE_Levelende"}, true, btk::core::turn_of(b.heading) + 180);
     }
 
+    if (auto sky = mesh("SkyLayer"); !sky.empty()) {
+        const auto [x0, x1, z0, z1] = layout.bounds_xz();
+        add_obj("SkyLayer", sky, {(x0 + x1) / 2, layout.min_y() - kSkyBelow, (z0 + z1) / 2}, {}, false);
+    }
+    std::set<std::string> kinds;
     std::map<std::string, int> elem_counts;
     auto emit_placed = [&](const std::vector<PlacedElement>& list) {
         for (const auto& el : list) {
             const int num = ++elem_counts[el.kind];
-            std::string mesh_file;
-            if (opts.elements_dir.has_value()) {
-                auto candidate = *opts.elements_dir / (el.kind + ".obj");
-                if (std::filesystem::is_regular_file(candidate)) mesh_file = candidate.string();
+            const auto mesh_file = mesh(el.kind);
+            if (kinds.insert(el.kind).second) {
+                auto* group = yyjson_mut_obj(mdoc.get());
+                yyjson_mut_obj_add_strcpy(mdoc.get(), group, "name", el.kind.c_str());
+                yyjson_mut_arr_append(groups_arr, group);
             }
             add_obj(fmt_sec(el.kind.c_str(), num), mesh_file, el.position,
-                    {fmt_sec("Sector", el.sector)}, true, el.turn);
+                    {el.kind, fmt_sec("Sector", el.sector)}, true, el.turn);
         }
     };
     emit_placed(layout.elements);
     emit_placed(layout.modules);
 
+    // A placement marker and its stationary floor have different meshes and
+    // different groups. A single resource can supply several floor/rail pieces.
+    const auto catalog = btk::core::JsonDoc::parse(btk::core::load_asset_text("data/resource_catalog.json").value());
+    std::map<std::string, yyjson_val*> floors;
+    size_t ri, rn;
+    yyjson_val *key, *resource;
+    yyjson_obj_foreach(yyjson_obj_get(catalog.root(),"resources"), ri, rn, key, resource) {
+        auto* placement = yyjson_obj_get(resource, "placement");
+        auto kind = btk::core::json_str(placement, "module_floor");
+        if (!kind) kind = btk::core::json_str(placement, "module");
+        if (kind) floors.emplace(std::string(*kind), yyjson_obj_get(resource, "parts"));
+    }
     for (const auto& mf : layout.module_floors) {
-        const int num = ++elem_counts[mf.kind];
-        std::string mesh_file;
-        if (opts.elements_dir.has_value()) {
-            auto candidate = *opts.elements_dir / (mf.kind + ".obj");
-            if (std::filesystem::is_regular_file(candidate)) mesh_file = candidate.string();
+        auto it = floors.find(mf.kind);
+        if (it == floors.end()) continue;
+        size_t pi, pn;
+        yyjson_val* part;
+        yyjson_arr_foreach(it->second, pi, pn, part) {
+            if (btk::core::json_str(part, "role") == "placement_marker" ||
+                btk::core::json_bool(part, "support").value_or(false)) continue;
+            const auto kind = std::string(btk::core::json_str(part,"name").value());
+            const auto file = mesh(kind);
+            if (file.empty()) continue;
+            auto label = std::string("A") + (mf.sector < 10 ? "0" : "") + std::to_string(mf.sector) +
+                         "_" + fmt_sec(kind.c_str(), ++elem_counts[kind]);
+            std::vector<std::string> groups;
+            size_t gi, gn;
+            yyjson_val* group;
+            yyjson_arr_foreach(yyjson_obj_get(part, "groups"), gi, gn, group) groups.emplace_back(yyjson_get_str(group));
+            bool visible = btk::core::json_bool(part, "visible").value_or(true);
+            add_obj(label, file, mf.position, groups, visible, mf.turn);
+            if (visible && std::find(groups.begin(),groups.end(),"Phys_Floors") != groups.end())
+                underside(label,file,mf.position,mf.turn);
         }
-        add_obj(fmt_sec(mf.kind.c_str(), num), mesh_file, mf.position,
-                {"Phys_Floors", "Shadow", fmt_sec("Sector", mf.sector)}, true, mf.turn);
+    }
+    for (const auto& pillar : layout.pillars) {
+        auto file = mesh("Pillar");
+        if (!file.empty()) add_obj(fmt_sec("Pillar", ++elem_counts["Pillar"]),file,pillar.position,{});
     }
 
     for (const auto& go : props_res.objects) {
@@ -972,6 +1088,14 @@ BuildRouteResult build_route_doc(
     };
     write_checked(manifest_path, mdoc.dump(true) + "\n");
 
+    if (!layout.room_semantics.empty()) {
+        std::string rooms = "{\"schema_version\":1,\"rooms\":[";
+        for (const auto& room : layout.room_semantics) {
+            if (rooms.back() != '[') rooms += ',';
+            rooms += room;
+        }
+        write_checked(out_dir / "gameplay_semantics.json", rooms + "]}\n");
+    }
     {
         btk::core::JsonMutDoc pdoc;
         yyjson_mut_val* parr = yyjson_mut_arr(pdoc.get());

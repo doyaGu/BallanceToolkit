@@ -14,6 +14,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
 EMBEDDED_ASSET_SOURCES: tuple[tuple[str, str], ...] = (
+    ('templates/graph.json', 'cpp/assets/templates/graph.json'),
     ('specs/game_rules.json', 'ballance/specs/game_rules.json'),
     ('specs/gltf_rules.json', 'ballance/specs/gltf_rules.json'),
     ('specs/mechanism_rules.json', 'ballance/specs/mechanism_rules.json'),
@@ -28,6 +29,7 @@ EMBEDDED_ASSET_SOURCES: tuple[tuple[str, str], ...] = (
     ('data/motion_catalog.json', 'data/motion_catalog.json'),
     ('data/resource_catalog.json', 'data/resource_catalog.json'),
     ('route/piece_guide.json', 'ballance/route/piece_guide.json'),
+    ('web/editor.html', 'cpp/assets/web/editor.html'),
     ('web/live_page.html', 'ballance/live_page.html'),
     ('web/view3d.js', 'ballance/view3d.js'),
     ('web/timeline.html', 'ballance/verify/timeline.html'),
@@ -266,6 +268,222 @@ class CppParityTests(unittest.TestCase):
         self.assertIn(res.returncode, ok_codes, msg=f'ballance {args} failed: {err}')
         return res.stdout.decode('utf-8')
 
+    def test_connect_preview_and_legacy_route_output(self):
+        from ballance.plan.returns import plan_return
+        from ballance.route.layout import Layout
+        from tests.test_return_and_client import example
+
+        route = example()
+        expected, summary = plan_return(route, 'B', 'A', edge_id='Loop')
+        with tempfile.TemporaryDirectory() as td:
+            src = Path(td) / 'input.json'
+            dst = Path(td) / 'output.json'
+            src.write_text(json.dumps(route))
+            args = ('connect', str(src), '--from', 'B', '--to', 'A', '--id', 'Loop')
+            preview = json.loads(self._run_cli(*args))
+            self.assertFalse(dst.exists())
+            self.assertEqual(preview.keys(), summary.keys())
+            self.assertAlmostEqual(preview['length'], summary['length'])
+            self.assertEqual(len(preview['points']), len(summary['points']))
+            for point, ref in zip(preview['points'], summary['points']):
+                for value, target in zip(point, ref):
+                    self.assertAlmostEqual(value, target)
+            self._run_cli(*args, '--out', str(dst))
+            actual = json.loads(dst.read_text())
+            self.assertEqual(actual, expected)
+            self.assertEqual(len(Layout(actual).branch_records), 1)
+            self.assertEqual(json.loads(src.read_text()), route)
+            self._run_cli(*args, '--out', str(dst), ok_codes=(1, 2))
+            self.assertEqual(json.loads(dst.read_text()), actual)
+
+    def test_retail_resource_cuts_and_materials_match_python(self):
+        from ballance.core.nmo import Nmo
+        from ballance.extract.elements import Levels
+        from ballance.extract.resources import export_elements
+
+        nmo, game, _ = self._require_retail_level(1)
+        with tempfile.TemporaryDirectory() as td:
+            native, reference = Path(td) / 'native', Path(td) / 'reference'
+            reference.mkdir()
+            export_elements(Levels(game, Nmo(str(nmo))), reference)
+            self._run_cli('elements', '--game', str(game), '--nmo', str(nmo), '-o', str(native))
+            for ext in ('obj', 'mtl'):
+                names = {f.name for f in reference.glob(f'*.{ext}')}
+                self.assertTrue(names)
+                self.assertEqual({f.name for f in native.glob(f'*.{ext}')}, names)
+                for filename in sorted(names):
+                    with self.subTest(asset=filename):
+                        self.assertEqual((native / filename).read_bytes(), (reference / filename).read_bytes())
+
+    def test_bounded_solve_respects_limits_and_replays_across_backends(self):
+        nmo, game, _ = self._require_retail_level(1)
+        with tempfile.TemporaryDirectory() as td:
+            folder = Path(td) / 'route'
+            self._run_cli('new', str(folder), '--template', 'route')
+            conf = ('--nmo', str(nmo), '--game', str(game), '--json')
+            self._run_cli('pipeline', str(folder), *conf, ok_codes=(0, 1))
+            args = ('solve', str(folder / 'build' / 'project'), '--step-frames', '20', *conf)
+            no_nodes = json.loads(self._run_cli(*args, '--budget', '0', ok_codes=(1,)))
+            self.assertEqual(no_nodes['nodes_expanded'], 0)
+            self.assertFalse(no_nodes['finished'])
+            early = json.loads(self._run_cli(*args, '--max-frames', '362', ok_codes=(1,)))
+            self.assertFalse(early['finished'])
+            self.assertLessEqual(early['frame'], 362)
+            traces = []
+            for backend in (('pool', 'fork') if os.name == 'posix' else ('pool',)):
+                trace = folder / f'{backend}.csv'
+                result = json.loads(self._run_cli(
+                    *args, '--backend', backend, '--budget', '240', '--max-frames', '3600',
+                    '--trace-csv', str(trace)))
+                self.assertTrue(result['finished'] and result['replay_ok'])
+                self.assertEqual(result['frame'], result['replay_frame'])
+                self.assertLessEqual(result['nodes_expanded'], 240)
+                traces.append(trace.read_bytes())
+            self.assertTrue(traces[0])
+            self.assertEqual(traces[0], traces[-1])
+
+    def test_trace_html_includes_selected_bodies_and_signals(self):
+        with tempfile.TemporaryDirectory() as td:
+            run = Path(td)
+            (run / 'steer.csv').write_text(
+                'frame,x,y,z,up,down,left,right,object_name\n1,0,2,0,1,0,0,0,Wood\n2,1,2,0,0,0,0,1,Wood\n')
+            (run / 'motion.csv').write_text(
+                'frame,name,m12,m13,m14\n1,Box,1,2,3\n1,Gate,4,5,6\n1,Other,7,8,9\n')
+            (run / 'result.json').write_text('{"signals":[[2,"start"]]}')
+            html = run / 'timeline.html'
+            self._run_cli('trace', td, '--body', 'Box', '--body', 'Gate', '--html', str(html))
+            data, _ = json.JSONDecoder().raw_decode(html.read_text().split('report,tracks}=', 1)[1])
+            self.assertEqual(data['tracks'], {'Box': [[1, [1, 2, 3]]], 'Gate': [[1, [4, 5, 6]]]})
+            self.assertEqual(data['events'], [[2, 'start']])
+
+    def test_native_editor_keeps_drafts_separate_and_rewinds(self):
+        import copy
+        import re
+        from urllib.error import HTTPError
+        from urllib.request import Request, urlopen
+
+        nmo, game, _ = self._require_retail_level(1)
+        with tempfile.TemporaryDirectory() as td:
+            folder = Path(td) / 'route'
+            self._run_cli('new', str(folder), '--template', 'route')
+            src = folder / 'route.json'
+            with subprocess.Popen(
+                [str(BALLANCE_BIN), 'editor', str(src), str(folder / 'workspace'),
+                 '--nmo', str(nmo), '--game', str(game)],
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            ) as server:
+                try:
+                    url = server.stdout.readline().strip()
+                    if not url:
+                        self.fail(server.stderr.read())
+                    with urlopen(url, timeout=15) as r:
+                        token = re.search("token='([^']+)'", r.read().decode())[1]
+
+                    def post(path, **params):
+                        request = Request(url + path, json.dumps(params).encode(),
+                                          {'Content-Type': 'application/json', 'X-Editor-Token': token})
+                        with urlopen(request, timeout=30) as response:
+                            return json.load(response)
+
+                    with urlopen(url + 'state', timeout=15) as r:
+                        initial = json.load(r)
+                    self.assertGreater(initial['triangles'], 0)
+                    route = copy.deepcopy(initial['route'])
+                    route['sectors'][0][0]['road'] += 5
+                    applied = post('apply', revision=initial['revision'], route=route)
+                    self.assertEqual(json.loads(src.read_text()), initial['route'])
+                    with self.assertRaises(HTTPError) as stale:
+                        post('save', revision=initial['revision'])
+                    self.assertEqual(stale.exception.code, 409)
+                    stale.exception.close()
+                    undo = post('edit', revision=applied['revision'], action='undo')
+                    self.assertEqual(undo['route'], initial['route'])
+                    rev = undo['revision']
+                    play = post('local-play', action='start', revision=rev)
+                    session = dict(revision=rev, session=play['session'])
+                    saved = post('local-play', action='save', **session)
+                    move = dict(action='step', frames=35, keys=1, **session)
+                    before = post('local-play', **move)
+                    restored = post('local-play', action='restore', node=saved['node'], **session)
+                    self.assertEqual(restored['frame'], play['frame'])
+                    after = post('local-play', **move)
+                    self.assertEqual(after['position'], before['position'])
+                    self.assertEqual(after['frame'], play['frame'] + 35)
+                    post('close', revision=rev)
+                    self.assertEqual(server.wait(timeout=5), 0)
+                finally:
+                    if server.poll() is None:
+                        server.terminate()
+
+    def test_checkpoint_benchmark_widths(self):
+        nmo, game, level = self._require_retail_level(2)
+        with tempfile.TemporaryDirectory() as temp:
+            raw = self._run_cli('solve', str(level), '--game', str(game), '--nmo', str(nmo),
+                                '--work', temp, '--benchmark', '--bench-workers', '1,4',
+                                '--step-frames', '20', '--json')
+            runs = json.loads(raw)['runs']
+            self.assertEqual([r['workers'] for r in runs], [1, 4])
+            for run in runs:
+                self.assertEqual((run['nodes_expanded'], run['probes_run'], run['total_frames']), (24, 12, 720))
+                self.assertGreater(run['frames_per_sec'], 0)
+
+    def test_history_only_prunes_verified_snapshots(self):
+        import zipfile
+        from ballance.core.history import compact_history
+
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            project = root / 'map'
+            history = project / '.history'
+            (history / 'other').mkdir(parents=True)
+            (project / 'build_info.json').write_text('{}')
+            for name in ('a' * 32, 'b' * 32):
+                snapshot = history / name
+                snapshot.mkdir()
+                for f in ('build_info.json', 'route.json', 'manifest.json', 'binary data'):
+                    (snapshot / f).write_bytes(bytes(range(256)))
+            args = ('history', str(project), '--keep', '1', '--json')
+            report = compact_history(project, keep=1)
+            self.assertEqual(json.loads(self._run_cli(*args)), report)
+            self._run_cli(*args, '--prune', ok_codes=(1, 2))
+            self._run_cli(*args, '--prune', '--archive', str(project / 'bad.zip'), ok_codes=(1, 2))
+            archive = root / 'old.zip'
+            archive.write_text('keep')
+            self._run_cli(*args, '--prune', '--archive', str(archive), ok_codes=(1, 2))
+            self.assertEqual(archive.read_text(), 'keep')
+            self.assertEqual(compact_history(project, keep=1), report)
+            archive = root / 'new.zip'
+            result = json.loads(self._run_cli(*args, '--prune', '--archive', str(archive)))
+            self.assertEqual(result['pruned'], 1)
+            self.assertEqual(result['selected'], report['selected'])
+            self.assertFalse((history / report['selected'][0]).exists())
+            self.assertTrue((history / 'other').exists())
+            with zipfile.ZipFile(archive) as saved:
+                self.assertEqual(len(saved.namelist()), 4)
+                for name in saved.namelist():
+                    self.assertEqual(saved.read(name), bytes(range(256)))
+
+    def test_native_texture_round_trip(self):
+        nmo, game, level = self._require_retail_level(1)
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            args = ('--game', str(game), '--nmo', str(nmo), '--json')
+            exports = json.loads(self._run_cli('textures', str(level), '--export', temp, *args))
+            found = [x for x in exports if x['png']]
+            self.assertGreaterEqual(len(found), 2)
+            changes = [arg for x in found[:2] for arg in ('--set', f'{x["name"]}={x["png"]}')]
+            for item in found:
+                self.assertTrue(Path(item['png']).read_bytes().startswith(b'\x89PNG'))
+            dest = root / 'changed.nmo'
+            result = json.loads(self._run_cli('textures', str(level), *changes, '-o', str(dest), *args))
+            self.assertEqual(result['replaced'], sorted(x['name'] for x in found[:2]))
+            textures = json.loads(self._run_cli('textures', str(dest), *args))
+            self.assertEqual(sorted(x['name'] for x in textures if x['embedded'] and x['name'] in result['replaced']),
+                             result['replaced'])
+            old = dest.read_bytes()
+            self._run_cli('textures', str(dest), *changes, '-o', str(dest), *args, ok_codes=(1, 2))
+            self.assertEqual(dest.read_bytes(), old)
+
     def test_pieces_schema_and_route_build_parity(self):
         from ballance.route.build import build as py_build_route
         from ballance.route.ir.specs import PIECE_CATALOG
@@ -319,6 +537,112 @@ class CppParityTests(unittest.TestCase):
             py_groups = {g['name'] for g in py_man['groups']}
             cpp_groups = {g['name'] for g in cpp_man['groups']}
             self.assertEqual(cpp_groups, py_groups)
+
+            def resetpoints(manifest):
+                return sorted(
+                    obj['name'] for obj in manifest['scenes'][0]['objects']
+                    if 'PR_Resetpoints' in obj.get('groups', [])
+                )
+
+            self.assertEqual(resetpoints(py_man), ['PR_Resetpoint_01'])
+            self.assertEqual(resetpoints(cpp_man), resetpoints(py_man))
+
+    def test_native_templates_pack_with_checkpoint_members_and_camera(self):
+        nmo, game, _ = self._require_retail_level(1)
+        with tempfile.TemporaryDirectory() as td:
+            for template in ('route', 'graph', 'room'):
+                folder = Path(td) / template
+                self._run_cli('new', str(folder), '--template', template, '--name', template)
+                result = subprocess.run(
+                    [str(BALLANCE_BIN), 'pipeline', str(folder), '--nmo', str(nmo),
+                     '--game', str(game), '--json'],
+                    text=True, capture_output=True, check=False,
+                )
+                self.assertEqual(result.returncode, 1 if template == 'room' else 0, result.stderr)
+                data = json.loads((folder / 'build/pipeline_summary.json').read_text())
+                self.assertIn('camera', data['stages'])
+                self.assertEqual(data['status'], 'review' if template == 'room' else 'passed')
+                manifest = json.loads((folder / 'build/project/manifest.json').read_text())
+                resets = sorted(
+                    obj['name'] for obj in manifest['scenes'][0]['objects']
+                    if 'PR_Resetpoints' in obj.get('groups', [])
+                )
+                count = data['stages']['build']['sectors']
+                self.assertEqual(resets, [f'PR_Resetpoint_{n:02}' for n in range(1, count + 1)])
+                subprocess.run(
+                    [str(nmo), 'validate', 'all', str(folder / 'build' / (template + '.nmo'))],
+                    capture_output=True, check=True,
+                )
+
+    def test_native_edit_sector_changes_actual_membership(self):
+        nmo, game, level = self._require_retail_level(1)
+        with tempfile.TemporaryDirectory() as td:
+            out = Path(td) / 'edited.nmo'
+            opts = ('--nmo', str(nmo), '--game', str(game), '--json')
+            report = json.loads(self._run_cli(
+                'edit', str(level), '--sector', 'P_Box_01=4', '-o', str(out), *opts,
+            ))
+            self.assertTrue(report['done'])
+            self.assertEqual(report['new_problems'], [])
+            info = json.loads(self._run_cli('info', str(out), *opts))
+            self.assertEqual([s['holds'].get('P_Box', 0) for s in info['sectors']], [2, 3, 0, 1])
+
+    @unittest.skipUnless(os.environ.get('NMO_TEST_PHYSICS'), 'Requires native IVP checkpoints')
+    def test_native_route_requires_replay_and_exports_every_frame(self):
+        from ballance.runtime.control import extract_ball_trace_csv
+
+        nmo, game, _ = self._require_retail_level(1)
+        with tempfile.TemporaryDirectory() as td:
+            work = Path(td)
+            opts = ('--nmo', str(nmo), '--game', str(game), '--json')
+            (work / 'route.ctl').write_text('bodies 2\nstep 360 0\nstep 1 0\nstep 300 0\n')
+            result = json.loads(self._run_cli(
+                'seek', '1', '--route', '--refine', '0', '--workers', '1', '--work', td, *opts,
+                ok_codes=(1,),
+            ))
+            self.assertFalse(result['finished'])
+            self.assertFalse(result['replay_ok'])
+            self.assertEqual(result['frame'], 361)
+            project = work / 'demo'
+            self._run_cli('new', str(project))
+            self._run_cli('pipeline', str(project), *opts)
+            route = work / 'verified.json'
+            trace = work / 'trace.csv'
+            result = json.loads(self._run_cli(
+                'solve', str(project / 'build/project'), '--workers', '1', '--tries', '4000',
+                '--quick', '--route-out', str(route), '--trace-csv', str(trace), '--work', td, *opts,
+            ))
+            self.assertTrue(result['finished'] and result['replay_ok'])
+            self.assertTrue(json.loads(route.read_text())['replay_verified'])
+            expected = work / 'expected.csv'
+            rows = extract_ball_trace_csv(work / 'verified-physics.csv', expected, min_frame=360)
+            self.assertEqual(rows, result['trace_rows'])
+            self.assertGreater(rows, len(result['commands']))
+            self.assertEqual(trace.read_bytes(), expected.read_bytes())
+
+    @unittest.skipUnless(os.environ.get('NMO_TEST_PHYSICS'), 'Requires native IVP checkpoints')
+    def test_pool_search_reclaims_branches_and_obeys_budget(self):
+        nmo, game, _ = self._require_retail_level(2)
+        with tempfile.TemporaryDirectory() as td:
+            report = Path(td) / 'pool.json'
+            args = ('verify-pool-search', '--level', '2', '--sector', '1', '--workers', '1', '4', '8',
+                    '--game', str(game), '--nmo', str(nmo), '-o', str(report), '--tries')
+            self._run_cli(*args, '1', ok_codes=(1,))
+            self.assertFalse(json.loads(report.read_text())['passed'])
+            self._run_cli(*args, '3500')
+            data = json.loads(report.read_text())
+            self.assertTrue(data['passed'])
+            self.assertEqual(set(data['workers']), {'1', '4', '8'})
+            runs = list(data['workers'].values())
+            self.assertEqual(len({r['replay_digest'] for r in runs}), 1)
+            for run in runs:
+                self.assertEqual(run['replay_frame'], run['frame'])
+                self.assertGreater(run['rounds'], 3)
+                self.assertGreater(run['candidates'], run['rounds'])
+                if run['workers'] > 1:
+                    self.assertGreater(run['migrations_requested'], 0)
+                    self.assertEqual(run['after']['handles'], 0)
+                    self.assertEqual(run['after']['cache_bytes'], 0)
 
     def test_extract_check_info_materials_and_camera_parity_on_retail_level(self):
         from ballance.core.nmo import Nmo

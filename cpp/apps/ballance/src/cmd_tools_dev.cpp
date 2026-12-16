@@ -1,3 +1,9 @@
+#include "btk/core/process.hpp"
+#include "btk/core/project.hpp"
+#include "btk/extract/elements.hpp"
+#include "btk/extract/release.hpp"
+#include "btk/runtime/control.hpp"
+#include "btk/runtime/harness.hpp"
 #include "cli_common.hpp"
 
 #include "btk/core/config.hpp"
@@ -21,6 +27,7 @@
 #include <csignal>
 #include <cstring>
 #include <filesystem>
+#include <iomanip>
 #include <iostream>
 #include <map>
 #include <mutex>
@@ -145,16 +152,59 @@ int cmd_config(const std::vector<std::string>& raw) {
     return 0;
 }
 
+bool viewer_available(const btk::core::Nmo& nmo) {
+    auto r = btk::core::run_process({nmo.executable(),"behavior","run","--window","/dev/null.nmo"});
+    return r.exit_code != 127 && (r.stdout_text+r.stderr_text).find("NMO_VIEWER")==std::string::npos;
+}
+
 int cmd_doctor(const std::vector<std::string>& raw) {
-    auto args = parse_args(raw, {"--json"});
+    auto args = parse_args(raw, {"--json", "--fix"});
     auto nmo = resolve_nmo(args);
     auto game = resolve_game(args);
     auto lib_path = btk::core::discover_library(std::filesystem::path(nmo.executable()));
     auto data_p = btk::core::data_dir(std::filesystem::path(nmo.executable()));
     bool native_ok = nmo.native_available();
     bool cli_ok = btk::core::find_executable_on_path(nmo.executable()).has_value();
+    auto exe = btk::core::find_executable_on_path(nmo.executable());
     bool game_ok = game.has_value() && std::filesystem::exists(*game / "3D Entities" / "Level");
 
+    namespace fs = std::filesystem;
+    std::vector<std::string> fixed;
+    auto config = btk::core::resolved_config();
+    fs::path elements;
+    if (auto dir = args.get("--elements")) elements = *dir;
+    else if (config.contains("elements")) elements = config.at("elements").value;
+    else if (game_ok) {
+        elements = btk::extract::game_elements_cache_dir(*game);
+        if (args.has_flag("--fix") && cli_ok && !fs::is_regular_file(elements/"resource_index.json")) {
+            elements = btk::extract::cached_elements(*game,nmo);
+            fixed.push_back("game meshes extracted into "+elements.string());
+        }
+    }
+    auto settings = btk::core::user_config_path();
+    if (args.has_flag("--fix")) {
+        auto user = fs::exists(settings) ? btk::core::read_config_file(settings) : std::map<std::string,std::string>{};
+        auto project = btk::core::project_config_path();
+        auto saved = project ? btk::core::read_config_file(*project) : std::map<std::string,std::string>{};
+        std::ostringstream extra;
+        auto remember = [&](const std::string& key,const fs::path& path) {
+            if (saved.contains(key) || user.contains(key)) return;
+            auto absolute = fs::absolute(path).string();
+            extra << key << " = " << std::quoted(absolute) << "\n";
+            fixed.push_back(key+" = "+absolute+" -> "+settings.string());
+        };
+        if (exe) remember("nmo",*exe);
+        if (game_ok) remember("game",*game);
+        if (!extra.str().empty()) {
+            auto before = fs::exists(settings) ? read_text_file(settings)+"\n" : std::string{};
+            if (!settings.parent_path().empty()) fs::create_directories(settings.parent_path());
+            btk::core::write_text_atomic(settings,before+extra.str());
+        }
+    }
+    bool element_ok = !elements.empty() && fs::is_regular_file(elements/"resource_index.json");
+    bool pool_ok = cli_ok && btk::runtime::supports_checkpoint_pool(nmo);
+    bool view_ok = cli_ok && viewer_available(nmo);
+    const char* status = !cli_ok ? "error" : game_ok && element_ok && pool_ok ? "ready" : "partial";
     if (args.has_flag("--json")) {
         btk::core::JsonMutDoc doc;
         yyjson_mut_val* root = yyjson_mut_obj(doc.get());
@@ -162,6 +212,26 @@ int cmd_doctor(const std::vector<std::string>& raw) {
         yyjson_mut_obj_add_strn(
             doc.get(), root, "version",
             btk::core::kToolkitVersion.data(), btk::core::kToolkitVersion.size());
+        auto d = doc.get();
+        auto check = [&](const char* key,bool ok,std::optional<fs::path> path) {
+            auto obj = yyjson_mut_obj_add_obj(d, root,key);
+            yyjson_mut_obj_add_bool(d,obj,"ok",ok);
+            if (path) yyjson_mut_obj_add_strcpy(d,obj,"path",path->string().c_str());
+            else yyjson_mut_obj_add_null(d,obj,"path");
+        };
+        yyjson_mut_obj_add_strcpy(d,root,"status",status);
+        yyjson_mut_obj_add_strcpy(d,root,"settings",settings.string().c_str());
+        check("nmo_cli",cli_ok,exe);
+        check("checkpoint_pool",pool_ok,{});
+        check("play_window",view_ok,{});
+        check("elements_dir",element_ok,elements);
+        check("game_dir",game_ok,game);
+        check("nmo_data_dir",data_p.has_value(),data_p);
+        auto changes = yyjson_mut_obj_add_arr(d,root,"fixed");
+        for (const auto& action:fixed) yyjson_mut_arr_add_strcpy(d,changes,action.c_str());
+        auto hints = yyjson_mut_obj_add_arr(d,root,"hints");
+        if (!pool_ok) yyjson_mut_arr_add_str(d,hints,"Use a checkpoints-enabled nmo build.");
+        if (!element_ok) yyjson_mut_arr_add_str(d,hints,"Run doctor --fix with a valid game and nmo.");
         yyjson_mut_obj_add_strcpy(doc.get(), root, "nmo_executable", nmo.executable().c_str());
         yyjson_mut_obj_add_bool(doc.get(), root, "nmo_cli_found", cli_ok);
         yyjson_mut_obj_add_bool(doc.get(), root, "libnmo_native", native_ok);
@@ -175,13 +245,15 @@ int cmd_doctor(const std::vector<std::string>& raw) {
         }
         if (game.has_value()) {
             auto gs = game->string();
-            yyjson_mut_obj_add_strcpy(doc.get(), root, "game_dir", gs.c_str());
+            yyjson_mut_obj_add_strcpy(doc.get(), root, "game_path", gs.c_str());
         }
         yyjson_mut_obj_add_bool(doc.get(), root, "game_valid", game_ok);
         yyjson_mut_obj_add_uint(doc.get(), root, "embedded_assets", btk::core::embedded_assets().size());
         std::cout << doc.dump(true) << "\n";
     } else {
         std::cout << "ballance " << btk::core::kToolkitVersion << "\n";
+        std::cout << "  status: " << status << "\n  elements: " << elements.string() << (element_ok?" [OK]":" [MISSING]") << "\n";
+        for (const auto& action : fixed) std::cout << "  " << action << "\n";
         std::cout << "  nmo CLI:       " << nmo.executable() << (cli_ok ? " [OK]" : " [MISSING]") << "\n";
         std::cout << "  libnmo native: " << (native_ok ? "available" : "unavailable")
                   << (lib_path.has_value() ? (" (" + lib_path->string() + ")") : "") << "\n";
@@ -225,7 +297,10 @@ int cmd_assets(const std::vector<std::string>& raw) {
 }
 
 int cmd_dev(const std::vector<std::string>& raw) {
-    auto args = parse_args(raw, {"--once"});
+    auto args = parse_args(raw, {"--once","--play","--try","--open","--no-serve"});
+    double interval = args.get_double("--interval",0.5);
+    if (interval <= 0 || interval > 86400) throw std::invalid_argument("invalid watch interval");
+    if (args.has_flag("--open") && args.has_flag("--no-serve")) throw std::invalid_argument("--open requires serving");
     const std::string host = args.get_or("--host", "127.0.0.1");
     const int port = args.get_int("--port", 8765);
     const auto game = resolve_game(args);
@@ -234,6 +309,14 @@ int cmd_dev(const std::vector<std::string>& raw) {
     std::filesystem::path target = args.positionals.empty()
                                        ? std::filesystem::current_path()
                                        : std::filesystem::path(args.positionals[0]);
+    if (args.has_flag("--play") && (!game || !viewer_available(nmo))) throw std::invalid_argument("--play requires a game and nmo with NMO_VIEWER=ON");
+    if (args.has_flag("--try") && !game) throw std::invalid_argument("--try requires a game");
+    auto manifest = std::filesystem::is_directory(target) ? target/"pipeline.json" : target;
+    bool pipeline = manifest.filename()=="pipeline.json" && std::filesystem::is_regular_file(manifest);
+    if (pipeline) {
+        auto spec = btk::core::JsonDoc::parse_file(manifest);
+        target = manifest.parent_path()/std::string(btk::core::json_str(spec.root(),"route").value_or("route.json"));
+    }
     std::optional<std::filesystem::path> watch_route;
     std::filesystem::path build_dir = resolve_work_dir(args, "dev");
     if (std::filesystem::is_directory(target) && std::filesystem::exists(target / "route.json")) {
@@ -269,7 +352,21 @@ int cmd_dev(const std::vector<std::string>& raw) {
         btk::view::WebScene web;
         std::string glb;
         try {
-            if (watch_route.has_value()) {
+            auto child = [&](const std::string& command,const std::filesystem::path& file) {
+                std::vector<std::string> call{cli_executable,command,file.string(),"--nmo",nmo.executable()};
+                if (game) { call.push_back("--game"); call.push_back(game->string()); }
+                auto res = btk::core::run_process(call);
+                if (res.exit_code && !(command=="pipeline" && res.exit_code==3))
+                    throw std::runtime_error(command+": "+res.stderr_text+res.stdout_text.substr(0,300));
+                lines.push_back(res.stdout_text);
+                std::cout << res.stdout_text << std::flush;
+            };
+            if (pipeline) {
+                child("pipeline",manifest);
+                auto spec = btk::core::JsonDoc::parse_file(manifest);
+                scene_src = manifest.parent_path()/std::string(btk::core::json_str(spec.root(),"out").value_or("out"))/"project";
+                if (watch_route && std::filesystem::exists(*watch_route)) pieces = collect_piece_markers(*watch_route);
+            } else if (watch_route.has_value()) {
                 pieces = collect_piece_markers(*watch_route);
                 btk::route::BuildRouteOptions opts;
                 opts.name = live->name;
@@ -282,6 +379,15 @@ int cmd_dev(const std::vector<std::string>& raw) {
             } else {
                 scene_src = resolve_level(target.string(), game).path;
                 lines.push_back("loaded " + scene_src.string());
+            }
+            if (args.has_flag("--try")) child("try",scene_src);
+            if (args.has_flag("--play")) {
+                auto level = scene_src;
+                if (std::filesystem::is_directory(level)) {
+                    level = build_dir/"dev.nmo";
+                    btk::extract::pack_release(scene_src,level,nmo);
+                }
+                child("play",level);
             }
             auto scene = btk::extract::load_scene(scene_src, nmo, true);
             std::optional<std::filesystem::path> tex_dir;
@@ -428,6 +534,7 @@ int cmd_dev(const std::vector<std::string>& raw) {
     } sig_guard(handle_sigint);
 
     std::thread watcher([&]() {
+        auto manifest_time = pipeline ? std::filesystem::last_write_time(manifest) : std::filesystem::file_time_type{};
         std::filesystem::file_time_type last_mtime{};
         bool has_mtime = false;
         if (watch_route.has_value()) {
@@ -436,8 +543,15 @@ int cmd_dev(const std::vector<std::string>& raw) {
             if (!ec) { last_mtime = mt; has_mtime = true; }
         }
         while (!g_stop_dev.load()) {
-            std::this_thread::sleep_for(std::chrono::milliseconds(250));
+            auto until = std::chrono::steady_clock::now()+std::chrono::duration<double>(interval);
+            while (!g_stop_dev.load() && std::chrono::steady_clock::now()<until)
+                std::this_thread::sleep_for(std::chrono::milliseconds(10));
             if (g_stop_dev.load()) break;
+            if (pipeline) {
+                std::error_code ec;
+                auto now = std::filesystem::last_write_time(manifest,ec);
+                if (!ec && now != manifest_time) { manifest_time = now; rebuild(); }
+            }
             if (watch_route.has_value()) {
                 std::error_code ec;
                 auto mt = std::filesystem::last_write_time(*watch_route, ec);
@@ -465,9 +579,16 @@ int cmd_dev(const std::vector<std::string>& raw) {
         }
     } thread_guard{watcher, svr};
 
-    std::cout << "ballance dev listening at http://" << host << ":" << port << "/ (Ctrl+C to stop)\n";
-    if (!g_stop_dev.load()) {
-        svr.listen(host, port);
+    if (args.has_flag("--no-serve")) {
+        while (!g_stop_dev.load()) std::this_thread::sleep_for(std::chrono::milliseconds(30));
+    } else {
+        int actual = port;
+        if (port <= 0 || !svr.bind_to_port(host,port)) actual = svr.bind_to_any_port(host);
+        if (actual<1) throw std::runtime_error("cannot bind preview server");
+        auto url = "http://"+host+":"+std::to_string(actual)+"/";
+        std::cout << "ballance dev listening at " << url << " (Ctrl+C to stop)" << std::endl;
+        if (args.has_flag("--open")) open_page(url);
+        if (!g_stop_dev.load() && !svr.listen_after_bind()) throw std::runtime_error("preview server stopped");
     }
     return 0;
 }
@@ -549,8 +670,8 @@ void register_tools_dev_commands(
     out.push_back(CommandSpec{
         "doctor",
         "Diagnose nmo CLI, libnmo shared library, game directory, and embedded assets",
-        "ballance doctor [--nmo PATH] [--game DIR] [--json]",
-        {"--nmo", "--game", "--json"},
+        "ballance doctor [--nmo PATH] [--game DIR] [--json] [--elements] [--fix]",
+        {"--elements", "--fix", "--nmo", "--game", "--json"},
         cmd_doctor,
     });
     out.push_back(CommandSpec{
@@ -563,8 +684,8 @@ void register_tools_dev_commands(
     out.push_back(CommandSpec{
         "dev",
         "Serve live 3D web preview (HTTP) and auto-rebuild on route.json changes",
-        "ballance dev [dir|route.json|level.nmo] [--host 127.0.0.1] [--port 8765] [--once] [--nmo PATH] [--game DIR]",
-        {"--host", "--port", "--once", "--nmo", "--game", "--work"},
+        "ballance dev [dir|route.json|level.nmo] [--host 127.0.0.1] [--port 8765] [--once] [--nmo PATH] [--game DIR] [--interval] [--no-serve] [--open] [--play] [--try]",
+        {"--interval", "--no-serve", "--open", "--play", "--try", "--host", "--port", "--once", "--nmo", "--game", "--work"},
         cmd_dev,
     });
     out.push_back(CommandSpec{

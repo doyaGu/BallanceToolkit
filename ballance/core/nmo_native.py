@@ -553,7 +553,7 @@ def discover_library(executable: str | None = None) -> Path | None:
         exe_path = Path(executable)
         if exe_path.is_file():
             resolved = exe_path.resolve()
-            for base in (resolved.parent, resolved.parent.parent):
+            for base in (resolved.parent, resolved.parent.parent, resolved.parent.parent / 'lib'):
                 for name in names:
                     cand = base / name
                     if cand.is_file():

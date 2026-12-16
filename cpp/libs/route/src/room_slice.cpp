@@ -270,6 +270,60 @@ void lay_room(
         }
     }
 
+    // Save the same coordinates used for physical placement, including the room's global offset.
+    btk::core::JsonMutDoc semantics;
+    auto doc = semantics.get();
+    auto room = yyjson_mut_obj(doc);
+    yyjson_mut_doc_set_root(doc, room);
+    std::string id(btk::core::json_str(piece, "id").value_or(""));
+    if (id.empty()) id = "sector/" + std::to_string(sec_idx) + "/room/" + std::to_string(layout.room_semantics.size() + 1);
+    yyjson_mut_obj_add_strcpy(doc, room, "entity_id", id.c_str());
+    yyjson_mut_obj_add_int(doc, room, "sector", sec_idx);
+    yyjson_mut_obj_add_strcpy(doc, room, "entry_tile", entry_id.c_str());
+    yyjson_mut_obj_add_strcpy(doc, room, "exit_tile", exit_id.c_str());
+    auto centres = yyjson_mut_obj_add_arr(doc, room, "tiles");
+    auto edges = yyjson_mut_obj_add_arr(doc, room, "player_edges");
+    auto pushes = yyjson_mut_obj_add_arr(doc, room, "legal_box_pushes");
+    auto box_count = std::count_if(layout.elements.begin(),layout.elements.end(),[](const auto& e){return e.kind=="P_Box";});
+    box_count -= static_cast<decltype(box_count)>(yyjson_arr_size(yyjson_obj_get(spec,"boxes")));
+    auto boxes = yyjson_mut_obj_add_arr(doc, room, "boxes");
+    auto position = [&](yyjson_mut_val* obj, const char* key, const TileInfo& t, double lift) {
+        auto a = yyjson_mut_obj_add_arr(doc, obj, key);
+        for (double v : {t.cx, edge + lift, t.cz}) yyjson_mut_arr_add_real(doc, a, v);
+    };
+    for (const auto& [tid, t] : tiles) {
+        auto tile = yyjson_mut_arr_add_obj(doc, centres);
+        yyjson_mut_obj_add_strcpy(doc, tile, "local_id", tid.c_str());
+        position(tile, "center", t, 0);
+        for (const auto& dest : adj[tid]) {
+            auto e = yyjson_mut_arr_add_obj(doc, edges);
+            yyjson_mut_obj_add_strcpy(doc, e, "from_tile", tid.c_str());
+            yyjson_mut_obj_add_strcpy(doc, e, "to_tile", dest.c_str());
+            for (const auto& stand : adj[tid]) {
+                if (tiles.at(stand).gx + tiles.at(dest).gx != 2*t.gx ||
+                    tiles.at(stand).gz + tiles.at(dest).gz != 2*t.gz) continue;
+                auto push = yyjson_mut_arr_add_obj(doc, pushes);
+                yyjson_mut_obj_add_strcpy(doc, push, "stand_tile", stand.c_str());
+                yyjson_mut_obj_add_strcpy(doc, push, "from_tile", tid.c_str());
+                yyjson_mut_obj_add_strcpy(doc, push, "to_tile", dest.c_str());
+            }
+        }
+    }
+    size_t index, count;
+    yyjson_val* box;
+    yyjson_arr_foreach(yyjson_obj_get(spec, "boxes"), index, count, box) {
+        std::string tile(btk::core::json_str(box, "tile").value_or(""));
+        auto b = yyjson_mut_arr_add_obj(doc, boxes);
+        auto bid = id + "/box/" + std::string(btk::core::json_str(box, "id").value_or(std::to_string(index)));
+        yyjson_mut_obj_add_strcpy(doc, b, "entity_id", bid.c_str());
+        ++box_count;
+        auto native = std::string(box_count<10?"P_Box_0":"P_Box_")+std::to_string(box_count);
+        yyjson_mut_obj_add_strcpy(doc,b,"native_name",native.c_str());
+        yyjson_mut_obj_add_strcpy(doc, b, "start_tile", tile.c_str());
+        position(b, "spawn_position", tiles.at(tile), 2.5);
+    }
+    layout.room_semantics.push_back(semantics.dump(false));
+
     // BFS shortest path length in tiles for distance bookkeeping
     int shortest_steps = 1;
     {

@@ -1,3 +1,5 @@
+#include <cstring>
+#include <map>
 #include "btk/autoplay/learn.hpp"
 
 #include "btk/autoplay/solve.hpp"
@@ -37,6 +39,86 @@ float rand_normal(uint64_t& rng) noexcept {
 constexpr uint32_t kModelMagic = 0x4E4B5442u; // "BTKN"
 constexpr uint32_t kModelVersion = 1;
 
+// Legacy Player checkpoints are torch.save(state_dict()) archives. Only
+// accept the six contiguous float32 Linear layers written by that trainer.
+// Never execute a pickle or extract archive paths to disk.
+std::array<std::string_view, 12> player_tensors(std::string_view zip) {
+    auto require = [](bool ok) {
+        if (!ok) throw std::runtime_error("unsupported or corrupt PyTorch Player state_dict");
+    };
+    auto bytes = [&](std::size_t p, std::size_t n) {
+        require(p <= zip.size() && n <= zip.size() - p);
+        return zip.substr(p,n);
+    };
+    auto u16 = [&](std::size_t p) -> uint32_t {
+        auto b = bytes(p,2);
+        return static_cast<unsigned char>(b[0]) | (static_cast<unsigned char>(b[1]) << 8);
+    };
+    auto u32 = [&](std::size_t p) { return u16(p) | (u16(p+2) << 16); };
+    const auto end = zip.rfind("PK\x05\x06");
+    require(end != std::string_view::npos && end + 22 == zip.size());
+    const unsigned count = u16(end+10);
+    std::size_t cursor = u32(end+16);
+    require(count >= 13 && count < 64 && cursor < end);
+    std::map<std::string_view,std::string_view> records;
+    std::string_view prefix;
+    for (unsigned i=0; i<count; ++i) {
+        require(bytes(cursor,4) == "PK\x01\x02" && u16(cursor+10) == 0);
+        const auto name = bytes(cursor+46,u16(cursor+28));
+        const auto slash = name.find('/');
+        require(slash != std::string_view::npos);
+        if (!i) prefix = name.substr(0,slash);
+        require(name.substr(0,slash) == prefix);
+        const std::size_t local = u32(cursor+42);
+        require(bytes(local,4) == "PK\x03\x04" && bytes(local+30,u16(local+26)) == name);
+        const auto data = bytes(local+30+u16(local+26)+u16(local+28), u32(cursor+24));
+        uint32_t crc = ~0u;
+        for (unsigned char c : data) {
+            crc ^= c;
+            for (int bit=0; bit<8; ++bit) crc = (crc >> 1) ^ ((crc & 1) ? 0xedb88320u : 0u);
+        }
+        require(~crc == u32(cursor+16));
+        require(records.emplace(name.substr(slash+1),data).second);
+        cursor += 46 + name.size() + u16(cursor+30) + u16(cursor+32);
+    }
+    require(!records.count("byteorder") || records.at("byteorder") == "little");
+    const auto meta = records.at("data.pkl");
+    require(meta.starts_with("\x80\x02") && meta.find("FloatStorage\n") != std::string_view::npos);
+    std::array<std::string_view,12> tensors{};
+    std::size_t pos = 0;
+    for (std::size_t i=0; i<tensors.size(); ++i) {
+        const auto key = std::string(i < 6 ? "acts." : "worth.") + std::to_string((i%6) & ~1u) +
+                         (i%2 ? ".bias" : ".weight");
+        pos = meta.find(key,pos);
+        require(pos != std::string_view::npos);
+        const auto storage = std::to_string(i);
+        const std::string token = std::string("X") + static_cast<char>(storage.size()) + std::string(3,'\0') + storage;
+        const auto stop = meta.find("QK",pos);
+        require(stop != std::string_view::npos && meta.find(token,pos) < stop);
+        // Storage offset zero, followed by the saved shape and strides.
+        require(stop+3 < meta.size() && meta[stop+2] == 0);
+        pos = stop+3;
+        auto integer = [&]() -> unsigned {
+            require(pos < meta.size());
+            const char op = meta[pos++];
+            require((op == 'K' || op == 'M') && pos + (op == 'M') < meta.size());
+            unsigned val = static_cast<unsigned char>(meta[pos++]);
+            if (op == 'M') val |= static_cast<unsigned char>(meta[pos++]) << 8;
+            return val;
+        };
+        const unsigned rows = i%6 < 4 ? 256 : (i < 6 ? 9 : 1);
+        const unsigned cols = i%2 ? 1 : (i%6 == 0 ? kLearnObsSize : 256);
+        require(integer() == rows);
+        if (!(i%2)) require(integer() == cols);
+        require(pos+3 < meta.size() && meta[pos] == static_cast<char>(i%2 ? 0x85 : 0x86) && meta[pos+1]=='q');
+        pos += 3;
+        if (!(i%2)) require(integer() == cols);
+        require(integer() == 1);
+        tensors[i] = records.at("data/" + storage);
+        require(tensors[i].size() == rows*cols*sizeof(float));
+    }
+    return tensors;
+}
 } // namespace
 
 std::array<double, 4> learn_camera_basis(const btk::runtime::State& state) noexcept {
@@ -491,6 +573,25 @@ void PolicyNetwork::load(const std::filesystem::path& path) {
     if (!in) throw std::runtime_error("cannot open policy model: " + path.string());
     uint32_t hdr[3] = {0, 0, 0};
     in.read(reinterpret_cast<char*>(hdr), sizeof(hdr));
+    if (in && hdr[0] == 0x04034b50u) {
+        const auto size = std::filesystem::file_size(path);
+        if (size > 2*1024*1024) throw std::runtime_error("unexpected Player checkpoint size");
+        std::string zip(size,'\0');
+        in.seekg(0);
+        if (!in.read(zip.data(),static_cast<std::streamsize>(size))) throw std::runtime_error("short checkpoint");
+        const auto tensors = player_tensors(zip);
+        PolicyNetwork imported(256,1);
+        std::size_t i = 0;
+        for (auto* layer : {&imported.a1_,&imported.a2_,&imported.a3_,&imported.v1_,&imported.v2_,&imported.v3_}) {
+            for (auto* values : {&layer->w,&layer->b}) {
+                const auto tensor = tensors[i++];
+                if (tensor.size() != values->size()*sizeof(float)) throw std::runtime_error("invalid layer shape");
+                std::memcpy(values->data(),tensor.data(),tensor.size());
+            }
+        }
+        *this = std::move(imported);
+        return;
+    }
     if (!in || hdr[0] != kModelMagic || hdr[1] != kModelVersion) {
         throw std::runtime_error("invalid policy model header: " + path.string());
     }
@@ -632,7 +733,7 @@ LearnSummary run_learn_session(const LearnConfig& cfg) {
     sim0->close();
 
     PolicyNetwork net(cfg.hidden, 1);
-    if (cfg.model_path.has_value() && std::filesystem::is_regular_file(*cfg.model_path)) {
+    if (cfg.model_path.has_value()) {
         net.load(*cfg.model_path);
     }
 

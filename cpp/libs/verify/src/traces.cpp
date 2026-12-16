@@ -1,3 +1,5 @@
+#include "btk/core/project.hpp"
+#include <iomanip>
 #include "btk/verify/traces.hpp"
 
 #include "btk/core/embedded_assets.hpp"
@@ -30,6 +32,7 @@ std::vector<std::string> split_csv_line(const std::string& line) {
     for (auto& col : cols) {
         while (!col.empty() && (col.back() == '\r' || col.back() == ' ')) col.pop_back();
         while (!col.empty() && col.front() == ' ') col.erase(col.begin());
+        if (col.size() >= 2 && col.front() == '"' && col.back() == '"') col = col.substr(1, col.size() - 2);
     }
     return cols;
 }
@@ -45,12 +48,44 @@ std::string encode_keymask(int mask) {
 
 } // namespace
 
+std::size_t extract_ball_trace_csv(const std::filesystem::path& physics,
+                                   const std::filesystem::path& out, int first) {
+    std::ifstream log(physics);
+    if (!log) throw std::runtime_error("missing replay physics log");
+    std::map<int, std::pair<btk::core::Vec3d, std::string>> poses;
+    std::string line;
+    while (std::getline(log, line)) {
+        if (line.find("\"Ball_") == std::string::npos) continue;
+        auto fields = split_csv_line(line);
+        if (fields.size() < 19 || (fields[2] != "Ball_Wood" && fields[2] != "Ball_Stone" &&
+                                    fields[2] != "Ball_Paper")) continue;
+        const auto frame = std::stoi(fields[0]);
+        if (frame < first) continue;
+        btk::core::Vec3d pos{std::stod(fields[15]), std::stod(fields[16]), std::stod(fields[17])};
+        if (std::isfinite(pos.x) && std::isfinite(pos.y) && std::isfinite(pos.z))
+            poses[frame] = {pos, fields[2].substr(5)};
+    }
+    if (poses.empty()) throw std::runtime_error("replay physics log contains no ball frames");
+    std::ostringstream csv;
+    csv << "frame,x,y,z,speed,ball\r\n" << std::fixed << std::setprecision(4);
+    auto last = poses.begin()->second.first;
+    for (const auto& [frame, sample] : poses) {
+        const auto& [p, ball] = sample;
+        csv << frame << ',' << p.x << ',' << p.y << ',' << p.z << ','
+            << std::hypot(p.x - last.x, p.z - last.z) << ',' << ball << "\r\n";
+        last = p;
+    }
+    btk::core::write_text_atomic(out, csv.str());
+    return poses.size();
+}
+
 std::vector<TraceRow> read_trace_csv(const std::filesystem::path& csv_path) {
     std::ifstream in(csv_path);
     if (!in) throw std::runtime_error("cannot read trace CSV: " + csv_path.string());
     std::vector<TraceRow> rows;
     std::string line;
     int col_f = 0, col_x = 1, col_y = 2, col_z = 3, col_id = 4, col_nm = 5, col_k = -1;
+    std::array<int, 4> arrows{-1, -1, -1, -1};
     bool hdr_done = false;
 
     while (std::getline(in, line)) {
@@ -60,6 +95,9 @@ std::vector<TraceRow> read_trace_csv(const std::filesystem::path& csv_path) {
             hdr_done = true;
             int fx = -1, fy = -1, fz = -1;
             for (std::size_t i = 0; i < cols.size(); ++i) {
+                const std::array<std::string_view,4> names{"up","down","left","right"};
+                for (std::size_t k = 0; k < names.size(); ++k)
+                    if (cols[i] == names[k]) arrows[k] = static_cast<int>(i);
                 if (cols[i] == "frame") col_f = static_cast<int>(i);
                 else if (cols[i] == "x" || cols[i] == "pos_x") fx = static_cast<int>(i);
                 else if (cols[i] == "y" || cols[i] == "pos_y") fy = static_cast<int>(i);
@@ -97,8 +135,17 @@ std::vector<TraceRow> read_trace_csv(const std::filesystem::path& csv_path) {
                     r.keys = cols[static_cast<std::size_t>(col_k)];
                 }
             }
+            if (arrows[0] >= 0) {
+                for (int k = 0; k < 4; ++k) {
+                    const auto& v = cols.at(arrows[k]);
+                    if (v != "0" && v != "1") throw std::runtime_error("invalid binary key");
+                    if (v == "1") r.keymask |= (1 << k);
+                }
+                r.keys = encode_keymask(r.keymask);
+            }
             rows.push_back(std::move(r));
         } catch (...) {
+            if (arrows[0] >= 0) throw;
         }
     }
     return rows;
@@ -108,6 +155,34 @@ std::string PacingReport::to_json(bool pretty) const {
     btk::core::JsonMutDoc doc;
     yyjson_mut_val* root = yyjson_mut_obj(doc.get());
     yyjson_mut_doc_set_root(doc.get(), root);
+    auto d = doc.get();
+    yyjson_mut_obj_add_real(d,root,"frame_ms",frame_ms);
+    yyjson_mut_obj_add_uint(d,root,"events",events);
+    if (!camera_json.empty()) {
+        auto camera = btk::core::JsonDoc::parse(camera_json);
+        auto copy = yyjson_val_mut_copy(d,camera.root());
+        auto findings = yyjson_mut_obj_get(copy,"findings");
+        size_t i,n;
+        yyjson_mut_val* f;
+        yyjson_mut_arr_foreach(findings,i,n,f) {
+            auto label = yyjson_mut_get_str(yyjson_mut_obj_get(f,"label"));
+            if (label && std::string_view(label).starts_with("frame "))
+                yyjson_mut_obj_add_int(d,f,"frame",std::stoi(label+6));
+            if (!yyjson_mut_obj_get(f,"blocked")) yyjson_mut_obj_add_arr(d,f,"blocked");
+            auto objects = yyjson_mut_obj_add_arr(d,f,"objects");
+            auto occ = yyjson_mut_get_str(yyjson_mut_obj_get(f,"primary_occluder"));
+            if (occ && *occ) yyjson_mut_arr_add_strcpy(d,objects,occ);
+        }
+        yyjson_mut_obj_add_val(d,root,"camera",copy);
+    }
+    if (compared) {
+        auto compare = yyjson_mut_obj_add_obj(d,root,"comparison");
+        if (first_divergence_frame) {
+            auto diff = yyjson_mut_obj_add_obj(d,compare,"first_divergence");
+            yyjson_mut_obj_add_int(d,diff,"frame",*first_divergence_frame);
+        } else yyjson_mut_obj_add_null(d,compare,"first_divergence");
+        yyjson_mut_obj_add_real(d,compare,"max_distance",peak_divergence);
+    }
     yyjson_mut_obj_add_uint(doc.get(), root, "samples", samples);
     yyjson_mut_obj_add_int(doc.get(), root, "start", start_frame);
     yyjson_mut_obj_add_int(doc.get(), root, "end", end_frame);
@@ -138,7 +213,15 @@ PacingReport inspect_trace(const std::filesystem::path& steer_csv, const PacingO
     const auto rows = read_trace_csv(steer_csv);
     PacingReport rep;
     rep.samples = rows.size();
-    if (rows.empty()) return rep;
+    rep.camera_json = opts.camera_json;
+    rep.events = opts.events.size();
+    rep.frame_ms = opts.frame_ms;
+    rep.compared = opts.compare_csv.has_value();
+    if (rows.empty()) throw std::invalid_argument("empty steer trace");
+    if (opts.frame_ms <= 0 || opts.minimum_seconds < 0 || opts.tolerance < 0) throw std::invalid_argument("invalid timing or tolerance");
+    if (opts.compare_csv && !std::filesystem::is_regular_file(*opts.compare_csv)) throw std::invalid_argument("missing reference trace");
+    for (size_t i=0; i<rows.size(); ++i)
+        if (rows[i].frame < 0 || (i && rows[i].frame<=rows[i-1].frame)) throw std::invalid_argument("unordered steer trace");
 
     const double dt = opts.frame_ms / 1000.0;
     rep.start_frame = rows.front().frame;
@@ -213,7 +296,62 @@ PacingReport inspect_trace(const std::filesystem::path& steer_csv, const PacingO
         }
         std::string tpl = btk::core::load_asset_text("web/timeline.html")
                               .value_or("<!doctype html><script>const DATA = /*DATA*/;</script>");
-        std::string payload = rep.to_json(false);
+        btk::core::JsonMutDoc timeline;
+        auto d = timeline.get();
+        auto root = yyjson_mut_obj(d);
+        yyjson_mut_doc_set_root(d,root);
+        auto report = btk::core::JsonDoc::parse(rep.to_json(false));
+        yyjson_mut_obj_add_val(d,root,"report",yyjson_val_mut_copy(d,report.root()));
+        auto sample = [&](yyjson_mut_val* a,int frame,btk::core::Vec3d pos){
+            auto row = yyjson_mut_arr_add_arr(d,a);
+            yyjson_mut_arr_add_int(d,row,frame);
+            auto xyz = yyjson_mut_arr_add_arr(d,row);
+            for (auto x : {pos.x,pos.y,pos.z}) yyjson_mut_arr_add_real(d,xyz,x);
+            return row;
+        };
+        auto series = [&](const char* key,const std::vector<TraceRow>& records){
+            auto a = yyjson_mut_obj_add_arr(d,root,key);
+            for (const auto& r: records) {
+                auto row = sample(a,r.frame,r.pos);
+                yyjson_mut_arr_add_strcpy(d,row,r.keys.c_str());
+                yyjson_mut_arr_add_strcpy(d,row,r.object_name.c_str());
+            }
+        };
+        series("rows",rows);
+        series("other",opts.compare_csv ? read_trace_csv(*opts.compare_csv) : std::vector<TraceRow>{});
+        auto events = yyjson_mut_obj_add_arr(d,root,"events");
+        for (const auto& [frame,name]:opts.events) {
+            auto e = yyjson_mut_arr_add_arr(d,events);
+            yyjson_mut_arr_add_int(d,e,frame);
+            yyjson_mut_arr_add_strcpy(d,e,name.c_str());
+        }
+        auto tracks = yyjson_mut_obj_add_obj(d,root,"tracks");
+        if (!opts.bodies.empty()) {
+            std::map<std::string,yyjson_mut_val*> selected;
+            for (const auto& name : opts.bodies) {
+                if (selected.contains(name)) continue;
+                auto a = yyjson_mut_arr(d);
+                yyjson_mut_obj_add(tracks,yyjson_mut_strcpy(d,name.c_str()),a);
+                selected[name] = a;
+            }
+            std::ifstream motion(steer_csv.parent_path()/"motion.csv");
+            std::string line;
+            if (!std::getline(motion,line)) throw std::invalid_argument("missing motion.csv");
+            auto header = split_csv_line(line);
+            std::map<std::string,size_t> col;
+            for (size_t i=0;i<header.size();++i) col[header[i]]=i;
+            while (std::getline(motion,line)) {
+                if (line.empty()) continue;
+                auto cells = split_csv_line(line);
+                auto it = selected.find(cells.at(col.at("name")));
+                if (it==selected.end()) continue;
+                auto num = [&](const char* k){return std::stod(cells.at(col.at(k)));};
+                sample(it->second,std::stoi(cells.at(col.at("frame"))),{num("m12"),num("m13"),num("m14")});
+            }
+            for (const auto& [name,a]:selected)
+                if (!yyjson_mut_arr_size(a)) throw std::invalid_argument("body missing from motion.csv: "+name);
+        }
+        std::string payload = timeline.dump(false);
         std::string safe;
         safe.reserve(payload.size());
         for (char c : payload) {

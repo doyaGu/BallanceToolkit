@@ -19,6 +19,9 @@
 
 namespace btk::autoplay {
 
+class ForkSession;
+void select_backend(btk::core::Nmo& nmo, std::string_view backend, int& workers);
+
 class JobFailed : public std::runtime_error {
 public:
     JobFailed(std::string error_code, const std::string& msg)
@@ -52,6 +55,8 @@ public:
     bool broken() const noexcept { return broken_; }
     bool closed() const noexcept { return closed_; }
     int live_branches() const noexcept { return branches_; }
+    // Keep the process alive after the last branch for reclamation checks.
+    void retain_for_stats() noexcept { retain_for_stats_ = true; }
     std::optional<uint64_t> peak_rss_bytes() const noexcept { return proc_.peak_rss_bytes(); }
 
     struct Reply {
@@ -68,7 +73,7 @@ public:
     Reply request_root(const std::optional<int64_t>& node = std::nullopt);
     Reply request_advance(int64_t node, const std::vector<std::string>& commands, bool bodies = true);
     Reply request_probe_cmd(int64_t node, const std::vector<std::string>& commands, bool bodies = true);
-    Reply request_submit_advance(int64_t node, const std::vector<std::string>& commands, bool bodies = true);
+    Reply request_submit_advance(int64_t node, const std::vector<std::string>& commands, bool bodies = true, int worker = -1);
     Reply request_wait(int64_t job);
     Reply request_cancel(int64_t job);
 
@@ -81,6 +86,8 @@ public:
     std::vector<int64_t> submit_batch(const std::vector<BatchItem>& items);
     Reply wait_any(const std::vector<int64_t>& jobs);
 
+    /// Three waves of eight advancing branches and four probes, matching the CLI workload.
+    std::vector<double> benchmark_restores(PoolSim& root, int frames);
     void flush_releases(const std::vector<int64_t>& extra_nodes = {});
     void release_handle(std::shared_ptr<PoolHandle>& handle);
     void release_many(std::vector<std::shared_ptr<PoolHandle>>& handles, bool defer = false);
@@ -121,6 +128,8 @@ private:
     int64_t next_seq() noexcept { return ++sequence_; }
     void ensure_ok(const Reply& reply, std::string_view op_name);
 
+    bool retain_for_stats_ = false;
+    std::unique_ptr<ForkSession> fork_;
     btk::core::PipeProcess proc_;
     int workers_ = 1;
     int branches_ = 0;
@@ -128,6 +137,7 @@ private:
     bool broken_ = false;
     bool closed_ = false;
     bool supports_bodies_flag_ = true;
+    bool supports_tree_ = true;
     std::vector<int64_t> pending_releases_;
 };
 
@@ -186,6 +196,10 @@ public:
         const std::vector<std::string>& commands,
         bool bodies = true);
 
+    std::vector<std::shared_ptr<PoolSim>> try_fork_tree(const std::vector<std::string>& commands);
+    void await_reply() { finish_job(); }
+    std::shared_ptr<PoolSim> fork_on_worker(const std::string& command, int worker);
+    int last_worker() const noexcept { return last_worker_; }
     void send(std::string command);
     const btk::runtime::State& receive();
 
@@ -234,6 +248,8 @@ private:
     std::vector<std::string> opening_;
     std::deque<btk::runtime::State> replies_;
     std::deque<std::string> queued_;
+    int last_worker_ = 0;
+    int requested_worker_ = -1;
     std::optional<int64_t> job_;
     bool closed_ = false;
 };

@@ -11,6 +11,10 @@
 
 namespace btk::verify {
 
+/// Export the active ball after each step of a continuous verified replay.
+std::size_t extract_ball_trace_csv(const std::filesystem::path& physics,
+                                   const std::filesystem::path& out, int first);
+
 struct TraceRow {
     int frame = 0;
     btk::core::Vec3d pos{};
@@ -39,10 +43,17 @@ struct PacingOptions {
     double frame_ms = 16.667;
     double minimum_seconds = 4.0;
     double tolerance = 0.1;
+    std::vector<std::string> bodies;
+    std::vector<std::pair<int, std::string>> events;
+    std::string camera_json;
     std::optional<std::filesystem::path> html_out;
 };
 
 struct PacingReport {
+    double frame_ms = 16.667;
+    std::size_t events = 0;
+    bool compared = false;
+    std::string camera_json;
     std::size_t samples = 0;
     int start_frame = 0;
     int end_frame = 0;

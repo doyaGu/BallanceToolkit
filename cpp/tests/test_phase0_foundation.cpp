@@ -36,7 +36,7 @@ TEST_CASE("All 11 architectural layers link and identify themselves", "[phase0][
 
 TEST_CASE("Embedded JSON specs and catalogs parse cleanly with yyjson", "[phase0][assets]") {
     const auto all = btk::core::embedded_assets();
-    REQUIRE(all.size() == 18);
+    REQUIRE(all.size() == 20);
 
     std::size_t json_count = 0;
     for (const auto& entry : all) {
@@ -51,7 +51,7 @@ TEST_CASE("Embedded JSON specs and catalogs parse cleanly with yyjson", "[phase0
             yyjson_doc_free(doc);
         }
     }
-    CHECK(json_count == 14);
+    CHECK(json_count == 15);
 }
 
 TEST_CASE("Asset loader prefers explicit override directory over embedded data", "[phase0][assets]") {

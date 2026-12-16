@@ -1,3 +1,4 @@
+#include "btk/extract/release.hpp"
 #include "btk/autoplay/solve.hpp"
 
 #include <algorithm>
@@ -19,7 +20,7 @@ double elapsed_sec(Clock::time_point start) {
 
 std::string fmt_g(double v) {
     char buf[64];
-    std::snprintf(buf, sizeof(buf), "%.12g", v == 0.0 ? 0.0 : v);
+    std::snprintf(buf, sizeof(buf), "%g", v == 0.0 ? 0.0 : v);
     return std::string(buf);
 }
 
@@ -252,6 +253,12 @@ Solver::Solver(SolverConfig cfg)
         char fname[32];
         std::snprintf(fname, sizeof(fname), "Level_%02d.NMO", *official_level_);
         level_path_ = game_ / "3D Entities" / "Level" / fname;
+    }
+    if (std::filesystem::is_directory(level_path_)) {
+        std::filesystem::create_directories(work_);
+        const auto packed = std::filesystem::absolute(work_ / "solver-input.nmo");
+        btk::extract::pack_release(level_path_, packed, nmo_);
+        level_path_ = packed;
     }
 }
 
@@ -1712,7 +1719,12 @@ std::unique_ptr<Attempt> Solver::portfolio(
     if (use_lazy_seeds) {
         seekers.push_back(make_seeker(sector, there, sim, 0));
     } else {
-        for (int n = 0; n < seeds; ++n) seekers.push_back(make_seeker(sector, there, sim, n));
+        // When both terrain probes ran out of trials, avoid spending the
+        // full retry repeating the same prefix. Keep one seeker and the
+        // requested node budget, but use the more goal-biased search.
+        const int offset = seeds == 1 && probe_clipped_ && !is_probe ? 2 : 0;
+        for (int n = 0; n < seeds; ++n)
+            seekers.push_back(make_seeker(sector, there, sim, n + offset));
     }
 
     std::vector<ClimbHelix> helices_list;
@@ -2015,13 +2027,14 @@ btk::runtime::State Solver::bodies_of(const std::shared_ptr<PoolSim>& sim) {
 }
 
 btk::runtime::State Solver::replay(
-    const Solution& sol, int first, std::vector<btk::runtime::State>* states_out) {
+    const Solution& sol, int first, std::vector<btk::runtime::State>* states_out,
+    const std::optional<std::filesystem::path>& physics_log) {
     const auto all = sol.commands();
     std::vector<std::string> cmds;
     if (all.size() > sol.opening.size()) {
         cmds.assign(all.begin() + static_cast<std::ptrdiff_t>(sol.opening.size()), all.end());
     }
-    return replay_route(nmo_, game_, level_path_, work_ / "replay", first, start_ball(), cmds, states_out);
+    return replay_route(nmo_, game_, level_path_, work_ / "replay", first, start_ball(), cmds, states_out, physics_log);
 }
 
 btk::runtime::State replay_route(
@@ -2032,21 +2045,15 @@ btk::runtime::State replay_route(
     int first,
     std::string_view start_ball,
     const std::vector<std::string>& commands,
-    std::vector<btk::runtime::State>* states_out) {
-    auto sim = PoolSim::start(nmo, game, level_nmo, work, first, start_ball, 1);
-    try {
-        if (states_out) states_out->push_back(sim->state());
-        for (const auto& cmd : commands) {
-            const auto& st = sim->run(cmd);
-            if (states_out) states_out->push_back(st);
-        }
-        auto fin = sim->state();
-        sim->close();
-        return fin;
-    } catch (...) {
-        sim->close();
-        throw;
-    }
+    std::vector<btk::runtime::State>* states_out,
+    const std::optional<std::filesystem::path>& physics_log) {
+    // Use a fresh non-checkpoint world. Pool mode cannot record a physics
+    // log and would repeat the same backend assumptions as the search.
+    (void)work;
+    auto result = btk::runtime::replay_control_commands(
+        nmo, game, level_nmo, commands, first, start_ball, true, physics_log, states_out);
+    if (result.exit_code != 0) throw std::runtime_error("independent control replay failed");
+    return result.final_state;
 }
 
 } // namespace btk::autoplay

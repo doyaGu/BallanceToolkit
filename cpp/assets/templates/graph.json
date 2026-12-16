@@ -1,0 +1,90 @@
+{
+  "schema_version": 1,
+  "start": {
+    "x": 0.0,
+    "z": 0.0,
+    "heading": "+x"
+  },
+  "decks": [
+    {
+      "id": 0,
+      "y": 0.0
+    },
+    {
+      "id": 1,
+      "y": 15.0
+    }
+  ],
+  "nodes": [
+    {
+      "id": "start",
+      "sector": 1,
+      "deck": 0,
+      "kind": "start",
+      "order": 0
+    },
+    {
+      "id": "hub_a",
+      "sector": 1,
+      "deck": 0,
+      "kind": "hub",
+      "order": 1,
+      "area": [
+        20,
+        20
+      ]
+    },
+    {
+      "id": "cp_1",
+      "sector": 2,
+      "deck": 0,
+      "kind": "checkpoint",
+      "order": 2
+    },
+    {
+      "id": "goal",
+      "sector": 2,
+      "deck": 0,
+      "kind": "goal",
+      "order": 3
+    }
+  ],
+  "edges": [
+    {
+      "id": "e_start_hub",
+      "from": "start",
+      "to": "hub_a",
+      "sector": 1,
+      "role": "main",
+      "kind": "road",
+      "priority": 1,
+      "params": {
+        "length": 20
+      }
+    },
+    {
+      "id": "e_hub_cp",
+      "from": "hub_a",
+      "to": "cp_1",
+      "sector": 1,
+      "role": "main",
+      "kind": "road",
+      "priority": 2,
+      "params": {
+        "length": 20
+      }
+    },
+    {
+      "id": "e_cp_goal",
+      "from": "cp_1",
+      "to": "goal",
+      "sector": 2,
+      "role": "main",
+      "kind": "road",
+      "priority": 3,
+      "params": {
+        "length": 20
+      }
+    }
+  ]
+}

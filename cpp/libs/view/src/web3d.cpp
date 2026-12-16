@@ -65,8 +65,8 @@ std::array<double, 3> colour_of_obj(const btk::extract::SceneObject& obj, std::s
 struct MatPreset {
     std::string texture_file;
     std::array<double, 3> diffuse{0.75, 0.75, 0.75};
-    double ambient = 0.45;
-    double specular = 0.15;
+    std::array<double,3> emissive{}, specular{};
+    double alpha=1.0;
     double shininess = 16.0;
     bool blend = false;
 };
@@ -77,7 +77,7 @@ std::map<std::string, MatPreset> load_material_presets() {
     if (!txt.has_value()) return out;
     try {
         auto doc = btk::core::JsonDoc::parse(*txt);
-        yyjson_val* root = doc.root();
+        yyjson_val* root = yyjson_obj_get(doc.root(),"materials");
         if (!root || !yyjson_is_arr(root)) return out;
         std::size_t i = 0, m = 0;
         yyjson_val* item = nullptr;
@@ -96,6 +96,14 @@ std::map<std::string, MatPreset> load_material_presets() {
                     yyjson_get_num(yyjson_arr_get(diff, 2)),
                 };
             }
+            auto vec = [&](const char* key, auto& rgb) {
+                auto values=yyjson_obj_get(item,key);
+                for(size_t k=0;k<3;++k) rgb[k]=yyjson_get_num(yyjson_arr_get(values,k));
+            };
+            vec("emissive",p.emissive);
+            vec("specular",p.specular);
+            auto alpha=yyjson_arr_get(yyjson_obj_get(item,"diffuse"),3);
+            if (yyjson_is_num(alpha)) p.alpha=yyjson_get_num(alpha);
             p.shininess = std::max(1.0, btk::core::json_num(item, "specular_power").value_or(16.0));
             if (yyjson_obj_get(item, "blend") != nullptr || yyjson_obj_get(item, "alpha") != nullptr) {
                 p.blend = true;
@@ -253,12 +261,13 @@ WebScene build_web_scene(
 
         std::string tex_key;
         bool blend = false;
-        double ambient = 0.45, diffuse = 0.65, specular = 0.15, shininess = 16.0;
+        MatPreset material;
+        material.shininess=1.0;
         std::array<double, 3> col = b.colour;
         if (auto pit = presets.find(b.material); pit != presets.end()) {
             const auto& pr = pit->second;
             col = pr.diffuse;
-            shininess = pr.shininess;
+            material = pr;
             blend = pr.blend;
             if (!pr.texture_file.empty()) {
                 auto fit = tex_files.find(to_lower(std::filesystem::path(pr.texture_file).filename().string()));
@@ -286,10 +295,17 @@ WebScene build_web_scene(
         yyjson_mut_val* carr = yyjson_mut_arr(jdoc.get());
         for (double c : col) yyjson_mut_arr_add_real(jdoc.get(), carr, c);
         yyjson_mut_obj_add_val(jdoc.get(), bo, "colour", carr);
-        yyjson_mut_obj_add_real(jdoc.get(), bo, "ambient", ambient);
-        yyjson_mut_obj_add_real(jdoc.get(), bo, "diffuse", diffuse);
-        yyjson_mut_obj_add_real(jdoc.get(), bo, "specular", specular);
-        yyjson_mut_obj_add_real(jdoc.get(), bo, "shininess", shininess);
+        auto colour = [&](const char* name, const auto& rgb) {
+            auto array=yyjson_mut_obj_add_arr(jdoc.get(),bo,name);
+            for(double v:rgb) yyjson_mut_arr_add_real(jdoc.get(),array,v);
+            return array;
+        };
+        auto rgba=colour("diffuse",col);
+        yyjson_mut_arr_add_real(jdoc.get(),rgba,material.alpha);
+        colour("emissive",material.emissive);
+        colour("specular",material.specular);
+        yyjson_mut_obj_add_real(jdoc.get(),bo,"power",material.shininess);
+        yyjson_mut_obj_add_bool(jdoc.get(),bo,"environment",to_lower(material.texture_file).find("_environment")!=std::string::npos);
         yyjson_mut_obj_add_bool(jdoc.get(), bo, "blend", blend);
         yyjson_mut_obj_add_uint(jdoc.get(), bo, "first", first);
         yyjson_mut_obj_add_uint(jdoc.get(), bo, "count", count);

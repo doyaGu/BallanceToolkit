@@ -1,0 +1,409 @@
+#include "btk/core/embedded_assets.hpp"
+#include "btk/core/process.hpp"
+#include "btk/core/project.hpp"
+#include "btk/runtime/harness.hpp"
+#include "btk/verify/suites.hpp"
+#include "cli_common.hpp"
+
+#include <algorithm>
+#include <cctype>
+#include <chrono>
+#include <cstdlib>
+#include <iostream>
+#include <sstream>
+#include <thread>
+#ifdef _WIN32
+#include <io.h>
+#else
+#include <unistd.h>
+#endif
+
+namespace btk::cli {
+namespace {
+namespace fs = std::filesystem;
+using namespace std::chrono_literals;
+using btk::core::sha256_file;
+using btk::verify::BallancedSmokeClassification;
+
+std::string lower(std::string s) {
+    for (auto &c : s)
+        c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    return s;
+}
+struct TemporaryGame {
+    fs::path root;
+    TemporaryGame() {
+        root = resolve_work_dir({}, "client") / "Game";
+        if (!fs::create_directory(root)) throw std::runtime_error("Client staging directory is not fresh");
+    }
+    ~TemporaryGame() {
+        std::error_code ec;
+        fs::remove_all(root, ec);
+        fs::remove_all(root.parent_path() / "prefix", ec);
+        fs::remove(root.parent_path(), ec);
+    }
+};
+
+void copy_input(const fs::path &src, const fs::path &dst) {
+    if (fs::is_symlink(src) || !fs::is_regular_file(src))
+        throw std::runtime_error("Missing or linked client input: " + src.string());
+    fs::create_directories(dst.parent_path());
+    fs::copy_file(src, dst);
+}
+
+void stage_tree(const fs::path &src, const fs::path &dst, const fs::path &tree,
+                const std::set<std::string> &extensions = {}, const std::set<std::string> &names = {}) {
+    if (!fs::is_directory(src / tree) || fs::is_symlink(src / tree.parent_path()) || fs::is_symlink(src / tree))
+        return;
+    for (const auto &file : fs::recursive_directory_iterator(src / tree)) {
+        if (file.is_symlink() || !file.is_regular_file()) continue;
+        auto rel = file.path().lexically_relative(src);
+        if (tree == "Bin" && rel.parent_path() != "Bin") continue;
+        auto name = lower(rel.filename().string());
+        if (name != "_marker_") {
+            if (!extensions.empty() && !extensions.contains(lower(rel.extension().string())) &&
+                !(tree == "Bin" && extensions.contains(".so") && name.find(".so.") != std::string::npos))
+                continue;
+            if (!names.empty() && !names.contains(name)) continue;
+        }
+        if (tree == "3D Entities" && !extensions.empty() &&
+            lower(rel.generic_string()) == "3d entities/level/level_01.nmo")
+            continue;
+        copy_input(file.path(), dst / rel);
+    }
+}
+
+void configure_native(const fs::path &bin, const fs::path &out) {
+    std::map<std::string, std::map<std::string, std::string>> settings;
+    if (fs::is_regular_file(bin / "Player.ini")) {
+        std::istringstream stream(read_text_file(bin / "Player.ini"));
+        std::string section, line;
+        while (std::getline(stream, line)) {
+            if (line.starts_with("\xef\xbb\xbf")) line.erase(0, 3);
+            line.erase(line.find_last_not_of(" \t\r") + 1);
+            line.erase(0, line.find_first_not_of(" \t"));
+            if (line.empty() || line[0] == ';' || line[0] == '#') continue;
+            if (line.front() == '[' && line.back() == ']')
+                section = line.substr(1, line.size() - 2);
+            else if (auto i = line.find('='); i != std::string::npos && !section.empty()) {
+                auto key = line.substr(0, i), value = line.substr(i + 1);
+                key.erase(key.find_last_not_of(" \t") + 1);
+                value.erase(0, value.find_first_not_of(" \t"));
+                settings[section][key] = value;
+            }
+        }
+    }
+    settings["Startup"]["ManualSetup"] = "0";
+    settings["Startup"]["LogMode"] = "1";
+    settings["Startup"]["Verbose"] = "1";
+    settings["Graphics"]["FullScreen"] = "0";
+    settings["Window"]["ClipCursor"] = "0";
+    settings["Window"]["AlwaysHandleInput"] = "1";
+    settings["Game"]["SkipOpening"] = "1";
+    std::ostringstream ini;
+    for (const auto &[section, values] : settings) {
+        ini << "[" << section << "]\n";
+        for (const auto &[k, v] : values)
+            ini << k << "=" << v << "\n";
+    }
+    write_text_file(out, ini.str());
+}
+
+fs::path stage_native(const fs::path &root, const fs::path &runtime, const fs::path &game,
+                      const fs::path &level) {
+    for (auto tree : {"3D Entities", "Sounds", "Sounds_low", "Text", "Textures"})
+        stage_tree(game, root, tree);
+    for (auto tree : {"BuildingBlocks", "Managers", "Plugins", "RenderEngines", "ModLoader/Fonts", "Bin/data"})
+        stage_tree(runtime, root, tree);
+    stage_tree(runtime, root, "Bin", {".so", ".dylib", ".dll"});
+    int managers = 0;
+    for (const auto &file : fs::directory_iterator(root / "Managers")) {
+        auto ext = lower(file.path().extension().string());
+        if (file.is_regular_file() && file.path().filename().string().find("BMLPlus.") != std::string::npos &&
+            (ext == ".dylib" || ext == ".so" || ext == ".dll"))
+            ++managers;
+    }
+    if (managers != 1) throw std::runtime_error("Expected one BML+ manager");
+    auto loader = root / "ModLoader";
+    if (fs::exists(runtime / "ModLoader/BML.abi.json"))
+        copy_input(runtime / "ModLoader/BML.abi.json", loader / "BML.abi.json");
+    fs::create_directories(loader / "Configs");
+    fs::create_directories(loader / "Mods");
+    write_text_file(loader / "Configs/BML.cfg", "CustomMap {\n\tI LevelNumber 2\n}\n");
+    write_text_file(loader / "Mods/ToolkitProbe.mod.as",
+                    btk::core::load_asset_text("verify/ToolkitProbe.mod.as").value());
+    copy_input(level, loader / "Maps/Toolkit.nmo");
+    copy_input(game / "base.cmo", root / "base.cmo");
+#ifdef _WIN32
+    const fs::path player = "Bin/Player.exe";
+#else
+    const fs::path player = "Bin/Player";
+#endif
+    copy_input(runtime / player, root / player);
+    configure_native(runtime / "Bin", root / "Bin/Player.ini");
+    return root / player;
+}
+
+fs::path stage_windows(const fs::path &root, const fs::path &game, const fs::path &level, const ParsedArgs &args,
+                       const btk::core::Nmo &nmo) {
+    stage_tree(game, root, "3D Entities", {".nmo"});
+    stage_tree(game, root, "Textures", {".bmp", ".tga", ".jpg", ".jpc", ".avi", ".png"});
+    stage_tree(game, root, "Sounds", {".wav", ".mp3"});
+    stage_tree(game, root, "Text", {".txt"});
+    stage_tree(game, root, "Bin", {".dll", ".bmp", ".ini"});
+    stage_tree(game, root, "RenderEngines", {".dll", ".ini"});
+    for (auto tree : {"Managers", "Plugins"})
+        stage_tree(game, root, tree, {".dll"});
+    const auto rules = btk::core::JsonDoc::parse(btk::core::load_asset_text("specs/script_rules.json").value());
+    std::set<std::string> blocks;
+    auto *stock = yyjson_obj_get(rules.root(), "retail_stock_dlls");
+    for (size_t i = 0; i < yyjson_arr_size(stock); ++i)
+        blocks.insert(lower(yyjson_get_str(yyjson_arr_get(stock, i))));
+    if (blocks.empty()) throw std::runtime_error("Missing stock DLL list");
+    stage_tree(game, root, "BuildingBlocks", {".dll"}, blocks);
+    if (fs::exists(game / "Dsetup.dll")) copy_input(game / "Dsetup.dll", root / "Dsetup.dll");
+    copy_input(game / (args.has_flag("--original") ? "Bin/Player.exe.orig" : "Bin/Player.exe"),
+               root / "Bin/Player.exe");
+    copy_input(level, root / "3D Entities/Level/Level_01.NMO");
+    if (args.has_flag("--direct"))
+        btk::runtime::write_harness(root / "base.cmo", nmo);
+    else
+        copy_input(game / "base.cmo", root / "base.cmo");
+    return root / "Bin/Player.exe";
+}
+
+std::optional<int> launch(const std::vector<std::string> &cmd, btk::core::ProcessOptions opts, int seconds) {
+    opts.output_log = opts.cwd.value() / "client.log";
+    auto child = btk::core::PipeProcess::spawn(cmd, opts);
+    child.close_stdin();
+    auto until = std::chrono::steady_clock::now() + std::chrono::seconds(seconds);
+    while (child.running() && std::chrono::steady_clock::now() < until)
+        std::this_thread::sleep_for(50ms);
+    if (!child.running()) return child.wait();
+    child.kill();
+    child.wait();
+    return std::nullopt;
+}
+
+void configure_wine(const std::string &wine, btk::core::ProcessOptions &opts) {
+    auto folder = opts.cwd->parent_path();
+    opts.env_overrides["WINEPREFIX"] = (folder.parent_path() / "prefix").string();
+    opts.env_overrides["WINEDEBUG"] = "-all";
+    std::string path = "Z:" + folder.string();
+    std::replace(path.begin(), path.end(), '/', '\\');
+    auto file = folder / "Bin/Player.ini";
+    if (fs::is_regular_file(file)) {
+        auto ini = read_text_file(file);
+        for (auto [a, b] :
+             std::map<std::string, std::string>{{"Width=640", "Width=1280"},
+                                                {"Height=480", "Height=800"},
+                                                {"UnlockWidescreen=0", "UnlockWidescreen=1"},
+                                                {"UnlockHighResolution=0", "UnlockHighResolution=1"}}) {
+            if (auto i = ini.find(a); i != std::string::npos) ini.replace(i, a.size(), b);
+        }
+        write_text_file(file, ini);
+    }
+    for (auto [key, value] : std::map<std::string, std::string>{{"FullScreen", "0"},
+                                                                {"VideoMode", "0x05000320"},
+                                                                {"VideoDriver", "0"},
+                                                                {"Language", "1"},
+                                                                {"TargetDir", path}}) {
+        if (launch({wine, "reg", "add", R"(HKLM\Software\Ballance\Settings)", "/v", key, "/t",
+                    key == "TargetDir" ? "REG_SZ" : "REG_DWORD", "/d", value, "/f", "/reg:32"},
+                   opts, 45) != 0)
+            throw std::runtime_error("Cannot initialize disposable Wine prefix");
+    }
+}
+
+using Doc = btk::core::JsonMutDoc;
+using Val = yyjson_mut_val;
+void field(Doc &d, Val *obj, const char *k, const std::string &v) {
+    yyjson_mut_obj_add_strcpy(d.get(), obj, k, v.c_str());
+}
+void classification(Doc &d, Val *obj, const BallancedSmokeClassification &c) {
+    field(d, obj, "stage", c.stage);
+    field(d, obj, "diagnostics", c.diagnostics);
+    if (c.active_ball.empty())
+        yyjson_mut_obj_add_null(d.get(), obj, "active_ball");
+    else
+        field(d, obj, "active_ball", c.active_ball);
+    auto *ms = yyjson_mut_obj_add_arr(d.get(), obj, "milestones");
+    for (auto &m : c.milestones)
+        yyjson_mut_arr_add_strcpy(d.get(), ms, m.c_str());
+    auto *errors = yyjson_mut_obj_add_arr(d.get(), obj, "engine_errors");
+    for (auto &m : c.engine_errors)
+        yyjson_mut_arr_add_strcpy(d.get(), errors, m.c_str());
+}
+
+std::string observe(Doc &d, Val *obj) {
+    auto *checks = yyjson_mut_obj_add_obj(d.get(), obj, "observations");
+    std::string status = "passed";
+    for (const auto *key : {"render", "input", "shadow", "respawn"}) {
+        std::cerr << "Did " << key << " work correctly? [y/n/skip] " << std::flush;
+        std::string answer;
+        std::getline(std::cin, answer);
+        answer = lower(answer);
+        field(d, checks, key, answer == "y" ? "passed" : answer == "n" ? "failed" : "unverified");
+        if (answer == "n")
+            status = "failed";
+        else if (answer != "y" && status == "passed")
+            status = "review";
+        if (answer != "y" && std::string_view(key) == "render") break;
+    }
+    return status;
+}
+} // namespace
+
+int cmd_client(const std::vector<std::string> &raw) {
+    auto args = parse_args(raw, {"--original", "--direct", "--control", "--review", "--json"});
+    const int seconds = args.get_int("--seconds", 25);
+    if (seconds < 1 || seconds > 300) throw std::invalid_argument("Test duration must be 1..300 seconds");
+    Doc d;
+    auto *root = yyjson_mut_obj(d.get());
+    yyjson_mut_doc_set_root(d.get(), root);
+    auto finish = [&](const std::string &status) {
+        field(d, root, "status", status);
+        std::cout << d.dump(YYJSON_WRITE_ALLOW_INVALID_UNICODE |
+                            (args.has_flag("--json") ? 0 : YYJSON_WRITE_PRETTY))
+                  << "\n";
+        return status == "review" ? 3 : status == "passed" ? 0 : 1;
+    };
+    if (auto log = args.get("--classify-log")) {
+        auto c = btk::verify::classify_ballanced_log(read_text_file(*log), 0);
+        classification(d, root, c);
+        return finish(c.status);
+    }
+#ifdef _WIN32
+    if (args.has_value("--wine")) throw std::invalid_argument("Use --wine on a Unix host");
+    const bool tty = ::_isatty(::_fileno(stdin));
+#else
+    const bool tty = ::isatty(STDIN_FILENO);
+#endif
+    if (args.has_flag("--review") && !tty)
+        throw std::invalid_argument("--review requires an interactive terminal");
+    auto wine = args.get("--wine");
+    auto native = args.get("--ballanced");
+    if (native && (wine || args.has_flag("--original")))
+        throw std::invalid_argument("Choose a single player runtime");
+    auto game = resolve_game(args);
+    if (!native && !wine && !args.has_flag("--original")) {
+        if (auto *p = std::getenv("BALLANCED_ROOT"); p && *p)
+            native = p;
+        else if (game && fs::is_regular_file(*game / "Bin/Player"))
+            native = game->string();
+    }
+    if (!game && native) game = *native;
+    if (!game) throw std::invalid_argument("client needs --game");
+#ifndef _WIN32
+    if (!native && !wine) throw std::invalid_argument("Set --ballanced or --wine");
+#endif
+    if (native && args.has_flag("--direct")) throw std::invalid_argument("--direct is for Windows Player only");
+    const auto level = resolve_level(args.require_positional(0, "level"), game).path;
+    auto nmo = resolve_nmo(args);
+    auto run = [&](const fs::path &path, Val *obj) -> std::string {
+        if (lower(path.extension().string()) != ".nmo") throw std::invalid_argument("Expected a packed .nmo");
+        const auto digest = sha256_file(path);
+        auto check = btk::core::run_process({nmo.executable(), "validate", "all", path.string()});
+        if (check.exit_code != 0) {
+            field(d, obj, "nmo_validation", "failed");
+            field(d, obj, "diagnostics", check.stderr_text);
+            return "failed";
+        }
+        TemporaryGame temp;
+        auto &dir = temp.root;
+        auto binary =
+            native ? stage_native(dir, *native, *game, path) : stage_windows(dir, *game, path, args, nmo);
+        if (!fs::is_regular_file(dir / "3D Entities/Gameplay.nmo"))
+            throw std::runtime_error("Missing Gameplay.nmo");
+        if (fs::is_regular_file(*game / "Database.tdb")) copy_input(*game / "Database.tdb", dir / "Database.tdb");
+        if (sha256_file(dir / (native ? "ModLoader/Maps/Toolkit.nmo" : "3D Entities/Level/Level_01.NMO")) !=
+            digest)
+            throw std::runtime_error("Level changed during validation");
+        field(d, obj, "platform", native ? "Ballanced + BML+" : wine ? "Wine" : "Windows");
+        field(d, obj, "startup",
+              native                      ? "BML+ custom map"
+              : args.has_flag("--direct") ? "test harness"
+                                          : "original menu");
+        field(d, obj, "map_sha256", digest);
+        field(d, obj, "map_name", path.filename().string());
+        field(d, obj, "player", args.has_flag("--original") ? "Player.exe.orig" : binary.filename().string());
+        field(d, obj, "player_sha256", sha256_file(binary));
+        field(d, obj, "base_sha256", sha256_file(dir / "base.cmo"));
+        field(d, obj, "nmo_validation", "passed");
+        if (native) {
+            field(d, obj, "probe_sha256", sha256_file(dir / "ModLoader/Mods/ToolkitProbe.mod.as"));
+            yyjson_mut_obj_add_int(d.get(), obj, "level_number", 2);
+        }
+        btk::core::ProcessOptions opts;
+        opts.cwd = binary.parent_path();
+        opts.env_overrides = {{"HOME", dir.string()}, {"XDG_CONFIG_HOME", (dir / "config").string()}};
+        std::vector<std::string> cmd{binary.string()};
+        if (wine) {
+            configure_wine(*wine, opts);
+            cmd.insert(cmd.begin(), *wine);
+        }
+        if (args.has_flag("--review")) std::cerr << "Testing " << path.filename() << "\n";
+        auto start = std::chrono::steady_clock::now();
+        auto code = launch(cmd, opts, seconds);
+        yyjson_mut_obj_add_real(d.get(), obj, "seconds",
+                                std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count());
+        yyjson_mut_obj_add_bool(d.get(), obj, "survived", !code);
+        if (code)
+            yyjson_mut_obj_add_int(d.get(), obj, "exit_code", *code);
+        else
+            yyjson_mut_obj_add_null(d.get(), obj, "exit_code");
+        if (wine) {
+            auto server = fs::path(*wine).parent_path() / "wineserver";
+            if (fs::is_regular_file(server)) launch({fs::absolute(server).string(), "-k"}, opts, 10);
+        }
+        auto *logs = yyjson_mut_obj_add_obj(d.get(), obj, "logs");
+        auto log = [&](const fs::path &file) {
+            if (!fs::is_regular_file(file) || fs::is_symlink(file)) return std::string{};
+            auto text = read_text_file(file);
+            auto key = file.lexically_relative(dir).generic_string();
+            yyjson_mut_obj_add(
+                logs, yyjson_mut_strcpy(d.get(), key.c_str()),
+                yyjson_mut_strcpy(d.get(), text.c_str() + (text.size() > 1900 ? text.size() - 1900 : 0)));
+            return text;
+        };
+        log(dir / "Bin/Player.log");
+        log(dir / "Bin/client.log");
+        std::string status;
+        if (native) {
+            auto c = btk::verify::classify_ballanced_log(log(dir / "ModLoader/ModLoader.log"), code.value_or(0));
+            classification(d, obj, c);
+            status = c.status;
+        } else {
+            auto *errors = yyjson_mut_obj_add_arr(d.get(), obj, "engine_errors");
+            for (const auto &f : fs::recursive_directory_iterator(dir)) {
+                if (lower(f.path().extension().string()) != ".csv") continue;
+                std::istringstream stream(log(f.path()));
+                if (!lower(f.path().filename().string()).starts_with("error")) continue;
+                std::string row;
+                while (std::getline(stream, row))
+                    if (std::count(row.begin(), row.end(), ',') >= 3 &&
+                        lower(row).find("systemname") == std::string::npos) {
+                        yyjson_mut_arr_add_strcpy(d.get(), errors,
+                                                  f.path().lexically_relative(dir).string().c_str());
+                        break;
+                    }
+            }
+            status = code.value_or(0) || yyjson_mut_arr_size(errors) ? "failed" : "review";
+        }
+        if (status == "review" && args.has_flag("--review")) return observe(d, obj);
+        return status;
+    };
+    std::string control;
+    if (args.has_flag("--control")) {
+        auto *ref = yyjson_mut_obj_add_obj(d.get(), root, "control");
+        control = run(*game / "3D Entities/Level/Level_01.NMO", ref);
+        field(d, ref, "status", control);
+    }
+    auto status = run(level, root);
+    if (!control.empty()) {
+        field(d, root, "target_status", status);
+        if (control == "failed" || (control == "review" && status == "passed")) status = control;
+    }
+    return finish(status);
+}
+} // namespace btk::cli

@@ -1,3 +1,5 @@
+#include "btk/verify/suites.hpp"
+#include "btk/extract/release.hpp"
 #include "btk/verify/report.hpp"
 
 #include "btk/autoplay/pool.hpp"
@@ -196,7 +198,7 @@ VerificationReport verify_level(
         const auto sum = chk.to_summary();
         rep.gates.push_back(VerifyGateResult{
             "level",
-            sum.errors == 0 ? "passed" : "failed",
+            sum.errors == 0 && (!opts.strict || sum.warnings == 0) ? "passed" : "failed",
             std::to_string(sum.errors) + " errors, " + std::to_string(sum.warnings) + " warnings",
         });
     }
@@ -223,7 +225,7 @@ VerificationReport verify_level(
         std::to_string(shadow_rep.findings.size()) + " findings",
     });
 
-    const auto cam_rep = analyze_camera_occlusion_4way(scene);
+    const auto cam_rep = analyze_camera_occlusion_4way(scene, sample_camera_path(opts.route_points, 2.5));
     rep.gates.push_back(VerifyGateResult{
         "camera_occlusion",
         cam_rep.status,
@@ -232,7 +234,33 @@ VerificationReport verify_level(
         std::to_string(cam_rep.forced_switches) + " forced switches",
     });
 
-    if (opts.run_play && opts.game.has_value()) {
+    if (opts.run_play && !opts.game) throw std::invalid_argument("--play requires --game");
+    if (opts.run_play && opts.game && opts.play_frames > 0) {
+        const auto dir = std::filesystem::absolute(opts.work_dir / "play");
+        std::filesystem::create_directories(dir);
+        if (std::filesystem::is_directory(level_nmo)) {
+            btk::extract::pack_release(level_nmo, dir / "Level_01.NMO", opts.nmo);
+            for (const auto* f : {"route_points.json", "route_sectors.json"}) {
+                if (std::filesystem::is_regular_file(level_nmo / f))
+                    std::filesystem::copy_file(level_nmo / f, dir / f, std::filesystem::copy_options::overwrite_existing);
+            }
+        } else {
+            std::filesystem::copy_file(level_nmo, dir / "Level_01.NMO", std::filesystem::copy_options::overwrite_existing);
+        }
+        if (!opts.route_points.empty()) {
+            std::ostringstream points;
+            points << "[";
+            for (std::size_t i = 0; i < opts.route_points.size(); ++i) {
+                const auto& p = opts.route_points[i];
+                points << (i ? ",[" : "[") << p.x << "," << p.z << "]";
+            }
+            points << "]";
+            btk::core::write_text_atomic(dir / "route_points.json", points.str());
+        }
+        auto play = run_headless_play(dir, opts.play_frames, opts.nmo, *opts.game, opts.sector);
+        const bool ok = play.finished_frame.has_value() && play.falls.empty();
+        rep.gates.push_back({"play", ok ? "passed" : "failed", play.to_json(false)});
+    } else if (opts.run_play && opts.game.has_value()) {
         btk::autoplay::SolverConfig scfg;
         scfg.nmo = opts.nmo;
         scfg.game = *opts.game;
@@ -241,8 +269,10 @@ VerificationReport verify_level(
         std::filesystem::create_directories(scfg.work);
         scfg.workers = opts.workers;
         btk::autoplay::Solver solver(std::move(scfg));
-        auto sol = solver.solve();
-        auto replay_st = solver.replay(sol);
+        btk::autoplay::SolveOptions options;
+        options.first = opts.sector;
+        const auto sol = solver.solve(options);
+        auto replay_st = solver.replay(sol, opts.sector);
         const bool ok = sol.finished && sol.matches_replay(replay_st);
         rep.gates.push_back(VerifyGateResult{
             "autoplay_solve",

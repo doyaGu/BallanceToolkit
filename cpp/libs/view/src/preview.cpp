@@ -145,7 +145,11 @@ PreviewBundleManifest render_review_bundle(
 
     const auto [lo, hi] = compute_bounds(scene);
     const btk::core::Vec3d mid{0.5 * (lo.x + hi.x), 0.5 * (lo.y + hi.y), 0.5 * (lo.z + hi.z)};
-    const double radius = std::max(30.0, btk::core::v_dist(lo, hi) * 0.80);
+    if (opts.width <= 0 || opts.height <= 0 || opts.width > 16384 || opts.height > 16384)
+        throw std::invalid_argument("preview dimensions must be in 1..16384");
+    // At the centre plane an object of unit length projects to focal_length / radius pixels.
+    const double focal = 0.5 * opts.height / std::tan(25.0 * std::numbers::pi / 180.0);
+    const double radius = opts.scale ? focal / *opts.scale : std::max(30.0, btk::core::v_dist(lo, hi) * 0.80);
     const double yaw_rad = opts.yaw * std::numbers::pi / 180.0;
     const double pitch_rad = opts.pitch * std::numbers::pi / 180.0;
     const btk::core::Vec3d eye{

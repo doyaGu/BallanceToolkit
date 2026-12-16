@@ -1,3 +1,6 @@
+#include "btk/core/process.hpp"
+#include <cstdlib>
+#include <cctype>
 #include "cli_common.hpp"
 
 #include "btk/core/config.hpp"
@@ -5,6 +8,7 @@
 #include "btk/core/version.hpp"
 
 #include <algorithm>
+#include <filesystem>
 #include <iomanip>
 #include <iostream>
 #include <string>
@@ -37,6 +41,7 @@ void print_command_help(const btk::cli::CommandSpec& c) {
 } // namespace
 
 int main(int argc, char** argv) {
+    btk::cli::cli_executable = argv[0];
     try {
         btk::core::apply_config();
 
@@ -45,6 +50,9 @@ int main(int argc, char** argv) {
         btk::cli::register_play_verify_commands(commands);
         btk::cli::register_specialized_commands(commands);
         btk::cli::register_studio_extra_commands(commands);
+        commands.push_back({"editor","Edit and play a route locally",
+            "ballance editor ROUTE WORKSPACE [--game DIR] [--elements DIR] [--nmo PATH] [--port N] [--open]",
+            {"--game","--nmo","--elements","--port","--open"},btk::cli::cmd_editor});
         btk::cli::register_tools_dev_commands(commands, commands);
 
         if (argc < 2) {
@@ -99,12 +107,60 @@ int main(int argc, char** argv) {
                     print_command_help(c);
                     return 0;
                 }
+                for (const auto& arg : sub_args) {
+                    if (arg == "--") break;
+                    if (!arg.starts_with("--") && !(arg.size() == 2 && arg[0] == '-' && std::isalpha(static_cast<unsigned char>(arg[1])))) continue;
+                    const auto key = arg.substr(0, arg.find('='));
+                    if (std::find(c.options.begin(), c.options.end(), key) == c.options.end()) {
+                        std::cerr << "ballance " << first << ": unknown option " << key << "\n";
+                        return 2;
+                    }
+                }
+                // Author modules register Python objects for the lifetime of a single command.
+                if (first == "build" || first == "connect") {
+                    for (const auto& arg : sub_args) {
+                        if (arg == "--") break;
+                        if (arg != "--extension" && !arg.starts_with("--extension=")) continue;
+                        const char* python = std::getenv("BTK_EXTENSION_PYTHON");
+                        std::vector<std::string> argv_py;
+                        if (python && *python) {
+                            argv_py.emplace_back(python);
+                        } else {
+                            // An optional private venv keeps the old package off the default Python path.
+                            auto legacy = btk::core::user_config_path().parent_path() / "legacy";
+#ifdef _WIN32
+                            legacy /= "Scripts/python.exe";
+#else
+                            legacy /= "bin/python3";
+#endif
+                            if (std::filesystem::is_regular_file(legacy))
+                                argv_py = {legacy.string(), "-I"};
+                            else
+                                argv_py.emplace_back("python3");
+                        }
+                        argv_py.insert(argv_py.end(), {"-m", "ballance", std::string(first)});
+                        for (const auto& value : sub_args) {
+                            // The original connect parser always emits JSON and accepts only --out.
+                            if (first == "connect" && value == "--json") continue;
+                            argv_py.push_back(first == "connect" && value == "-o" ? "--out" : value);
+                        }
+                        auto result = btk::core::run_process(argv_py);
+                        std::cout << result.stdout_text;
+                        std::cerr << result.stderr_text;
+                        if (result.exit_code == 127 || result.stderr_text.find("No module named ballance") != std::string::npos)
+                            std::cerr << "--extension requires BTK_EXTENSION_PYTHON with the legacy ballance package installed\n";
+                        return result.exit_code;
+                    }
+                }
                 return c.handler(sub_args);
             }
         }
 
         std::cerr << "ballance: unknown command '" << first
                   << "' (run 'ballance --help' for available commands)\n";
+        return 2;
+    } catch (const std::invalid_argument& ex) {
+        std::cerr << "error: " << ex.what() << "\n";
         return 2;
     } catch (const std::exception& ex) {
         std::cerr << "error: " << ex.what() << "\n";

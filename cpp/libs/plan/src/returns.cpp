@@ -19,7 +19,20 @@ ReturnPlanResult plan_return(
     const std::optional<std::string>& side,
     const std::optional<std::string>& target_side,
     int max_expansions) {
-    if (edge_id.empty()) throw std::invalid_argument("return edge_id must be non-empty");
+    constexpr std::string_view letters = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ";
+    if (edge_id.empty() || letters.find(edge_id.front()) == letters.npos ||
+        edge_id.find_first_not_of(std::string(letters) + "0123456789_.-") != edge_id.npos)
+        throw std::invalid_argument("invalid return edge ID");
+    size_t i,n,j,m,k,l;
+    yyjson_val *sector, *entry, *branch;
+    yyjson_arr_foreach(yyjson_obj_get(route_obj,"sectors"),i,n,sector) {
+        yyjson_arr_foreach(sector,j,m,entry) {
+            yyjson_arr_foreach(yyjson_obj_get(entry,"branches"),k,l,branch) {
+                if (btk::core::json_str(branch,"id") == edge_id)
+                    throw std::invalid_argument("duplicate return edge ID: " + edge_id);
+            }
+        }
+    }
     if (max_expansions < 1 || max_expansions > 10000) {
         throw std::invalid_argument("max_expansions must be in 1..10000");
     }
@@ -90,7 +103,7 @@ ReturnPlanResult plan_return(
             btk::core::JsonMutDoc mdoc;
             yyjson_mut_val* root = yyjson_val_mut_copy(mdoc.get(), route_obj);
             yyjson_mut_doc_set_root(mdoc.get(), root);
-            yyjson_mut_obj_replace(root, yyjson_mut_str(mdoc.get(), "schema_version"), yyjson_mut_int(mdoc.get(), 1));
+            yyjson_mut_obj_put(root, yyjson_mut_str(mdoc.get(), "schema_version"), yyjson_mut_int(mdoc.get(), 1));
 
             bool injected = false;
             if (yyjson_mut_val* secs = yyjson_mut_obj_get(root, "sectors"); secs && yyjson_mut_is_arr(secs)) {

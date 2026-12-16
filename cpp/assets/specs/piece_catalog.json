@@ -1,0 +1,230 @@
+{
+  "schema_version": 1,
+  "pieces": {
+    "connector": {
+      "category": "freeform",
+      "geometry_editable": true,
+      "editable_fields": ["connector"],
+      "arbitrary_heading": true,
+      "snappable": true,
+      "mirror": "path_connector"
+    },
+    "rail_path": {
+      "category": "freeform",
+      "geometry_editable": true,
+      "editable_fields": ["rail_path"],
+      "arbitrary_heading": true,
+      "snappable": true,
+      "flown": true,
+      "self_clash_curve": true,
+      "mirror": "path"
+    },
+    "beam_path": {
+      "category": "freeform",
+      "geometry_editable": true,
+      "editable_fields": ["beam_path"],
+      "arbitrary_heading": false,
+      "snappable": false,
+      "rail_entry": true,
+      "mirror": "path"
+    },
+    "floor_path": {
+      "category": "freeform",
+      "geometry_editable": true,
+      "editable_fields": ["floor_path", "elements"],
+      "arbitrary_heading": true,
+      "snappable": true,
+      "mirror": "path"
+    },
+    "floor_polygon": {
+      "category": "freeform",
+      "geometry_editable": true,
+      "editable_fields": ["floor_polygon", "elements"],
+      "arbitrary_heading": true,
+      "snappable": true,
+      "mirror": "polygon"
+    },
+    "room": {
+      "category": "room",
+      "geometry_editable": true,
+      "editable_fields": ["room"],
+      "mirror": "room"
+    },
+    "fan_shaft": {
+      "category": "vertical",
+      "geometry_editable": true,
+      "editable_fields": ["fan_shaft", "exit", "elements"],
+      "mirror": "fan_shaft"
+    },
+    "helix": {
+      "category": "vertical",
+      "geometry_editable": true,
+      "editable_fields": ["helix", "elements"],
+      "self_clash_curve": true,
+      "mirror": "helix"
+    },
+    "switchback": {
+      "category": "vertical",
+      "geometry_editable": true,
+      "editable_fields": ["switchback", "elements"],
+      "mirror": "switchback"
+    },
+    "drop_shaft": {
+      "category": "vertical",
+      "geometry_editable": true,
+      "editable_fields": ["drop_shaft", "exit", "elements"],
+      "mirror": "standard"
+    },
+    "road": {
+      "category": "grid",
+      "geometry_editable": true,
+      "editable_fields": ["road", "width", "drop", "railings", "elements"],
+      "snappable": true,
+      "grid_slope": true,
+      "port_connect": "floor"
+    },
+    "area": {
+      "category": "grid",
+      "geometry_editable": true,
+      "editable_fields": ["area", "exit", "rise", "railings", "blocks", "elements"],
+      "witness_terminal_fraction": 0.5
+    },
+    "turn": {
+      "category": "grid",
+      "geometry_editable": true,
+      "editable_fields": ["turn", "railing", "elements"],
+      "disambiguate_when_absent": ["log", "trough"],
+      "snappable": true,
+      "port_connect": "floor"
+    },
+    "rail": {
+      "category": "grid",
+      "geometry_editable": true,
+      "editable_fields": ["rail", "drop", "hump", "railings"],
+      "snappable": true,
+      "rail_entry": true,
+      "flown": true,
+      "grid_slope": true,
+      "port_connect": "rail",
+      "witness_is_gate": true
+    },
+    "rail_turn": {
+      "category": "grid",
+      "geometry_editable": true,
+      "editable_fields": ["rail_turn", "hairpin", "drop"],
+      "snappable": true,
+      "rail_entry": true,
+      "flown": true,
+      "port_connect": "rail"
+    },
+    "beam": {
+      "category": "grid",
+      "geometry_editable": true,
+      "editable_fields": ["beam", "drop", "hump", "sack", "point"],
+      "rail_entry": true
+    },
+    "beam_turn": {
+      "category": "grid",
+      "geometry_editable": true,
+      "editable_fields": ["beam_turn", "gap"],
+      "rail_entry": true
+    },
+    "module": {
+      "category": "native",
+      "geometry_editable": false,
+      "editable_fields": ["module", "count", "side", "maze", "elements"],
+      "port_connect": "floor",
+      "witness_is_gate": true
+    },
+    "fan": {
+      "category": "native",
+      "geometry_editable": false,
+      "editable_fields": ["fan", "elements"],
+      "rail_entry": true,
+      "legal_drop_corridor": true
+    },
+    "tower": {
+      "category": "native",
+      "geometry_editable": false,
+      "editable_fields": ["tower", "elements"],
+      "rail_entry": true,
+      "legal_drop_corridor": true
+    },
+    "cradle": {
+      "category": "native",
+      "geometry_editable": false,
+      "editable_fields": ["cradle", "elements"],
+      "rail_entry": true
+    },
+    "trafo": {
+      "category": "grid",
+      "geometry_editable": false,
+      "editable_fields": ["trafo", "elements"],
+      "port_connect": "floor"
+    },
+    "node": {
+      "category": "grid",
+      "geometry_editable": false,
+      "editable_fields": ["node", "exit", "elements"]
+    },
+    "fall": {
+      "category": "grid",
+      "geometry_editable": false,
+      "editable_fields": ["fall", "split", "elements"],
+      "rail_entry": true,
+      "flown": true,
+      "legal_drop_corridor": true,
+      "witness_is_gate": true
+    },
+    "log": {
+      "category": "native",
+      "geometry_editable": false,
+      "editable_fields": ["log", "climb", "turn", "drop", "hop", "elements"],
+      "legal_drop_corridor": true
+    },
+    "trough": {
+      "category": "native",
+      "geometry_editable": false,
+      "editable_fields": ["trough", "holes", "climb", "turn", "drop", "hop", "elements"],
+      "legal_drop_corridor": true
+    },
+    "walkway": {
+      "category": "native",
+      "geometry_editable": false,
+      "editable_fields": ["walkway", "long", "elements"]
+    },
+    "plank": {
+      "category": "native",
+      "geometry_editable": false,
+      "editable_fields": ["plank", "elements"],
+      "witness_is_gate": true
+    },
+    "twist": {
+      "category": "native",
+      "geometry_editable": false,
+      "editable_fields": ["twist", "elements"]
+    },
+    "jump": {
+      "category": "native",
+      "geometry_editable": false,
+      "editable_fields": ["jump", "elements"],
+      "legal_drop_corridor": true
+    },
+    "spiral": {
+      "category": "native",
+      "geometry_editable": false,
+      "editable_fields": ["spiral", "elements"],
+      "legal_drop_corridor": true
+    }
+  },
+  "extra_legal_drop_corridor_whats": ["P_Modul_03"],
+  "standard_mirror_side_fields": [
+    "turn",
+    "rail_turn",
+    "beam_turn",
+    "exit",
+    "side",
+    "hop",
+    "railings"
+  ]
+}

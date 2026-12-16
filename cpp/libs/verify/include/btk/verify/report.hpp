@@ -17,6 +17,7 @@ struct FuzzOptions {
     int steps_per_trial = 20;
     int hold_frames = 30;
     int workers = 4;
+    std::vector<btk::core::Vec3d> route_points;
     int sector = 1;
     std::string ball = "Wood";
     int expected_checkpoints = 1;
@@ -74,7 +75,11 @@ struct VerifyLevelOptions {
     std::optional<std::filesystem::path> game;
     std::filesystem::path work_dir;
     bool run_play = false;
+    int sector = 1;
+    int play_frames = 0;
+    bool strict = false;
     int workers = 4;
+    std::vector<btk::core::Vec3d> route_points;
 };
 
 struct VerifyGateResult {

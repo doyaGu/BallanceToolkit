@@ -234,6 +234,26 @@ std::string CameraOcclusionReport::to_json(bool pretty) const {
     return doc.dump(pretty ? YYJSON_WRITE_PRETTY : 0);
 }
 
+std::vector<TrackCameraSample> sample_camera_path(const std::vector<btk::core::Vec3d>& points, double step) {
+    if (!std::isfinite(step) || step <= 0) throw std::invalid_argument("invalid camera step");
+    std::vector<TrackCameraSample> samples;
+    for (std::size_t i = 1; i < points.size(); ++i) {
+        const auto a = points[i-1], b = points[i];
+        const double dx = b.x - a.x, dy = b.y - a.y, dz = b.z - a.z;
+        const double len = std::hypot(dx,dz);
+        if (len < 1e-6) continue;
+        const double steps = std::ceil(len / step);
+        if (!std::isfinite(steps) || steps > 1000000) throw std::invalid_argument("camera sample count exceeds limit");
+        const int count = static_cast<int>(steps);
+        for (int j = (samples.empty() ? 0 : 1); j <= count; ++j) {
+            const double f = static_cast<double>(j) / count;
+            samples.push_back({{a.x + f*dx, a.y + f*dy, a.z + f*dz}, "segment " + std::to_string(i),
+                               "main", btk::core::Vec2d{dx/len, dz/len}, dy/len});
+        }
+    }
+    return samples;
+}
+
 std::vector<TrackCameraSample> extract_camera_samples(
     const std::vector<btk::extract::SceneObject>& scene,
     double sample_step) {
@@ -346,7 +366,10 @@ CameraOcclusion4WayReport analyze_camera_occlusion_4way(
         bool is_ignored_grp = false;
         bool is_track_grp = false;
         for (const auto& g : obj.groups) {
-            if (g == "DepthTestCubes" || g == "Phys_FloorStopper") is_ignored_grp = true;
+            if (g == "DepthTestCubes" || g == "Phys_FloorStopper" || g == "SkyLayer" || g == "PS_Levelstart" ||
+                g == "PC_Checkpoints" || g == "PR_Resetpoints" || g == "PE_Levelende" || g == "P_Box" ||
+                g == "P_Ball_Wood" || g == "P_Ball_Stone" || g == "P_Ball_Paper" ||
+                g == "P_Extra_Life" || g == "P_Extra_Point") is_ignored_grp = true;
             if (g == "Phys_Floors" || g == "Phys_FloorRails") is_track_grp = true;
         }
         if (is_ignored_grp && !is_track_grp) continue;
@@ -679,6 +702,17 @@ std::string CameraOcclusion4WayReport::to_json(bool pretty) const {
     yyjson_mut_obj_add_uint(doc.get(), root, "samples_tested", samples_tested);
     yyjson_mut_obj_add_uint(doc.get(), root, "occluded_samples", occluded_samples);
     yyjson_mut_obj_add_uint(doc.get(), root, "blind_spots", blind_spots);
+    auto* findings = yyjson_mut_arr(doc.get());
+    for (const auto& f : all_findings) {
+        auto* item = yyjson_mut_obj(doc.get());
+        yyjson_mut_obj_add_strcpy(doc.get(), item, "kind", f.kind.c_str());
+        yyjson_mut_obj_add_strcpy(doc.get(), item, "label", f.label.c_str());
+        auto* pos = yyjson_mut_arr(doc.get());
+        for (auto v : {f.position.x,f.position.y,f.position.z}) yyjson_mut_arr_add_real(doc.get(), pos, v);
+        yyjson_mut_obj_add_val(doc.get(), item, "position", pos);
+        yyjson_mut_arr_append(findings,item);
+    }
+    yyjson_mut_obj_add_val(doc.get(),root,"findings",findings);
     yyjson_mut_obj_add_uint(doc.get(), root, "forced_switches", forced_switches);
     yyjson_mut_obj_add_uint(doc.get(), root, "lookahead_blocked_samples", lookahead_blocked_samples);
     yyjson_mut_obj_add_int(doc.get(), root, "min_switches", min_switches);

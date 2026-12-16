@@ -1,4 +1,6 @@
 #include "btk/autoplay/pool.hpp"
+#include "fork_session.hpp"
+#include "btk/autoplay/objectives.hpp"
 
 #include <algorithm>
 #include <unordered_map>
@@ -12,7 +14,7 @@ bool is_fatal_pool_error(std::string_view err) noexcept {
 
 bool op_uses_bodies(std::string_view op) noexcept {
     return op == "wait_any" || op == "setup" || op == "root" ||
-           op == "advance" || op == "probe" || op == "wait";
+           op == "advance" || op == "advance_tree" || op == "probe" || op == "wait";
 }
 
 /// Extracts `"bodies":[...]` substrings before yyjson parsing so large body arrays stay
@@ -105,6 +107,20 @@ void add_i64_array(yyjson_mut_doc* doc, yyjson_mut_val* parent, const char* key,
 // SimPool
 // ---------------------------------------------------------------------------
 
+void select_backend(btk::core::Nmo& nmo, std::string_view backend, int& workers) {
+    if (backend != "pool" && backend != "fork" && backend != "auto")
+        throw std::invalid_argument("expected auto, fork or pool backend");
+    nmo.fork_control = backend == "fork" ||
+        (backend == "auto" && !btk::runtime::supports_checkpoint_pool(nmo));
+    if (nmo.fork_control) {
+#ifdef _WIN32
+        throw std::runtime_error("fork requires POSIX, select a pool-capable nmo");
+#else
+        workers = 1;
+#endif
+    }
+}
+
 SimPool::SimPool(btk::core::PipeProcess proc, int workers)
     : proc_(std::move(proc)), workers_(workers) {}
 
@@ -138,6 +154,8 @@ btk::runtime::State SimPool::parse_state_val(yyjson_val* state_obj, const Reply&
 SimPool::Reply SimPool::exchange(
     const std::string& json_payload, std::string_view op_name, int64_t seq) {
     try {
+        if (fork_) return decode_reply_defer_bodies(
+            fork_->exchange(proc_, json_payload, op_name, seq), op_uses_bodies(op_name));
         proc_.write_line(json_payload);
     } catch (...) {
         broken_ = true;
@@ -168,7 +186,7 @@ void SimPool::ensure_ok(const Reply& reply, std::string_view op_name) {
 }
 
 SimPool::Reply SimPool::request_simple(std::string_view op_name) {
-    if (op_name == "status" && !pending_releases_.empty()) flush_releases();
+    if ((op_name == "status" || op_name == "stats") && !pending_releases_.empty()) flush_releases();
     const int64_t seq = next_seq();
     btk::core::JsonMutDoc doc;
     yyjson_mut_val* root = yyjson_mut_obj(doc.get());
@@ -249,13 +267,14 @@ SimPool::Reply SimPool::request_probe_cmd(
 }
 
 SimPool::Reply SimPool::request_submit_advance(
-    int64_t node, const std::vector<std::string>& commands, bool bodies) {
+    int64_t node, const std::vector<std::string>& commands, bool bodies, int worker) {
     const int64_t seq = next_seq();
     btk::core::JsonMutDoc doc;
     yyjson_mut_val* root = yyjson_mut_obj(doc.get());
     yyjson_mut_doc_set_root(doc.get(), root);
     yyjson_mut_obj_add_sint(doc.get(), root, "id", seq);
     yyjson_mut_obj_add_str(doc.get(), root, "op", "submit");
+    if (worker >= 0) yyjson_mut_obj_add_int(doc.get(), root, "worker", worker);
     yyjson_mut_obj_add_str(doc.get(), root, "action", "advance");
     yyjson_mut_obj_add_sint(doc.get(), root, "node", node);
     add_string_array(doc.get(), root, "commands", commands);
@@ -365,6 +384,54 @@ SimPool::Reply SimPool::wait_any(const std::vector<int64_t>& jobs) {
         }
     }
     return reply;
+}
+
+std::vector<double> SimPool::benchmark_restores(PoolSim& root, int frames) {
+    if (root.pool().get() != this || frames < 1 || frames > btk::runtime::kMostFrames)
+        throw std::invalid_argument("invalid benchmark source or step length");
+    auto parent = root.ensure_source()->node;
+    std::vector<double> times;
+    std::vector<int64_t> nodes;
+    auto command = [&](std::size_t key) {
+        return "step " + std::to_string(frames) + " " + std::to_string(kActionKeys.at(key));
+    };
+    auto collect = [&](yyjson_val* reply, bool advance) {
+        times.push_back(static_cast<double>(btk::core::json_int(reply, "restore_ns").value_or(0)) / 1000.0);
+        if (!advance) return;
+        auto node = btk::core::json_int(reply, "node").value_or(-1);
+        if (node < 0) throw std::runtime_error("benchmark advance missing node");
+        nodes.push_back(node);
+    };
+    for (int batch = 0; batch < 3; ++batch) {
+        auto first = nodes.size();
+        if (workers() == 1) {
+            for (std::size_t i = 1; i < kActionKeys.size(); ++i)
+                collect(request_advance(parent, {command(i)}).root(), true);
+        } else {
+            std::vector<BatchItem> items;
+            for (std::size_t i = 1; i < kActionKeys.size(); ++i)
+                items.push_back({"advance", parent, {command(i)}, true});
+            auto pending = submit_batch(items);
+            while (!pending.empty()) {
+                auto reply = wait_any(pending);
+                auto results = yyjson_obj_get(reply.root(), "results");
+                if (!yyjson_arr_size(results)) throw std::runtime_error("empty benchmark response");
+                std::size_t i, n;
+                yyjson_val* item;
+                yyjson_arr_foreach(results, i, n, item) {
+                    if (std::erase(pending, btk::core::json_int(item, "job").value_or(-1)) != 1)
+                        throw std::runtime_error("unexpected benchmark completion");
+                    collect(item, true);
+                }
+            }
+        }
+        if (nodes.size() - first != 8) throw std::runtime_error("incomplete benchmark batch");
+        parent = nodes.back();
+        for (std::size_t i = 1; i <= 4; ++i)
+            collect(request_probe_cmd(nodes[first], {command(i)}).root(), false);
+    }
+    flush_releases(nodes);
+    return times;
 }
 
 void SimPool::flush_releases(const std::vector<int64_t>& extra_nodes) {
@@ -529,7 +596,7 @@ void SimPool::close_many(const std::vector<std::shared_ptr<PoolSim>>& sims, bool
     }
     try { release_many(handles, defer_rel); } catch (...) { broken_ = true; }
     branches_ -= static_cast<int>(closing.size());
-    if (branches_ <= 0) {
+    if (branches_ <= 0 && !retain_for_stats_) {
         try { close(); } catch (...) {}
     }
 }
@@ -739,11 +806,17 @@ std::shared_ptr<PoolSim> PoolSim::open(
     btk::runtime::LaunchControlOptions lopts;
     lopts.sector = sector;
     lopts.ball = std::string(ball);
-    lopts.pool = workers;
-    lopts.pool_cache = pool_cache;
+    if (!nmo.fork_control) {
+        lopts.pool = workers;
+        lopts.pool_cache = pool_cache;
+    } else workers = 1;
     lopts.trace = std::move(trace);
     auto proc = btk::runtime::launch_control(nmo, game, level_nmo, work_dir, lopts);
     auto pool = std::make_shared<SimPool>(std::move(proc), workers);
+    if (nmo.fork_control) {
+        pool->fork_ = std::make_unique<ForkSession>();
+        pool->supports_tree_ = false;
+    }
     auto setup_reply = pool->request_setup();
     auto st = pool->parse_state_val(yyjson_obj_get(setup_reply.root(), "state"), setup_reply);
     return std::make_shared<PoolSim>(std::move(pool), std::move(st));
@@ -807,6 +880,10 @@ void PoolSim::finish_job() {
         const int64_t j = *job_;
         job_.reset();
         auto reply = pool_->request_wait(j);
+        last_worker_ = static_cast<int>(btk::core::json_int(reply.root(), "worker").value_or(-1));
+        if (requested_worker_ >= 0 && last_worker_ != requested_worker_)
+            throw std::runtime_error("search job ran on a different worker");
+        requested_worker_ = -1;
         const int64_t nd = btk::core::json_int(reply.root(), "node").value_or(-1);
         auto st = pool_->parse_state_val(yyjson_obj_get(reply.root(), "state"), reply);
         accept(nd, st);
@@ -917,6 +994,71 @@ std::vector<std::shared_ptr<PoolSim>> PoolSim::fork_and_submit_many(
     seqs.reserve(commands.size());
     for (const auto& c : commands) seqs.push_back({c});
     return fork_and_submit_many_seqs(seqs, bodies);
+}
+
+std::vector<std::shared_ptr<PoolSim>> PoolSim::try_fork_tree(const std::vector<std::string>& commands) {
+    if (!pool_->supports_tree_ || pool_->workers() != 1 || commands.size() < 2 || commands.size() > 512) return {};
+    auto src = ensure_source();
+    std::unordered_map<std::string, std::size_t> indices;
+    std::vector<std::size_t> order;
+    btk::core::JsonMutDoc doc;
+    auto* root = yyjson_mut_obj(doc.get());
+    yyjson_mut_doc_set_root(doc.get(), root);
+    const auto seq = pool_->next_seq();
+    yyjson_mut_obj_add_sint(doc.get(), root, "id", seq);
+    yyjson_mut_obj_add_str(doc.get(), root, "op", "advance_tree");
+    yyjson_mut_obj_add_sint(doc.get(), root, "node", src->node);
+    auto* levels = yyjson_mut_arr(doc.get());
+    auto* siblings = yyjson_mut_arr(doc.get());
+    yyjson_mut_arr_append(levels, siblings);
+    yyjson_mut_obj_add_val(doc.get(), root, "levels", levels);
+    for (const auto& cmd : commands) {
+        auto [it, inserted] = indices.emplace(cmd, indices.size());
+        if (inserted) yyjson_mut_arr_add_str(doc.get(), siblings, cmd.c_str());
+        order.push_back(it->second);
+    }
+    auto reply = pool_->exchange(doc.dump(), "advance_tree", seq);
+    if (btk::core::json_str(reply.root(), "error").value_or("") == "unknown_operation") {
+        pool_->supports_tree_ = false;
+        return {};
+    }
+    pool_->ensure_ok(reply, "advance_tree");
+    auto* results = yyjson_obj_get(reply.root(), "results");
+    if (yyjson_arr_size(results) != indices.size()) {
+        pool_->broken_ = true;
+        throw std::runtime_error("advance_tree: incomplete frontier");
+    }
+    std::vector<std::shared_ptr<PoolHandle>> handles(indices.size());
+    std::vector<btk::runtime::State> snapshots;
+    for (std::size_t i = 0; i < indices.size(); ++i) {
+        auto* result = yyjson_arr_get(results, i);
+        const auto id = btk::core::json_int(result, "node");
+        if (!id || !yyjson_is_obj(yyjson_obj_get(result, "state"))) {
+            pool_->broken_ = true;
+            throw std::runtime_error("advance_tree: invalid child");
+        }
+        handles[i] = std::make_shared<PoolHandle>(PoolHandle{*id, 0});
+        snapshots.push_back(pool_->parse_state_val(yyjson_obj_get(result, "state"), reply));
+    }
+    std::vector<std::shared_ptr<PoolSim>> children;
+    for (auto i : order) {
+        ++handles[i]->references;
+        auto child = std::make_shared<PoolSim>(pool_, snapshots[i], handles[i]);
+        child->state_ = state_;
+        child->replies_.push_back(snapshots[i]);
+        children.push_back(std::move(child));
+    }
+    return children;
+}
+
+std::shared_ptr<PoolSim> PoolSim::fork_on_worker(const std::string& command, int worker) {
+    auto child = fork();
+    auto reply = pool_->request_submit_advance(child->handle_->node, {command}, true, worker);
+    child->job_ = btk::core::json_int(reply.root(), "job").value_or(-1);
+    child->requested_worker_ = worker;
+    if (*child->job_ < 0 || btk::core::json_int(reply.root(), "worker") != worker)
+        throw std::runtime_error("pool did not accept requested worker");
+    return child;
 }
 
 void PoolSim::send(std::string command) {

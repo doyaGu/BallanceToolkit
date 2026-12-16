@@ -16,6 +16,9 @@ namespace btk::core {
 /// uses in-process LibNmoBridge when available and transparently falls back to CLI subprocesses.
 class Nmo {
 public:
+    // Transport selected for branching control sessions only.
+    bool fork_control = false;
+
     explicit Nmo(
         const std::optional<std::string>& executable = std::nullopt,
         std::optional<bool> use_native = std::nullopt,

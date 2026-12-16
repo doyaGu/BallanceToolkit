@@ -1,5 +1,6 @@
 #include "btk/extract/elements.hpp"
 
+#include "resource_cuts.hpp"
 #include "btk/core/config.hpp"
 #include "btk/core/embedded_assets.hpp"
 #include "btk/core/geometry.hpp"
@@ -66,15 +67,15 @@ std::optional<std::string> match_element_kind_strict(std::string_view name) {
     return check_list(gc.element_kinds);
 }
 
+} // namespace
+
 std::filesystem::path game_elements_cache_dir(const std::filesystem::path& game) {
     std::error_code ec;
     auto canon = std::filesystem::weakly_canonical(game, ec);
-    const std::string key = (ec ? game : canon).string();
+    const std::string key = (ec ? game : canon).string() + ":catalog-cuts-v1";
     const std::string tag = btk::core::sha256_text(key).substr(0, 12);
     return btk::core::cache_dir() / "elements" / tag;
 }
-
-} // namespace
 
 RetailLevels::RetailLevels(std::filesystem::path game, const btk::core::Nmo& nmo)
     : game_(std::filesystem::weakly_canonical(game)), nmo_(nmo) {
@@ -168,6 +169,44 @@ void copy_mesh_asset(
     }
 }
 
+// Native pads are part of a larger retail floor. Keep triangles wholly
+// inside the marker window, then snap the seam to the measured funnel.
+static void cut_pad(const std::filesystem::path& obj, const RetailLevels::ObjMeta& floor,
+                    const RetailLevels::ObjMeta& marker, yyjson_val* spec) {
+    using namespace btk::core;
+    const auto& m = marker.matrix;
+    const double hx = json_num(spec, "half_x").value(), hz = json_num(spec, "half_z").value();
+    auto snap = [&](double value, std::size_t axis) {
+        auto* targets = yyjson_arr_get(yyjson_obj_get(spec, "snap"), axis);
+        for (std::size_t k = 0; k < yyjson_arr_size(targets); ++k) {
+            auto* item = yyjson_arr_get(targets, k);
+            const double target = yyjson_get_num(yyjson_is_arr(item) ? yyjson_arr_get(item, 0) : item);
+            const double tolerance = yyjson_is_arr(item) ? yyjson_get_num(yyjson_arr_get(item, 1)) : 0.06;
+            if (std::abs(std::abs(value) - target) <= tolerance) return std::copysign(target, value);
+        }
+        return value;
+    };
+    std::vector<CutFace> cut;
+    for (const auto& tri : read_obj(obj)) {
+        std::array<MeshCorner,3> corners{};
+        bool keep = true;
+        for (int k = 0; k < 3; ++k) {
+            const auto p = place_point(floor.matrix, tri.points[k]);
+            if (std::abs(p.x - m[12]) > hx || std::abs(p.z - m[14]) > hz) { keep = false; break; }
+            auto& corner = corners[k];
+            corner.point = {snap(p.x-m[12], 0), snap(p.y-m[13], 1), snap(p.z-m[14], 2)};
+            if (tri.uvs) corner.uv = (*tri.uvs)[k];
+            if (tri.normals) {
+                const auto normal = world_normal(floor.matrix, (*tri.normals)[k]);
+                corner.normal = normal;
+            }
+        }
+        if (keep) cut.push_back({tri.material.value_or(""),corners});
+    }
+    const auto path = obj.parent_path()/(obj.stem().string()+".mtl");
+    write_cut(obj,cut,std::filesystem::is_regular_file(path) ? read_file_str(path) : "");
+}
+
 std::map<std::string, std::string> export_elements(
     RetailLevels& levels,
     const std::filesystem::path& out_dir) {
@@ -179,6 +218,12 @@ std::map<std::string, std::string> export_elements(
     yyjson_mut_val* idx_root = yyjson_mut_obj(idx_doc.get());
     yyjson_mut_doc_set_root(idx_doc.get(), idx_root);
     yyjson_mut_obj_add_int(idx_doc.get(), idx_root, "schema_version", 1);
+    std::map<std::string, btk::core::Vec3d> centers;
+    const auto scratch = make_stage_dir(std::filesystem::temp_directory_path(), "btk_cut_");
+    struct Cleanup { std::filesystem::path path; ~Cleanup() {
+        std::error_code ec;
+        std::filesystem::remove_all(path,ec);
+    } } cleanup{scratch};
     yyjson_mut_val* res_obj = yyjson_mut_obj(idx_doc.get());
 
     if (auto cat_txt = btk::core::load_asset_text("data/resource_catalog.json"); cat_txt.has_value()) {
@@ -202,7 +247,21 @@ std::map<std::string, std::string> export_elements(
                         std::string pname(btk::core::json_str(pv, "name").value_or(""));
                         yyjson_val* ext = yyjson_obj_get(pv, "extract");
                         if (!ext || !yyjson_is_obj(ext)) continue;
-                        if (btk::core::json_str(ext, "method").value_or("") == "mesh") {
+                        const auto method = btk::core::json_str(ext, "method").value_or("");
+                        if (method == "contained-faces" || method == "clip-and-close" ||
+                            method == "chain" || method == "decoration") {
+                            const auto source = levels.game() / std::string(btk::core::json_str(ext,"file").value());
+                            if (std::filesystem::is_regular_file(source) &&
+                                extract_cut(levels, source, out_dir, scratch, pname, ext, centers)) {
+                                const auto file = pname + ".obj";
+                                found[pname] = source.filename().string();
+                                yyjson_mut_obj_add(assets_map,
+                                    yyjson_mut_strcpy(idx_doc.get(),file.c_str()),
+                                    yyjson_mut_strcpy(idx_doc.get(), btk::core::sha256_file(out_dir/file).c_str()));
+                            }
+                            continue;
+                        }
+                        if (method == "mesh" || method == "marker-cut") {
                             std::string frel(btk::core::json_str(ext, "file").value_or(""));
                             std::string oname(btk::core::json_str(ext, "object").value_or(""));
                             const auto src_path = levels.game() / frel;
@@ -211,6 +270,10 @@ std::map<std::string, std::string> export_elements(
                                 auto oit = objs.find(oname);
                                 if (oit != objs.end() && oit->second.current_mesh != 0) {
                                     copy_mesh_asset(levels.nmo(), src_path, oit->second.current_mesh, pname, out_dir);
+                                    if (method == "marker-cut") {
+                                        const std::string frame(btk::core::json_str(ext, "frame_object").value());
+                                        cut_pad(out_dir / (pname + ".obj"), oit->second, objs.at(frame), ext);
+                                    }
                                     found[pname] = src_path.filename().string() + ":" + oname;
                                     const auto obj_p = out_dir / (pname + ".obj");
                                     if (std::filesystem::is_regular_file(obj_p)) {
@@ -234,7 +297,7 @@ std::map<std::string, std::string> export_elements(
 
     // 2. Scan retail levels for any remaining native element / marker / SkyLayer kinds
     const auto& gc = btk::game::catalog();
-    std::size_t target_count = gc.markers.size() + gc.element_kinds.size() + 1;
+    std::size_t target_count = found.size() + gc.markers.size() + gc.element_kinds.size() + 1;
     for (const auto& lvl : levels.files()) {
         for (const auto& [name, meta] : levels.objects(lvl)) {
             if (meta.current_mesh == 0) continue;
@@ -272,8 +335,20 @@ std::vector<std::string> stale_resources(const std::filesystem::path& folder) {
             std::string name(yyjson_get_str(k), yyjson_get_len(k));
             yyjson_val* spec = yyjson_obj_getn(described, name.data(), name.size());
             if (!spec) continue;
+            size_t pi, pn;
+            yyjson_val* part;
+            bool missing = false;
+            yyjson_arr_foreach(yyjson_obj_get(spec, "parts"), pi, pn, part) {
+                const auto file = std::string(btk::core::json_str(part, "name").value()) + ".obj";
+                auto expected = btk::core::json_str(yyjson_obj_get(v, "assets"), file.c_str());
+                if (!expected || !std::filesystem::is_regular_file(folder/file) ||
+                    btk::core::sha256_file(folder/file) != *expected) {
+                    missing = true;
+                    break;
+                }
+            }
             auto stored_sha = btk::core::json_str(v, "description_sha256").value_or("");
-            if (stored_sha != btk::core::canonical_json_sha256(spec)) {
+            if (missing || stored_sha != btk::core::canonical_json_sha256(spec)) {
                 stale.push_back(std::move(name));
             }
         }

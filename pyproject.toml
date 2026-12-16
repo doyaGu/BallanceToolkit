@@ -12,7 +12,7 @@ requires-python = '>=3.11'
 dependencies = ['numpy', 'pillow']
 
 [project.scripts]
-ballance = 'ballance.cli:main'
+ballance-legacy = 'ballance.cli:main'
 
 [project.optional-dependencies]
 learn = ['torch']

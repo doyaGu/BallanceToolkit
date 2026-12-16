@@ -1,3 +1,4 @@
+#include <bit>
 #include "btk/autoplay/seek.hpp"
 
 #include <algorithm>
@@ -20,6 +21,46 @@ inline double dist_sq(btk::core::Vec3d a, btk::core::Vec3d b) noexcept {
     return dx * dx + dy * dy + dz * dz;
 }
 
+// Match random.Random(integer) for the seeker's positive 32-bit seeds.
+// std::mt19937 provides the twist/temper steps, but its integer seeding and
+// uniform distributions consume a different stream from the legacy solver.
+struct SearchSeed {
+    using result_type = uint32_t;
+    uint32_t seed;
+    template<typename It> void generate(It first, It last) {
+        const uint32_t size = static_cast<uint32_t>(last - first);
+        first[0] = 19650218;
+        auto mix = [](uint32_t v) { return v ^ (v >> 30); };
+        for (uint32_t i = 1; i < size; ++i) first[i] = 1812433253u * mix(first[i-1]) + i;
+        uint32_t i = 1;
+        for (uint32_t k = 0; k < 2 * size - 1; ++k) {
+            const bool init = k < size;
+            const uint32_t x = mix(first[i-1]) * (init ? 1664525u : 1566083941u);
+            first[i] = (first[i] ^ x) + (init ? seed : 0u - i);
+            if (++i == size) { first[0] = first[size-1]; i = 1; }
+        }
+        first[0] = 0x80000000u;
+    }
+};
+
+std::mt19937 search_rng(int seed) {
+    SearchSeed init{static_cast<uint32_t>(std::abs(static_cast<int64_t>(seed)))};
+    return std::mt19937(init);
+}
+
+double u01(std::mt19937& rng) {
+    const uint32_t high = rng() >> 5;
+    const uint32_t low = rng() >> 6;
+    return (high * 67108864.0 + low) / 9007199254740992.0;
+}
+
+uint32_t choice(std::mt19937& rng, uint32_t n) {
+    const auto shift = 32 - std::bit_width(n);
+    uint32_t v;
+    do { v = rng() >> shift; } while (v >= n);
+    return v;
+}
+
 inline SteerPoint make_sp(double x, double z) noexcept {
     SteerPoint p;
     p.x = x;
@@ -29,7 +70,7 @@ inline SteerPoint make_sp(double x, double z) noexcept {
 
 std::string fmt_g(double v) {
     char buf[64];
-    std::snprintf(buf, sizeof(buf), "%.12g", v == 0.0 ? 0.0 : v);
+    std::snprintf(buf, sizeof(buf), "%g", v == 0.0 ? 0.0 : v);
     return std::string(buf);
 }
 
@@ -53,7 +94,7 @@ std::string fmt_0f(double v) {
 
 std::string fmt_signed_g(double v) {
     char buf[64];
-    std::snprintf(buf, sizeof(buf), "%+.12g", v == 0.0 ? 0.0 : v);
+    std::snprintf(buf, sizeof(buf), "%+g", v == 0.0 ? 0.0 : v);
     return std::string(buf);
 }
 
@@ -273,7 +314,7 @@ Seeker::Seeker(SeekerConfig cfg)
       root_sim_(std::move(cfg.root_sim)),
       log_(std::move(cfg.log)),
       seed_(cfg.seed),
-      rng_(static_cast<uint64_t>(cfg.seed)),
+      rng_(search_rng(cfg.seed)),
       greed_(cfg.greed),
       turn_(cfg.turn),
       at_once_(cfg.at_once),
@@ -1534,6 +1575,59 @@ std::vector<ObjectiveAction> Seeker::side_pushes(const btk::runtime::State& stat
     return out;
 }
 
+std::vector<std::string> Seeker::braced_rail(const btk::runtime::State& state) {
+    const auto& ground = guide_->ways().ground;
+    if (ground.rails.empty()) return {};
+    return braced_rail_commands(ground, guide_->ahead(state.at, state.ball, 80.0));
+}
+
+std::vector<std::string> braced_rail_commands(const Terrain& ground,
+                                              const std::vector<btk::core::Vec3d>& path) {
+    auto rail = [&](int i, int j, double y) {
+        return std::binary_search(ground.rails.begin(), ground.rails.end(), RailNode{i, j, y});
+    };
+    auto cell = [](double x) { return static_cast<int>(std::floor(x)); };
+    auto beam = [&](const auto& p) { return rail(cell(p.x), cell(p.z), p.y); };
+    std::size_t start = 0;
+    while (start < path.size() && !beam(path[start])) ++start;
+    if (start + 1 >= path.size()) return {};
+    const auto& p = path[start];
+    const double dx = path[start + 1].x - p.x, dz = path[start + 1].z - p.z;
+    if (!((dx == 0 && std::abs(dz) == 1) || (dz == 0 && std::abs(dx) == 1))) return {};
+    auto end = start;
+    while (end + 1 < path.size() && beam(path[end + 1])) {
+        ++end;
+        if (path[end].x != p.x + dx * (end - start) || path[end].z != p.z + dz * (end - start)) return {};
+    }
+    if (end - start < 8 || end + 1 == path.size()) return {};
+    const double along = (path[end + 1].x - p.x) * dx + (path[end + 1].z - p.z) * dz;
+    if (along <= end - start) return {};
+    for (double side : {1.0, -1.0}) {
+        const double nx = -side * dz, nz = side * dx;
+        bool exits = false;
+        for (auto k = end + 1; k < std::min(end + 7, path.size()); ++k)
+            if ((path[k].x - p.x) * nx + (path[k].z - p.z) * nz >= kBallUp) exits = true;
+        if (!exits) continue;
+        bool guarded = true;
+        for (auto k = start; k <= end; ++k) {
+            const auto& pt = path[k];
+            const int i = cell(pt.x + nx * kBallUp), j = cell(pt.z + nz * kBallUp);
+            bool found = false;
+            for (double h : ground.layers_at(i, j))
+                if (std::abs(h - pt.y - 2 * kBallUp) <= 1 && rail(i, j, h)) found = true;
+            if (!found) { guarded = false; break; }
+        }
+        if (!guarded) continue;
+        const auto& prev = path[start ? start - 1 : 0];
+        auto a = make_sp(prev.x, prev.z);
+        auto b = make_sp(p.x + along * dx + 5 * nx, p.z + along * dz + 5 * nz);
+        a.hold = b.hold = -1;
+        return {"steer " + std::to_string(kWaitFrames) + " 0 " + format_steer_points({a, b}),
+                "step " + std::to_string(2 * kSettleStep) + " 0"};
+    }
+    return {};
+}
+
 std::vector<ObjectiveAction> Seeker::wait_crossings(const btk::runtime::State& state) {
     if (oscillators_.empty() || state.ball.empty()) return {};
     const auto way = guide_->ahead(state.at, becoming(state), 36.0);
@@ -1786,14 +1880,14 @@ std::vector<Seeker::OptionRec> Seeker::options(SeekNode* node) {
             }
         }
     } else {
-        std::uniform_real_distribution<double> u01(0.0, 1.0);
         constexpr std::array<double, 6> kPaperLc = {-1.0, 0.0, 1.2, 1.7, 2.5, 3.4};
         constexpr std::array<double, 3> kNarrowPace = {0.65, 0.85, 1.0};
         for (int idx = 0; idx < 6; ++idx) {
             if (la.narrow && idx < 3) {
                 const double cells = 8.0 + u01(rng_) * 28.0;
-                const double aside_pick = (rng_() % 3 == 2) ? (-0.8 + u01(rng_) * 1.6) : 0.0;
-                const double pace = kNarrowPace[rng_() % 3];
+                const double offset = -0.8 + u01(rng_) * 1.6;
+                const double aside_pick = choice(rng_, 3) == 2 ? offset : 0.0;
+                const double pace = kNarrowPace[choice(rng_, 3)];
                 GuidedOpts go;
                 go.careful = true;
                 go.aside = aside_pick;
@@ -1804,7 +1898,8 @@ std::vector<Seeker::OptionRec> Seeker::options(SeekNode* node) {
                 continue;
             }
             const double cells = 4.0 + u01(rng_) * 36.0;
-            const double aside = (rng_() % 2 == 0) ? 0.0 : (-3.0 + u01(rng_) * 6.0);
+            const double offset = -3.0 + u01(rng_) * 6.0;
+            const double aside = choice(rng_, 2) == 0 ? 0.0 : offset;
             const bool rush = u01(rng_) < 0.4;
             GuidedOpts go;
             go.rush = rush;
@@ -1819,8 +1914,8 @@ std::vector<Seeker::OptionRec> Seeker::options(SeekNode* node) {
             found.push_back(OptionRec{"run back " + fmt_0f(back), {made->first, made->second}, 0.0, "", ""});
         }
         for (int k = 0; k < 6; ++k) {
-            const int key = kKeys[rng_() % kKeys.size()];
-            const int fr = 10 + static_cast<int>(rng_() % 81);
+            const int key = kKeys[choice(rng_, kKeys.size())];
+            const int fr = 10 + static_cast<int>(choice(rng_, 81));
             found.push_back(OptionRec{
                 "keys " + std::to_string(key) + " " + std::to_string(fr),
                 {"step " + std::to_string(fr) + " " + std::to_string(key)},
@@ -1830,6 +1925,10 @@ std::vector<Seeker::OptionRec> Seeker::options(SeekNode* node) {
     }
 
     if (need_mech) {
+        if (la.narrow || node == root_) {
+            auto crossing = braced_rail(state);
+            if (!crossing.empty()) found.push_back(OptionRec{"brace rail", std::move(crossing), 0.0, "", ""});
+        }
         for (auto& act : wait_crossings(state)) {
             found.push_back(OptionRec{std::move(act.label), std::move(act.commands), 0.0, "", ""});
         }
@@ -2855,13 +2954,13 @@ SeekNode* Seeker::seek_pipelined(int budget) {
     return nullptr;
 }
 
-SeekNode* Seeker::seek(int budget) {
+SeekNode* Seeker::seek(int budget, Observer* observer) {
     auto ppool = root_sim_->pool();
-    if (!drove_first_ && seed_ == 1 && !objective_.has_value() && !racing_ &&
+    if (!observer && !drove_first_ && seed_ == 1 && !objective_.has_value() && !racing_ &&
         budget - tries >= 32 && ppool && ppool->workers() > 1) {
         if (SeekNode* drove = drive_first(budget)) return drove;
     }
-    if (pipeline_ && ppool && ppool->workers() > 1) {
+    if (!observer && pipeline_ && ppool && ppool->workers() > 1) {
         return seek_pipelined(budget);
     }
     int next_log = tries + 1000;
@@ -2904,7 +3003,7 @@ SeekNode* Seeker::seek(int budget) {
                 for (auto& o : opts) if (!o.commands.empty()) valid.push_back(std::move(o));
                 if (valid.empty()) continue;
 
-                if (ppool && ppool->workers() > 1) {
+                if (!observer && ppool && ppool->workers() > 1) {
                     std::vector<std::string> first_cmds;
                     first_cmds.reserve(valid.size());
                     for (const auto& o : valid) first_cmds.push_back(o.commands[0]);
@@ -2933,9 +3032,47 @@ SeekNode* Seeker::seek(int budget) {
                         pool_active.emplace(children[i].get(), std::move(tr));
                     }
                 } else {
-                    for (auto& o : valid) {
+                    std::vector<std::string> first;
+                    for (const auto& o : valid) first.push_back(o.commands.front());
+                    std::vector<std::shared_ptr<PoolSim>> children;
+                    if (observer) {
+                        // Complete the first wave before starting the next one. Rotate
+                        // physical submission order, never candidate merge order.
+                        children.resize(valid.size());
+                        const auto width = static_cast<std::size_t>(ppool->workers());
+                        const auto step = std::min(width, std::max<std::size_t>(1, valid.size() / 2));
+                        for (std::size_t lo = 0; lo < valid.size(); lo += step) {
+                            std::vector<std::string> cmds;
+                            std::vector<int> wave;
+                            for (auto j = lo; j < std::min(lo + step, valid.size()); ++j) {
+                                const auto ix = (j + observer->rotation) % valid.size();
+                                cmds.push_back(first[ix]);
+                                wave.push_back(tries + static_cast<int>(ix) + 1);
+                            }
+                            std::vector<std::shared_ptr<PoolSim>> group;
+                            if (width == 1) {
+                                group = sim->fork_and_submit_many(cmds);
+                            } else {
+                                for (std::size_t j = 0; j < cmds.size(); ++j) {
+                                    const int worker = (wave[j] - 1) % ppool->workers();
+                                    observer->migrations += worker != sim->last_worker();
+                                    group.push_back(sim->fork_on_worker(cmds[j], worker));
+                                }
+                            }
+                            for (std::size_t j = 0; j < group.size(); ++j) {
+                                group[j]->await_reply();
+                                children[wave[j] - tries - 1] = std::move(group[j]);
+                            }
+                            observer->wave(std::move(wave));
+                        }
+                    } else if (ppool) {
+                        children = sim->try_fork_tree(first);
+                    }
+                    for (std::size_t index = 0; index < valid.size(); ++index) {
+                        auto& o = valid[index];
                         std::shared_ptr<PoolSim> copy;
-                        try {
+                        if (!children.empty()) copy = std::move(children[index]);
+                        else try {
                             copy = sim->fork();
                             copy->send(o.commands[0]);
                         } catch (const std::exception&) {
@@ -3042,6 +3179,7 @@ SeekNode* Seeker::seek(int budget) {
                             finished.push_back(std::move(attempt));
                         }
                     } catch (const std::exception&) {
+                        if (observer) throw;
                         if (attempt.sim) attempt.sim->close();
                         record_crashed(attempt.parent);
                     }
@@ -3061,8 +3199,11 @@ SeekNode* Seeker::seek(int budget) {
         });
         SeekNode* reached = nullptr;
         std::vector<std::shared_ptr<PoolSim>> discarded;
+        if (observer) observer->begin_round();
         for (auto& attempt : finished) {
+            if (observer) observer->candidate(attempt.parent, attempt.label, attempt.commands, attempt.sim->state());
             SeekNode* node = end_attempt(attempt, &discarded);
+            if (observer) observer->merged(node);
             if (node != nullptr) {
                 push_node(node);
                 if (node->done && (!reached || node->state.frame < reached->state.frame)) {
@@ -3074,6 +3215,7 @@ SeekNode* Seeker::seek(int budget) {
         for (SeekNode* node : taken) {
             if (node->held && !node->spent) push_node(node);
         }
+        if (observer) observer->end_round();
         if (reached != nullptr) return reached;
         if (root_doomed()) return nullptr;
         let_go();

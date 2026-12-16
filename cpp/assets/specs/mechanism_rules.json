@@ -1,0 +1,84 @@
+{
+  "schema_version": 1,
+  "provenance_legend": ["measured", "read", "derived", "assumed"],
+  "ride_penalties": {
+    "P_Modul_29_Platte": {
+      "Stone": {
+        "cost": 4000.0,
+        "provenance": "measured",
+        "reason": "Cork bridge (P_Modul_29) breaks under Ball_Stone and drops it off the track."
+      }
+    },
+    "P_Modul_41": {
+      "Stone": {
+        "cost": 4000.0,
+        "provenance": "measured",
+        "reason": "Floating wooden box raft (P_Modul_41) sinks immediately under Ball_Stone."
+      },
+      "Wood": {
+        "cost": 18.0,
+        "provenance": "derived",
+        "reason": "Ball_Wood crosses only short chains with momentum; prefer Ball_Paper on long chains."
+      }
+    }
+  },
+  "push_penalties": {
+    "P_Modul_01_Pusher": {
+      "Paper": {
+        "cost": 1200.0,
+        "provenance": "measured",
+        "reason": "Ball_Paper lacks mass/impulse to slide P_Modul_01 pusher frames."
+      }
+    },
+    "P_Modul_19_Flaps": {
+      "Paper": {
+        "cost": 1200.0,
+        "provenance": "derived",
+        "reason": "Ball_Paper cannot flip P_Modul_19 two-way stopper flaps."
+      }
+    },
+    "P_Modul_25_Bridge": {
+      "Paper": {
+        "cost": 1200.0,
+        "provenance": "measured",
+        "reason": "Ball_Paper cannot tip standing P_Modul_25 drawbridges."
+      }
+    },
+    "P_Modul_34_Kiste": {
+      "Paper": {
+        "cost": 1200.0,
+        "provenance": "measured",
+        "reason": "Ball_Paper cannot knock out the crate under P_Modul_34 stone stacks."
+      }
+    },
+    "P_Modul_34_Schiebestein": {
+      "Paper": {
+        "cost": 1200.0,
+        "provenance": "measured",
+        "reason": "Ball_Paper cannot shove the heavy P_Modul_34 stone block."
+      }
+    },
+    "P_Modul_37_Bridge": {
+      "Paper": {
+        "cost": 1200.0,
+        "provenance": "measured",
+        "reason": "Ball_Paper cannot tip P_Modul_37 T-plate switch bridges."
+      }
+    },
+    "P_Box_MF": {
+      "Paper": {
+        "cost": 800.0,
+        "provenance": "measured",
+        "reason": "Ball_Paper stalls against P_Box wooden crates."
+      }
+    },
+    "P_Ball_Stone_MF": {
+      "Paper": {
+        "cost": 800.0,
+        "provenance": "derived",
+        "reason": "Ball_Paper cannot shove loose P_Ball_Stone props out of the lane."
+      }
+    }
+  },
+  "fan_blocker_prefixes": ["P_Box", "P_Ball_Stone"]
+}

@@ -11,6 +11,7 @@ add_library(btk_autoplay ${BTK_LIB_TYPE}
     src/objectives.cpp
     src/plan.cpp
     src/pool.cpp
+    src/fork_session.cpp
     src/refine.cpp
     src/regions.cpp
     src/runner.cpp

@@ -21,6 +21,9 @@ struct ProcessOptions {
     std::string stdin_data;
     std::map<std::string, std::string> env_overrides;
     bool discard_stderr = false;
+    // PipeProcess only. Prevent long-running players from blocking on a full pipe.
+    std::optional<std::filesystem::path> output_log;
+
 };
 
 /// Runs an external process synchronously without invoking a shell, capturing stdout and stderr.

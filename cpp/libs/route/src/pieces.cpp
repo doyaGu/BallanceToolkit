@@ -30,9 +30,9 @@ std::string capitalize_ball(std::string_view raw) {
     return out;
 }
 
-double resolve_road_width(yyjson_val* piece, double current_w) {
+double resolve_road_width(yyjson_val* piece) {
     yyjson_val* wv = yyjson_obj_get(piece, "width");
-    if (!wv || yyjson_is_null(wv)) return current_w;
+    if (!wv || yyjson_is_null(wv)) return btk::kit::kFloorNarrow;
     if (yyjson_is_str(wv)) {
         const std::string_view s(yyjson_get_str(wv), yyjson_get_len(wv));
         if (s == "narrow") return btk::kit::kFloorNarrow;
@@ -98,7 +98,7 @@ std::optional<RampSpec> lay_road(
     const double len = btk::core::json_num(piece, "road").value_or(0.0);
     if (len <= 0.0) throw std::invalid_argument("road length must be > 0");
     const double drop = btk::core::json_num(piece, "drop").value_or(0.0);
-    const double w = resolve_road_width(piece, tr.width);
+    const double w = resolve_road_width(piece);
 
     if (tr.railed > 0.0) {
         if (std::abs(w - btk::kit::kFloorNarrow) > 1e-6 || len < tr.railed - 1e-6) {

@@ -80,6 +80,7 @@ std::filesystem::path render_headless_shot(
     const std::filesystem::path& game_dir,
     const std::filesystem::path& shot_path,
     int frame = 400,
-    int seed = 1);
+    int seed = 1,
+    std::string* observations = nullptr);
 
 } // namespace btk::verify

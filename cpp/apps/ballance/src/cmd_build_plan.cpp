@@ -1,3 +1,12 @@
+#include "btk/autoplay/pool.hpp"
+#include "btk/verify/traces.hpp"
+#include "btk/autoplay/solve.hpp"
+#include "btk/core/project.hpp"
+#include <chrono>
+#include "btk/extract/elements.hpp"
+#include "btk/verify/camera_occlusion.hpp"
+#include "btk/view/preview.hpp"
+#include "bounded.hpp"
 #include "cli_common.hpp"
 
 #include "btk/core/embedded_assets.hpp"
@@ -181,7 +190,7 @@ int cmd_plan(const std::vector<std::string>& raw) {
 int cmd_build(const std::vector<std::string>& raw) {
     auto args = parse_args(
         raw,
-        {"--json", "--incremental"},
+        {"--json", "--incremental", "--strict", "--no-optimize"},
         {{"-o", "--out"}});
     const std::filesystem::path route_path = args.require_positional(0, "route.json");
     const std::filesystem::path out_dir = args.require_value("--out");
@@ -190,6 +199,8 @@ int cmd_build(const std::vector<std::string>& raw) {
     opts.name = args.get_or("--name", out_dir.filename().empty() ? "Level" : out_dir.filename().string());
     if (auto elem = args.get("--elements"); elem.has_value()) {
         opts.elements_dir = std::filesystem::path(*elem);
+    } else if (auto game = resolve_game(args)) {
+        opts.elements_dir = btk::extract::cached_elements(*game, resolve_nmo(args));
     }
     opts.incremental = args.has_flag("--incremental");
 
@@ -198,7 +209,11 @@ int cmd_build(const std::vector<std::string>& raw) {
     auto pack_out = args.get("--pack");
     if (pack_out.has_value()) {
         auto nmo = resolve_nmo(args);
-        packed_bytes = pack_project_dir(nmo, out_dir, *pack_out, args.get_int("--compress", 9));
+        btk::extract::ReleasePackOptions options;
+        options.compress = args.get_int("--compress", 9);
+        options.strict = args.has_flag("--strict");
+        options.optimize = !args.has_flag("--no-optimize");
+        packed_bytes = btk::extract::pack_release(out_dir, *pack_out, nmo, options).size_bytes;
     }
 
     if (args.has_flag("--json")) {
@@ -247,6 +262,7 @@ int cmd_pack(const std::vector<std::string>& raw) {
     opts.optimize = !args.has_flag("--no-optimize");
     opts.check = !args.has_flag("--no-check");
     opts.strict = args.has_flag("--strict");
+    for (const auto& code : args.get_all("--block-code")) opts.block_codes.insert(code);
 
     auto nmo = resolve_nmo(args);
     auto res = btk::extract::pack_release(folder, out_nmo, nmo, opts);
@@ -291,86 +307,6 @@ int cmd_progression(const std::vector<std::string>& raw) {
     return rep.status == "failed" ? 1 : 0;
 }
 
-int cmd_init(const std::vector<std::string>& raw) {
-    auto args = parse_args(raw, {"--json", "--force"});
-    const std::filesystem::path dir = args.positionals.empty()
-                                          ? std::filesystem::current_path()
-                                          : std::filesystem::path(args.positionals[0]);
-    const std::string name = args.get_or("--name", dir.filename().empty() ? "MyLevel" : dir.filename().string());
-    const std::filesystem::path route_path = dir / "route.json";
-    const std::filesystem::path pipe_path = dir / "pipeline.json";
-    if (!args.has_flag("--force") && std::filesystem::exists(route_path)) {
-        throw std::runtime_error("route.json already exists in " + dir.string() + " (pass --force to overwrite)");
-    }
-
-    btk::core::JsonMutDoc rdoc;
-    {
-        yyjson_mut_val* root = yyjson_mut_obj(rdoc.get());
-        yyjson_mut_doc_set_root(rdoc.get(), root);
-        yyjson_mut_obj_add_int(rdoc.get(), root, "schema_version", 1);
-        yyjson_mut_obj_add_strcpy(rdoc.get(), root, "name", name.c_str());
-        yyjson_mut_val* st = yyjson_mut_obj(rdoc.get());
-        yyjson_mut_obj_add_real(rdoc.get(), st, "x", 0.0);
-        yyjson_mut_obj_add_real(rdoc.get(), st, "y", 0.0);
-        yyjson_mut_obj_add_real(rdoc.get(), st, "z", 0.0);
-        yyjson_mut_obj_add_str(rdoc.get(), st, "heading", "+x");
-        yyjson_mut_obj_add_val(rdoc.get(), root, "start", st);
-        yyjson_mut_val* sectors = yyjson_mut_arr(rdoc.get());
-        yyjson_mut_val* sec0 = yyjson_mut_arr(rdoc.get());
-        yyjson_mut_val* p0 = yyjson_mut_obj(rdoc.get());
-        yyjson_mut_obj_add_real(rdoc.get(), p0, "road", 25.0);
-        yyjson_mut_arr_append(sec0, p0);
-        yyjson_mut_val* p1 = yyjson_mut_obj(rdoc.get());
-        yyjson_mut_val* area = yyjson_mut_arr(rdoc.get());
-        yyjson_mut_arr_add_real(rdoc.get(), area, 10.0);
-        yyjson_mut_arr_add_real(rdoc.get(), area, 10.0);
-        yyjson_mut_obj_add_val(rdoc.get(), p1, "area", area);
-        yyjson_mut_arr_append(sec0, p1);
-        yyjson_mut_val* p2 = yyjson_mut_obj(rdoc.get());
-        yyjson_mut_obj_add_real(rdoc.get(), p2, "road", 20.0);
-        yyjson_mut_arr_append(sec0, p2);
-        yyjson_mut_arr_append(sectors, sec0);
-        yyjson_mut_obj_add_val(rdoc.get(), root, "sectors", sectors);
-    }
-
-    btk::core::JsonMutDoc pdoc;
-    {
-        yyjson_mut_val* root = yyjson_mut_obj(pdoc.get());
-        yyjson_mut_doc_set_root(pdoc.get(), root);
-        yyjson_mut_obj_add_strcpy(pdoc.get(), root, "name", name.c_str());
-        yyjson_mut_obj_add_str(pdoc.get(), root, "route", "route.json");
-        yyjson_mut_obj_add_str(pdoc.get(), root, "out", "out");
-        yyjson_mut_val* pack = yyjson_mut_obj(pdoc.get());
-        const std::string pack_name = name + ".nmo";
-        yyjson_mut_obj_add_strcpy(pdoc.get(), pack, "out", pack_name.c_str());
-        yyjson_mut_obj_add_int(pdoc.get(), pack, "compress", 9);
-        yyjson_mut_obj_add_val(pdoc.get(), root, "pack", pack);
-        yyjson_mut_obj_add_bool(pdoc.get(), root, "shadow_check", true);
-        yyjson_mut_val* prev = yyjson_mut_obj(pdoc.get());
-        yyjson_mut_obj_add_str(pdoc.get(), prev, "out", "preview");
-        yyjson_mut_obj_add_val(pdoc.get(), root, "preview", prev);
-    }
-
-    write_text_file(route_path, rdoc.dump(true) + "\n");
-    write_text_file(pipe_path, pdoc.dump(true) + "\n");
-
-    if (args.has_flag("--json")) {
-        btk::core::JsonMutDoc doc;
-        yyjson_mut_val* root = yyjson_mut_obj(doc.get());
-        yyjson_mut_doc_set_root(doc.get(), root);
-        auto rp = route_path.string();
-        auto pp = pipe_path.string();
-        yyjson_mut_obj_add_strcpy(doc.get(), root, "route", rp.c_str());
-        yyjson_mut_obj_add_strcpy(doc.get(), root, "pipeline", pp.c_str());
-        std::cout << doc.dump(true) << "\n";
-    } else {
-        std::cout << "initialized project in " << dir.string() << "\n"
-                  << "  route: " << route_path.string() << "\n"
-                  << "  pipeline: " << pipe_path.string() << "\n";
-    }
-    return 0;
-}
-
 int cmd_pipeline(const std::vector<std::string>& raw) {
     auto args = parse_args(raw, {"--json"});
     std::filesystem::path manifest_path = args.positionals.empty()
@@ -383,6 +319,18 @@ int cmd_pipeline(const std::vector<std::string>& raw) {
     yyjson_val* spec = spec_doc.root();
     const std::filesystem::path base_dir = std::filesystem::weakly_canonical(manifest_path).parent_path();
 
+    using btk::core::json_bool;
+    using btk::core::json_int;
+    using btk::core::json_str;
+    for (const auto* key : {"game", "nmo"}) {
+        auto opt = std::string("--") + key;
+        if (auto p = json_str(spec, key); p && !args.has_value(opt))
+            args.values[opt] = (base_dir / std::string(*p)).string();
+    }
+    auto enabled = [&](const char* name) {
+        auto* v = yyjson_obj_get(spec, name);
+        return v && !yyjson_is_false(v) && !yyjson_is_null(v);
+    };
     const std::string out_rel(btk::core::json_str(spec, "out").value_or("out"));
     const std::filesystem::path out_dir = base_dir / out_rel;
     std::filesystem::create_directories(out_dir);
@@ -395,6 +343,7 @@ int cmd_pipeline(const std::vector<std::string>& raw) {
     yyjson_mut_doc_set_root(out_doc.get(), out_root);
     yyjson_mut_val* stages = yyjson_mut_obj(out_doc.get());
     bool overall_ok = true;
+    bool review = false;
 
     std::filesystem::path route_path;
     if (auto graph_rel = btk::core::json_str(spec, "graph"); graph_rel.has_value()) {
@@ -420,6 +369,8 @@ int cmd_pipeline(const std::vector<std::string>& raw) {
     build_opts.name = level_name;
     if (auto elem_rel = btk::core::json_str(spec, "elements"); elem_rel.has_value()) {
         build_opts.elements_dir = base_dir / std::string(*elem_rel);
+    } else if (game) {
+        build_opts.elements_dir = btk::extract::cached_elements(*game, resolve_nmo(args));
     }
     auto built = btk::route::build_route_file(route_path, build_dir, build_opts);
     {
@@ -433,7 +384,7 @@ int cmd_pipeline(const std::vector<std::string>& raw) {
     }
 
     std::optional<std::filesystem::path> packed_nmo;
-    if (yyjson_val* pack_v = yyjson_obj_get(spec, "pack"); pack_v && !yyjson_is_false(pack_v) && !yyjson_is_null(pack_v)) {
+    if (yyjson_val* pack_v = yyjson_obj_get(spec, "pack"); enabled("pack") || enabled("solve") || enabled("fuzz")) {
         auto nmo = resolve_nmo(args);
         std::string pack_name = level_name + ".nmo";
         int compress = 9;
@@ -447,10 +398,13 @@ int cmd_pipeline(const std::vector<std::string>& raw) {
         auto pstr = packed_nmo->string();
         yyjson_mut_obj_add_strcpy(out_doc.get(), st, "output", pstr.c_str());
         yyjson_mut_obj_add_uint(out_doc.get(), st, "size_bytes", sz);
+        yyjson_mut_obj_add_strcpy(out_doc.get(), st, "nmo_sha256", btk::core::sha256_file(*packed_nmo).c_str());
         yyjson_mut_obj_add_val(out_doc.get(), stages, "pack", st);
     }
 
     const std::filesystem::path target_level = packed_nmo.value_or(build_dir);
+    const auto route_doc = btk::core::JsonDoc::parse_file(route_path);
+    const auto points = btk::route::layout_route(route_doc.root()).points3d;
     if (yyjson_val* sc_v = yyjson_obj_get(spec, "shadow_check"); sc_v && yyjson_is_true(sc_v)) {
         auto nmo = resolve_nmo(args);
         auto scene = btk::extract::load_scene(target_level, nmo, true);
@@ -464,18 +418,149 @@ int cmd_pipeline(const std::vector<std::string>& raw) {
         btk::verify::VerifyLevelOptions vopts;
         vopts.nmo = resolve_nmo(args);
         vopts.game = game;
+        vopts.route_points = points;
         vopts.work_dir = out_dir / "verify_work";
         if (yyjson_is_obj(ver_v)) {
             vopts.run_play = yyjson_is_true(yyjson_obj_get(ver_v, "play")) ||
                              btk::core::json_int(ver_v, "play").value_or(0) > 0;
+            vopts.strict = json_bool(ver_v, "strict").value_or(false);
+            vopts.sector = static_cast<int>(json_int(ver_v, "sector").value_or(1));
+            vopts.play_frames = static_cast<int>(json_int(ver_v, "play").value_or(0));
             vopts.workers = static_cast<int>(btk::core::json_int(ver_v, "workers").value_or(4));
         }
         auto vrep = btk::verify::verify_level(target_level, vopts);
-        if (vrep.status != "passed") overall_ok = false;
+        if (vrep.status == "review") review = true;
+        else if (vrep.status != "passed") overall_ok = false;
         auto vdoc = btk::core::JsonDoc::parse(vrep.to_json(false));
         yyjson_mut_obj_add_val(out_doc.get(), stages, "verify", yyjson_val_mut_copy(out_doc.get(), vdoc.root()));
     }
 
+    if (auto* camera = yyjson_obj_get(spec, "camera"); camera && !yyjson_is_false(camera) && !yyjson_is_null(camera)) {
+        auto scene = btk::extract::load_scene(target_level, resolve_nmo(args), true);
+        btk::verify::CameraOcclusion4WayOptions opts;
+        if (auto* step = yyjson_obj_get(camera, "step"); yyjson_is_num(step)) opts.sample_step = yyjson_get_num(step);
+        if (!(opts.sample_step > 0)) throw std::invalid_argument("camera step must be positive");
+        auto rep = btk::verify::analyze_camera_occlusion_4way(scene, btk::verify::sample_camera_path(points, opts.sample_step), opts);
+        const int count = static_cast<int>(btk::core::json_int(camera, "pov_top").value_or(0));
+        if (count > 0) {
+            const auto dir = out_dir / "camera_pov";
+            std::filesystem::create_directories(dir);
+            int index = 0;
+            for (auto& h : btk::verify::hotspot_points(rep, count))
+                btk::view::render_camera_pov_sheet(scene, h.position, dir / ("hotspot_" + std::to_string(++index) + ".png"), h.label, h.kind);
+        }
+        auto doc = btk::core::JsonDoc::parse(rep.to_json(false));
+        yyjson_mut_obj_add_val(out_doc.get(), stages, "camera", yyjson_val_mut_copy(out_doc.get(), doc.root()));
+        if (rep.status == "failed") overall_ok = false;
+        if (rep.status == "review") review = true;
+    }
+
+    std::optional<std::filesystem::path> verified_trace;
+    for (const auto* name : {"solve", "fuzz"}) {
+        if (!enabled(name)) continue;
+        if (!game) throw std::invalid_argument(std::string(name) + " requires --game");
+        auto* stage = yyjson_obj_get(spec, name);
+        const auto backend = json_str(stage, "backend").value_or("auto");
+        auto stage_nmo = resolve_nmo(args);
+        auto integer = [&](const char* key, int fallback) {
+            auto v = json_int(stage, key).value_or(fallback);
+            if (v <= 0 || v > 2147483647) throw std::invalid_argument(std::string("invalid ") + key);
+            return static_cast<int>(v);
+        };
+        const int sector = integer("sector", 1);
+        int workers = integer("workers", 1);
+        if (workers > 32 || sector > static_cast<int>(built.sector_count))
+            throw std::invalid_argument("invalid workers or sector");
+        btk::autoplay::select_backend(stage_nmo, backend, workers);
+        auto ball = btk::runtime::project_sector_ball(build_dir, sector);
+        if (auto b = json_str(stage, "ball")) ball = *b;
+        auto* d = out_doc.get();
+        auto* result = yyjson_mut_obj_add_obj(d, stages, name);
+        yyjson_mut_obj_add_str(d, result, "backend", stage_nmo.fork_control ? "fork" : "pool");
+        yyjson_mut_obj_add_strcpy(d, result, "nmo_sha256", btk::core::sha256_file(target_level).c_str());
+        std::string status;
+        if (std::string_view(name) == "solve") {
+            auto* rooms = yyjson_obj_get(stage, "room_goals");
+            const bool finish = json_bool(stage, "require_finish").value_or(true);
+            const bool bounded = rooms || yyjson_obj_get(stage, "node_budget") || yyjson_obj_get(stage, "max_frames") ||
+                                 yyjson_obj_get(stage, "step_frames") || (!finish && !yyjson_obj_get(stage, "tries"));
+            btk::autoplay::SolverConfig cfg;
+            cfg.nmo = stage_nmo;
+            cfg.game = *game;
+            cfg.level_nmo = target_level;
+            cfg.work = out_dir / "solve";
+            cfg.start_ball = ball;
+            cfg.workers = workers;
+            cfg.sector_beam = integer("sector_beam", 1);
+            btk::autoplay::SolveOptions opts;
+            opts.first = sector;
+            opts.tries = integer("tries", 20000);
+            opts.seeds = integer("seeds", 1);
+            opts.shorten = opts.race = opts.sure = !json_bool(stage, "quick").value_or(false);
+            opts.sector_beam = cfg.sector_beam;
+            if (yyjson_obj_get(stage, "last")) opts.last = integer("last", sector);
+            else if (!finish && !bounded) opts.last = sector;
+            BoundedOptions limits{integer("node_budget", 240), integer("max_frames", 3600), integer("step_frames", 20)};
+            if (bounded && (opts.tries != 20000 || opts.seeds != 1 || cfg.sector_beam != 1))
+                throw std::invalid_argument("conflicting sector and bounded search budgets");
+            const auto start = std::chrono::steady_clock::now();
+            btk::autoplay::Solver solver(cfg);
+            auto sol = bounded ? solve_bounded(solver, cfg, opts, limits, build_dir, rooms, finish) : solver.solve(opts);
+            if (bounded) {
+                yyjson_mut_obj_add_int(d, result, "nodes_expanded", limits.used);
+                if (!limits.failed.empty()) yyjson_mut_obj_add_strcpy(d, result, "failed_subgoal_id", limits.failed.c_str());
+            }
+            const auto seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+            const auto requested = json_str(stage, "trace_csv");
+            std::optional<std::filesystem::path> physics;
+            if (requested || json_bool(yyjson_obj_get(spec, "preview"), "trace_from_solve").value_or(false))
+                physics = out_dir / "solve" / "verified-physics.csv";
+            const bool complete = sol.missed.empty() && (sol.finished || (bounded && !finish && !sol.legs.empty()) ||
+                (opts.last && !sol.legs.empty() && sol.legs.back().sector == *opts.last));
+            bool replay_ok = false;
+            if (complete) {
+                auto replay = solver.replay(sol, opts.first, nullptr, physics);
+                replay_ok = sol.matches_replay(replay) && replay.deaths == 0;
+            }
+            status = replay_ok ? "passed" : "failed";
+            yyjson_mut_obj_add_real(d, result, "solve_seconds", seconds);
+            yyjson_mut_obj_add_int(d, result, "frame", sol.frame);
+            yyjson_mut_obj_add_bool(d, result, "replay_verified", replay_ok);
+            yyjson_mut_obj_add_bool(d, result, "finished", sol.finished);
+            if (replay_ok) {
+                std::ostringstream ctl;
+                for (const auto& c : sol.commands()) ctl << c << "\n";
+                ctl << "step 300 0\n";
+                write_text_file(out_dir / "solve/route.ctl", ctl.str());
+                if (physics) {
+                    verified_trace = out_dir / std::string(requested.value_or("solve_verified_trace.csv"));
+                    btk::verify::extract_ball_trace_csv(*physics, *verified_trace, btk::runtime::steer_from(sector));
+                }
+            }
+            if (verified_trace) yyjson_mut_obj_add_strcpy(d, result, "trace_csv", verified_trace->string().c_str());
+            else yyjson_mut_obj_add_null(d, result, "trace_csv");
+        } else {
+            btk::verify::FuzzOptions options;
+            options.seed = json_int(stage, "seed").value_or(1);
+            options.sector = sector;
+            options.ball = ball;
+            options.workers = workers;
+            options.trials = integer("episodes", 24);
+            options.steps_per_trial = integer("steps_per_episode", 6);
+            options.hold_frames = integer("step_frames", 35);
+            options.expected_checkpoints = static_cast<int>(built.sector_count) - 1;
+            options.route_points = points;
+            auto report = btk::verify::fuzz_anti_cheese(stage_nmo, *game, target_level, out_dir / "fuzz", options);
+            status = report.status;
+            yyjson_mut_obj_add_uint(d, result, "seed", report.seed);
+            yyjson_mut_obj_add_int(d, result, "episodes_run", report.trials_run);
+            yyjson_mut_obj_add_uint(d, result, "breaches", report.cheese_witnesses.size());
+            write_text_file(out_dir / "fuzz.json", report.to_json(true));
+        }
+        yyjson_mut_obj_add_strcpy(d, result, "status", status.c_str());
+        if (status == "review") review = true;
+        else if (status != "passed") overall_ok = false;
+    }
     if (yyjson_val* pv_v = yyjson_obj_get(spec, "preview"); pv_v && !yyjson_is_false(pv_v) && !yyjson_is_null(pv_v)) {
         auto nmo = resolve_nmo(args);
         auto scene = btk::extract::load_scene(target_level, nmo, true);
@@ -483,25 +568,29 @@ int cmd_pipeline(const std::vector<std::string>& raw) {
         if (yyjson_is_obj(pv_v)) {
             if (auto o = btk::core::json_str(pv_v, "out"); o.has_value()) pv_dir = out_dir / std::string(*o);
         }
-        auto files = btk::view::render_preview_bundle(scene, pv_dir);
-        yyjson_mut_val* arr = yyjson_mut_arr(out_doc.get());
-        for (const auto& f : files) {
-            auto fs = f.string();
-            yyjson_mut_arr_add_strcpy(out_doc.get(), arr, fs.c_str());
-        }
-        yyjson_mut_obj_add_val(out_doc.get(), stages, "preview", arr);
+        btk::view::PreviewBundleOptions opts;
+        opts.include_iso_4way = json_bool(pv_v, "iso_4way").value_or(false);
+        opts.yaw = btk::core::json_num(pv_v, "yaw").value_or(35);
+        opts.pitch = btk::core::json_num(pv_v, "pitch").value_or(38);
+        if (auto trace = json_str(pv_v, "trace")) opts.trace_csv = base_dir / std::string(*trace);
+        else if (json_bool(pv_v, "trace_from_solve").value_or(false)) opts.trace_csv = verified_trace;
+        auto preview = btk::view::render_review_bundle(scene, pv_dir, opts);
+        auto data = btk::core::JsonDoc::parse(preview.to_json(false));
+        yyjson_mut_obj_add_val(out_doc.get(), stages, "preview", yyjson_val_mut_copy(out_doc.get(), data.root()));
     }
 
-    yyjson_mut_obj_add_strcpy(out_doc.get(), out_root, "status", overall_ok ? "passed" : "failed");
+    yyjson_mut_obj_add_strcpy(out_doc.get(), out_root, "status", !overall_ok ? "failed" : review ? "review" : "passed");
     yyjson_mut_obj_add_val(out_doc.get(), out_root, "stages", stages);
+    write_text_file(out_dir / "pipeline_summary.json", out_doc.dump(true) + "\n");
+    yyjson_mut_obj_add_strcpy(out_doc.get(), out_root, "summary_file", (out_dir / "pipeline_summary.json").string().c_str());
 
     if (args.has_flag("--json")) {
         std::cout << out_doc.dump(true) << "\n";
     } else {
-        std::cout << "pipeline: " << (overall_ok ? "passed" : "failed")
+        std::cout << "pipeline: " << (!overall_ok ? "failed" : review ? "review" : "passed")
                   << " (" << out_dir.string() << ")\n";
     }
-    return overall_ok ? 0 : 1;
+    return overall_ok && !review ? 0 : 1;
 }
 
 } // namespace
@@ -531,15 +620,15 @@ void register_build_plan_commands(std::vector<CommandSpec>& out) {
     out.push_back(CommandSpec{
         "build",
         "Build route.json into a packable Virtools project folder (manifest.json + OBJs)",
-        "ballance build <route.json> -o <out_dir> [--name NAME] [--elements DIR] [--incremental] [--pack out.nmo] [--compress 9] [--json]",
-        {"-o", "--out", "--name", "--elements", "--incremental", "--pack", "--compress", "--nmo", "--json"},
+        "ballance build <route.json> -o <out_dir> [--name NAME] [--elements DIR] [--incremental] [--pack out.nmo] [--compress 9] [--json] [--extension]",
+        {"--extension", "--game", "--no-optimize", "--strict", "-o", "--out", "--name", "--elements", "--incremental", "--pack", "--compress", "--nmo", "--json"},
         cmd_build,
     });
     out.push_back(CommandSpec{
         "pack",
         "Pack a built level project directory into a validated release .nmo",
         "ballance pack <project_dir> -o <out.nmo> [--compress 9] [--strict] [--no-check] [--no-optimize] [--nmo PATH] [--json]",
-        {"-o", "--out", "--compress", "--strict", "--no-check", "--no-optimize", "--nmo", "--json"},
+        {"--block-code", "-o", "--out", "--compress", "--strict", "--no-check", "--no-optimize", "--nmo", "--json"},
         cmd_pack,
     });
     out.push_back(CommandSpec{
@@ -548,13 +637,6 @@ void register_build_plan_commands(std::vector<CommandSpec>& out) {
         "ballance progression <spec_or_route.json> [--sectors N] [--limit 50000] [--json]",
         {"--sectors", "--limit", "--json"},
         cmd_progression,
-    });
-    out.push_back(CommandSpec{
-        "init",
-        "Scaffold a starter route.json and pipeline.json project",
-        "ballance init [dir] [--name NAME] [--force] [--json]",
-        {"--name", "--force", "--json"},
-        cmd_init,
     });
     out.push_back(CommandSpec{
         "pipeline",

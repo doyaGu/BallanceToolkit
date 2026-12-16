@@ -517,16 +517,29 @@ FreeCorridor route_free_segment(
             const double end_f = goal_dir_loc.first * hdx + goal_dir_loc.second * hdr;
             const double end_r = goal_dir_loc.first * (-hdr) + goal_dir_loc.second * hdx;
             try {
-                const auto bez = btk::core::solve_connector_bezier(
-                    {rel_f, rel_r, rel_u}, {end_f, end_r}, 0.0, req.goal.slope, lim.min_radius, max_grade_sym);
-                auto to_piece_local = [&](const std::array<double, 3>& p) -> std::array<double, 3> {
-                    return {
-                        cur.pt[0] + p[0] * hdx - p[1] * hdr,
-                        cur.pt[1] + p[0] * hdr + p[1] * hdx,
-                        cur.pt[2] + p[2],
+                // A collinear finish is one straight road. Sampling a degenerate
+                // Bezier here would split the road and change steering points.
+                const auto prev_y = cur.segs.size() < 2 ? 0.0 : cur.segs[cur.segs.size()-2].end[2];
+                const bool level = cur.segs.empty() ? std::abs(req.start.slope) < 1e-5
+                                                    : std::abs(cur.pt[2] - prev_y) < 1e-5;
+                LocalSeg cl;
+                if (end_f > 1.0 - 1e-5 && rel_f > 1.0 && std::abs(rel_r) < 1e-4 && level &&
+                    std::abs(req.goal.slope) < 1e-5 && rel_u / rel_f <= lim.max_climb + 1e-6 &&
+                    rel_u / rel_f >= -lim.max_descend - 1e-6) {
+                    cl.kind = "line";
+                    cl.end = goal_loc;
+                } else {
+                    const auto bez = btk::core::solve_connector_bezier(
+                        {rel_f, rel_r, rel_u}, {end_f, end_r}, 0.0, req.goal.slope, lim.min_radius, max_grade_sym);
+                    auto to_piece_local = [&](const std::array<double, 3>& p) -> std::array<double, 3> {
+                        return {
+                            cur.pt[0] + p[0] * hdx - p[1] * hdr,
+                            cur.pt[1] + p[0] * hdr + p[1] * hdx,
+                            cur.pt[2] + p[2],
+                        };
                     };
-                };
-                LocalSeg cl{"bezier", to_piece_local(bez.p1), to_piece_local(bez.p2), goal_loc, 0, 0, 0};
+                    cl = LocalSeg{"bezier", to_piece_local(bez.p1), to_piece_local(bez.p2), goal_loc, 0, 0, 0};
+                }
                 auto segs = cur.segs;
                 segs.push_back(cl);
                 auto cand = build_corridor(segs, expansions, cur.hits);

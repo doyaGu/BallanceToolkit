@@ -181,11 +181,16 @@ public:
     std::shared_ptr<Ways> ways(const btk::runtime::State& state);
     std::shared_ptr<Guide> guide(int sector, const btk::runtime::State& state, bool retry = false);
 
+    std::unique_ptr<Seeker> prepare_sector_seeker(int sector, const std::shared_ptr<PoolSim>& sim, int seed) {
+        terrain_search_ = needs_material_change(sector, sim);
+        return make_seeker(sector, bodies_of(sim), sim, seed - 1);
+    }
     Solution solve(const SolveOptions& opts = {});
     btk::runtime::State replay(
         const Solution& sol,
         int first = 1,
-        std::vector<btk::runtime::State>* states_out = nullptr);
+        std::vector<btk::runtime::State>* states_out = nullptr,
+        const std::optional<std::filesystem::path>& physics_log = std::nullopt);
 
 private:
     void log_msg(const std::string& msg) const;
@@ -542,6 +547,7 @@ btk::runtime::State replay_route(
     int first,
     std::string_view start_ball,
     const std::vector<std::string>& commands,
-    std::vector<btk::runtime::State>* states_out = nullptr);
+    std::vector<btk::runtime::State>* states_out = nullptr,
+    const std::optional<std::filesystem::path>& physics_log = std::nullopt);
 
 } // namespace btk::autoplay

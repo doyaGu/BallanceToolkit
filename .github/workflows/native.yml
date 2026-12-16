@@ -1,0 +1,30 @@
+name: Native CLI
+on: [push, pull_request, workflow_dispatch]
+permissions:
+  contents: read
+jobs:
+  native:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          sparse-checkout: |
+            cpp
+            data
+      - name: Build without the Python package
+        run: |
+          cmake -S cpp -B "$RUNNER_TEMP/build" -DCMAKE_BUILD_TYPE=Release -DBTK_BUILD_PYTHON_BINDINGS=OFF
+          cmake --build "$RUNNER_TEMP/build" --parallel 4
+          ctest --test-dir "$RUNNER_TEMP/build" --output-on-failure
+          cmake --install "$RUNNER_TEMP/build" --prefix "$RUNNER_TEMP/install"
+      - name: Run installed CLI outside the checkout
+        working-directory: ${{ runner.temp }}
+        run: |
+          ./install/bin/ballance --version
+          ./install/bin/ballance new demo --template route
+          ./install/bin/ballance build demo/route.json -o built
+          test -s built/manifest.json

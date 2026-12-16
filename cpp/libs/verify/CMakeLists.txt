@@ -5,8 +5,10 @@ add_library(btk_verify ${BTK_LIB_TYPE}
     src/layer.cpp
     src/report.cpp
     src/shadow_render.cpp
+    src/scenario_actions.cpp
     src/specialized.cpp
     src/suites.cpp
+    src/tolerance.cpp
     src/traces.cpp
 )
 add_library(btk::verify ALIAS btk_verify)

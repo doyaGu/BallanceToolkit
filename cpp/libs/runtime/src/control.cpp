@@ -2,6 +2,8 @@
 #include "btk/core/process.hpp"
 #include "btk/game/death_zone_timing.hpp"
 
+#include "btk/core/json_util.hpp"
+#include "btk/runtime/harness.hpp"
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -257,9 +259,25 @@ bool supports_checkpoint_pool(const btk::core::Nmo& nmo) {
     }
     bool supported = false;
     try {
-        auto res = btk::core::run_process({key, "behavior", "run", "--help"});
-        const std::string combined = res.stdout_text + res.stderr_text;
-        supported = (combined.find("--pool") != std::string::npos);
+        btk::core::ProcessOptions opts;
+        opts.cwd = std::filesystem::temp_directory_path();
+        opts.env_overrides = harness_run_env(nmo);
+        opts.stdin_data = "{\"id\":1,\"op\":\"setup\"}\n{\"id\":2,\"op\":\"close\"}\n";
+        auto res = btk::core::run_process({key,"behavior","run","--control","--pool","1","--physics",
+            "ivp-region","--observe","Ball_Wood",std::filesystem::absolute(ensure_harness(nmo)).string()},opts);
+        if (res.exit_code==0) {
+            std::istringstream out(res.stdout_text);
+            std::string msg;
+            int replies = 0;
+            while (std::getline(out,msg)) {
+                if (msg.empty()) continue;
+                auto reply = btk::core::JsonDoc::parse(msg);
+                if (!btk::core::json_bool(reply.root(),"ok").value_or(false) ||
+                    btk::core::json_int(reply.root(),"id").value_or(-1)!=replies+1) return false;
+                ++replies;
+            }
+            supported = replies==2;
+        }
     } catch (...) {
         supported = false;
     }
@@ -353,7 +371,7 @@ btk::core::PipeProcess launch_control(
         std::filesystem::create_directories(dst.parent_path());
         std::filesystem::copy_file(src, dst, std::filesystem::copy_options::overwrite_existing);
     }
-    const auto base = ensure_harness(nmo, opts.sector, opts.ball);
+    const auto base = opts.harness_override ? *opts.harness_override : ensure_harness(nmo, opts.sector, opts.ball);
     const auto abs_work = std::filesystem::weakly_canonical(work_dir);
     const auto abs_game = std::filesystem::weakly_canonical(game);
 
@@ -404,7 +422,9 @@ ControlReplayResult replay_control_commands(
     const std::vector<std::string>& commands,
     int sector,
     std::string_view ball,
-    bool enable_bodies) {
+    bool enable_bodies,
+    const std::optional<std::filesystem::path>& physics_log,
+    std::vector<State>* states_out) {
     static std::atomic<uint64_t> counter{0};
     const auto work = std::filesystem::temp_directory_path() /
         ("btk-replay-" + std::to_string(
@@ -421,6 +441,7 @@ ControlReplayResult replay_control_commands(
     lopts.ball = std::string(ball);
     lopts.region = false;
     lopts.pool = 0;
+    lopts.trace = physics_log;
 
     auto proc = launch_control(nmo, game, level_nmo, work, lopts);
     ControlReplayResult res;
@@ -454,9 +475,11 @@ ControlReplayResult replay_control_commands(
         st = send_cmd("bodies 2");
     }
     res.opening_state = st;
+    if (states_out) states_out->push_back(st);
 
     for (const auto& cmd : commands) {
         st = send_cmd(cmd);
+        if (states_out) states_out->push_back(st);
         ++res.steps_executed;
     }
     res.final_state = st;

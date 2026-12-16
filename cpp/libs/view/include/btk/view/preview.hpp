@@ -16,6 +16,7 @@ namespace btk::view {
 struct PreviewBundleOptions {
     int width = 1280;
     int height = 720;
+    std::optional<double> scale;
     double yaw = 35.0;
     double pitch = 38.0;
     bool include_overview = true;

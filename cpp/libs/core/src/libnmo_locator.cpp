@@ -179,9 +179,10 @@ std::optional<std::filesystem::path> discover_library(
         if (!resolved.has_value()) {
             return std::nullopt;
         }
-        const std::array<std::filesystem::path, 2> bases = {
+        const std::array<std::filesystem::path, 3> bases = {
             resolved->parent_path(),
             resolved->parent_path().parent_path(),
+            resolved->parent_path().parent_path() / "lib",
         };
         for (const auto& base : bases) {
             if (base.empty()) continue;

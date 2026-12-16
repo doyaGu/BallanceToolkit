@@ -1,4 +1,7 @@
+#include <thread>
+#include <chrono>
 #include "btk/verify/specialized.hpp"
+#include "scenario_actions.hpp"
 
 #include "btk/autoplay/pool.hpp"
 #include "btk/autoplay/solve.hpp"
@@ -116,21 +119,6 @@ void pack_f64_le(std::vector<uint8_t>& buf, double d) {
     pack_u64_le(buf, bits);
 }
 
-std::string json_escape_str(std::string_view s) {
-    std::string out;
-    out.reserve(s.size() + 2);
-    out.push_back('"');
-    for (char c : s) {
-        if (c == '"' || c == '\\') { out.push_back('\\'); out.push_back(c); }
-        else if (c == '\n') out += "\\n";
-        else if (c == '\r') out += "\\r";
-        else if (c == '\t') out += "\\t";
-        else out.push_back(c);
-    }
-    out.push_back('"');
-    return out;
-}
-
 } // namespace
 
 // ============================================================================
@@ -165,6 +153,10 @@ std::vector<CompiledScenario> compile_scenarios(
         mechs["s" + std::to_string(m.sector) + "_" + m.kind + "_" + std::to_string(i + 1)] = loc;
     }
 
+    for (const auto& [id, index] : layout.mechanism_ids) {
+        const auto& m = layout.modules.at(index);
+        mechs[id] = {m.sector, m.position, m.turn};
+    }
     std::set<std::string> seen_ids;
     std::vector<CompiledScenario> out;
     std::size_t idx = 0, max = 0;
@@ -211,6 +203,21 @@ std::vector<CompiledScenario> compile_scenarios(
         CompiledScenario cs;
         cs.id = id;
         cs.mechanism = mech;
+        if (auto m = layout.mechanism_ids.find(mech); m != layout.mechanism_ids.end())
+            cs.kind = layout.modules.at(m->second).kind;
+        else cs.kind = mech;
+        for (const auto& [key,frame] : mechs) {
+            auto pos = layout.mechanism_ids.find(key);
+            auto kind = pos == layout.mechanism_ids.end() ? key : layout.modules.at(pos->second).kind;
+            cs.mechanisms.emplace(key, CompiledScenario::Frame{frame.pos,frame.yaw,kind});
+        }
+        for (const auto& [key, pose] : layout.named)
+            cs.mechanisms.emplace(key, CompiledScenario::Frame{
+                pose.position, btk::core::turn_of(pose.heading), key});
+        cs.mechanisms.emplace("start", CompiledScenario::Frame{{layout.start.first,layout.marker_y,layout.start.second},0,"start"});
+        cs.origin = loc.pos;
+        cs.yaw = loc.yaw;
+        cs.resolved = mechs.contains(mech) || layout.named.contains(mech) || mech == "start";
         cs.ball = ball;
         cs.expect = expect;
         cs.start = start_mode;
@@ -222,10 +229,10 @@ std::vector<CompiledScenario> compile_scenarios(
                 throw std::invalid_argument(id + ": checkpoint start must not specify spawn");
             }
             if (loc.sector == 1) {
-                cs.spawn_world = {layout.start.first, layout.marker_y + 3.0, layout.start.second};
+                cs.spawn_world = {layout.start.first, layout.marker_y + btk::route::kFirstResetAbove, layout.start.second};
             } else if (static_cast<std::size_t>(loc.sector - 2) < layout.checkpoints.size()) {
                 const auto cp = layout.checkpoints[static_cast<std::size_t>(loc.sector - 2)].position;
-                cs.spawn_world = {cp.x, cp.y + 3.0, cp.z};
+                cs.spawn_world = {cp.x, cp.y + btk::route::kResetAbove, cp.z};
             }
         } else {
             yyjson_val* sp = yyjson_obj_get(item, "spawn");
@@ -240,6 +247,20 @@ std::vector<CompiledScenario> compile_scenarios(
             cs.spawn_world = place_local(lpos, loc.pos, loc.yaw);
         }
 
+        if (expect == "recover" && (!has_route_to || !yyjson_obj_get(item,"exit")))
+            throw std::invalid_argument(id + ": recovery needs route_to and an exit");
+        auto validate_target = [&](yyjson_val* action) {
+            const auto key = std::string(btk::core::json_str(action,"mechanism").value_or(mech));
+            if (key == mech) return;
+            if (auto it = mechs.find(key); it != mechs.end() && it->second.sector == cs.sector) return;
+            if (auto it = layout.named.find(key); it != layout.named.end() && it->second.sector == cs.sector) return;
+            if (key == "start" && cs.sector == 1) return;
+            throw std::invalid_argument(id + ": unknown mechanism or target outside the starting sector: " + key);
+        };
+        validate_target(yyjson_obj_get(item,"guard"));
+        size_t ai, an;
+        yyjson_val* action;
+        yyjson_arr_foreach(conds, ai, an, action) validate_target(action);
         if (has_points) {
             yyjson_val* pts = yyjson_obj_get(item, "points");
             if (!pts || !yyjson_is_arr(pts) || yyjson_arr_size(pts) == 0) {
@@ -257,9 +278,24 @@ std::vector<CompiledScenario> compile_scenarios(
                 cs.steering_xz.push_back({w.x, w.z});
             }
         } else {
-            for (const auto& rp : layout.points3d) {
-                cs.steering_xz.push_back({rp.x, rp.z});
+            const auto target = std::string(btk::core::json_str(item, "route_to").value_or(""));
+            auto endpoint = layout.exit_poses.find(target);
+            if (endpoint == layout.exit_poses.end() || endpoint->second.sector != cs.sector)
+                throw std::invalid_argument(id + ": route_to must resolve in the starting sector");
+            const auto& pos = endpoint->second.position;
+            const auto sector = static_cast<size_t>(cs.sector);
+            const size_t begin = layout.sector_starts.at(sector - 1).point_index;
+            const size_t end = sector < layout.sector_starts.size() ?
+                layout.sector_starts.at(sector).point_index : layout.points.size();
+            std::optional<size_t> match;
+            for (size_t i = begin; i < end; ++i) {
+                auto [x,z] = layout.points[i];
+                if (std::hypot(x-pos.x, z-pos.z) >= 1e-6) continue;
+                if (match) throw std::invalid_argument(id + ": ambiguous route endpoint");
+                match = i;
             }
+            if (!match) throw std::invalid_argument(id + ": missing route endpoint");
+            cs.steering_xz.assign(layout.points.begin() + begin, layout.points.begin() + *match + 1);
         }
         if (yyjson_val* ex = yyjson_obj_get(item, "exit"); ex && yyjson_is_arr(ex) && yyjson_arr_size(ex) >= 3) {
             const auto w = place_local(
@@ -319,6 +355,7 @@ ScenarioSuiteReport run_scenario_suite(
     std::filesystem::create_directories(out_dir);
     ScenarioSuiteReport report;
     report.report_path = out_dir / "scenarios.json";
+    btk::core::write_text_atomic(report.report_path, "{\"status\":\"failed\",\"reason\":\"incomplete\"}\n");
 
     if (btk::core::inspect_project(source_dir).status != "passed" ||
         check_resources(source_dir, game_dir).status == "failed") {
@@ -337,6 +374,16 @@ ScenarioSuiteReport run_scenario_suite(
         if (cases.empty()) throw std::invalid_argument("unknown scenario: " + *selected_id);
     }
 
+    return run_compiled_scenarios(source_dir,out_dir,nmo,game_dir,layout,cases);
+}
+
+ScenarioSuiteReport run_compiled_scenarios(const std::filesystem::path& source_dir,
+    const std::filesystem::path& out_dir, const btk::core::Nmo& nmo, const std::filesystem::path& game_dir,
+    const btk::route::RouteLayout& layout, const std::vector<CompiledScenario>& cases) {
+    if (cases.empty()) throw std::invalid_argument("empty scenario run");
+    std::filesystem::create_directories(out_dir);
+    ScenarioSuiteReport report;
+    report.report_path = out_dir / "scenarios.json";
     const auto packed_nmo = out_dir / "_packed_level.nmo";
     btk::extract::ReleasePackOptions popts;
     popts.check = false;
@@ -344,12 +391,16 @@ ScenarioSuiteReport run_scenario_suite(
 
     bool all_passed = true;
     for (const auto& cs : cases) {
+        if (!cs.resolved || (!cs.landing && cs.guard_description.empty()))
+            throw std::invalid_argument(cs.id + ": scenario requires a resolved mechanism and guard");
         const auto folder = out_dir / cs.id;
         std::filesystem::create_directories(folder);
         std::filesystem::copy_file(packed_nmo, folder / "Level_01.NMO",
                                    std::filesystem::copy_options::overwrite_existing);
         const auto base = folder / "probe.cmo";
-        btk::runtime::write_harness(base, nmo, cs.sector, cs.ball);
+        std::optional<btk::runtime::ProbePlacement> probe;
+        if (cs.start == "probe") probe = btk::runtime::ProbePlacement{game_dir, cs.spawn_world, {}, 0, std::nullopt};
+        btk::runtime::write_harness(base, nmo, cs.sector, cs.ball, std::nullopt, probe);
 
         const int first = 370 + static_cast<int>(std::ceil(btk::runtime::harness_setup_ms(cs.sector) / 16.667));
         const std::vector<std::string> cmd = {
@@ -372,6 +423,7 @@ ScenarioSuiteReport run_scenario_suite(
             lf << res.stdout_text << res.stderr_text;
         }
 
+        if (res.exit_code != 0) throw std::runtime_error("scenario simulation failed: " + res.stderr_text);
         const auto play = read_play_run(folder, cs.frames, cs.sector);
         ScenarioCaseReport cr;
         cr.id = cs.id;
@@ -381,17 +433,32 @@ ScenarioSuiteReport run_scenario_suite(
         cr.death_frames = play.falls;
 
         for (const auto& row : play.trace) {
-            if (row.frame >= first) {
-                cr.spawn_observed = (row.object_name == "Ball_" + cs.ball);
-                break;
+            if (row.frame < first) continue;
+            cr.spawn_observed = row.object_name == "Ball_" + cs.ball &&
+                std::hypot(row.pos.x - cs.spawn_world.x, row.pos.y - cs.spawn_world.y,
+                           row.pos.z - cs.spawn_world.z) < 3;
+            break;
+        }
+        int end = play.falls.empty() ? cr.last_frame : play.falls.front() - 1;
+        bool ok = res.exit_code == 0 && cr.spawn_observed &&
+                  scenario_actions(cs, play.trace, folder, first, end, cs.expect == "blocked");
+        if (cs.expect == "recover") {
+            ok = ok && !play.falls.empty();
+            if (ok) {
+                const auto checkpoint = cs.sector == 1
+                    ? btk::core::Vec3d{layout.start.first, layout.marker_y + btk::route::kFirstResetAbove, layout.start.second}
+                    : layout.checkpoints.at(cs.sector - 2).position;
+                const int next = play.falls.size() > 1 ? play.falls[1] : cs.frames;
+                auto respawn = std::find_if(play.trace.begin(), play.trace.end(), [&](const auto& row) {
+                    return row.frame > play.falls[0] && row.frame < std::min(next, play.falls[0] + 900) &&
+                           row.object_name == "Ball_" + cs.ball &&
+                           std::hypot(row.pos.x - checkpoint.x, row.pos.y - checkpoint.y, row.pos.z - checkpoint.z) < 3;
+                });
+                ok = respawn != play.trace.end() &&
+                     scenario_actions(cs, play.trace, folder, respawn->frame + 1, next - 1, false, true);
             }
         }
-        bool ok = (res.exit_code == 0) && cr.spawn_observed;
-        if (cs.expect == "complete") {
-            ok = ok && play.falls.empty();
-        } else if (cs.expect == "recover") {
-            ok = ok && !play.falls.empty();
-        }
+        if (!ok) cr.detail = "Missing spawn, guard, action or recovery evidence";
         cr.status = ok ? "passed" : "failed";
         if (!ok) all_passed = false;
         report.scenarios.push_back(std::move(cr));
@@ -1060,10 +1127,22 @@ std::string PoolSearchVerifyReport::to_json(bool pretty) const {
         yyjson_mut_val* ro = yyjson_mut_obj(doc.get());
         yyjson_mut_obj_add_int(doc.get(), ro, "workers", run.workers);
         yyjson_mut_obj_add_uint(doc.get(), ro, "rounds", run.outcome.rounds.size());
+        std::size_t candidates = 0;
+        for (const auto& round : run.outcome.rounds) candidates += round.candidates.size();
+        yyjson_mut_obj_add_uint(doc.get(), ro, "candidates", candidates);
+        auto* commands = yyjson_mut_arr(doc.get());
+        for (const auto& cmd : run.outcome.route) yyjson_mut_arr_add_strcpy(doc.get(), commands, cmd.c_str());
+        yyjson_mut_obj_add_val(doc.get(), ro, "route", commands);
         yyjson_mut_obj_add_uint(doc.get(), ro, "edges", run.outcome.edges.size());
         yyjson_mut_obj_add_int(doc.get(), ro, "frame", run.outcome.frame);
         yyjson_mut_obj_add_int(doc.get(), ro, "replay_frame", run.replay_frame);
         yyjson_mut_obj_add_strcpy(doc.get(), ro, "replay_digest", run.replay_digest.c_str());
+        auto add_stats = [&](const char* key, const std::string& json) {
+            auto parsed = btk::core::JsonDoc::parse(json.empty() ? "{}" : json);
+            yyjson_mut_obj_add_val(doc.get(), ro, key, yyjson_val_mut_copy(doc.get(), parsed.root()));
+        };
+        add_stats("before", run.before);
+        add_stats("after", run.after);
         yyjson_mut_obj_add_int(doc.get(), ro, "migrations_requested", run.migrations_requested);
         yyjson_mut_obj_add_uint(doc.get(), ro, "peak_process_bytes", run.peak_process_bytes);
         const std::string wk = std::to_string(w);
@@ -1101,249 +1180,145 @@ PoolSearchVerifyReport run_pool_search_verification(
                                : (out_json.parent_path() / "_pool_verify_work");
     std::filesystem::create_directories(work_root);
 
-    // Fixed multi-round branching probe schedule with forced distinct completion-order waves
-    // across worker widths (matching ballance.verify.pool_search's wave-reversal discipline).
-    const std::vector<std::vector<std::string>> kBranchCmds = {
-        {"step 40 1"},
-        {"step 40 5"},
-        {"step 40 9"},
-        {"step 40 0"},
-        {"step 40 4"},
-        {"step 40 8"},
+    using btk::autoplay::SeekNode;
+    using btk::autoplay::PoolSim;
+    auto digest = [](const btk::runtime::State& st) {
+        std::ostringstream os;
+        os << std::hexfloat << st.frame << ' ' << st.deaths << ' ' << st.checkpoints << ' '
+           << st.finished << ' ' << st.ball << ' ' << st.next.value_or(-1) << ' ' << st.keys;
+        auto vec = [&](auto v) { os << ' ' << v.x << ' ' << v.y << ' ' << v.z; };
+        vec(st.at);
+        vec(st.velocity);
+        if (st.grounded) vec(*st.grounded);
+        if (st.camera) for (double v : *st.camera) os << ' ' << v;
+        if (st.raw_bodies) os << ' ' << *st.raw_bodies;
+        return btk::core::sha256_text(os.str());
     };
-    const int rounds_to_run = std::clamp(opts.turn.value_or(3), 2, 6);
-
     try {
-        for (int width : opts.workers) {
-            const auto run_dir = work_root / ("search-" + std::to_string(width));
-            std::filesystem::create_directories(run_dir);
-            auto sim = btk::autoplay::PoolSim::start(
-                nmo, game_dir, level_nmo, run_dir, opts.sector, opts.start_ball, width,
-                width > 1 ? std::optional<int>(opts.cache) : std::nullopt);
-            auto pool = sim->pool();
-            pool->request_setup("ivp-state 1");
-            auto root_rep = pool->request_root();
-            const int64_t root_node = btk::core::json_int(root_rep.root(), "node").value_or(0);
-            yyjson_val* root_state = yyjson_obj_get(root_rep.root(), "state");
-
-            PoolWidthRun wrun;
-            wrun.workers = width;
-            wrun.outcome.root_digest = pool_observation_digest(root_state);
-
-            int64_t frontier_node = root_node;
-            int frontier_id = 0;
-            int seq_id = 0;
-            int submission_seq = 0;
-            std::map<int, std::vector<std::string>> node_route;
-            std::map<int, std::vector<int>> node_edges;
-            std::map<int, int> node_frame;
-            node_frame[0] = static_cast<int>(btk::core::json_int(root_state, "frame").value_or(0));
-
-            for (int rd = 0; rd < rounds_to_run; ++rd) {
-                PoolSearchRound round;
-                struct PendingJob {
-                    int sub_seq = 0;
-                    int64_t job_id = -1;
-                    int target_worker = 0;
-                    std::size_t branch_idx = 0;
-                };
-                std::vector<PendingJob> pending;
-                struct BranchResult {
-                    int64_t node = -1;
-                    int frame = 0;
-                    std::string digest;
-                    double progress = 0.0;
-                };
-                std::vector<BranchResult> results(kBranchCmds.size());
-
-                if (width == 1) {
-                    for (std::size_t bi = 0; bi < kBranchCmds.size(); ++bi) {
-                        ++submission_seq;
-                        auto rep = pool->request_advance(frontier_node, kBranchCmds[bi], true);
-                        yyjson_val* st = yyjson_obj_get(rep.root(), "state");
-                        results[bi].node = btk::core::json_int(rep.root(), "node").value_or(-1);
-                        results[bi].frame = static_cast<int>(btk::core::json_int(st, "frame").value_or(0));
-                        results[bi].digest = pool_observation_digest(st);
-                        yyjson_val* ball_o = yyjson_obj_get(st, "ball");
-                        yyjson_val* pos_a = ball_o ? yyjson_obj_get(ball_o, "position") : nullptr;
-                        results[bi].progress = (pos_a && yyjson_is_arr(pos_a) && yyjson_arr_size(pos_a) >= 3)
-                                                   ? yyjson_get_num(yyjson_arr_get(pos_a, 0))
-                                                   : 0.0;
-                        wrun.completion_barriers.push_back({submission_seq});
-                    }
-                } else {
-                    for (std::size_t bi = 0; bi < kBranchCmds.size(); ++bi) {
-                        ++submission_seq;
-                        const int worker = (submission_seq - 1) % width;
-                        if (worker != 0) ++wrun.migrations_requested;
-                        std::ostringstream js;
-                        js << "{\"op\":\"submit\",\"id\":" << (10000 + submission_seq)
-                           << ",\"action\":\"advance\",\"worker\":" << worker
-                           << ",\"held\":true,\"node\":" << frontier_node
-                           << ",\"commands\":[" << json_escape_str(kBranchCmds[bi][0]) << "]}";
-                        auto rep = pool->exchange(js.str(), "submit", 10000 + submission_seq);
-                        const int64_t job_id = btk::core::json_int(rep.root(), "job").value_or(-1);
-                        pending.push_back({submission_seq, job_id, worker, bi});
-                    }
-
-                    // Force reversed guaranteed completion waves per width (exact match to pool_search.py)
-                    std::vector<PendingJob> ordered;
-                    if (width == 4) {
-                        ordered.assign(pending.rbegin(), pending.rend());
-                    } else if (width == 8) {
-                        for (std::size_t i = 1; i < pending.size(); i += 2) ordered.push_back(pending[i]);
-                        for (std::size_t i = 0; i < pending.size(); i += 2) ordered.push_back(pending[i]);
-                    } else {
-                        const std::size_t shift = (pending.size() > 1) ? 1 : 0;
-                        for (std::size_t i = shift; i < pending.size(); ++i) ordered.push_back(pending[i]);
-                        for (std::size_t i = 0; i < shift; ++i) ordered.push_back(pending[i]);
-                    }
-
-                    auto run_wave = [&](std::size_t a, std::size_t b) {
-                        std::vector<int> wave_seqs;
-                        for (std::size_t k = a; k < b; ++k) {
-                            std::ostringstream js;
-                            js << "{\"op\":\"start\",\"id\":" << (20000 + ordered[k].sub_seq)
-                               << ",\"job\":" << ordered[k].job_id << "}";
-                            pool->exchange(js.str(), "start", 20000 + ordered[k].sub_seq);
-                        }
-                        for (std::size_t k = a; k < b; ++k) {
-                            auto rep = pool->request_wait(ordered[k].job_id);
-                            yyjson_val* st = yyjson_obj_get(rep.root(), "state");
-                            const std::size_t bi = ordered[k].branch_idx;
-                            results[bi].node = btk::core::json_int(rep.root(), "node").value_or(-1);
-                            results[bi].frame = static_cast<int>(btk::core::json_int(st, "frame").value_or(0));
-                            results[bi].digest = pool_observation_digest(st);
-                            yyjson_val* ball_o = yyjson_obj_get(st, "ball");
-                            yyjson_val* pos_a = ball_o ? yyjson_obj_get(ball_o, "position") : nullptr;
-                            results[bi].progress = (pos_a && yyjson_is_arr(pos_a) && yyjson_arr_size(pos_a) >= 3)
-                                                       ? yyjson_get_num(yyjson_arr_get(pos_a, 0))
-                                                       : 0.0;
-                            wave_seqs.push_back(ordered[k].sub_seq);
-                        }
-                        wrun.completion_barriers.push_back(std::move(wave_seqs));
-                    };
-                    if (!ordered.empty()) {
-                        run_wave(0, 1);
-                        for (std::size_t i = 1; i < ordered.size(); i += static_cast<std::size_t>(width)) {
-                            run_wave(i, std::min(ordered.size(), i + static_cast<std::size_t>(width)));
-                        }
-                    }
-                }
-
-                // Deterministic candidate merge in submission order: retain best single frontier, prune rest
-                std::size_t best_bi = 0;
-                for (std::size_t bi = 1; bi < results.size(); ++bi) {
-                    if (results[bi].progress > results[best_bi].progress) best_bi = bi;
-                }
-                const int prev_frontier_id = frontier_id;
-                int64_t next_frontier_node = -1;
-                int next_frontier_id = -1;
-                std::vector<int64_t> to_release;
-                if (frontier_node != root_node) to_release.push_back(frontier_node);
-
-                for (std::size_t bi = 0; bi < results.size(); ++bi) {
-                    const int cid = ++seq_id;
-                    round.candidates.push_back(PoolSearchCandidate{
-                        cid, prev_frontier_id, "branch_" + std::to_string(bi),
-                        kBranchCmds[bi], results[bi].frame, results[bi].digest});
-                    if (bi == best_bi) {
-                        round.retained.push_back(cid);
-                        next_frontier_node = results[bi].node;
-                        next_frontier_id = cid;
-                        auto rcmds = node_route[prev_frontier_id];
-                        rcmds.insert(rcmds.end(), kBranchCmds[bi].begin(), kBranchCmds[bi].end());
-                        node_route[cid] = std::move(rcmds);
-                        auto redges = node_edges[prev_frontier_id];
-                        redges.push_back(cid);
-                        node_edges[cid] = std::move(redges);
-                        node_frame[cid] = results[bi].frame;
-                    } else {
-                        round.pruned.push_back(cid);
-                        if (results[bi].node >= 0) to_release.push_back(results[bi].node);
-                    }
-                }
-                pool->flush_releases(to_release);
-                round.frontier = {next_frontier_id};
-                round.replaced = {prev_frontier_id};
-                wrun.outcome.rounds.push_back(std::move(round));
-                frontier_node = next_frontier_node;
-                frontier_id = next_frontier_id;
-            }
-
-            wrun.outcome.route = node_route[frontier_id];
-            wrun.outcome.edges = node_edges[frontier_id];
-            wrun.outcome.frame = node_frame[frontier_id];
-            if (frontier_node != root_node && frontier_node >= 0) {
-                pool->flush_releases({frontier_node});
-            }
-            if (auto peak = pool->peak_rss_bytes(); peak.has_value()) wrun.peak_process_bytes = *peak;
-            sim->close();
-
-            // Compare against first width
-            if (!report.runs.empty()) {
-                compare_pool_search_outcomes(report.runs.at(opts.workers.front()).outcome, wrun.outcome);
-            }
-
-            // Independent single-stream replay verifying every edge digest
-            const auto rep_dir = work_root / ("replay-" + std::to_string(width));
-            std::filesystem::create_directories(rep_dir);
-            auto rsim = btk::autoplay::PoolSim::start(
-                nmo, game_dir, level_nmo, rep_dir, opts.sector, opts.start_ball, 1);
-            auto rpool = rsim->pool();
-            rpool->request_setup("ivp-state 1");
-            auto rroot = rpool->request_root();
-            int64_t rnode = btk::core::json_int(rroot.root(), "node").value_or(0);
-            if (pool_observation_digest(yyjson_obj_get(rroot.root(), "state")) != wrun.outcome.root_digest) {
-                rsim->close();
-                throw std::runtime_error("independent replay root diverged");
-            }
-            std::map<int, PoolSearchCandidate> by_id;
-            for (const auto& rd : wrun.outcome.rounds) {
-                for (const auto& c : rd.candidates) by_id[c.id] = c;
-            }
-            std::string last_digest = wrun.outcome.root_digest;
-            int last_frame = 0;
-            for (int eid : wrun.outcome.edges) {
-                const auto& cand = by_id.at(eid);
-                auto adv = rpool->request_advance(rnode, cand.commands, true);
-                const int64_t next_n = btk::core::json_int(adv.root(), "node").value_or(0);
-                yyjson_val* st = yyjson_obj_get(adv.root(), "state");
-                last_digest = pool_observation_digest(st);
-                last_frame = static_cast<int>(btk::core::json_int(st, "frame").value_or(0));
-                if (last_digest != cand.digest) {
-                    rsim->close();
-                    throw std::runtime_error("independent replay diverged at candidate " + std::to_string(eid));
-                }
-                rpool->flush_releases({rnode});
-                rnode = next_n;
-            }
-            if (last_frame != wrun.outcome.frame) {
-                rsim->close();
-                throw std::runtime_error("independent replay did not reach selected frame");
-            }
-            rsim->close();
-            wrun.replay_frame = last_frame;
-            wrun.replay_digest = last_digest;
-
-            if (opts.log) {
-                opts.log(std::to_string(width) + " workers: " +
-                         std::to_string(wrun.outcome.rounds.size()) + " rounds, " +
-                         std::to_string(wrun.outcome.edges.size()) + " edges, replay through frame " +
-                         std::to_string(wrun.replay_frame));
-            }
-
-            // Record completion-order reversals against all smaller widths
+        std::set<int> widths(opts.workers.begin(), opts.workers.end());
+        if (widths.empty() || widths.size() != opts.workers.size() || *widths.begin() < 1 || *widths.rbegin() > 32 ||
+            opts.seed <= 0 || opts.tries <= 0 || opts.cache <= 0 || opts.sector <= 0 || opts.turn.value_or(1) <= 0)
+            throw std::invalid_argument("invalid search options or duplicate widths");
+        for (const int width : widths) {
+            auto dir = work_root / std::to_string(width);
+            btk::autoplay::SolverConfig cfg;
+            cfg.nmo = nmo;
+            cfg.game = game_dir;
+            cfg.level_nmo = level_nmo;
+            cfg.work = dir;
+            cfg.start_ball = opts.start_ball;
+            cfg.workers = width;
+            cfg.turn = opts.turn.value_or(btk::autoplay::kDefaultTurn);
+            cfg.pipeline = false;
+            btk::autoplay::Solver solver(std::move(cfg));
+            auto root = PoolSim::start(nmo, game_dir, level_nmo, dir / "search", opts.sector,
+                                       opts.start_ball, width, width == 1 ? std::nullopt : std::optional<int>(opts.cache));
+            auto seeker = solver.prepare_sector_seeker(opts.sector, root, opts.seed);
+            PoolWidthRun run;
+            run.workers = width;
+            auto pool = root->pool();
+            auto stats = [&] {
+                auto reply = pool->request_simple("stats");
+                char* raw = yyjson_val_write(reply.root(), 0, nullptr);
+                if (!raw) throw std::runtime_error("invalid stats reply");
+                std::string data(raw);
+                std::free(raw);
+                return data;
+            };
             if (width > 1) {
-                for (const auto& [prev_w, prev_run] : report.runs) {
-                    if (prev_w < width) {
-                        const std::string key = std::to_string(prev_w) + "-" + std::to_string(width);
-                        report.completion_reversals[key] =
-                            find_completion_reversal(prev_run.completion_barriers, wrun.completion_barriers);
+                pool->retain_for_stats();
+                run.before = stats();
+            }
+            auto& result = run.outcome;
+            result.root_digest = digest(root->state());
+            std::map<const SeekNode*, int> ids{{seeker->root(), 0}};
+            std::map<int, std::string> hashes;
+            std::vector<int> previous{0};
+            int seq = 0;
+            btk::autoplay::Seeker::Observer journal;
+            journal.rotation = static_cast<int>(report.runs.size());
+            journal.wave = [&](std::vector<int> wave) { run.completion_barriers.push_back(std::move(wave)); };
+            journal.begin_round = [&] { result.rounds.emplace_back(); };
+            journal.candidate = [&](SeekNode* parent, const auto& label, const auto& cmds, const auto& state) {
+                hashes[++seq] = digest(state);
+                result.rounds.back().candidates.push_back({seq, ids.at(parent), label, cmds, state.frame, hashes.at(seq)});
+            };
+            journal.merged = [&](SeekNode* node) {
+                if (node) ids[node] = seq;
+                auto& round = result.rounds.back();
+                (node ? round.retained : round.pruned).push_back(seq);
+            };
+            journal.end_round = [&] {
+                auto& round = result.rounds.back();
+                for (const auto& [key, node] : seeker->nodes()) round.frontier.push_back(ids.at(node));
+                std::sort(round.frontier.begin(), round.frontier.end());
+                std::set_difference(previous.begin(), previous.end(), round.frontier.begin(), round.frontier.end(),
+                                    std::back_inserter(round.replaced));
+                previous = round.frontier;
+            };
+            auto* goal = seeker->seek(opts.tries, &journal);
+            if (!goal) throw std::runtime_error("sector goal not reached within " + std::to_string(opts.tries) + " tries");
+            result.frame = goal->state.frame;
+            std::vector<SeekNode*> path;
+            for (auto* node = goal; node->parent; node = node->parent) path.push_back(node);
+            std::reverse(path.begin(), path.end());
+            auto replay = PoolSim::start(nmo, game_dir, level_nmo, dir / "replay", opts.sector, opts.start_ball, 1);
+            if (digest(replay->state()) != result.root_digest) throw std::runtime_error("independent replay root diverged");
+            for (const auto* node : path) {
+                const int id = ids.at(node);
+                result.edges.push_back(id);
+                for (const auto& cmd : node->commands) {
+                    result.route.push_back(cmd);
+                    replay->run(cmd);
+                }
+                run.replay_digest = digest(replay->state());
+                if (run.replay_digest != hashes.at(id)) throw std::runtime_error("independent replay diverged at candidate " + std::to_string(id));
+            }
+            run.replay_frame = replay->state().frame;
+            if (path.empty() || run.replay_frame != result.frame || replay->state().deaths != 0)
+                throw std::runtime_error("sector replay failed");
+            replay->close();
+            seeker->close();
+            root->close();
+            if (result.rounds.size() < 2 || std::none_of(result.rounds.begin(), result.rounds.end(),
+                [](const auto& r) { return !r.pruned.empty(); }))
+                throw std::runtime_error("search did not exercise multiple rounds and pruning");
+            run.migrations_requested = journal.migrations;
+            if (width > 1) {
+                const auto before = btk::core::JsonDoc::parse(run.before);
+                for (int attempt = 0; ; ++attempt) {
+                    run.after = stats();
+                    const auto after = btk::core::JsonDoc::parse(run.after);
+                    auto metric = [&](const char* key) { return btk::core::json_int(after.root(), key).value_or(-1); };
+                    if (metric("pending_reclaims") > 0 && attempt < 1000) {
+                        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                        continue;
                     }
+                    if (metric("pending_reclaims") || metric("handles") || metric("logical_nodes") != 1 || metric("cache_bytes"))
+                        throw std::runtime_error("search did not reclaim pool branches");
+                    for (auto key : {"evictions", "replayed_edges", "replayed_frames"})
+                        if (metric(key) <= btk::core::json_int(before.root(), key).value_or(0))
+                            throw std::runtime_error(std::string("search did not exercise ") + key);
+                    auto jobs = [](yyjson_val* root, int i) {
+                        return btk::core::json_int(yyjson_arr_get(yyjson_obj_get(root,"workers"),i),"jobs_executed").value_or(0);
+                    };
+                    for (int i=0; i<width; ++i)
+                        if (!journal.migrations || jobs(after.root(), i) <= jobs(before.root(), i))
+                            throw std::runtime_error("missing worker activity or branch migration");
+                    break;
                 }
             }
-            report.runs.emplace(width, std::move(wrun));
+            pool->close();
+            run.peak_process_bytes = pool->peak_rss_bytes().value_or(0);
+            for (const auto& [w, earlier] : report.runs) {
+                compare_pool_search_outcomes(earlier.outcome, result);
+                report.completion_reversals[std::to_string(w) + "-" + std::to_string(width)] =
+                    find_completion_reversal(earlier.completion_barriers, run.completion_barriers);
+            }
+            if (opts.log) opts.log(std::to_string(width) + " workers: " + std::to_string(result.rounds.size()) +
+                " rounds, " + std::to_string(seq) + " candidates, " + std::to_string(result.edges.size()) +
+                " edges, replay through frame " + std::to_string(run.replay_frame));
+            report.runs.emplace(width, std::move(run));
         }
 
         if (btk::core::sha256_file(nmo.executable()) != report.executable_sha256) {

@@ -9,7 +9,7 @@ namespace {
 
 std::string fmt_g(double v) {
     char buf[64];
-    std::snprintf(buf, sizeof(buf), "%.12g", v == 0.0 ? 0.0 : v);
+    std::snprintf(buf, sizeof(buf), "%g", v == 0.0 ? 0.0 : v);
     return std::string(buf);
 }
 

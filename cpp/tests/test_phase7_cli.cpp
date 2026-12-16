@@ -61,7 +61,7 @@ TEST_CASE("Phase 7 CLI version, help, catalog, schema, assets, config, completio
     REQUIRE(assets.exit_code == 0);
     auto adoc = btk::core::JsonDoc::parse(assets.stdout_text);
     REQUIRE(yyjson_is_arr(adoc.root()));
-    REQUIRE(yyjson_arr_size(adoc.root()) == 18);
+    REQUIRE(yyjson_arr_size(adoc.root()) == 20);
 
     auto cfg = run_cli({"config", "--json"});
     REQUIRE(cfg.exit_code == 0);
@@ -118,7 +118,7 @@ TEST_CASE("Phase 7 CLI init -> build -> progression -> plan -> dev --once", "[ph
     });
     REQUIRE(build_r.exit_code == 0);
     auto bdoc = btk::core::JsonDoc::parse(build_r.stdout_text);
-    REQUIRE(btk::core::json_int(bdoc.root(), "sectors").value_or(0) == 1);
+    REQUIRE(btk::core::json_int(bdoc.root(), "sectors").value_or(0) == 2);
     REQUIRE(std::filesystem::exists(build_out / "manifest.json"));
 
     // Progression check via CLI
@@ -199,7 +199,13 @@ TEST_CASE("Phase 7 CLI studio commands: new, pieces, trace, history, check-evide
     auto rm_dir = tmp / "room_proj";
     auto n3 = run_cli({"new", rm_dir.string(), "--template", "room", "--name", "RoomDemo", "--json"});
     REQUIRE(n3.exit_code == 0);
-    REQUIRE(std::filesystem::exists(rm_dir / "board.json"));
+    for (const auto& dir : {r_dir, g_dir, rm_dir}) {
+        auto project = btk::core::JsonDoc::parse_file(dir / "pipeline.json");
+        const char* key = dir == g_dir ? "graph" : "route";
+        auto source = yyjson_get_str(yyjson_obj_get(project.root(), key));
+        REQUIRE(source != nullptr);
+        REQUIRE(std::filesystem::is_regular_file(dir / source));
+    }
 
     // 2. pieces list, single piece, and --gallery
     auto p_list = run_cli({"pieces", "--json"});
@@ -267,25 +273,33 @@ TEST_CASE("Phase 7 CLI studio commands: new, pieces, trace, history, check-evide
     auto trdoc = btk::core::JsonDoc::parse(tr.stdout_text);
     REQUIRE(btk::core::json_int(trdoc.root(), "samples").value_or(0) == 60);
 
-    // 5. history + --prune
-    std::filesystem::create_directories(built / ".history" / "snap_1");
-    std::filesystem::create_directories(built / ".history" / "snap_2");
-    std::filesystem::create_directories(built / ".history" / "snap_3");
-    auto hist = run_cli({"history", built.string(), "--keep", "1", "--prune", "--json"});
+    // Only verified snapshots are eligible for pruning.
+    auto history = built / ".history";
+    std::filesystem::create_directories(history / "other");
+    for (const char id : {'a', 'b', 'c'}) {
+        auto snapshot = history / std::string(32, id);
+        std::filesystem::create_directory(snapshot);
+        for (auto file : {"route.json", "build_info.json", "manifest.json"})
+            std::ofstream(snapshot / file) << "{}";
+    }
+    CHECK(run_cli({"history", built.string(), "--keep", "1", "--prune"}).exit_code == 2);
+    CHECK(run_cli({"history", built.string(), "--archive", (built / "bad.zip").string(),
+                   "--prune"}).exit_code != 0);
+    REQUIRE(std::filesystem::exists(history / std::string(32, 'a')));
+    auto hist = run_cli({"history", built.string(), "--keep", "1", "--json"});
+    INFO(hist.stderr_text);
     REQUIRE(hist.exit_code == 0);
     auto hdoc = btk::core::JsonDoc::parse(hist.stdout_text);
-    REQUIRE(btk::core::json_int(hdoc.root(), "pruned").value_or(0) == 2);
+    REQUIRE(btk::core::json_int(hdoc.root(), "files").value_or(0) == 6);
+    REQUIRE(btk::core::json_int(hdoc.root(), "pruned").value_or(-1) == 0);
+    REQUIRE(std::filesystem::exists(history / "other"));
 
-    // 6. verify-tolerance
-    auto tol = run_cli({"verify-tolerance", "--json"});
-    REQUIRE(tol.exit_code == 0);
-    auto tdoc = btk::core::JsonDoc::parse(tol.stdout_text);
-    REQUIRE(btk::core::json_int(tdoc.root(), "samples").value_or(0) == 8);
-
-    auto tol_p = run_cli({"verify-tolerance", "--product", "--json"});
-    REQUIRE(tol_p.exit_code == 0);
-    auto tpdoc = btk::core::JsonDoc::parse(tol_p.stdout_text);
-    REQUIRE(btk::core::json_int(tpdoc.root(), "samples").value_or(0) == 17);
+    // A grid without a real suite must never count as verification.
+    CHECK(run_cli({"verify-tolerance", "--json"}).exit_code == 2);
+    CHECK(run_cli({"verify-tolerance", "missing.nmo", "missing.json", "-o", tmp.string()}).exit_code != 0);
+    CHECK(run_cli({"edit", "missing.nmo", "--sectro", "Box=4"}).exit_code == 2);
+    CHECK(run_cli({"seek", "1", "--workers", "--json"}).exit_code == 2);
+    CHECK(run_cli({"new", r_dir.string(), "--force=false"}).exit_code == 2);
 
     // 7. connect (return corridor planner)
     auto ret_route = tmp / "ret_route.json";

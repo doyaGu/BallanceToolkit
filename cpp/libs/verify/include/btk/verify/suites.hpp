@@ -173,7 +173,9 @@ struct BallancedSmokeClassification {
     std::string status = "failed"; // "review" | "failed"
     std::vector<std::string> milestones;
     std::vector<std::string> engine_errors;
-    std::string stage;
+    std::string stage = "no_evidence";
+    std::string active_ball;
+    std::string diagnostics;
 };
 
 BallancedSmokeClassification classify_ballanced_log(std::string_view log_text, int exit_code);

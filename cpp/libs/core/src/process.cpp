@@ -379,7 +379,11 @@ PipeProcess PipeProcess::spawn(
     if (pid == 0) {
         ::dup2(in_pipe[0], STDIN_FILENO);
         ::dup2(out_pipe[1], STDOUT_FILENO);
-        if (opts.discard_stderr) {
+        if (opts.output_log) {
+            const int log = ::open(opts.output_log->c_str(), O_CREAT | O_WRONLY | O_TRUNC, 0600);
+            if (log < 0 || ::dup2(log, STDOUT_FILENO) < 0 || ::dup2(log, STDERR_FILENO) < 0) _exit(127);
+            ::close(log);
+        } else if (opts.discard_stderr) {
             int devnull = ::open("/dev/null", O_WRONLY);
             if (devnull >= 0) {
                 ::dup2(devnull, STDERR_FILENO);
@@ -738,6 +742,16 @@ PipeProcess PipeProcess::spawn(const std::vector<std::string>& argv, const Proce
     si.hStdInput = in_r;
     si.hStdOutput = out_w;
     si.hStdError = opts.discard_stderr ? nullptr : ::GetStdHandle(STD_ERROR_HANDLE);
+    HANDLE log = INVALID_HANDLE_VALUE;
+    if (opts.output_log) {
+        log = ::CreateFileW(opts.output_log->c_str(), GENERIC_WRITE, FILE_SHARE_READ, &sa,
+                            CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (log == INVALID_HANDLE_VALUE) {
+            ::CloseHandle(in_r); ::CloseHandle(in_w); ::CloseHandle(out_r); ::CloseHandle(out_w);
+            throw std::runtime_error("Cannot open player log");
+        }
+        si.hStdOutput = si.hStdError = log;
+    }
 
     PROCESS_INFORMATION pi{};
     std::wstring cmd = build_win_cmdline(argv);
@@ -745,6 +759,7 @@ PipeProcess PipeProcess::spawn(const std::vector<std::string>& argv, const Proce
     BOOL ok = ::CreateProcessW(
         nullptr, cmd.data(), nullptr, nullptr, TRUE, CREATE_NO_WINDOW,
         nullptr, cwd_w.empty() ? nullptr : cwd_w.c_str(), &si, &pi);
+    if (log != INVALID_HANDLE_VALUE) ::CloseHandle(log);
     ::CloseHandle(in_r);
     ::CloseHandle(out_w);
     if (!ok) {

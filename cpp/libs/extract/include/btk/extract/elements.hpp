@@ -11,6 +11,7 @@
 #include <vector>
 
 namespace btk::extract {
+std::filesystem::path game_elements_cache_dir(const std::filesystem::path& game);
 
 /// Lists all retail `Level_*.NMO` files under `<game>/3D Entities/Level` and caches object metadata.
 class RetailLevels {

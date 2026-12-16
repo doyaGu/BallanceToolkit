@@ -1,0 +1,145 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Ballance · Route editor</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#10151c;color:#e5eaf2;font:14px/1.45 system-ui,sans-serif;--line:1px solid #313a47;--accent:#77dec1}body,main,section,aside{min-height:0}body{height:100dvh;display:grid;grid-template-rows:auto 1fr auto}header,footer,.row{display:flex;align-items:center;gap:7px;flex-wrap:wrap}header{padding:12px 18px;border-bottom:var(--line)}h1{font-size:16px;margin:0 14px 0 0;letter-spacing:.02em}h1 i{color:var(--accent);font-style:normal}h2{font-size:11px;text-transform:uppercase;letter-spacing:.13em;color:#a3aec1;margin:16px 0 9px}h2:first-child{margin-top:0}.grow{flex:1}button,select,input,a{font:inherit;color:inherit;border:1px solid #3a4656;background:#232b38;padding:6px 10px;border-radius:6px;cursor:pointer;text-decoration:none}button:hover,a:hover,select:hover{border-color:var(--accent)}button:disabled{opacity:.4;cursor:default}.primary,.active{background:var(--accent);color:#102620;border-color:transparent;font-weight:600}main{display:grid;grid-template-columns:222px minmax(0,1fr) 318px}aside{overflow:auto;background:#161d27;padding:14px}aside:first-child{border-right:var(--line)}aside:last-child{border-left:var(--line)}section{position:relative;overflow:hidden;min-height:300px;background:#1c2633}canvas,#markers{position:absolute;inset:0;width:100%;height:100%}canvas{outline:none;touch-action:none}#markers{pointer-events:none}#markers span{position:absolute;background:#131d2be0;border:1px solid #9fd9f4;color:#d7f5ff;border-radius:50%;transform:translate(-50%,-50%);font-size:11px;padding:2px 5px;cursor:pointer;pointer-events:auto}#markers span.selected{background:var(--accent);color:#132433;border-color:white;z-index:2}#markers span.ball{background:#ffb84f;border-color:white;width:16px;height:16px;pointer-events:none;z-index:3}.hint{color:#abb9cc;font-size:12px}.help,.tools{position:absolute;left:14px;right:14px;padding:9px 12px;border-radius:8px;background:#0d131ddd}.help{bottom:12px;pointer-events:none}.tools{top:12px;display:flex;align-items:center;gap:6px;flex-wrap:wrap}.tools button,select{font-size:13px}.list button{display:flex;width:100%;text-align:left;gap:9px;align-items:center;margin:4px 0;overflow-wrap:anywhere}.list small{font:12px ui-monospace,monospace;opacity:.7}textarea,pre{font:12px/1.6 ui-monospace,monospace;white-space:pre-wrap;overflow-wrap:anywhere;background:#0d141e;padding:12px;color:#c7deec;border:var(--line);border-radius:6px;width:100%}textarea{height:30vh;min-height:150px;resize:vertical;tab-size:2}textarea:focus{outline:1px solid var(--accent)}pre{max-height:25vh;overflow:auto;margin:9px 0}#palette{width:100%;margin-bottom:6px}#name{max-width:26vw;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}footer{padding:8px 16px;border-top:var(--line);color:#adbfce;font-size:12px}#notice{max-height:90px;overflow:auto;white-space:pre-wrap}.bad{color:#ff9b93}#frames{width:66px}#playbar[hidden]{display:none}#playbar{margin-top:9px}#info{color:var(--accent)}.line{margin:8px 0}.warning{color:#ffc46c}@media(max-width:960px){main{grid-template-columns:175px minmax(0,1fr) 260px}aside{padding:9px}}@media(max-width:720px){body{height:auto}main{display:flex;flex-direction:column}section{height:48vh;order:-1}.list{max-height:27vh;overflow:auto}header{padding:10px}#name{display:none}}
+</style></head>
+<body>
+<header><h1><i>◩</i> Ballance <span class="hint">/ Route editor</span></h1><span id="name"></span><span id="saved" class="hint"></span><div class="grow"></div><button id="undo">Undo</button><button id="redo">Redo</button><button id="verify">Verify</button><a href="/level.nmo" download="level.nmo">Export NMO</a><button id="save" class="primary">Save route</button></header>
+<main>
+<aside><h2>Route</h2><div class="list" id="list"></div>
+<h2>Add after selection</h2><select id="palette"></select><button id="insert">Insert example</button>
+<p id="description" class="hint"></p></aside>
+<section>
+<canvas tabindex="0" id="canvas" aria-label="Route preview"></canvas><div id="markers"></div>
+<div class="tools"><span id="info" class="grow"></span><button id="before">Previous</button><button id="current">Current</button><label><input type="checkbox" id="show" checked> Pins</label></div>
+<div class="help hint">Drag to rotate · Shift + drag to pan · Scroll to zoom · F to frame · T for top view</div>
+</section>
+<aside><div class="row"><strong id="title" class="grow"></strong><button id="whole">Edit route</button></div>
+<div class="row line" id="actions"><button id="up" title="Move up">↑</button><button id="down" title="Move down">↓</button><button id="duplicate">Duplicate</button><button id="remove">Delete</button></div>
+<textarea id="code" spellcheck="false" aria-label="Route JSON"></textarea>
+<div class="row line"><button id="reset">Reset</button><button id="preview">Preview</button><button id="apply" class="primary grow">Apply</button></div>
+<div id="warnings" class="hint warning"></div>
+<h2>Local play</h2>
+<div class="row"><select id="ball"><option>Wood</option><option>Stone</option><option>Paper</option></select><button id="start">Sector</button><button id="spawn">At pin</button></div>
+<div id="playbar" hidden>
+<div class="row"><button data-key="4">←</button><button data-key="1">↑</button><button data-key="2">↓</button><button data-key="8">→</button><button data-key="0">Coast</button></div>
+<div class="row line"><input type="number" id="frames" value="10" min="1" max="1000"> frames <button id="retry">Restart</button></div>
+<div class="row"><button id="mark">Mark</button><button id="restore">Rewind</button><button id="stop">Stop</button></div>
+</div>
+<pre id="readout" hidden></pre>
+</aside>
+</main>
+<footer><span id="notice">Opening project…</span><div class="grow"></div><span id="stats"></span></footer>
+<script src="/view3d.js"></script>
+<script>
+'use strict';
+const $=id=>document.getElementById(id), token='__TOKEN__';
+let state,view,sector=0,index=0,whole=false,mode='',previewState=null,local=null,checkpoint=0,palette=[],busy=false;
+const pieces=(s=sector,r=state.route)=>r.sectors[s].pieces||r.sectors[s];
+const entity=(piece,i)=>piece.id?'route/id/'+piece.id:'route/sectors/'+sector+'/'+i;
+const label=p=>p.id||p.module||p.use||Object.keys(p)[0];
+const notify=(message,bad=false)=>{$('notice').textContent=message;$('notice').className=bad?'bad':''};
+function task(fn){return async function(...args){
+ if(busy)return;busy=true;
+ try{await fn.apply(this,args)}catch(e){notify(e.message,true)}finally{busy=false}
+}}
+function on(id,fn){$(id).onclick=task(fn)}
+async function api(path,data){
+ const response=await fetch('/'+path,data?{method:'POST',headers:{'X-Editor-Token':token,'Content-Type':'application/json'},body:JSON.stringify({revision:state.revision,...data})}:{});
+ const value=await response.json();if(!response.ok)throw new Error(value.error||response.statusText);return value;
+}
+function pin(xyz,text,cls,callback){
+ const p=view?.project(xyz);if(!p)return;
+ const el=document.createElement('span');el.className=cls;el.textContent=text;el.style.left=p[0]+'px';el.style.top=p[1]+'px';el.onclick=callback;$('markers').append(el);
+}
+function pins(){
+ $('markers').replaceChildren();
+ if(!state||mode==='before')return;
+ const doc=mode==='preview'?previewState:state;
+ if($('show').checked&&doc?.route.sectors[sector])pieces(sector,doc.route).forEach((p,i)=>{
+  const xyz=doc.poses[entity(p,i)];if(xyz)pin(xyz,i+1,i===index?'selected':'',()=>select(sector,i));
+ });
+ if(local)pin(local.position,'','ball',null);
+}
+async function scene(which=''){
+ const q='?mode='+which;
+ const [meta,bin]=await Promise.all([api('scene'+q),fetch('/scene.bin'+q).then(r=>r.arrayBuffer())]);
+ mode=which;view.load(meta,bin,key=>'/texture/'+encodeURIComponent(key)+q);
+ $('info').textContent=which==='before'?'Previous build':which==='preview'?'Preview · unsaved':'Sector '+(sector+1);
+ pins();
+}
+function select(s,i,all=false){
+ whole=all;sector=Math.max(0,Math.min(s,state.route.sectors.length-1));index=Math.max(0,Math.min(i,pieces().length-1));
+ const piece=pieces()[index];if(!piece)whole=true;
+ $('code').value=JSON.stringify(whole?state.route:piece,null,2);
+ $('title').textContent=whole?'Route JSON':label(piece);
+ $('whole').textContent=whole?'Edit piece':'Edit route';
+ $('actions').style.display=whole?'none':'flex';
+ $('list').replaceChildren();
+ state.route.sectors.forEach((sec,j)=>{
+  const title=document.createElement('h2');title.textContent='Sector '+(j+1);$('list').append(title);
+  pieces(j).forEach((piece,k)=>{
+   const b=document.createElement('button');const n=document.createElement('small');n.textContent=k+1;
+   b.append(n,document.createTextNode(label(piece)));if(j===sector&&k===index)b.className='active';
+   b.onclick=()=>select(j,k);$('list').append(b);
+  });
+ });
+ $('spawn').disabled=!state.game||!piece||!state.poses[entity(piece,index)];
+ $('start').disabled=!state.game;
+ if(!mode)$('info').textContent='Sector '+(sector+1);
+ pins();
+}
+function refresh(value){
+ state=value;
+ $('name').textContent=state.source.split('/').pop();$('name').title=state.source;
+ $('saved').textContent=state.saved?'Saved':'Draft';
+ $('undo').disabled=!state.undo_count;$('redo').disabled=!state.redo_count;$('before').disabled=!state.before_available;
+ $('stats').textContent=state.sectors+' sectors · '+state.triangles.toLocaleString()+' triangles';
+ $('warnings').textContent=state.warnings.join(' · ');
+ select(sector,index,whole);
+}
+function draft(){
+ const r=structuredClone(state.route),value=JSON.parse($('code').value);
+ if(whole)return value;
+ pieces(sector,r)[index]=value;return r;
+}
+async function apply(route,at=index){
+ notify('Building…');const value=await api('apply',{route});index=at;local=null;$('playbar').hidden=true;refresh(value);await scene();notify('Draft built');
+}
+on('whole',()=>select(sector,index,!whole));
+on('reset',async()=>{select(sector,index,whole);await scene()});
+on('apply',()=>apply(draft()));
+on('preview',async()=>{previewState=await api('preview',{route:draft()});await scene('preview');notify('Preview only. Apply to keep it.')});
+on('save',async()=>{if(mode==='preview'||JSON.stringify(draft())!==JSON.stringify(state.route))throw Error('Apply or reset the draft first.');refresh(await api('save',{}));notify('Saved '+state.source)});
+for(const action of ['undo','redo'])on(action,async()=>{local=null;$('playbar').hidden=true;refresh(await api('edit',{action}));await scene();notify('Draft updated')});
+on('before',()=>scene('before'));on('current',()=>scene());
+on('remove',()=>{const r=structuredClone(state.route);pieces(sector,r).splice(index,1);return apply(r,index-1)});
+on('duplicate',()=>{const r=structuredClone(state.route),p=structuredClone(pieces()[index]);if(p.id)p.id+='_copy';pieces(sector,r).splice(index+1,0,p);return apply(r,index+1)});
+for(const [id,offset] of [['up',-1],['down',1]])on(id,()=>{
+ const r=structuredClone(state.route),a=pieces(sector,r),i=index+offset;
+ if(i<0||i>=a.length)return;[a[index],a[i]]=[a[i],a[index]];return apply(r,i)
+});
+on('insert',()=>{const r=structuredClone(state.route),p=palette[$('palette').selectedIndex];pieces(sector,r).splice(index+1,0,...(p.before||[]),...p.example,...(p.after||[]));return apply(r,index+1+(p.before?.length||0))});
+on('verify',async()=>{notify('Verifying…');const report=await api('verify',{});$('readout').hidden=false;$('readout').textContent=JSON.stringify(report,null,2);notify('Verification · '+report.status,report.status==='failed')});
+async function play(action,extra={}){
+ local=await api('local-play',{action,session:local?.session,...extra});
+ if(action==='stop'){local=null;$('playbar').hidden=true;$('readout').hidden=true;pins();return}
+ if(action==='start')checkpoint=0;
+ if(action==='save')checkpoint=local.node;
+ $('playbar').hidden=false;$('readout').hidden=false;
+ $('readout').textContent='Frame '+local.frame+' · '+local.ball+' · '+local.deaths+' falls\n'+local.position.map(v=>v.toFixed(2)).join('   ')+(local.finished?'\nFinished':'');
+ if(mode)await scene();pins();notify('Checkpoint '+checkpoint)
+}
+on('start',()=>play('start',{sector:sector+1,ball:$('ball').value}));
+on('spawn',()=>{const [x,y,z]=state.poses[entity(pieces()[index],index)];return play('start',{sector:sector+1,ball:$('ball').value,position:[x,y+2,z]})});
+on('mark',()=>play('save'));on('restore',()=>play('restore',{node:checkpoint}));on('retry',()=>play('retry'));on('stop',()=>play('stop'));
+for(const b of document.querySelectorAll('[data-key]'))b.onclick=task(()=>play('step',{keys:Number(b.dataset.key),frames:Number($('frames').value)}));
+$('show').onchange=pins;
+task(async()=>{
+ palette=(await api('palette')).entries;
+ for(const e of palette)$('palette').add(new Option(e.title,e.id));
+ $('palette').onchange=()=>{$('description').textContent=palette[$('palette').selectedIndex].summary};$('palette').onchange();
+ refresh(await api('state'));view=new View3D($('canvas'),pins);await scene();notify('Ready')
+})();
+</script></body></html>

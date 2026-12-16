@@ -81,6 +81,8 @@ struct CameraOcclusion4WayReport {
     std::string to_json(bool pretty = true) const;
 };
 
+std::vector<TrackCameraSample> sample_camera_path(const std::vector<btk::core::Vec3d>& points, double step);
+
 /// Extracts surface sample points from visible drivable floor/rail triangles in `scene`.
 std::vector<TrackCameraSample> extract_camera_samples(
     const std::vector<btk::extract::SceneObject>& scene,

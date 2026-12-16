@@ -286,7 +286,8 @@ void write_harness(
     const btk::core::Nmo& nmo,
     int sector,
     std::string_view ball,
-    const std::optional<std::filesystem::path>& data_dir_opt) {
+    const std::optional<std::filesystem::path>& data_dir_opt,
+    const std::optional<ProbePlacement>& probe) {
     std::filesystem::path resolved_data;
     if (data_dir_opt.has_value()) {
         resolved_data = std::filesystem::weakly_canonical(*data_dir_opt);
@@ -322,7 +323,7 @@ void write_harness(
     } cleanup{work};
 
     // 1) Manifest JSON
-    const std::string manifest = R"({
+    std::string manifest = R"({
 "version":1,
 "document":{"name":"Test Base"},
 "scenes":[{
@@ -343,6 +344,11 @@ void write_harness(
   ]
 }]
 })";
+    if (probe) {
+        std::string entries = R"(,{"name":"Probe Spawn"})";
+        if (probe->rehearsal) entries += R"(,{"name":"Probe Rehearsal"})";
+        manifest.insert(manifest.find(']', manifest.find("\"scripts\"")), entries);
+    }
     write_text_file(work / "manifest.json", manifest);
     std::filesystem::path current = work / "objects.cmo";
     run_nmo({"patch", "apply", "--project", (work / "manifest.json").string(), "-o", current.string()});
@@ -568,7 +574,59 @@ void write_harness(
         plan.link(script, ref_op(activate, "output:Out"), ref_op(files, "input:Loop In"));
     }
 
-    const auto scripted = work / "scripted.cmo";
+    std::vector<std::string> physicalizers;
+    if (probe) {
+        const auto table = btk::core::JsonDoc::parse(run_nmo({"-f", "json", "data", "dump", "--name",
+            "Physicalize_GameBall", (probe->game / "3D Entities/Balls.nmo").string()}));
+        auto* rows = yyjson_obj_get(yyjson_obj_get(table.root(), "data"), "rows");
+        const auto name = "Ball_" + std::string(ball);
+        yyjson_val* row = nullptr;
+        for (std::size_t i = 0; i < yyjson_arr_size(rows); ++i) {
+            auto* candidate = yyjson_arr_get(rows, i);
+            auto* label = yyjson_get_str(yyjson_arr_get(candidate, 0));
+            if (label && name == label) { row = candidate; break; }
+        }
+        if (yyjson_arr_size(row) < 7 || !yyjson_is_str(yyjson_arr_get(row, 4)))
+            throw std::runtime_error("missing retail physics for " + name);
+        auto number = [](double v) { std::ostringstream o; o << std::setprecision(17) << v; return o.str(); };
+        auto xyz = [&](auto p) { return number(p.x) + "," + number(p.y) + "," + number(p.z); };
+        auto param = [&](int i) { return number(yyjson_get_num(yyjson_arr_get(row, i))); };
+        auto place = [&](const char* script_name, const char* phys_name, btk::core::Vec3d pos,
+                         int frames, btk::core::Vec3d velocity) {
+            physicalizers.emplace_back(phys_name);
+            const int script = ids.at(script_name);
+            auto entry = plan.script_entry(script, first_input(script));
+            int delay = plan.node(script, kBbDelayer, "Wait For Native Sector",
+                                  {{"Time to Wait", number(6000 + harness_setup_ms(sector) + frames * 16.667)}});
+            int position = plan.node(script, "E456E78A-456789AA", "Place Probe Ball", {{"Position", xyz(pos)}});
+            auto target = plan.local(script, kGuidString, "Probe Ball Name", name);
+            auto entity = plan.operation(script, "428009B4-1CAA5C78", "5B8A05D5-31EA28D4", "Probe Ball", target);
+            plan.wire(entity, ref_op(position, "target"));
+            plan.link(script, entry, ref_op(delay, "input:In"));
+            int physics = plan.node(script, "7522370E-37EC15EC", phys_name, {
+                {"Friction", param(1)}, {"Elasticity", param(2)}, {"Mass", param(3)},
+                {"Collision Group", yyjson_get_str(yyjson_arr_get(row, 4))}, {"Linear Speed Dampening", param(5)},
+                {"Rot Speed Dampening", param(6)}, {"Automatic Calculate Mass Center", "FALSE"}, {"Collision Surface", name}});
+            plan.wire(entity, ref_op(physics, "target"));
+            plan.set_value(ref_op(physics, "local_param:Convex Count"), "0");
+            plan.set_value(ref_op(physics, "local_param:Ball Count"), "1");
+            plan.link(script, ref_op(delay, "output:Out"), ref_op(physics, "input:Unphysicalize"));
+            plan.link(script, ref_op(physics, "output:Out2"), ref_op(position, "input:In"));
+            plan.link(script, ref_op(position, "output:Out"), ref_op(physics, "input:Physicalize"));
+            const double speed = std::hypot(velocity.x, velocity.y, velocity.z);
+            if (speed > 0) {
+                int impulse = plan.node(script, "0C7E39BB-16DB20D5", "Launch Probe Ball",
+                    {{"Position", "0,0,0"}, {"Direction", xyz(velocity)},
+                     {"Impulse", number(speed * yyjson_get_num(yyjson_arr_get(row, 3)))}});
+                plan.wire(entity, ref_op(impulse, "target"));
+                plan.wire(entity, ref_op(impulse, "input_param:Referential"));
+                plan.link(script, ref_op(physics, "output:Out1"), ref_op(impulse, "input:In"));
+            }
+        };
+        place("Probe Spawn", "Probe Ball Physics", probe->position, probe->delay_frames, probe->velocity);
+        if (probe->rehearsal) place("Probe Rehearsal", "Rehearsal Ball Physics", *probe->rehearsal, 0, {});
+    }
+    auto scripted = work / "scripted.cmo";
     yyjson_mut_val* root = yyjson_mut_obj(plan.doc.get());
     yyjson_mut_doc_set_root(plan.doc.get(), root);
     yyjson_mut_obj_add_int(plan.doc.get(), root, "version", 2);
@@ -577,6 +635,42 @@ void write_harness(
     yyjson_mut_obj_add_val(plan.doc.get(), root, "operations", plan.ops);
     write_text_file(work / "plan.json", plan.doc.dump());
     run_nmo({"patch", "apply", (work / "plan.json").string()});
+
+    if (probe) {
+        HarnessPlan shape;
+        auto* doc = shape.doc.get();
+        for (const auto& name : physicalizers) {
+            const auto found = btk::core::JsonDoc::parse(run_nmo({"-f","json","behavior","find","--name",name,scripted.string()}));
+            auto* results = yyjson_obj_get(yyjson_obj_get(found.root(),"data"),"results");
+            const int block = static_cast<int>(btk::core::json_int(yyjson_arr_get(results,0),"id").value());
+            const auto detail = btk::core::JsonDoc::parse(run_nmo({"-f","json","behavior","show",std::to_string(block),scripted.string()}));
+            auto* params = yyjson_obj_get(yyjson_obj_get(detail.root(),"data"),"input_parameters");
+            bool removed = false;
+            for (std::size_t i = 0; i < yyjson_arr_size(params); ++i) {
+                auto* param = yyjson_arr_get(params,i);
+                if (btk::core::json_str(param,"name").value_or("") != "Convex") continue;
+                auto* remove = yyjson_mut_obj(doc);
+                yyjson_mut_obj_add_str(doc, remove, "op", "remove_parameter");
+                yyjson_mut_obj_add_int(doc, remove, "parameter_id", btk::core::json_int(param,"id").value());
+                yyjson_mut_obj_add_bool(doc, remove, "detach", true);
+                shape.add_op(remove);
+                removed = true;
+                break;
+            }
+            if (!removed) throw std::runtime_error("probe physicalizer lacks Convex input");
+            shape.set_value(shape.output(ref_id(block), "48824EAE-2FE47960", "ball position 1", "in"), "0,0,0");
+            shape.set_value(shape.output(ref_id(block), "47884C3F-432C2C20", "ball radius 1", "in"), "2");
+        }
+        auto* patch = yyjson_mut_obj(doc);
+        yyjson_mut_doc_set_root(doc, patch);
+        yyjson_mut_obj_add_int(doc,patch,"version",2);
+        yyjson_mut_obj_add_strcpy(doc,patch,"input",scripted.string().c_str());
+        scripted = work / "shaped.cmo";
+        yyjson_mut_obj_add_strcpy(doc,patch,"output",scripted.string().c_str());
+        yyjson_mut_obj_add_val(doc,patch,"operations",shape.ops);
+        write_text_file(work / "shape.json",shape.doc.dump());
+        run_nmo({"patch","apply",(work / "shape.json").string()});
+    }
 
     // Atomic publish with collision-free temp name and Windows-safe overwrite
     std::filesystem::create_directories(out.parent_path());

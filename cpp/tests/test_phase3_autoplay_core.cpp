@@ -7,11 +7,16 @@
 #include "btk/autoplay/guide.hpp"
 #include "btk/autoplay/modules.hpp"
 #include "btk/autoplay/regions.hpp"
+#include "btk/autoplay/seek.hpp"
 #include "btk/autoplay/space.hpp"
 #include "btk/autoplay/steer.hpp"
 #include "btk/autoplay/terrain.hpp"
 
+#include <algorithm>
+#include <chrono>
 #include <cmath>
+#include <cstdlib>
+#include <filesystem>
 #include <limits>
 
 using Catch::Approx;
@@ -225,4 +230,68 @@ TEST_CASE("autoplay::Ways, Guide, ForwardTree, and Regions navigate flat + gap +
     auto rr = compute_rolling_regions(*ways);
     CHECK(!rr.regions[kBallWood].empty());
     CHECK(rr.region_at({2.5, 6.0, 3.5}, "Wood", *ways).has_value());
+}
+
+TEST_CASE("Guarded rail steering follows either high side only while continuous", "[phase3][autoplay][rail]") {
+    using namespace btk::autoplay;
+    for (int side : {-1, 1}) {
+        Terrain ground;
+        std::vector<btk::core::Vec3d> path{{5.5, 0, 0.5}};
+        const double heights[] = {4.0};
+        for (int i = 6; i < 24; ++i) {
+            path.push_back({i + 0.5, 0, 0.5});
+            ground.rails.push_back({i, 0, 0});
+            ground.rails.push_back({i, side * 2, 4});
+            ground.layers.push_cell(pack_cell(i, side * 2), heights);
+        }
+        std::sort(ground.rails.begin(), ground.rails.end());
+        path.push_back({25.5, 0, 0.5 + 3 * side});
+        auto commands = braced_rail_commands(ground, path);
+        REQUIRE(commands.size() == 2);
+        const auto prefix = "steer " + std::to_string(kWaitFrames) + " 0 ";
+        REQUIRE(commands[0].starts_with(prefix));
+        const auto targets = parse_steer_points(commands[0].substr(prefix.size()));
+        REQUIRE(targets.size() == 2);
+        CHECK(targets[0].x == 5.5);
+        CHECK(targets[1].x == 25.5);
+        CHECK(targets[1].z == 0.5 + 5 * side);
+        CHECK(targets[0].hold == -1);
+        CHECK(targets[1].hold == -1);
+        CHECK(commands[1] == "step " + std::to_string(2 * kSettleStep) + " 0");
+        std::erase(ground.rails, RailNode{15, side * 2, 4});
+        CHECK(braced_rail_commands(ground, path).empty());
+    }
+}
+
+TEST_CASE("Checkpoint siblings retain independent replies through pruning", "[phase3][autoplay][tree]") {
+    using namespace btk::autoplay;
+    namespace fs = std::filesystem;
+    const char* cli = std::getenv("NMO_TEST_CLI");
+    const char* game = std::getenv("BALLANCE");
+    if (!cli || !game || !std::getenv("NMO_TEST_PHYSICS"))
+        SKIP("Requires NMO_TEST_CLI, BALLANCE and NMO_TEST_PHYSICS");
+    const auto level = fs::path(game) / "3D Entities" / "Level" / "Level_01.NMO";
+    const auto tag = std::chrono::steady_clock::now().time_since_epoch().count();
+    const auto work = fs::temp_directory_path() / ("btk_tree_" + std::to_string(tag));
+    REQUIRE(fs::create_directory(work));
+    struct Cleanup {
+        fs::path dir;
+        ~Cleanup() { std::error_code ec; fs::remove_all(dir, ec); }
+    } cleanup{work};
+    auto root = PoolSim::start(btk::core::Nmo(std::string(cli)), game, level, work, 1, "Wood", 1);
+    const auto start = root->state().frame;
+    CHECK(root->try_fork_tree({"step 2 0"}).empty());
+    auto children = root->try_fork_tree({"step 5 1", "step 2 0", "step 5 1"});
+    REQUIRE(children.size() == 3);
+    for (auto& child : children) CHECK(child->waiting() == 1);
+    CHECK(children[0]->receive().frame == start + 5);
+    children[0]->close();
+    CHECK(children[1]->receive().frame == start + 2);
+    CHECK(children[2]->receive().frame == start + 5);
+    CHECK(children[2]->step(3).frame == start + 8);
+    CHECK(root->state().frame == start);
+    CHECK(children[1]->state().frame == start + 2);
+    root->pool()->close_many(children);
+    CHECK(root->step(1).frame == start + 1);
+    CHECK_FALSE(root->pool()->broken());
 }
