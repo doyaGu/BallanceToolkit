@@ -176,16 +176,14 @@ void Seeker::by_itself(SeekNode* parent, SeekNode* node) {
     }
 }
 
-bool Seeker::arrived(const btk::runtime::State& state) const {
-    if (target_) return (rewards_.mask(state).hit & target_) != 0;
-    if (objective_.has_value() && objective_reached(*objective_, state)) return true;
-    if (state.finished) {
-        return objective_.has_value() || base_->ball_allowed_at_goal(state.ball);
+bool Seeker::arrived(const btk::runtime::State& state, const RewardMask* collected) const {
+    if (target_) {
+        const auto hit = collected ? collected->hit : rewards_.mask(state).hit;
+        return (hit & target_) != 0;
     }
-    if (state.checkpoints > root_->state.checkpoints) {
-        return objective_.has_value() || base_->ball_allowed_at_goal(state.ball);
-    }
-    return false;
+    if (objective_ && objective_reached(*objective_, state)) return true;
+    return (state.finished || state.checkpoints > root_->state.checkpoints) &&
+           (objective_ || base_->ball_allowed_at_goal(state.ball));
 }
 
 SeekNode* Seeker::end_attempt(
@@ -227,7 +225,7 @@ SeekNode* Seeker::end_attempt(
 
     SeekNode* node = make_node(parent, attempt.label, attempt.commands, state, attempt.sim);
     by_itself(parent, node);
-    node->done = arrived(state);
+    node->done = arrived(state, &node->key.collected);
 
     if (objective_.has_value() && std::holds_alternative<LowerStack>(*objective_) &&
         !node->done && state.bodies().has_value()) {
@@ -308,7 +306,7 @@ bool Seeker::hopeless(SeekNode* node) {
         auto floor = score_floor_;
         if (racing_ && best_ && !target_) floor = require_energy(best_->state).score();
         if (!floor) return false;
-        const auto bound = rewards_.upper(node->state, root_->state.checkpoints + 1);
+        const auto bound = rewards_.upper(node->state, root_->state.checkpoints + 1, node->key.collected);
         if (!bound || *bound >= *floor) return false;
         ++pruned_;
         return true;
@@ -519,7 +517,7 @@ SeekNode* Seeker::end_race(
     }
     SeekNode* node = make_node(attempt.parent, attempt.label, attempt.commands, state, attempt.sim);
     learn(node->key == attempt.parent->key ? kStallBlame : 0.0);
-    if (arrived(state)) {
+    if (arrived(state, &node->key.collected)) {
         node->done = true;
         if (goal_pool_ > 1) {
             if (better_run(mode_, state, best_->state)) best_ = node;

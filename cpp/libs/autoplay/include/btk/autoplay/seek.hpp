@@ -392,7 +392,7 @@ private:
     bool fit_guide(SeekNode* node);
 
     StateKey make_cell(const btk::runtime::State& state);
-    SpotStateKey make_spot(const btk::runtime::State& state);
+    static SpotStateKey make_spot(const SeekNode& node);
     std::vector<std::pair<int, int8_t>> compute_phase(const btk::runtime::State& state) const;
     double aligned_speed(const btk::runtime::State& state, Guide& g) const;
     bool dynamic_zone(const btk::runtime::State& state, Guide& g) const;
@@ -480,7 +480,7 @@ private:
     bool root_doomed() const;
     SeekNode* commit_slot(ParentSlot& slot);
     SeekNode* seek_pipelined(int budget);
-    bool arrived(const btk::runtime::State& state) const;
+    bool arrived(const btk::runtime::State& state, const RewardMask* collected = nullptr) const;
     std::vector<std::pair<std::string, std::string>> shorten_guided_modes(
         const btk::runtime::State& state,
         double cells,

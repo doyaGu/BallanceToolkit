@@ -13,6 +13,13 @@ inline uint64_t hash_mix(uint64_t h, uint64_t v) noexcept {
     return h;
 }
 
+uint64_t hash_rewards(uint64_t h, const RewardMask& collected) noexcept {
+    if (!collected.hit) return h;
+    h = hash_mix(h, collected.hit);
+    for (auto plane : collected.pieces) h = hash_mix(h, plane);
+    return h;
+}
+
 // Match random.Random(integer) for the seeker's positive 32-bit seeds.
 // std::mt19937 provides the twist/temper steps, but its integer seeding and
 // uniform distributions consume a different stream from the legacy solver.
@@ -104,11 +111,7 @@ void MovedSet::finalize() {
 }
 
 std::size_t StateKeyHash::operator()(const StateKey& k) const noexcept {
-    uint64_t h = k.moved.hash;
-    if (k.collected.hit) {
-        h = hash_mix(h, k.collected.hit);
-        for (auto plane : k.collected.pieces) h = hash_mix(h, plane);
-    }
+    uint64_t h = hash_rewards(k.moved.hash, k.collected);
     h = hash_mix(h, static_cast<uint64_t>(static_cast<uint32_t>(k.cx)));
     h = hash_mix(h, static_cast<uint64_t>(static_cast<uint32_t>(k.cy)));
     h = hash_mix(h, static_cast<uint64_t>(static_cast<uint32_t>(k.cz)));
@@ -121,11 +124,7 @@ std::size_t StateKeyHash::operator()(const StateKey& k) const noexcept {
 }
 
 std::size_t SpotStateKeyHash::operator()(const SpotStateKey& k) const noexcept {
-    uint64_t h = k.moved.hash;
-    if (k.collected.hit) {
-        h = hash_mix(h, k.collected.hit);
-        for (auto plane : k.collected.pieces) h = hash_mix(h, plane);
-    }
+    uint64_t h = hash_rewards(k.moved.hash, k.collected);
     h = hash_mix(h, static_cast<uint64_t>(static_cast<uint32_t>(k.sx)));
     h = hash_mix(h, static_cast<uint64_t>(static_cast<uint32_t>(k.sy)));
     h = hash_mix(h, static_cast<uint64_t>(static_cast<uint32_t>(k.sz)));
@@ -729,14 +728,15 @@ StateKey Seeker::make_cell(const btk::runtime::State& state) {
     return k;
 }
 
-SpotStateKey Seeker::make_spot(const btk::runtime::State& state) {
+SpotStateKey Seeker::make_spot(const SeekNode& node) {
+    const auto& at = node.state.at;
     SpotStateKey k;
-    k.sx = static_cast<int32_t>(std::floor(state.at.x / kSpotXZ));
-    k.sy = static_cast<int32_t>(std::floor(state.at.y / kSpotY));
-    k.sz = static_cast<int32_t>(std::floor(state.at.z / kSpotXZ));
-    k.ball_idx = static_cast<int8_t>(ball_to_lex(state.ball));
-    if (mode_ == TasMode::hr) k.collected = rewards_.mask(state);
-    k.moved = moved(state);
+    k.sx = static_cast<int32_t>(std::floor(at.x / kSpotXZ));
+    k.sy = static_cast<int32_t>(std::floor(at.y / kSpotY));
+    k.sz = static_cast<int32_t>(std::floor(at.z / kSpotXZ));
+    k.ball_idx = node.key.ball_idx;
+    k.collected = node.key.collected;
+    k.moved = node.key.moved;
     return k;
 }
 

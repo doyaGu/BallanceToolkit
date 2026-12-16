@@ -7,6 +7,7 @@
 #include "btk/autoplay/modules.hpp"
 #include "btk/autoplay/pool.hpp"
 #include "btk/autoplay/regions.hpp"
+#include "btk/autoplay/rewards.hpp"
 #include "btk/autoplay/seek.hpp"
 #include "btk/autoplay/seek_objectives.hpp"
 #include "btk/autoplay/space.hpp"
@@ -31,7 +32,6 @@
 
 namespace btk::autoplay {
 
-// Solver constants (matching ballance/autoplay/solve.py)
 inline constexpr int kSwapFrames = 100;
 inline constexpr int kStopFrames = 150;
 inline constexpr int kRaceTries = 1500;
@@ -220,10 +220,11 @@ private:
         Fn&& search,
         std::optional<int> probe_tries = std::nullopt);
 
+    struct RewardBudget;
     const RewardPlan& rewards();
     std::unique_ptr<Attempt> collect_sector(int sector, const std::shared_ptr<PoolSim>& sim, int tries, int seeds);
     std::unique_ptr<Attempt> follow_rewards(int sector, const std::shared_ptr<PoolSim>& sim,
-        const std::vector<Reward>& route, int tries, std::optional<int64_t> floor, int& spent, int& pruned);
+        const std::vector<Reward>& route, RewardBudget& budget, std::optional<int64_t> floor);
     std::optional<RewardPlan> reward_plan_;
     std::unique_ptr<Attempt> run_sector_attempt(
         int sector,

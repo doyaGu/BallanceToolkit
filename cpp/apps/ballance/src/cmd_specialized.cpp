@@ -96,7 +96,6 @@ std::vector<std::string> read_route_ctl_body(
     return {lines.begin() + static_cast<std::ptrdiff_t>(opening_len), lines.end() - 1};
 }
 
-// 1. seek — full port of scripts/ballance_seek_level.py
 int cmd_seek(const std::vector<std::string>& raw) {
     auto args = parse_args(
         raw,
@@ -406,7 +405,6 @@ int cmd_seek(const std::vector<std::string>& raw) {
     return replay_ok ? 0 : 1;
 }
 
-// 2. autopilot — full port of scripts/ballance_autoplay.py
 int cmd_autopilot(const std::vector<std::string>& raw) {
     auto args = parse_args(raw, {"--json"}, {{"-o", "--out"}});
     const auto game = resolve_game(args);
@@ -445,7 +443,6 @@ int cmd_autopilot(const std::vector<std::string>& raw) {
     return 0;
 }
 
-// 3. explore — full port of scripts/ballance_explore_level.py
 int cmd_explore(const std::vector<std::string>& raw) {
     auto args = parse_args(raw, {"--json"}, {{"-w", "--workers"}});
     const auto game = resolve_game(args);
@@ -493,7 +490,6 @@ int cmd_explore(const std::vector<std::string>& raw) {
     return passed.size() == results.size() ? 0 : 1;
 }
 
-// 4. learn — full native port of scripts/ballance_learn_level.py (zero PyTorch dependency)
 int cmd_learn(const std::vector<std::string>& raw) {
     auto args = parse_args(raw, {"--json"}, {{"-w", "--workers"}});
     const auto game = resolve_game(args);
@@ -545,7 +541,6 @@ int cmd_learn(const std::vector<std::string>& raw) {
     return 0;
 }
 
-// 5. view — full port of scripts/ballance_map_view.py
 int cmd_view(const std::vector<std::string>& raw) {
     auto args = parse_args(raw, {"--json"}, {{"-o", "--out"}});
     const auto game = resolve_game(args);
@@ -638,7 +633,6 @@ int cmd_view(const std::vector<std::string>& raw) {
     return 0;
 }
 
-// 6. verify-scenarios — full port of scripts/ballance_verify_scenarios.py
 int cmd_verify_scenarios(const std::vector<std::string>& raw) {
     auto args = parse_args(raw, {"--json"}, {{"-o", "--out"}});
     const std::filesystem::path source_dir = args.require_positional(0, "source_dir");
@@ -661,7 +655,6 @@ int cmd_verify_scenarios(const std::vector<std::string>& raw) {
     return rep.status == "passed" ? 0 : 1;
 }
 
-// 7. verify-shortcuts — full port of scripts/ballance_verify_shortcuts.py
 int cmd_verify_shortcuts(const std::vector<std::string>& raw) {
     auto args = parse_args(raw, {"--json"}, {{"-o", "--out"}});
     const std::filesystem::path source_dir = args.require_positional(0, "source_dir");
@@ -683,7 +676,6 @@ int cmd_verify_shortcuts(const std::vector<std::string>& raw) {
     return rep.status == "passed" ? 0 : 1;
 }
 
-// 8. verify-native-motion — full port of scripts/ballance_verify_native_motion.py
 int cmd_verify_native_motion(const std::vector<std::string>& raw) {
     auto args = parse_args(raw, {"--recovery", "--json"}, {{"-o", "--out"}});
     const auto game = resolve_game(args);
@@ -713,7 +705,6 @@ int cmd_verify_native_motion(const std::vector<std::string>& raw) {
     return rep.status == "passed" ? 0 : 1;
 }
 
-// 9. verify-pool-search — full port of scripts/ballance_verify_pool_search.py
 int cmd_verify_pool_search(const std::vector<std::string>& raw) {
     auto args = parse_args(raw, {"--json"}, {{"-o", "--out"}, {"--output", "--out"}});
     const auto game = resolve_game(args);

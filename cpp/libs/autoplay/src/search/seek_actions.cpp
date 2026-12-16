@@ -736,8 +736,7 @@ std::vector<Seeker::OptionRec> Seeker::options(SeekNode* node) {
     int turn = node->rounds;
     guide_ = node->guide;
     std::vector<OptionRec> found;
-    // Propose short collection detours. Only the simulated Energy change
-    // counts: a marker may already be collected or on another floor.
+    // Old hosts lack hit observations. Keep their proximity-based detours.
     if (node->rounds == 0 && !rewards_.items.empty()) {
         for (const auto& reward : rewards_.items) {
             if ((target_ && reward.bit != target_) || (node->key.collected.hit & reward.bit)) continue;
@@ -749,9 +748,8 @@ std::vector<Seeker::OptionRec> Seeker::options(SeekNode* node) {
         }
     }
 
-
     if (!racing_) {
-        const auto spot = make_spot(state);
+        const auto spot = make_spot(*node);
         const int sp_count = spots_[spot];
         turn += sp_count / kSpotTurns;
         spots_[spot] = sp_count + 1;

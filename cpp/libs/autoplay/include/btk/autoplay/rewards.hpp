@@ -32,7 +32,10 @@ struct RewardPlan {
     static RewardPlan from_scene(const std::vector<btk::extract::SceneObject>& scene);
     RewardMask mask(const runtime::State& state) const;
     // Optimistic Energy at the next checkpoint, excluding the constant level bonus.
-    std::optional<int64_t> upper(const runtime::State& state, int sector) const;
+    std::optional<int64_t> upper(const runtime::State& state, int sector, const RewardMask& got) const;
+    std::optional<int64_t> upper(const runtime::State& state, int sector) const {
+        return upper(state, sector, mask(state));
+    }
     std::vector<Reward> order(int sector, const runtime::State& start, btk::core::Vec3d exit) const;
 };
 

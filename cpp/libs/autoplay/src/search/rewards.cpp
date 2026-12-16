@@ -4,12 +4,31 @@
 #include <charconv>
 #include <cmath>
 #include <limits>
+#include <string_view>
 
 namespace btk::autoplay {
 
 using btk::core::Vec3d;
 
 namespace {
+constexpr int kPointValue = 100;
+constexpr int kPieceValue = 20;
+constexpr int kPiecesPerPoint = 6;
+constexpr auto kMaskBits = std::numeric_limits<uint64_t>::digits;
+
+int reward_sector(const btk::extract::SceneObject& obj) {
+    constexpr std::string_view prefix = "Sector_";
+    int sector = 0;
+    for (const auto& group : obj.groups) {
+        if (!group.starts_with(prefix)) continue;
+        if (sector != 0) return 0; // Ambiguous membership disables pruning.
+        const auto end = group.data() + group.size();
+        const auto result = std::from_chars(group.data() + prefix.size(), end, sector);
+        if (result.ec != std::errc{} || result.ptr != end || sector <= 0) return 0;
+    }
+    return sector;
+}
+
 double distance(Vec3d a, Vec3d b) {
     return std::hypot(a.x - b.x, a.y - b.y, a.z - b.z);
 }
@@ -20,17 +39,9 @@ RewardPlan RewardPlan::from_scene(const std::vector<btk::extract::SceneObject>& 
     for (const auto& obj : scene) {
         const bool life = obj.name.starts_with("P_Extra_Life");
         if (!life && !obj.name.starts_with("P_Extra_Point")) continue;
-        int sector = 0;
-        for (const auto& group : obj.groups) {
-            if (!group.starts_with("Sector_")) continue;
-            if (sector != 0) plan.complete = false;
-            const auto end = group.data() + group.size();
-            const auto result = std::from_chars(group.data() + 7, end, sector);
-            if (result.ec != std::errc{} || result.ptr != end) sector = 0;
-            if (sector <= 0) plan.complete = false;
-        }
-        if (sector <= 0 || plan.items.size() >= 64) plan.complete = false;
-        const auto bit = plan.items.size() < 64 ? uint64_t{1} << plan.items.size() : 0;
+        const int sector = reward_sector(obj);
+        const auto bit = plan.items.size() < kMaskBits ? uint64_t{1} << plan.items.size() : 0;
+        if (!sector || !bit) plan.complete = false;
         plan.items.push_back({obj.at, sector, life, bit});
     }
     return plan;
@@ -55,21 +66,21 @@ RewardMask RewardPlan::mask(const runtime::State& state) const {
     return result;
 }
 
-std::optional<int64_t> RewardPlan::upper(const runtime::State& state, int sector) const {
-    if (!state.energy || state.deaths || state.checkpoints != sector - 1) return std::nullopt;
-    const auto got = mask(state);
-    if (!got.valid) return std::nullopt;
+std::optional<int64_t> RewardPlan::upper(
+    const runtime::State& state, int sector, const RewardMask& got) const {
+    if (!got.valid || !state.pickups || !state.energy || state.deaths || state.checkpoints != sector - 1)
+        return std::nullopt;
     // A sector stops at checkpoint activation. Assume free movement and
     // every outstanding follower paid out, even if already out of reach.
     // A single Pieces message may cover simultaneous payments, so this can
     // overestimate remaining income. Never infer the actual score from hits.
     auto score = state.energy->score();
     for (const auto& r : items) {
-        if (r.sector != sector) continue;
-        if (!(got.hit & r.bit)) score += r.life ? state.energy->life_bonus : 220;
+        if (r.sector != sector || (got.hit & r.bit)) continue;
+        score += r.life ? state.energy->life_bonus : kPointValue + kPieceValue * kPiecesPerPoint;
     }
     for (const auto& hit : *state.pickups)
-        if (!hit.life) score += 20 * (6 - hit.pieces);
+        if (!hit.life) score += kPieceValue * (kPiecesPerPoint - hit.pieces);
     return score;
 }
 

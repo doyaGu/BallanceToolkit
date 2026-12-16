@@ -59,7 +59,7 @@ SeekNode* Seeker::drive_first(int budget, int max_rounds, SeekNode* start) {
     for (int round = 0; round < max_rounds; ++round) {
         if (budget - tries < 4 || !cur->sim) break;
         const auto& st = cur->state;
-        if (arrived(st)) return cur;
+        if (arrived(st, &cur->key.collected)) return cur;
         if (st.ball.empty()) break;
         guide_ = cur->guide;
         const double cur_rem = cur->left;
@@ -141,7 +141,7 @@ SeekNode* Seeker::drive_first(int budget, int max_rounds, SeekNode* start) {
             break;
         }
         SeekNode* new_node = make_node(cur, "drive", std::move(cmds), nst, child);
-        if (winner_arrived || arrived(nst)) {
+        if (winner_arrived || arrived(nst, &new_node->key.collected)) {
             new_node->done = true;
             nodes_[new_node->key] = new_node;
             return new_node;
