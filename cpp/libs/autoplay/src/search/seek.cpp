@@ -152,7 +152,7 @@ SeekNode* Seeker::drive_first(int budget, int max_rounds, SeekNode* start) {
             break;
         }
         auto oit = nodes_.find(new_node->key);
-        if (oit != nodes_.end() && oit->second->state.frame <= new_node->state.frame) {
+        if (oit != nodes_.end() && !better_run(mode_, new_node->state, oit->second->state)) {
             new_node->sim.reset();
             child->close();
             break;
@@ -185,7 +185,7 @@ SeekNode* Seeker::commit_slot(ParentSlot& slot) {
         SeekNode* child = end_attempt(attempt, &discarded);
         if (child != nullptr) {
             push_node(child);
-            if (child->done && (!reached || child->state.frame < reached->state.frame)) {
+            if (child->done && (!reached || better_run(mode_, child->state, reached->state))) {
                 reached = child;
             } else if (!reached && seed_ == 1 && !objective_.has_value() && !racing_ &&
                        drive_triggers_ < kDriveFirstMaxTriggers && child->sim &&
@@ -640,7 +640,7 @@ SeekNode* Seeker::seek(int budget, Observer* observer) {
             if (observer) observer->merged(node);
             if (node != nullptr) {
                 push_node(node);
-                if (node->done && (!reached || node->state.frame < reached->state.frame)) {
+                if (node->done && (!reached || better_run(mode_, node->state, reached->state))) {
                     reached = node;
                 }
             }

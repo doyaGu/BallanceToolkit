@@ -18,6 +18,7 @@ class Nmo {
 public:
     // Transport selected for branching control sessions only.
     bool fork_control = false;
+    bool observe_energy = false; // Request the gameplay clock and score in control replies.
 
     explicit Nmo(
         const std::optional<std::string>& executable = std::nullopt,

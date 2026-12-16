@@ -266,6 +266,8 @@ SeekNode* Seeker::end_attempt(
         keeps = false;
     } else if (holder->done != node->done) {
         keeps = holder->done;
+    } else if (mode_ == TasMode::hr && require_energy(state).score() != require_energy(holder->state).score()) {
+        keeps = better_run(mode_, holder->state, state);
     } else if (node->key.is_fast_slot() && holder != root_ &&
                node->aligned > holder->aligned + kSpeedBetter &&
                state.frame <= holder->state.frame + kFastFrameMargin) {
@@ -294,6 +296,10 @@ SeekNode* Seeker::end_attempt(
 }
 
 bool Seeker::hopeless(SeekNode* node) {
+    // The fastest arrival cannot bound future pickup rewards or paused time.
+    if (mode_ == TasMode::hr) return false;
+    if (mode_ == TasMode::sr)
+        return goal_pool_ == 1 && require_energy(node->state).elapsed_ms >= require_energy(best_->state).elapsed_ms;
     Guide& g = node->guide ? *node->guide : *guide_;
     const double dist = g.min_distance(node->state.at);
     const double least = dist / kRaceFastest;
@@ -301,7 +307,9 @@ bool Seeker::hopeless(SeekNode* node) {
     return static_cast<double>(node->state.frame) + least >= static_cast<double>(best_->state.frame) + slack;
 }
 
-bool Seeker::race_beats(const SeekNode* node, const SeekNode* holder) noexcept {
+bool Seeker::race_beats(const SeekNode* node, const SeekNode* holder) const {
+    if (mode_ == TasMode::hr && require_energy(node->state).score() != require_energy(holder->state).score())
+        return better_run(mode_, node->state, holder->state);
     const int f_new = node->state.frame, f_old = holder->state.frame;
     if (f_new < f_old - kRaceFrameDominate) return true;
     if (f_new < f_old - kRaceBetter && node->aligned >= holder->aligned - kRaceSpeedBetter) return true;
@@ -315,6 +323,18 @@ void Seeker::record_arrival(SeekNode* node, std::vector<std::shared_ptr<PoolSim>
         if (discard) discard->push_back(std::move(sim));
         else { sim->close(); sim.reset(); }
     };
+    if (mode_ != TasMode::frames) {
+        if (std::find(arrivals_.begin(), arrivals_.end(), node) == arrivals_.end()) arrivals_.push_back(node);
+        std::stable_sort(arrivals_.begin(), arrivals_.end(), [this](auto* a, auto* b) {
+            return better_run(mode_, a->state, b->state);
+        });
+        if (arrivals_.size() > static_cast<std::size_t>(goal_pool_)) {
+            auto* last = arrivals_.back();
+            arrivals_.pop_back();
+            if (last != best_) drop_sim(last->sim);
+        }
+        return;
+    }
     const int limit = best_->state.frame + kExitFrameMargin;
     const std::size_t cap = static_cast<std::size_t>(std::max(goal_pool_ * 2, 6));
     std::vector<SeekNode*> kept;
@@ -402,6 +422,13 @@ std::vector<SeekNode*> Seeker::select_exits(
         pool.insert(pool.begin(), best_);
     }
     if (pool.empty() || count <= 0) return {};
+    if (mode_ != TasMode::frames) {
+        std::stable_sort(pool.begin(), pool.end(), [this](auto* a, auto* b) {
+            return better_run(mode_, a->state, b->state);
+        });
+        if (pool.size() > static_cast<std::size_t>(count)) pool.resize(count);
+        return pool;
+    }
     if (count == 1) {
         return {*std::min_element(pool.begin(), pool.end(), [](const SeekNode* a, const SeekNode* b) {
             return a->state.frame < b->state.frame;
@@ -480,9 +507,9 @@ SeekNode* Seeker::end_race(
     if (arrived(state)) {
         node->done = true;
         if (goal_pool_ > 1) {
-            if (state.frame < best_->state.frame) best_ = node;
+            if (better_run(mode_, state, best_->state)) best_ = node;
             record_arrival(node, discard);
-        } else if (state.frame < best_->state.frame) {
+        } else if (better_run(mode_, state, best_->state)) {
             if (best_->sim) {
                 auto it = nodes_.find(best_->key);
                 if (it == nodes_.end() || it->second != best_) drop_sim(best_->sim);
@@ -496,7 +523,7 @@ SeekNode* Seeker::end_race(
     }
     auto hit = nodes_.find(node->key);
     SeekNode* holder = (hit != nodes_.end()) ? hit->second : nullptr;
-    if (hopeless(node) || (holder != nullptr && (holder == root_ || !race_beats(node, holder)))) {
+    if (hopeless(node) || (holder && (holder == root_ || !race_beats(node, holder)))) {
         node->sim.reset();
         drop_sim(attempt.sim);
         return nullptr;

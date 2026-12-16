@@ -100,6 +100,7 @@ struct SolverConfig {
     std::optional<int> at_once;
     std::optional<bool> pipeline;
     int sector_beam = 1;
+    TasMode mode = TasMode::frames;
 };
 
 struct SolveOptions {
@@ -485,6 +486,7 @@ private:
     int turn_ = kDefaultTurn;
     int at_once_ = kDefaultAtOnce;
     bool pipeline_ = false;
+    TasMode mode_;
     int sector_beam_ = 1;
     std::shared_ptr<Book> book_;
 

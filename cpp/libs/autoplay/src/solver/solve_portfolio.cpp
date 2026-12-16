@@ -84,6 +84,13 @@ std::unique_ptr<Seeker> Solver::make_seeker(
     cfg.root_sim = sim;
     cfg.log = log_;
     cfg.seed = n + 1;
+    cfg.mode = mode_;
+    if (mode_ == TasMode::hr && !objective) {
+        for (const auto& [name, pos] : ground().marks) {
+            if (name.starts_with("P_Extra_Point") || name.starts_with("P_Extra_Life"))
+                cfg.pickups.push_back(pos);
+        }
+    }
     cfg.bodies = there.bodies();
     cfg.turns = there.turns();
     cfg.greed = kGreeds[static_cast<std::size_t>(n) % kGreeds.size()];

@@ -136,6 +136,8 @@ Seeker::Seeker(SeekerConfig cfg)
       log_(std::move(cfg.log)),
       seed_(cfg.seed),
       rng_(search_rng(cfg.seed)),
+      mode_(cfg.mode),
+      pickups_(std::move(cfg.pickups)),
       greed_(cfg.greed),
       turn_(cfg.turn),
       at_once_(cfg.at_once),
@@ -867,7 +869,12 @@ void Seeker::ask(SeekNode* node) {
 }
 
 double Seeker::worth(const SeekNode* node) const noexcept {
-    const double so_far = static_cast<double>(node->state.frame - root_->state.frame);
+    double so_far = static_cast<double>(node->state.frame - root_->state.frame);
+    if (mode_ == TasMode::hr && node->state.energy && root_->state.energy) {
+        // Reward gains, but cap the queue bias so a detour cannot starve progress.
+        const auto gain = node->state.energy->score() - root_->state.energy->score();
+        so_far -= std::clamp(static_cast<double>(gain), 0.0, 440.0);
+    }
     if (racing_) {
         return so_far + kRacePace * (greed_ / kDefaultGreed) * node->left +
                kRaceAgain * static_cast<double>(node->rounds);

@@ -28,6 +28,7 @@ Solution Solver::solve(const SolveOptions& opts) {
     const int beam_width = std::max(1, opts.sector_beam.value_or(sector_beam_));
     const std::string ball = start_ball();
     auto sim = start_sim(opts.first, ball);
+    if (mode_ != TasMode::frames) require_energy(sim->state());
     sol.opening = sim->opening();
     sol.frame = sim->state().frame;
     sol.final_state = sim->state();
@@ -107,12 +108,12 @@ Solution Solver::solve_sector_beam(
 
             std::optional<SectorCandidate> cur_backup;
             if (!is_last && !frontier.empty()) {
-                auto fastest = std::min_element(frontier.begin(), frontier.end(),
-                    [](const SectorCandidate& a, const SectorCandidate& b) { return a.frame < b.frame; });
-                if (fastest->sim) {
+                auto preferred = std::min_element(frontier.begin(), frontier.end(),
+                    [this](const auto& a, const auto& b) { return better_run(mode_, a.final_state, b.final_state); });
+                if (preferred->sim) {
                     cur_backup = SectorCandidate{
-                        fastest->legs, fastest->sim->fork(),
-                        fastest->frame, fastest->finished, fastest->final_state,
+                        preferred->legs, preferred->sim->fork(),
+                        preferred->frame, preferred->finished, preferred->final_state,
                     };
                 }
             }
@@ -123,12 +124,12 @@ Solution Solver::solve_sector_beam(
 
             for (std::size_t ei = 0; ei < frontier.size(); ++ei) {
                 auto& entry = frontier[ei];
-                if (!opts.race && is_last && !next_frontier.empty()) {
+                if (mode_ == TasMode::frames && !opts.race && is_last && !next_frontier.empty()) {
                     entry.close();
                     continue;
                 }
                 const bool at_cp = !entry.legs.empty() && entry.legs.back().sector == sector - 1;
-                if (!opts.race && !next_frontier.empty() && !entry.final_state.ball.empty()) {
+                if (mode_ == TasMode::frames && !opts.race && !next_frontier.empty() && !entry.final_state.ball.empty()) {
                     bool dup = false;
                     for (const auto& c : next_frontier) {
                         if (c.final_state.ball == entry.final_state.ball) { dup = true; break; }
@@ -181,7 +182,7 @@ Solution Solver::solve_sector_beam(
                 solution.missed.push_back(sector);
                 if (!opts.on || is_last) break;
                 auto best_prev = std::min_element(frontier.begin(), frontier.end(),
-                    [](const SectorCandidate& a, const SectorCandidate& b) { return a.frame < b.frame; });
+                    [this](const auto& a, const auto& b) { return better_run(mode_, a.final_state, b.final_state); });
                 const std::string held = best_prev->final_state.ball.empty() ? ball : best_prev->final_state.ball;
                 auto prev_legs = best_prev->legs;
                 for (auto& c : frontier) c.close();
@@ -201,7 +202,7 @@ Solution Solver::solve_sector_beam(
                     }
                 }
             }
-            frontier = select_sector_frontier(next_frontier, keep_k, ndir, ball_rank);
+            frontier = select_sector_frontier(next_frontier, keep_k, ndir, ball_rank, mode_);
             next_frontier.clear();
 
             if (cur_backup.has_value()) {
@@ -232,7 +233,7 @@ Solution Solver::solve_sector_beam(
         }
         if (!frontier.empty()) {
             auto winner = std::min_element(frontier.begin(), frontier.end(),
-                [](const SectorCandidate& a, const SectorCandidate& b) { return a.frame < b.frame; });
+                [this](const auto& a, const auto& b) { return better_run(mode_, a.final_state, b.final_state); });
             solution.legs = winner->legs;
             solution.finished = winner->finished;
             solution.frame = winner->frame;

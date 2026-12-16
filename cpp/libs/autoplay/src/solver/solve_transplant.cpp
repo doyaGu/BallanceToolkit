@@ -143,7 +143,8 @@ std::vector<std::pair<Leg, std::shared_ptr<PoolSim>>> Solver::transplant_leg_can
         return st.velocity.x * next_dir->first + st.velocity.z * next_dir->second;
     };
     std::sort(winners.begin(), winners.end(), [&](const Winner& a, const Winner& b) {
-        if (a.frame != b.frame) return a.frame < b.frame;
+        if (better_run(mode_, a.st, b.st)) return true;
+        if (better_run(mode_, b.st, a.st)) return false;
         return proj(a.st) > proj(b.st);
     });
     std::vector<std::size_t> chosen{0};
@@ -153,7 +154,7 @@ std::vector<std::pair<Leg, std::shared_ptr<PoolSim>>> Solver::transplant_leg_can
         std::sort(rest.begin(), rest.end(), [&](std::size_t a, std::size_t b) {
             const double pa = proj(winners[a].st), pb = proj(winners[b].st);
             if (pa != pb) return pa > pb;
-            return winners[a].frame < winners[b].frame;
+            return better_run(mode_, winners[a].st, winners[b].st);
         });
         for (std::size_t idx : rest) {
             if (static_cast<int>(chosen.size()) >= keep_k) break;

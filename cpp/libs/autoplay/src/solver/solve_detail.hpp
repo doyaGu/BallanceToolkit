@@ -25,7 +25,8 @@ std::vector<SectorCandidate> select_sector_frontier(
     std::vector<SectorCandidate>& candidates,
     int width,
     const std::optional<std::pair<double, double>>& next_dir = std::nullopt,
-    const std::array<TransitionCost, 3>* ball_rank = nullptr);
+    const std::array<TransitionCost, 3>* ball_rank = nullptr,
+    TasMode mode = TasMode::frames);
 
 std::string split_module_prefix(std::string_view part_name);
 

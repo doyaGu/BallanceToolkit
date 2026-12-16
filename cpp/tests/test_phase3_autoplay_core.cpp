@@ -11,6 +11,7 @@
 #include "btk/autoplay/space.hpp"
 #include "btk/autoplay/steer.hpp"
 #include "btk/autoplay/terrain.hpp"
+#include "btk/autoplay/tas.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -333,6 +334,30 @@ TEST_CASE("Guarded rail steering follows either high side only while continuous"
     }
 }
 
+TEST_CASE("SR ranks the active clock and HR includes remaining lives", "[phase3][autoplay][tas]") {
+    using namespace btk::autoplay;
+    using btk::runtime::read_state;
+    const auto slow = read_state(std::string_view{R"({"frame":500,"gameplay":{"energy":{
+        "points":1200,"lives":4,"life_bonus":200,"elapsed_ms":3000.25}}})"});
+    auto fast = slow;
+    fast.frame = 510;
+    fast.energy->elapsed_ms = 2900;
+    fast.energy->lives = 3;
+    fast.energy->points = 1399;
+    CHECK(slow.energy->score() == 2000);
+    CHECK(better_run(TasMode::frames, slow, fast));
+    CHECK(better_run(TasMode::sr, fast, slow));
+    CHECK(better_run(TasMode::hr, slow, fast));
+    ++fast.energy->points;
+    CHECK(better_run(TasMode::hr, fast, slow));
+    CHECK_FALSE(better_run(TasMode::hr, fast, fast));
+    const auto legacy = read_state(std::string_view{R"({"frame":400,"gameplay":{}})"});
+    CHECK(better_run(TasMode::frames, legacy, fast));
+    CHECK_THROWS(better_run(TasMode::hr, legacy, fast));
+    CHECK_THROWS(better_run(TasMode::sr, fast, legacy));
+    CHECK_THROWS(read_state(std::string_view{R"({"gameplay":{"energy":{"points":99}}})"}));
+}
+
 TEST_CASE("Checkpoint siblings retain independent replies through pruning", "[phase3][autoplay][tree]") {
     using namespace btk::autoplay;
     namespace fs = std::filesystem;
@@ -348,6 +373,27 @@ TEST_CASE("Checkpoint siblings retain independent replies through pruning", "[ph
         fs::path dir;
         ~Cleanup() { std::error_code ec; fs::remove_all(dir, ec); }
     } cleanup{work};
+    SECTION("Energy and TT clock follow the restored branch") {
+        if (!std::getenv("NMO_TEST_ENERGY")) return;
+        btk::core::Nmo nmo{std::string(cli)};
+        nmo.observe_energy = true;
+        auto root = PoolSim::start(nmo, game, level, work, 1, "Wood", 2);
+        const auto start = root->state().energy;
+        REQUIRE(start);
+        auto a = root->fork();
+        a->step(90, 0);
+        const auto later = a->state().energy;
+        REQUIRE(later);
+        CHECK(later->elapsed_ms > start->elapsed_ms);
+        CHECK(later->points < start->points);
+        auto b = root->fork();
+        b->step(90, 0);
+        CHECK(b->state().energy == later);
+        CHECK(root->state().energy == start);
+        a->close();
+        b->close();
+        root->close();
+    }
     SECTION("An abandoned worker job does not keep its parent alive") {
         auto root = PoolSim::start(btk::core::Nmo(std::string(cli)), game, level, work, 1, "Wood", 4);
         auto pool = root->pool();

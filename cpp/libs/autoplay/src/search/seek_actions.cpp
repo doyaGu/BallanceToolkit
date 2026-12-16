@@ -736,6 +736,17 @@ std::vector<Seeker::OptionRec> Seeker::options(SeekNode* node) {
     int turn = node->rounds;
     guide_ = node->guide;
     std::vector<OptionRec> found;
+    // Propose short collection detours. Only the simulated Energy change
+    // counts: a marker may already be collected or on another floor.
+    if (node->rounds == 0 && !pickups_.empty()) {
+        for (const auto& pos : pickups_) {
+            const double dist = std::hypot(pos.x - state.at.x, pos.z - state.at.z);
+            if (dist < 2.0 || dist > 24.0 || std::abs(pos.y - state.at.y) > 5.0) continue;
+            const auto target = fmt_2f(pos.x) + "," + fmt_2f(pos.z);
+            found.push_back(OptionRec{"collect " + target, {"steer 240 0 " + target}, 0.0, "", ""});
+        }
+    }
+
 
     if (!racing_) {
         const auto spot = make_spot(state);

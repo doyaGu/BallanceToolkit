@@ -263,7 +263,7 @@ std::vector<std::pair<Leg, std::shared_ptr<PoolSim>>> Solver::search_leg_many(
             return {};
         }
         if (failure_att) failure_att->close();
-        auto kept = select_sector_frontier(collected, keep_k, next_dir);
+        auto kept = select_sector_frontier(collected, keep_k, next_dir, nullptr, mode_);
         std::vector<std::pair<Leg, std::shared_ptr<PoolSim>>> out;
         for (auto& cand : kept) {
             out.emplace_back(std::move(cand.legs[0]), std::move(cand.sim));
@@ -316,8 +316,8 @@ std::vector<std::pair<Leg, SeekNode*>> Solver::make_legs(
         std::unordered_set<SeekNode*> keep_nodes(selected.begin(), selected.end());
         seeker.close(selected[0], keep_nodes);
     }
-    std::sort(selected.begin(), selected.end(), [](const SeekNode* a, const SeekNode* b) {
-        return a->state.frame < b->state.frame;
+    std::sort(selected.begin(), selected.end(), [this](const SeekNode* a, const SeekNode* b) {
+        return better_run(mode_, a->state, b->state);
     });
     attempt.goal = selected[0];
     attempt.extra_goals.assign(selected.begin() + 1, selected.end());
@@ -375,7 +375,7 @@ std::optional<std::pair<Leg, std::shared_ptr<PoolSim>>> Solver::search_leg(
                     "  try " + std::to_string(again + 1) + ": " + std::to_string(leg.frames) +
                     " frames (found: " + std::to_string(leg.found) + ", raced: " +
                     std::to_string(leg.raced) + "); " + std::to_string(leg.tries) + " tries");
-                if (!best_att || leg.frames < best_leg.frames) {
+                if (!best_att || better_run(mode_, att->goal->state, best_att->goal->state)) {
                     if (best_att) best_att->close();
                     best_att = std::move(att);
                     best_leg = std::move(leg);

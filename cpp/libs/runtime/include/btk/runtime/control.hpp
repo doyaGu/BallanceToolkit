@@ -31,6 +31,17 @@ struct BodyState {
 
 using BodyAxes = std::array<double, 9>;
 
+struct Energy {
+    double elapsed_ms;
+    int points;
+    int lives;
+    int life_bonus;
+
+    // The level bonus is constant for every route on the same map.
+    int64_t score() const noexcept { return points + int64_t{lives} * life_bonus; }
+    bool operator==(const Energy&) const = default;
+};
+
 struct State {
     int frame = 0;
     int deaths = 0;
@@ -43,6 +54,7 @@ struct State {
     std::optional<btk::core::Vec3d> grounded;
     std::optional<std::array<double, 4>> camera;
     int keys = 0;
+    std::optional<Energy> energy;
 
     // Raw JSON string for lazy bodies/turns decoding and fast non-ball identity hashing.
     std::optional<std::string> raw_bodies;

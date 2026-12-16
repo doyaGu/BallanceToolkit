@@ -5,6 +5,7 @@
 #include "btk/autoplay/pool.hpp"
 #include "btk/autoplay/seek_objectives.hpp"
 #include "btk/autoplay/steer.hpp"
+#include "btk/autoplay/tas.hpp"
 #include "btk/core/flat_map.hpp"
 #include "btk/core/types.hpp"
 #include "btk/extract/scene.hpp"
@@ -239,6 +240,8 @@ struct SeekerConfig {
     WaysCacheMap* ways_cache = nullptr;
     bool early_stop = false;
     int plateau_tries = 0;
+    TasMode mode = TasMode::frames;
+    std::vector<btk::core::Vec3d> pickups;
 };
 
 /// Steering and coast commands for an uninterrupted, straight guarded rail.
@@ -459,7 +462,7 @@ private:
     void by_itself(SeekNode* parent, SeekNode* node);
     bool hopeless(SeekNode* node);
     void record_arrival(SeekNode* node, std::vector<std::shared_ptr<PoolSim>>* discard);
-    static bool race_beats(const SeekNode* node, const SeekNode* holder) noexcept;
+    bool race_beats(const SeekNode* node, const SeekNode* holder) const;
     void record_crashed(SeekNode* node, int count = 1);
     bool check_stagnant();
     int log_progress(int next_log);
@@ -488,6 +491,8 @@ private:
     std::function<void(const std::string&)> log_;
     int seed_ = 1;
     std::mt19937 rng_;
+    TasMode mode_;
+    std::vector<btk::core::Vec3d> pickups_;
     double greed_ = kDefaultGreed;
     int turn_ = kDefaultTurn;
     int at_once_ = kDefaultAtOnce;

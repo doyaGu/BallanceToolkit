@@ -38,7 +38,18 @@ std::vector<SectorCandidate> select_sector_frontier(
     std::vector<SectorCandidate>& candidates,
     int width,
     const std::optional<std::pair<double, double>>& next_dir,
-    const std::array<TransitionCost, 3>* ball_rank) {
+    const std::array<TransitionCost, 3>* ball_rank,
+    TasMode mode) {
+    if (mode != TasMode::frames) {
+        std::stable_sort(candidates.begin(), candidates.end(), [mode](const auto& a, const auto& b) {
+            return better_run(mode, a.final_state, b.final_state);
+        });
+        while (static_cast<int>(candidates.size()) > width) {
+            candidates.back().close();
+            candidates.pop_back();
+        }
+        return std::move(candidates);
+    }
     std::vector<SectorExit> exits;
     exits.reserve(candidates.size());
     for (const auto& candidate : candidates) {

@@ -15,7 +15,7 @@ set(simulation_layers core runtime)
 
 set(search_sources
     explore level objectives seek seek_actions seek_objectives seek_race seek_state seek_tree)
-set(search_headers explore level objectives seek seek_objectives)
+set(search_headers explore level objectives seek seek_objectives tas)
 set(search_deps navigation simulation)
 set(search_layers core runtime extract)
 

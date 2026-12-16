@@ -163,6 +163,16 @@ State read_state(yyjson_val* doc) {
     st.deaths = static_cast<int>(btk::core::json_int(play, "deaths").value_or(0));
     st.checkpoints = static_cast<int>(btk::core::json_int(play, "checkpoints").value_or(0));
     st.finished = btk::core::json_bool(play, "finished").value_or(false);
+    if (auto* energy = yyjson_obj_get(play, "energy")) {
+        const auto clock = btk::core::json_num(energy, "elapsed_ms");
+        const auto points = btk::core::json_int(energy, "points");
+        const auto lives = btk::core::json_int(energy, "lives");
+        const auto bonus = btk::core::json_int(energy, "life_bonus");
+        const auto valid = [](auto v) { return v && *v >= INT32_MIN && *v <= INT32_MAX; };
+        if (!clock || !std::isfinite(*clock) || *clock < 0 || !valid(points) || !valid(lives) || !valid(bonus))
+            throw std::runtime_error("invalid gameplay.energy observation");
+        st.energy = Energy{*clock, static_cast<int>(*points), static_cast<int>(*lives), static_cast<int>(*bonus)};
+    }
     st.keys = static_cast<int>(btk::core::json_int(doc, "keys").value_or(0));
 
     if (ball && yyjson_is_obj(ball)) {
@@ -396,6 +406,10 @@ btk::core::PipeProcess launch_control(
     argv.push_back(abs_game.string());
     argv.push_back("--observe");
     argv.push_back("Ball_Wood");
+    if (nmo.observe_energy) {
+        argv.push_back("--observe-array");
+        argv.push_back("Energy");
+    }
     argv.push_back("--steer-object");
     argv.push_back("Ball_Wood,Ball_Stone,Ball_Paper");
     if (opts.trace.has_value()) {

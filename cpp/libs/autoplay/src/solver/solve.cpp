@@ -35,6 +35,7 @@ bool Solution::matches_replay(const btk::runtime::State& state) const noexcept {
     return state.frame == fs.frame &&
            state.deaths == fs.deaths &&
            state.checkpoints == fs.checkpoints &&
+           state.energy == fs.energy &&
            state.finished == fs.finished &&
            state.ball == fs.ball &&
            state.at == fs.at &&
@@ -111,6 +112,7 @@ Solver::Solver(SolverConfig cfg)
       turn_(cfg.turn.value_or(cfg.workers > 8 ? std::max(kDefaultTurn, cfg.workers / 2) : kDefaultTurn)),
       at_once_(cfg.at_once.value_or(cfg.workers > 8 ? std::max(kDefaultAtOnce, cfg.workers * 4) : kDefaultAtOnce)),
       pipeline_(cfg.pipeline.value_or(cfg.workers > 8)),
+      mode_(cfg.mode),
       sector_beam_(std::max(1, cfg.sector_beam)),
       book_(std::make_shared<Book>(cfg.book_path)) {}
 
