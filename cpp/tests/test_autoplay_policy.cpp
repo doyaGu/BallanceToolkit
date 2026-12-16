@@ -128,6 +128,36 @@ TEST_CASE("Beam selection prefers distinct parents before filling unused slots",
     CHECK(std::get<1>(picks[3]) == 3);
 }
 
+TEST_CASE("A two-slot beam follows diversity, similarity and fallback order", "[autoplay][policy]") {
+    std::vector<BeamChoice> options{
+        choice(0, 1, 10), choice(0, 1, 9.9, 10), choice(0, 2, 9.8, 3),
+        choice(1, 3, 9.9, 0.1), choice(1, 4, 6, 4),
+    };
+    auto second_key = [&] {
+        auto picks = pick_beam_candidates(options, 2);
+        REQUIRE(picks.size() == 2);
+        return std::get<1>(picks[1]);
+    };
+    CHECK(second_key() == 4);
+    options.back().score.primary = 5.9;
+    CHECK(second_key() == 2);
+    options.pop_back();
+    options[2].probe.at.x = 0;
+    CHECK(second_key() == 3);
+    options.resize(2);
+    CHECK(pick_beam_candidates(options, 2).size() == 1);
+}
+
+TEST_CASE("Tied alignment retains the prior score order at all beam widths", "[autoplay][policy]") {
+    std::vector<BeamChoice> options{choice(0, 1, 20), choice(0, 2, 0), choice(0, 3, 0.9)};
+    options[2].offset = 2;
+    for (int width : {2, 3}) {
+        auto picks = pick_beam_candidates(options, width);
+        REQUIRE(picks.size() >= 2);
+        CHECK(std::get<1>(picks[1]) == 3);
+    }
+}
+
 TEST_CASE("Single-parent beam weighs lateral offset after the best score", "[autoplay][policy]") {
     std::vector<BeamChoice> options{choice(0, 1, 10), choice(0, 2, 9), choice(0, 3, 8)};
     options[1].offset = 3;
