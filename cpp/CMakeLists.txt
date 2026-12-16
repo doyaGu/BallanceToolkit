@@ -45,6 +45,7 @@ add_subdirectory(libs/verify)
 
 add_subdirectory(apps/ballance)
 add_subdirectory(apps/parity)
+add_subdirectory(apps/bench_autoplay)
 
 if(BTK_BUILD_PYTHON_BINDINGS)
     add_subdirectory(bindings/python)
