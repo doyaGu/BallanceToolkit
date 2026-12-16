@@ -340,6 +340,73 @@ std::string fmt_num(double v) {
     return oss.str();
 }
 
+// Rays revisit the same columns for different launch heights and directions.
+// Preserve the terrain's column order and include walls in otherwise empty cells.
+class FlightGrid {
+public:
+    struct Column {
+        uint32_t layer = 0, span = 0; // One-based indexes. Zero means absent.
+    };
+
+    explicit FlightGrid(const Terrain& ground) : terrain_(ground) {
+        if (ground.cell_count() < 64) return;
+        Cell lo = unpack_cell(ground.layers.cell_keys.front()), hi = lo;
+        for (uint64_t key : ground.layers.cell_keys) {
+            const auto c = unpack_cell(key);
+            lo.i = std::min(lo.i, c.i);
+            lo.j = std::min(lo.j, c.j);
+            hi.i = std::max(hi.i, c.i);
+            hi.j = std::max(hi.j, c.j);
+        }
+        // Include the entire run-up and flight envelope in the table. Wide
+        // sparse maps keep using the original hash indexes.
+        constexpr int pad = std::max(kFlightRange, kRunUp);
+        static_assert(kCellSize == 1.0 && pad >= 2);
+        constexpr uint64_t max_cells = (8u << 20) / sizeof(Column);
+        left_ = int64_t{lo.i} - pad;
+        front_ = int64_t{lo.j} - pad;
+        const uint64_t width = hi.i - left_ + pad + 1;
+        const uint64_t height = hi.j - front_ + pad + 1;
+        if (width > max_cells / height) return;
+        stride_ = static_cast<std::size_t>(width);
+        cells_.resize(static_cast<std::size_t>(width * height));
+        auto fill = [&](const auto& keys, uint32_t Column::*slot) {
+            for (std::size_t k = 0; k < keys.size(); ++k) {
+                const Cell c = unpack_cell(keys[k]);
+                const auto x = static_cast<uint64_t>(c.i - left_);
+                const auto z = static_cast<uint64_t>(c.j - front_);
+                if (x < width && z < height)
+                    cells_[z * stride_ + x].*slot = static_cast<uint32_t>(k + 1);
+            }
+        };
+        fill(ground.layers.cell_keys, &Column::layer);
+        fill(ground.spans.cell_keys, &Column::span);
+    }
+
+    Column column(int32_t i, int32_t j) const noexcept {
+        if (stride_) {
+            const auto x = static_cast<std::size_t>(i - left_);
+            const auto z = static_cast<std::size_t>(j - front_);
+            return cells_[z * stride_ + x];
+        }
+        const auto key = pack_cell(i, j);
+        const auto* layer = terrain_.layers.index.find(key);
+        const auto* span = terrain_.spans.empty() ? nullptr : terrain_.spans.index.find(key);
+        return {layer ? *layer + 1 : 0, span ? *span + 1 : 0};
+    }
+
+    std::span<const double> layers(int32_t i, int32_t j) const noexcept {
+        const auto id = column(i, j).layer;
+        return id ? terrain_.layers.col_values(id - 1) : std::span<const double>{};
+    }
+
+private:
+    const Terrain& terrain_;
+    int64_t left_ = 0, front_ = 0;
+    std::size_t stride_ = 0;
+    std::vector<Column> cells_;
+};
+
 } // namespace
 
 std::string part_kind(std::string_view name) {
@@ -1309,9 +1376,10 @@ void Ways::build_near_flights(uint32_t beam_k) {
     }
 
     const std::size_t n_nodes = num_nodes();
-    const bool has_spans = !ground.spans.empty();
     constexpr double kInf = std::numeric_limits<double>::infinity();
     const double min_top_speed = std::min({kTopSpeedLex[0], kTopSpeedLex[1], kTopSpeedLex[2]});
+
+    const FlightGrid grid(ground);
 
     // Reusable per-ray arrays (zero heap allocations inside the loop!)
     std::array<double, kFlightRange> land_top{};
@@ -1328,26 +1396,23 @@ void Ways::build_near_flights(uint32_t beam_k) {
             const int32_t bi = static_cast<int32_t>(std::floor((px + 1.5 * dx) / kCellSize));
             const int32_t bj = static_cast<int32_t>(std::floor((pz + 1.5 * dz) / kCellSize));
             bool has_beside = false;
-            for (double hh : ground.layers_at(bi, bj)) {
+            for (double hh : grid.layers(bi, bj)) {
                 if (std::abs(hh - ph) <= kLevelTol) { has_beside = true; break; }
             }
             if (has_beside) continue;
             is_rim[nid] = 1;
 
-            // Quick forward scan: check if ANY ground cell exists at reach 2..kFlightRange
-            bool has_any_land = false;
-            std::array<const uint32_t*, kFlightRange> fwd_cols{};
-            std::array<int32_t, kFlightRange> fwd_ti{}, fwd_tj{};
+            // No cell beyond the last possible landing can affect a
+            // preceding one. Retain intermediate wall-only columns.
+            std::array<FlightGrid::Column, kFlightRange> forward;
+            int last = 0;
             for (int rc = 1; rc <= kFlightRange; ++rc) {
                 const int32_t ti = static_cast<int32_t>(std::floor((px + dx * rc) / kCellSize));
                 const int32_t tj = static_cast<int32_t>(std::floor((pz + dz * rc) / kCellSize));
-                fwd_ti[rc - 1] = ti;
-                fwd_tj[rc - 1] = tj;
-                const uint32_t* col = ground.layers.index.find(pack_cell(ti, tj));
-                fwd_cols[rc - 1] = col;
-                if (rc >= 2 && col != nullptr) has_any_land = true;
+                forward[rc - 1] = grid.column(ti, tj);
+                if (forward[rc - 1].layer) last = rc;
             }
-            if (!has_any_land) continue;
+            if (last < 2) continue;
 
             // Backward run-up & launch lip trace (1..kRunUp)
             double prev = ph;
@@ -1362,7 +1427,7 @@ void Ways::build_near_flights(uint32_t beam_k) {
             for (int k = 1; k <= kRunUp && alive; ++k) {
                 const int32_t bci = static_cast<int32_t>(std::floor((px - dx * k) / kCellSize));
                 const int32_t bcj = static_cast<int32_t>(std::floor((pz - dz * k) / kCellSize));
-                const auto bhs = ground.layers_at(bci, bcj);
+                const auto bhs = grid.layers(bci, bcj);
                 double best_diff = kInf;
                 double picked = 0.0;
                 for (double cand : bhs) {
@@ -1409,16 +1474,16 @@ void Ways::build_near_flights(uint32_t beam_k) {
             double over0 = -kInf;
             bool any_cand = false;
 
-            for (int c_idx = 0; c_idx < kFlightRange; ++c_idx) {
+            for (int c_idx = 0; c_idx < last; ++c_idx) {
                 const double rc = static_cast<double>(c_idx + 1);
                 const double arc_lift = lip_slope * rc * kCellSize;
-                const uint32_t* col = fwd_cols[c_idx];
+                const auto [layer, span] = forward[c_idx];
 
                 // Compute over_eff at reach rc
                 double over_max = -kInf;
-                if (col) {
-                    const uint32_t oa = ground.layers.offsets[*col];
-                    const uint32_t ob = ground.layers.offsets[*col + 1];
+                if (layer) {
+                    const uint32_t oa = ground.layers.offsets[layer - 1];
+                    const uint32_t ob = ground.layers.offsets[layer];
                     for (uint32_t f = oa; f < ob; ++f) {
                         const double fall = ph - ground.layers.values[f];
                         if (fall > -kOverhead && -fall > over_max) over_max = -fall;
@@ -1433,8 +1498,8 @@ void Ways::build_near_flights(uint32_t beam_k) {
                 }
 
                 bool wall_clear = true;
-                if (has_spans) {
-                    const auto sps = ground.spans_at(fwd_ti[c_idx], fwd_tj[c_idx]);
+                if (span) {
+                    const auto sps = ground.spans.col_values(span - 1);
                     double wall_max = -kInf;
                     for (const auto& sp : sps) {
                         if (sp.under < ph + arc_lift + kClear) {
@@ -1456,10 +1521,10 @@ void Ways::build_near_flights(uint32_t beam_k) {
                 if (room_c < min_room) min_room = room_c;
 
                 land_ok[c_idx] = 0;
-                if (c_idx == 0 || !col || !wall_clear) continue;
+                if (c_idx == 0 || !layer || !wall_clear) continue;
 
-                const uint32_t oa = ground.layers.offsets[*col];
-                const uint32_t ob = ground.layers.offsets[*col + 1];
+                const uint32_t oa = ground.layers.offsets[layer - 1];
+                const uint32_t ob = ground.layers.offsets[layer];
                 double best_h = -kInf;
                 uint32_t best_nid = 0;
                 for (uint32_t f = oa; f < ob; ++f) {
@@ -1490,7 +1555,7 @@ void Ways::build_near_flights(uint32_t beam_k) {
             double deep_ref = -kInf;
             for (int pass_i = 0; pass_i < 4; ++pass_i) {
                 int hit_c = -1;
-                for (int c_idx = 1; c_idx < kFlightRange; ++c_idx) {
+                for (int c_idx = 1; c_idx < last; ++c_idx) {
                     if (!land_ok[c_idx]) continue;
                     if (pass_i >= 2 && (ph - land_top[c_idx]) < (deep_ref + kDropBandStep)) continue;
                     hit_c = c_idx;
@@ -3200,35 +3265,6 @@ std::optional<ForwardTree> Ways::forward_tree(
         pred[s] = ws.pred(static_cast<uint32_t>(s));
     }
     return ForwardTree(this, origin_sidx, std::move(dist), std::move(pred), std::move(price_by_bidx));
-}
-
-std::map<SectorTransitionKey, TransitionCost> Ways::sector_transitions(
-    btk::core::Vec3d start_at,
-    btk::core::Vec3d goal_at,
-    const std::vector<int>& active_exits,
-    bool use_join) const {
-    std::map<SectorTransitionKey, TransitionCost> res;
-    for (int eb = 0; eb < 3; ++eb) {
-        for (int xb = 0; xb < 3; ++xb) {
-            res[{eb, xb}] = TransitionCost{kInfBreaks, std::numeric_limits<double>::infinity()};
-        }
-    }
-    auto self_copy = std::make_shared<Ways>(*this);
-    for (int xb : active_exits) {
-        Guide g(self_copy, goal_at, nullptr, kFlightDoubt, xb);
-        g.settle();
-        for (int eb = 0; eb < 3; ++eb) {
-            const auto bc = g.break_count(start_at, kBallsLex[static_cast<std::size_t>(eb)], true);
-            if (bc.breaks == 0 && std::isfinite(bc.cost)) {
-                res[{eb, xb}] = bc;
-            } else if (use_join) {
-                Guide gj(self_copy, goal_at, nullptr, kFlightDoubt, xb);
-                gj.start_from(start_at, kBallsLex[static_cast<std::size_t>(eb)]);
-                res[{eb, xb}] = gj.break_count(start_at, kBallsLex[static_cast<std::size_t>(eb)], true);
-            }
-        }
-    }
-    return res;
 }
 
 } // namespace btk::autoplay

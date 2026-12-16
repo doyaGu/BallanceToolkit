@@ -8,6 +8,38 @@
 namespace btk::autoplay {
 namespace {
 
+std::map<SectorTransitionKey, TransitionCost> sector_transitions_for(
+    const std::shared_ptr<Ways>& graph,
+    btk::core::Vec3d start_at,
+    btk::core::Vec3d goal_at,
+    const std::vector<int>& active_exits,
+    bool use_join) {
+    std::map<SectorTransitionKey, TransitionCost> res;
+    for (int eb = 0; eb < 3; ++eb) {
+        for (int xb = 0; xb < 3; ++xb) {
+            res[{eb, xb}] = TransitionCost{kInfBreaks, std::numeric_limits<double>::infinity()};
+        }
+    }
+    for (int xb : active_exits) {
+        Guide g(graph, goal_at, nullptr, kFlightDoubt, xb);
+        g.settle();
+        for (int eb = 0; eb < 3; ++eb) {
+            const auto bc = g.break_count(start_at, kBallsLex[static_cast<std::size_t>(eb)], true);
+            if (bc.breaks == 0 && std::isfinite(bc.cost)) {
+                res[{eb, xb}] = bc;
+            } else if (use_join) {
+                // All origins for this exit start from the same unrestricted
+                // shortest paths. Join on a private copy so any added edges
+                // and updated distances stay local to this origin.
+                Guide gj = g;
+                gj.start_from(start_at, kBallsLex[static_cast<std::size_t>(eb)]);
+                res[{eb, xb}] = gj.break_count(start_at, kBallsLex[static_cast<std::size_t>(eb)], true);
+            }
+        }
+    }
+    return res;
+}
+
 constexpr std::array<char, 3> kBallPrefixLex = {'P', 'S', 'W'};
 
 TransitionCost add_val(TransitionCost a, TransitionCost b) noexcept {
@@ -69,6 +101,14 @@ std::optional<std::set<int>> default_finish_balls(const std::vector<std::string>
     return allowed;
 }
 
+std::map<SectorTransitionKey, TransitionCost> Ways::sector_transitions(
+    btk::core::Vec3d start_at,
+    btk::core::Vec3d goal_at,
+    const std::vector<int>& active_exits,
+    bool use_join) const {
+    return sector_transitions_for(std::make_shared<Ways>(*this), start_at, goal_at, active_exits, use_join);
+}
+
 SectorBallPlan plan_level_balls(
     const Ways& ways,
     const std::map<std::string, btk::core::Vec3d>& marks,
@@ -101,6 +141,10 @@ SectorBallPlan plan_level_balls(
     const int stop_sector = std::max(1, std::min(n_sectors, min_sector));
     if (stop_sector >= n_sectors) return plan;
 
+    // Joining can intern new edge kinds. Isolate those changes from the
+    // caller, but reuse the same topology and lazy adjacency indexes across
+    // sectors. No graph is needed when every remaining mark is missing.
+    std::shared_ptr<Ways> graph;
     for (int sector = n_sectors; sector > stop_sector; --sector) {
         const std::string& prev_mark = goals[static_cast<std::size_t>(sector - 2)];
         const std::string& goal_mark = goals[static_cast<std::size_t>(sector - 1)];
@@ -120,7 +164,8 @@ SectorBallPlan plan_level_balls(
             if (downstream[b].breaks < kInfBreaks) active_exits.push_back(b);
         }
 
-        auto sec_trans = ways.sector_transitions(start_at, goal_at, active_exits, use_join);
+        if (!graph) graph = std::make_shared<Ways>(ways);
+        auto sec_trans = sector_transitions_for(graph, start_at, goal_at, active_exits, use_join);
         std::array<TransitionCost, 3> sec_tail;
         for (int xb : active_exits) {
             const auto d_val = downstream[xb];

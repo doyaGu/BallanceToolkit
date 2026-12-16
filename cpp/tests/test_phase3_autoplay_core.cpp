@@ -232,6 +232,76 @@ TEST_CASE("autoplay::Ways, Guide, ForwardTree, and Regions navigate flat + gap +
     CHECK(rr.region_at({2.5, 6.0, 3.5}, "Wood", *ways).has_value());
 }
 
+TEST_CASE("Flight columns preserve sparse ray order, wall clearance and heights", "[phase3][autoplay][guide]") {
+    using namespace btk::autoplay;
+    Terrain terrain;
+    for (int i = -12; i <= 12; ++i) {
+        if (std::abs(i) < 2) continue;
+        for (int j = -3; j <= 3; ++j) {
+            const double heights[] = {i < 0 ? 4.0 : 0.0, 32.0};
+            terrain.layers.push_cell(pack_cell(i, j), heights);
+        }
+    }
+    terrain.spans.push_cell_one(pack_cell(0, 0), SpanRange{-3.0, 20.0});
+    const Ways dense = Ways::build(terrain, {}, {});
+    REQUIRE_FALSE(dense.flights.empty());
+    // A distant island forces hash lookup without changing the original rays.
+    terrain.layers.push_cell_one(pack_cell(24000, 0), 0.0);
+    const Ways sparse = Ways::build(terrain, {}, {});
+    REQUIRE(dense.flights.size() == sparse.flights.size());
+    for (std::size_t i = 0; i < dense.flights.size(); ++i) {
+        CHECK(dense.flights[i].from_nid == sparse.flights[i].from_nid);
+        CHECK(dense.flights[i].to_nid == sparse.flights[i].to_nid);
+    }
+    for (std::size_t i = 0; i < dense.num_nodes(); ++i) {
+        CHECK(dense.is_rim[i] == sparse.is_rim[i]);
+        REQUIRE(dense.back[i].size() == sparse.back[i].size());
+        for (std::size_t j = 0; j < dense.back[i].size(); ++j) {
+            const auto& a = dense.back[i][j];
+            const auto& b = sparse.back[i][j];
+            CHECK(a.prior_nid == b.prior_nid);
+            CHECK(a.length == b.length);
+            CHECK(a.kind_id == b.kind_id);
+        }
+    }
+}
+
+TEST_CASE("Sector planning keeps joins private and matches fresh guides", "[phase3][autoplay][guide]") {
+    using namespace btk::autoplay;
+    Terrain terrain;
+    for (int base : {0, 48, 96})
+        for (int i = base; i < base + 6; ++i)
+            for (int j = 0; j < 5; ++j)
+                terrain.layers.push_cell_one(pack_cell(i, j), 0.0);
+    const Ways ways = Ways::build(terrain, {}, {});
+    const auto kind_count = ways.kinds.size();
+    const std::map<std::string, btk::core::Vec3d> marks{
+        {"a", {2.5, 0, 2.5}}, {"b", {50.5, 0, 2.5}}, {"c", {98.5, 0, 2.5}}};
+    const std::vector<std::string> goals{"a", "b", "c"};
+    const auto plan = plan_level_balls(ways, marks, goals);
+    CHECK(ways.kinds.size() == kind_count);
+    unsigned compared = 0;
+    for (int sector : {3, 2}) {
+        auto graph = std::make_shared<Ways>(ways);
+        auto origin = marks.at(goals[sector - 2]);
+        origin.y += kBallUp;
+        const auto goal = marks.at(goals[sector - 1]);
+        for (int exit : kCameAll) {
+            if (plan.tail_value.at(sector + 1)[exit].breaks >= kInfBreaks) continue;
+            for (int entry = 0; entry < 3; ++entry) {
+                Guide fresh(graph, goal, nullptr, kFlightDoubt, exit);
+                fresh.start_from(origin, kBallsLex[entry]);
+                const auto expected = fresh.break_count(origin, kBallsLex[entry], true);
+                const auto actual = plan.transitions.at(sector).at({entry, exit});
+                CHECK(actual.breaks == expected.breaks);
+                CHECK(actual.cost == expected.cost);
+                ++compared;
+            }
+        }
+    }
+    CHECK(compared == 18);
+}
+
 TEST_CASE("Guarded rail steering follows either high side only while continuous", "[phase3][autoplay][rail]") {
     using namespace btk::autoplay;
     for (int side : {-1, 1}) {
