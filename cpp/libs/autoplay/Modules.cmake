@@ -29,7 +29,7 @@ set(solver_layers core game runtime extract)
 
 set(refinement_sources
     beam_policy refine_road refine refine_bridges refine_beam refine_drive refine_sectors refine_polish
-    refine_stretches refine_detail)
+    refine_stretches refine_detail refine_rewards)
 set(refinement_headers beam_policy refine)
 set(refinement_deps navigation simulation)
 set(refinement_layers core runtime)

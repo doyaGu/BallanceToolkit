@@ -136,6 +136,9 @@ struct RefineResult {
     std::optional<int> frame;
 };
 
+/// Retune the commands of a full-collection HR route using checkpoint probes.
+RefineResult refine_rewards(const RefinerConfig& cfg);
+
 /// Frame-by-frame route refiner replacing steer segments with pure arrow-key masks.
 class Refiner {
 public:

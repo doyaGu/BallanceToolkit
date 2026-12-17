@@ -7,6 +7,7 @@
 #include "btk/autoplay/plan.hpp"
 #include "btk/autoplay/pool.hpp"
 #include "btk/autoplay/refine.hpp"
+#include "btk/autoplay/rewards.hpp"
 #include "btk/autoplay/solve.hpp"
 #include "btk/autoplay/steer.hpp"
 #include "btk/core/json_util.hpp"
@@ -100,7 +101,7 @@ std::vector<std::string> read_route_ctl_body(
 int cmd_seek(const std::vector<std::string>& raw) {
     auto args = parse_args(
         raw,
-        {"--pipeline", "--no-pipeline", "--diagonal", "--on", "--quick", "--speedrun", "--multiscale", "--no-diagonal", "--best", "--route", "--json", "--quiet"},
+        {"--full-rewards", "--pipeline", "--no-pipeline", "--diagonal", "--on", "--quick", "--speedrun", "--multiscale", "--no-diagonal", "--best", "--route", "--json", "--quiet"},
         {{"-w", "--workers"}});
     const auto game = resolve_game(args);
     if (!game.has_value()) throw std::runtime_error("seek requires --game or $BALLANCE");
@@ -111,6 +112,9 @@ int cmd_seek(const std::vector<std::string>& raw) {
     const auto mode = mode_name == "sr" ? TasMode::sr : mode_name == "hr" ? TasMode::hr : TasMode::frames;
     const bool ranked = mode != TasMode::frames;
     if (!ranked && mode_name != "frames") throw std::invalid_argument("--mode must be sr, hr or frames");
+    const bool full_rewards = args.has_flag("--full-rewards");
+    if (full_rewards && mode != TasMode::hr)
+        throw std::invalid_argument("--full-rewards requires --mode hr");
     const auto route_input = args.get("--route-in");
     if (route_input && (!ranked || args.has_flag("--route")))
         throw std::invalid_argument("use --route-in with --mode sr or hr, without --route");
@@ -137,7 +141,7 @@ int cmd_seek(const std::vector<std::string>& raw) {
     const int seeds = args.get_int("--seeds", 3);
     const int sector_beam = args.get_int("--sector-beam", 3);
     const int refine_rounds = args.get_int("--refine", best_preset ? 2 : 0);
-    const int beam = args.get_int("--beam", best_preset ? (workers >= 16 ? 8 : 6) : 2);
+    const int beam = args.get_int("--beam", full_rewards ? 28 : best_preset ? (workers >= 16 ? 8 : 6) : 2);
     if (tries < 1 || first < 1 || seeds < 1 || again < 1 || sector_beam < 1 || beam < 1 || refine_rounds < 0 ||
         args.get_int("--last", first) < first) throw std::invalid_argument("invalid seek settings");
     const bool multiscale = best_preset || args.has_flag("--multiscale");
@@ -168,6 +172,12 @@ int cmd_seek(const std::vector<std::string>& raw) {
                   << ", " << seeds << " seeds\n";
     }
 
+    std::optional<btk::autoplay::RewardPlan> required;
+    if (full_rewards) {
+        required = btk::autoplay::RewardPlan::from_scene(btk::extract::load_scene(level.path, nmo, true));
+        if (!required->complete || required->items.empty())
+            throw std::runtime_error("cannot establish the full reward list for this level");
+    }
     btk::runtime::State result;
     auto write_best = [&](int frame) {
         btk::core::JsonMutDoc d;
@@ -297,6 +307,7 @@ int cmd_seek(const std::vector<std::string>& raw) {
             auto incumbent = btk::autoplay::replay_route(
                 nmo, *game, level.path, work, first, ball, prior);
             if (incumbent.finished && !incumbent.deaths &&
+                (!required || required->collected_all(incumbent)) &&
                 !btk::autoplay::better_run(mode, result, incumbent)) {
                 commands = std::move(prior);
                 result = std::move(incumbent);
@@ -304,6 +315,9 @@ int cmd_seek(const std::vector<std::string>& raw) {
             }
         }
     }
+
+    if (required && (!finished || !required->collected_all(result)))
+        throw std::runtime_error("--full-rewards requires a finished route with all pickups and pieces");
 
     const std::vector<int> hold_schedule = multiscale ? std::vector<int>{8, 4, 2, 1} : std::vector<int>{8, 4};
     for (int r = 0; r < refine_rounds && (!ranked || finished); ++r) {
@@ -328,8 +342,8 @@ int cmd_seek(const std::vector<std::string>& raw) {
             btk::autoplay::replay_route(nmo, *game, level.path, work, first, ball, cmds, &states, trace);
             return states;
         };
-        btk::autoplay::Refiner refiner(std::move(rcfg));
-        auto rres = refiner.run();
+        auto rres = required ? btk::autoplay::refine_rewards(rcfg)
+                             : btk::autoplay::Refiner(std::move(rcfg)).run();
         if (!rres.frame.has_value()) {
             if (args.has_value("--last")) break;
             std::cerr << "refinement input did not reach the finish\n";
@@ -342,7 +356,12 @@ int cmd_seek(const std::vector<std::string>& raw) {
         }
         // Refinement proposes faster inputs. Only promote an improvement
         // after checking the objective on a fresh, independent simulation.
+        if (required && !required->collected_all(rep)) break;
         if (ranked && !btk::autoplay::better_run(mode, rep, result)) break;
+        if (required && rcfg.log)
+            rcfg.log("Full collection round " + std::to_string(r + 1) + " reached frame " +
+                     std::to_string(rep.frame) + ", score " +
+                     std::to_string(btk::autoplay::require_energy(rep).score() + level_bonus));
         result = rep;
         final_frame = rep.frame;
         replay_ok = finished = true;
@@ -376,6 +395,17 @@ int cmd_seek(const std::vector<std::string>& raw) {
         yyjson_mut_obj_add_bool(doc.get(), root, "replay_ok", replay_ok);
         yyjson_mut_obj_add_int(doc.get(), root, "frame", final_frame);
         if (ranked && finished) add_tas_result(doc.get(), root, mode_name, result, level_bonus);
+        if (required) {
+            int pieces = 0, lives = 0;
+            for (const auto& hit : *result.pickups) {
+                pieces += hit.pieces;
+                if (hit.life) ++lives;
+            }
+            yyjson_mut_obj_add_bool(doc.get(), root, "full_rewards", true);
+            yyjson_mut_obj_add_int(doc.get(), root, "masters", static_cast<int>(result.pickups->size()) - lives);
+            yyjson_mut_obj_add_int(doc.get(), root, "pieces", pieces);
+            yyjson_mut_obj_add_int(doc.get(), root, "life_pickups", lives);
+        }
         auto rc = output_route.string();
         yyjson_mut_obj_add_strcpy(doc.get(), root, "route_ctl", rc.c_str());
         std::cout << doc.dump(true) << "\n";
@@ -765,9 +795,9 @@ void register_specialized_commands(std::vector<CommandSpec>& out) {
     });
     out.push_back(CommandSpec{
         "seek",
-        "Seek a route. --mode sr minimizes active time, hr maximizes score. Records go to WORK/MODE/LEVEL.",
-        "ballance seek <level|1..13> --game DIR --work DIR [--mode sr|hr|frames] [--route-in FILE] [--ball Wood] [--tries 20000] [--first 1] [--last N] [--book PATH] [--on] [--quick] [--speedrun] [--again 1] [--seeds 3] [--refine N] [--beam N] [--multiscale] [--no-diagonal] [--sector-beam 3] [--best] [--route] [-w N] [--turn N] [--at-once N] [--nmo PATH] [--json]",
-        {"--mode", "--route-in", "--pipeline", "--no-pipeline", "--backend", "--diagonal", "--game", "--work", "--ball", "--tries", "--first", "--last", "--book", "--on", "--quick", "--speedrun", "--again", "--seeds", "--refine", "--beam", "--multiscale", "--no-diagonal", "--sector-beam", "--best", "--route", "-w", "--workers", "--turn", "--at-once", "--nmo", "--json", "--quiet"},
+        "Seek a route. --mode sr minimizes active time, hr maximizes score. Use --full-rewards with hr to require all pickups and refine a complete route. Records go to WORK/MODE/LEVEL.",
+        "ballance seek <level|1..13> --game DIR --work DIR [--mode sr|hr|frames] [--full-rewards] [--route-in FILE] [--ball Wood] [--tries 20000] [--first 1] [--last N] [--book PATH] [--on] [--quick] [--speedrun] [--again 1] [--seeds 3] [--refine N] [--beam N] [--multiscale] [--no-diagonal] [--sector-beam 3] [--best] [--route] [-w N] [--turn N] [--at-once N] [--nmo PATH] [--json]",
+        {"--mode", "--full-rewards", "--route-in", "--pipeline", "--no-pipeline", "--backend", "--diagonal", "--game", "--work", "--ball", "--tries", "--first", "--last", "--book", "--on", "--quick", "--speedrun", "--again", "--seeds", "--refine", "--beam", "--multiscale", "--no-diagonal", "--sector-beam", "--best", "--route", "-w", "--workers", "--turn", "--at-once", "--nmo", "--json", "--quiet"},
         cmd_seek,
     });
     out.push_back(CommandSpec{

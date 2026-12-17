@@ -47,6 +47,16 @@ RewardPlan RewardPlan::from_scene(const std::vector<btk::extract::SceneObject>& 
     return plan;
 }
 
+bool RewardPlan::collected_all(const runtime::State& state) const {
+    if (state.deaths || state.life_pending || !state.pickups || state.pickups->size() != items.size())
+        return false;
+    // Equal cardinality and a one-to-one match cover the whole scene.
+    if (!mask(state).valid) return false;
+    return std::all_of(state.pickups->begin(), state.pickups->end(), [](const auto& hit) {
+        return hit.life || hit.pieces == kPiecesPerPoint;
+    });
+}
+
 RewardMask RewardPlan::mask(const runtime::State& state) const {
     RewardMask result;
     if (!complete || !state.pickups) return result;

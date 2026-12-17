@@ -30,6 +30,8 @@ struct RewardPlan {
     bool complete = true;
 
     static RewardPlan from_scene(const std::vector<btk::extract::SceneObject>& scene);
+    // Requires unique scene matches, all followers and settled life credits.
+    bool collected_all(const runtime::State& state) const;
     RewardMask mask(const runtime::State& state) const;
     // Optimistic Energy at the next checkpoint, excluding the constant level bonus.
     std::optional<int64_t> upper(const runtime::State& state, int sector, const RewardMask& got) const;
