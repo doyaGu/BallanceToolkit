@@ -360,6 +360,25 @@ TEST_CASE("SR ranks the active clock and HR includes remaining lives", "[phase3]
     CHECK_THROWS(read_state(std::string_view{R"({"gameplay":{"energy":{"points":99}}})"}));
 }
 
+TEST_CASE("Saved openings preserve the first input frame", "[phase3][autoplay][tas]") {
+    using namespace btk::runtime;
+    CHECK(steer_from(1) == 276);
+    for (int start : {276, 315}) {
+        const std::vector<std::string> opening{"bodies 2", "step " + std::to_string(start) + " 0"};
+        auto current = opening;
+        current.push_back("step 2 1");
+        REQUIRE(strip_route_opening(current, opening));
+        CHECK(current == std::vector<std::string>{"step 2 1"});
+        std::vector<std::string> old{"bodies 2", "step 360 0", "step 2 1"};
+        REQUIRE(strip_route_opening(old, opening));
+        CHECK(old == std::vector<std::string>{"step " + std::to_string(360 - start) + " 0", "step 2 1"});
+        std::vector<std::string> wrong{"bodies 2", "step 360 1", "step 2 1"};
+        const auto copy = wrong;
+        CHECK_FALSE(strip_route_opening(wrong, opening));
+        CHECK(wrong == copy);
+    }
+}
+
 TEST_CASE("Checkpoint siblings retain independent replies through pruning", "[phase3][autoplay][tree]") {
     using namespace btk::autoplay;
     namespace fs = std::filesystem;
@@ -380,6 +399,12 @@ TEST_CASE("Checkpoint siblings retain independent replies through pruning", "[ph
         btk::core::Nmo nmo{std::string(cli)};
         nmo.observe_energy = true;
         auto root = PoolSim::start(nmo, game, level, work, 1, "Wood", 2);
+        REQUIRE(root->state().frame == 276);
+        auto steer = root->fork();
+        auto idle = root->fork();
+        CHECK(steer->step(1, btk::runtime::kKeyDown).at.x < idle->step(1, 0).at.x);
+        steer->close();
+        idle->close();
         REQUIRE(root->state().pickups);
         CHECK(root->state().pickups->empty());
         const auto start = root->state().energy;
@@ -397,6 +422,33 @@ TEST_CASE("Checkpoint siblings retain independent replies through pruning", "[ph
         a->close();
         b->close();
         root->close();
+    }
+    SECTION("A later spawn drives the first effective step on Level 12") {
+        const auto late = level.parent_path() / "Level_12.NMO";
+        if (!fs::exists(late)) SKIP("Requires Level 12");
+        auto root = PoolSim::start(btk::core::Nmo(std::string(cli)), game, late, work, 1, "Wood", 1);
+        REQUIRE(root->state().frame == 315);
+        CHECK(root->opening() == std::vector<std::string>{"bodies 2", "step 315 0"});
+        auto idle = root->fork();
+        CHECK(root->step(1, 1).at != idle->step(1, 0).at);
+    }
+    SECTION("A fall is counted once before its delayed life debit") {
+        if (!std::getenv("NMO_TEST_ENERGY")) return;
+        btk::core::Nmo nmo{std::string(cli)};
+        nmo.observe_energy = true;
+        auto root = PoolSim::start(nmo, game, level, work, 1, "Wood", 1);
+        root->step(84, 0);
+        root->step(107, 1);
+        CHECK(root->state().deaths == 0);
+        auto fall = root->fork();
+        CHECK(fall->step(1, 1).deaths == 1);
+        REQUIRE(fall->state().energy);
+        CHECK(fall->state().energy->lives == 3);
+        for (int i = 0; i < 61; ++i) fall->step(1, 0);
+        CHECK(fall->state().deaths == 1);
+        REQUIRE(fall->state().energy);
+        CHECK(fall->state().energy->lives == 2);
+        CHECK(root->state().deaths == 0);
     }
     SECTION("An abandoned worker job does not keep its parent alive") {
         auto root = PoolSim::start(btk::core::Nmo(std::string(cli)), game, level, work, 1, "Wood", 4);
@@ -491,6 +543,9 @@ TEST_CASE("HR plans through sector rewards and bounds only proven income", "[pha
     CHECK(visited.size() == 2);
     CHECK(plan.upper(state, 1) == 2020);
     state.pickups->push_back({scene[1].at, true, 0});
+    state.life_pending = true;
+    CHECK_FALSE(plan.upper(state, 1));
+    state.life_pending = false;
     ++state.energy->lives;
     CHECK(plan.order(1, state, {10, 0, 0}).empty());
     CHECK(plan.upper(state, 1) == 2020);

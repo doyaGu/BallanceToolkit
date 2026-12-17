@@ -89,11 +89,12 @@ std::vector<std::string> read_route_ctl_body(
         while (!line.empty() && (line.back() == '\r' || line.back() == '\n')) line.pop_back();
         if (!line.empty()) lines.push_back(std::move(line));
     }
-    if (lines.size() <= opening_len + 1 || !std::equal(opening.begin(), opening.end(), lines.begin()) ||
-        lines.back() != "step 300 0") {
+    if (lines.size() <= opening_len + 1 || lines.back() != "step 300 0" ||
+        !btk::runtime::strip_route_opening(lines, opening)) {
         throw std::invalid_argument("saved route has an invalid opening or settling command");
     }
-    return {lines.begin() + static_cast<std::ptrdiff_t>(opening_len), lines.end() - 1};
+    lines.pop_back();
+    return lines;
 }
 
 int cmd_seek(const std::vector<std::string>& raw) {

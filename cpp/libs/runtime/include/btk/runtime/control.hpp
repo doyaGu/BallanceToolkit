@@ -9,6 +9,7 @@
 #include <array>
 #include <cmath>
 #include <filesystem>
+#include <functional>
 #include <map>
 #include <optional>
 #include <string>
@@ -22,7 +23,9 @@ inline constexpr int kKeyDown = 2;
 inline constexpr int kKeyLeft = 4;
 inline constexpr int kKeyRight = 8;
 inline constexpr int kMostFrames = 10000;
-inline constexpr int kSteerFrom = 360;
+// Earliest retail start at 16.666666 ms per frame (Level 1).
+// Other maps may spawn the player later.
+inline constexpr int kSteerFrom = 276;
 
 struct BodyState {
     std::string name;
@@ -63,6 +66,7 @@ struct State {
     std::optional<Energy> energy;
     // Absent on old hosts or when the host cannot identify every pickup.
     std::optional<std::vector<Pickup>> pickups;
+    bool life_pending = false; // Life_Up observed before Energy credits the life
 
     // Raw JSON string for lazy bodies/turns decoding and fast non-ball identity hashing.
     std::optional<std::string> raw_bodies;
@@ -113,8 +117,16 @@ bool supports_checkpoint_pool(const btk::core::Nmo& nmo);
 /// Probes whether `nmo` control parser accepts optional `miny=` and `stall=` steer modifiers.
 bool supports_steer_early_stop(const btk::core::Nmo& nmo);
 
-/// Frame at which autopilot/control starts after harness sector activation.
+/// Earliest steering offset. Synthetic sector starts include harness setup.
 int steer_from(int sector) noexcept;
+
+/// Advance to the first controllable state and append replayable neutral steps.
+State advance_opening(State state, int sector, std::vector<std::string>& opening,
+                      const std::function<State(const std::string&)>& send);
+
+/// Remove a matching route header, retaining any legacy idle time as input.
+/// A mismatched header leaves the commands untouched.
+bool strip_route_opening(std::vector<std::string>& commands, const std::vector<std::string>& opening);
 
 /// Validates and unit-normalizes flat camera axes `(fx, fz, rx, rz)`.
 std::optional<std::array<double, 4>> validate_camera_axes(

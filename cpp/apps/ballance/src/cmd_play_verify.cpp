@@ -386,8 +386,7 @@ int cmd_refine(const std::vector<std::string>& raw) {
     const auto opening_sim = btk::autoplay::PoolSim::start(nmo,*game,level.path,work,sector,ball,1);
     const auto opening = opening_sim->opening();
     opening_sim->close();
-    if (commands.size() >= opening.size() && std::equal(opening.begin(),opening.end(),commands.begin())) {
-        commands.erase(commands.begin(), commands.begin() + static_cast<std::ptrdiff_t>(opening.size()));
+    if (btk::runtime::strip_route_opening(commands, opening)) {
         if (cmds_path.extension()==".ctl") {
             if (commands.empty() || commands.back()!="step 300 0") throw std::invalid_argument("bad route ending");
             commands.pop_back();

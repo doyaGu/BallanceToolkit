@@ -157,7 +157,7 @@ public:
         std::optional<int> pool_cache = std::nullopt,
         std::optional<std::filesystem::path> trace = std::nullopt);
 
-    /// Opens and advances past opening frames to `steer_from(sector)` with `bodies 2` enabled.
+    /// Opens and advances to the first controllable state with `bodies 2` enabled.
     static std::shared_ptr<PoolSim> start(
         const btk::core::Nmo& nmo,
         const std::filesystem::path& game,

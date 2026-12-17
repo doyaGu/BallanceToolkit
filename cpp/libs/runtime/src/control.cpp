@@ -4,10 +4,12 @@
 
 #include "btk/core/json_util.hpp"
 #include "btk/runtime/harness.hpp"
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cmath>
 #include <mutex>
+#include <sstream>
 #include <stdexcept>
 #include <unordered_map>
 
@@ -164,6 +166,7 @@ State read_state(yyjson_val* doc) {
     st.checkpoints = static_cast<int>(btk::core::json_int(play, "checkpoints").value_or(0));
     st.finished = btk::core::json_bool(play, "finished").value_or(false);
     if (auto* hits = yyjson_obj_get(play, "pickups"); yyjson_is_arr(hits)) {
+        st.life_pending = btk::core::json_bool(play, "life_pending").value_or(false);
         auto& pickups = st.pickups.emplace();
         size_t i, count;
         yyjson_val* hit;
@@ -339,9 +342,61 @@ bool supports_steer_early_stop(const btk::core::Nmo& nmo) {
     return supported;
 }
 
+// Artificial checkpoint starts use the original settling interval.
+static constexpr int kSettledStart = 360;
+
 int steer_from(int sector) noexcept {
+    if (sector <= 1) return kSteerFrom;
     constexpr double kFrameMs = 16.666666;
-    return kSteerFrom + static_cast<int>(std::ceil(static_cast<double>(harness_setup_ms(sector)) / kFrameMs));
+    return kSettledStart + static_cast<int>(std::ceil(static_cast<double>(harness_setup_ms(sector)) / kFrameMs));
+}
+
+State advance_opening(State state, int sector, std::vector<std::string>& opening,
+                      const std::function<State(const std::string&)>& send) {
+    const auto wait = [](int frames) { return "step " + std::to_string(frames) + " 0"; };
+    const auto advance = [&](int frames) {
+        const int before = state.frame;
+        state = send(wait(frames));
+        if (state.frame <= before) throw std::runtime_error("control opening stalled at frame " + std::to_string(before));
+    };
+
+    // A retail ball first appears on step S, gets its physics update on
+    // S+1, then responds to the keys on S+2. Map loading changes S.
+    // Do not merge across a checkpoint: it can interrupt a step early.
+    if (sector <= 1 && state.frame == 0) {
+        advance(kSteerFrom - 1);
+        while (state.ball.empty() && state.frame < kSettledStart) advance(1);
+        if (!state.ball.empty()) advance(1);
+        opening.push_back(wait(state.frame));
+    } else {
+        const int target = steer_from(sector);
+        while (state.frame < target) {
+            const int remaining = target - state.frame;
+            opening.push_back(wait(remaining));
+            advance(remaining);
+        }
+    }
+    return state;
+}
+
+bool strip_route_opening(std::vector<std::string>& commands, const std::vector<std::string>& opening) {
+    if (opening.empty() || commands.size() < opening.size()) return false;
+    if (std::equal(opening.begin(), opening.end(), commands.begin())) {
+        commands.erase(commands.begin(), commands.begin() + static_cast<std::ptrdiff_t>(opening.size()));
+        return true;
+    }
+    // Previously all full runs waited 360 frames. Preserve input timing.
+    if (opening.size() != 2 || opening.front() != "bodies 2" || commands.front() != opening.front())
+        return false;
+    int frames = 0;
+    std::istringstream step(opening[1]);
+    std::string op;
+    if (!(step >> op >> frames) || frames < kSteerFrom || frames >= kSettledStart ||
+        opening[1] != "step " + std::to_string(frames) + " 0" ||
+        commands[1] != "step " + std::to_string(kSettledStart) + " 0") return false;
+    commands.erase(commands.begin());
+    commands.front() = "step " + std::to_string(kSettledStart - frames) + " 0";
+    return true;
 }
 
 std::optional<std::array<double, 4>> validate_camera_axes(
@@ -488,17 +543,7 @@ ControlReplayResult replay_control_commands(
     if (!proc.read_line(first_line)) {
         throw std::runtime_error("control replay exited before initial state");
     }
-    State st = read_state(first_line);
-    const int target = steer_from(sector);
-    while (st.frame < target) {
-        const int before = st.frame;
-        const std::string cmd = "step " + std::to_string(target - st.frame) + " 0";
-        res.executed_opening.push_back(cmd);
-        st = send_cmd(cmd);
-        if (st.frame <= before) {
-            throw std::runtime_error("control replay opening stalled at frame " + std::to_string(st.frame));
-        }
-    }
+    State st = advance_opening(read_state(first_line), sector, res.executed_opening, send_cmd);
     if (enable_bodies) {
         res.executed_opening.push_back("bodies 2");
         st = send_cmd("bodies 2");

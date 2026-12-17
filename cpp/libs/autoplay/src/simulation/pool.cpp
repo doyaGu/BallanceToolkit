@@ -823,17 +823,9 @@ std::shared_ptr<PoolSim> PoolSim::start(
     std::optional<std::filesystem::path> trace) {
     auto sim = open(nmo, game, level_nmo, work_dir, sector, ball, workers, pool_cache, std::move(trace));
     sim->opening_.push_back("bodies 2");
-    const int target = btk::runtime::steer_from(sector);
-    while (sim->state_.frame < target) {
-        const int before = sim->state_.frame;
-        const std::string cmd = "step " + std::to_string(target - sim->state_.frame) + " 0";
-        sim->opening_.push_back(cmd);
-        const auto& st = sim->run(cmd);
-        if (st.frame <= before) {
-            sim->close();
-            throw std::runtime_error("PoolSim::start opening made no frame progress");
-        }
-    }
+    btk::runtime::advance_opening(sim->state_, sector, sim->opening_, [&](const std::string& cmd) {
+        return sim->run(cmd);
+    });
     sim->run(sim->opening_[0]);
     return sim;
 }

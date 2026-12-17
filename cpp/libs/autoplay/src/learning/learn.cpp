@@ -672,11 +672,10 @@ LearnSummary run_learn_session(const LearnConfig& cfg) {
     const int base_frame = sim0->state().frame;
     const int base_marks = sim0->state().checkpoints;
 
-    std::vector<std::string> commands;
-    if (raw_lines.size() > opening.size() + 1) {
-        commands.assign(raw_lines.begin() + static_cast<std::ptrdiff_t>(opening.size()), raw_lines.end() - 1);
-    } else {
-        commands = raw_lines;
+    auto commands = std::move(raw_lines);
+    if (btk::runtime::strip_route_opening(commands, opening) &&
+        !commands.empty() && commands.back() == "step 300 0") {
+        commands.pop_back();
     }
 
     auto guide_for = [&](const btk::runtime::State& st) -> Guide& {

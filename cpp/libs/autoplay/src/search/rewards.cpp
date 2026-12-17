@@ -68,12 +68,14 @@ RewardMask RewardPlan::mask(const runtime::State& state) const {
 
 std::optional<int64_t> RewardPlan::upper(
     const runtime::State& state, int sector, const RewardMask& got) const {
-    if (!got.valid || !state.pickups || !state.energy || state.deaths || state.checkpoints != sector - 1)
+    // A life enters the collection mask one step before it enters Energy.
+    if (!got.valid || !state.pickups || !state.energy || state.deaths ||
+        state.life_pending || state.checkpoints != sector - 1)
         return std::nullopt;
     // A sector stops at checkpoint activation. Assume free movement and
     // every outstanding follower paid out, even if already out of reach.
-    // A single Pieces message may cover simultaneous payments, so this can
-    // overestimate remaining income. Never infer the actual score from hits.
+    // Energy already includes all paid pieces, including simultaneous hits.
+    // Use the collection state only to bound remaining income.
     auto score = state.energy->score();
     for (const auto& r : items) {
         if (r.sector != sector || (got.hit & r.bit)) continue;
