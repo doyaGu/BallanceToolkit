@@ -3,6 +3,7 @@ name: CI
 on:
   push:
     branches: [main]
+    tags: ['v*']
   pull_request:
   workflow_dispatch:
 
@@ -10,31 +11,54 @@ permissions:
   contents: read
 
 jobs:
-  release:
+  package:
+    name: release (${{ matrix.platform }})
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+        include:
+          # Oldest supported Ubuntu runner for broad glibc compatibility.
+          - platform: linux-x64
+            os: ubuntu-22.04
+          # Universal binary runs natively on Apple Silicon and Intel Macs (macOS 11+).
+          - platform: macos-universal
+            os: macos-latest
+            cmake_args: -DCMAKE_OSX_ARCHITECTURES=arm64;x86_64 -DCMAKE_OSX_DEPLOYMENT_TARGET=11.0
+          # Static MSVC CRT runs without VC++ Redistributable installed.
+          - platform: windows-x64
+            os: windows-latest
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v7
       - name: Configure and build
         shell: bash
+        env:
+          CMAKE_ARGS: ${{ matrix.cmake_args }}
         run: |
-          cmake -S . -B "$RUNNER_TEMP/build" -DCMAKE_BUILD_TYPE=Release
+          cmake -S . -B "$RUNNER_TEMP/build" \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DBTK_STATIC_RUNTIME=ON \
+            $CMAKE_ARGS
           cmake --build "$RUNNER_TEMP/build" --config Release --parallel 4
       - name: Test
         shell: bash
         run: ctest --test-dir "$RUNNER_TEMP/build" -C Release --output-on-failure
-      - name: Install and smoke-test outside checkout
+      - name: Package and verify release archive
         shell: bash
         run: |
-          cmake --install "$RUNNER_TEMP/build" --config Release --prefix "$RUNNER_TEMP/install" --component cli
-          cd "$RUNNER_TEMP"
-          ./install/bin/btk --version
-          ./install/bin/btk new demo --template route
-          ./install/bin/btk build demo/route.json -o built
-          test -s built/manifest.json
+          bash scripts/package-release.sh \
+            --platform "${{ matrix.platform }}" \
+            --build-dir "$RUNNER_TEMP/build" \
+            --out-dir "$RUNNER_TEMP/dist"
+      - name: Upload release package artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: btk-${{ matrix.platform }}
+          path: |
+            ${{ runner.temp }}/dist/*.tar.gz
+            ${{ runner.temp }}/dist/*.zip
+            ${{ runner.temp }}/dist/*.sha256
+          if-no-files-found: error
 
   asan:
     runs-on: ubuntu-latest
@@ -50,3 +74,38 @@ jobs:
           cmake --build "$RUNNER_TEMP/build-asan" --parallel 4
       - name: Test (ASan/UBSan)
         run: ctest --test-dir "$RUNNER_TEMP/build-asan" --output-on-failure
+
+  publish:
+    name: publish-release
+    needs: [package, asan]
+    if: github.ref_type == 'tag'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+      - name: Verify tag matches CMakeLists.txt version
+        id: version
+        run: |
+          version=$(awk '/^project\(ballance_toolkit/ { p = 1 }
+            p && $1 == "VERSION" { print $2; exit }' CMakeLists.txt)
+          if [ "$GITHUB_REF_NAME" != "v$version" ]; then
+            echo "::error::tag $GITHUB_REF_NAME does not match CMakeLists.txt version $version"
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+      - name: Download release artifacts
+        uses: actions/download-artifact@v8
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Verify checksums and publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          (cd dist && LC_ALL=C cat *.sha256 | sort -k2 > SHA256SUMS && sha256sum -c SHA256SUMS)
+          gh release create "$GITHUB_REF_NAME" \
+            --verify-tag \
+            --title "BallanceToolkit $GITHUB_REF_NAME" \
+            --generate-notes \
+            dist/*.tar.gz dist/*.zip dist/SHA256SUMS

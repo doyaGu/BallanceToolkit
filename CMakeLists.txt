@@ -12,6 +12,7 @@ option(BTK_ENABLE_ASAN "Enable AddressSanitizer" OFF)
 option(BTK_ENABLE_UBSAN "Enable UndefinedBehaviorSanitizer" OFF)
 option(BTK_ENABLE_TSAN "Enable ThreadSanitizer" OFF)
 option(BTK_USE_CCACHE "Use ccache compiler launcher when available" ON)
+option(BTK_STATIC_RUNTIME "Link C/C++ runtime statically for portable end-user release binaries" OFF)
 
 set(BTK_REPO_ROOT "${CMAKE_CURRENT_SOURCE_DIR}" CACHE INTERNAL "BallanceToolkit repository root")
 

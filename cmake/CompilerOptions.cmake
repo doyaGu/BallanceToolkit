@@ -11,6 +11,10 @@ set(CMAKE_C_EXTENSIONS OFF)
 set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
+if(BTK_STATIC_RUNTIME AND MSVC)
+    set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+endif()
+
 if(BTK_USE_CCACHE AND NOT CMAKE_CXX_COMPILER_LAUNCHER)
     find_program(BTK_CCACHE_PROGRAM ccache)
     if(BTK_CCACHE_PROGRAM)
@@ -21,6 +25,9 @@ if(BTK_USE_CCACHE AND NOT CMAKE_CXX_COMPILER_LAUNCHER)
 endif()
 
 add_library(btk_build_options INTERFACE)
+target_compile_definitions(btk_build_options INTERFACE
+    BTK_VERSION_STRING="${PROJECT_VERSION}"
+)
 
 if(MSVC)
     target_compile_options(btk_build_options INTERFACE
@@ -41,6 +48,12 @@ else()
         -Wpedantic
         -Wno-unused-parameter
     )
+    if(BTK_STATIC_RUNTIME AND UNIX AND NOT APPLE)
+        target_link_options(btk_build_options INTERFACE
+            -static-libstdc++
+            -static-libgcc
+        )
+    endif()
 endif()
 
 set(_btk_sanitizers "")
