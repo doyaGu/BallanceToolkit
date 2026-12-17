@@ -1,4 +1,5 @@
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/matchers/catch_matchers_string.hpp>
 
 #include "btk/core/json_util.hpp"
 #include "btk/core/obj.hpp"
@@ -371,14 +372,25 @@ TEST_CASE("analysis mirror, branches, resource validation, layered shadows, elev
 
     SECTION("expand_resource_piece_mut validates parameters, count_range, and nested branches") {
         auto bad_param = btk::core::JsonDoc::parse(R"({
-            "sectors": [[{"resource": "Spiral", "parameters": {"nonexistent_param": 1}}]]
+            "sectors": [[{"resource": "Spiral", "nonexistent_param": 1}]]
         })");
-        CHECK_THROWS_AS(btk::route::expand_route_templates(bad_param.root()), std::invalid_argument);
+        CHECK_THROWS_WITH(
+            btk::route::expand_route_templates(bad_param.root()),
+            Catch::Matchers::ContainsSubstring("unexpected parameter 'nonexistent_param'"));
 
         auto bad_range = btk::core::JsonDoc::parse(R"({
-            "sectors": [[{"resource": "TiltingSlab", "parameters": {"count": 999}}]]
+            "sectors": [[{"resource": "TiltingSlab", "count": 999}]]
         })");
-        CHECK_THROWS_AS(btk::route::expand_route_templates(bad_range.root()), std::invalid_argument);
+        CHECK_THROWS_WITH(
+            btk::route::expand_route_templates(bad_range.root()),
+            Catch::Matchers::ContainsSubstring("count must be an integer within 2..8"));
+
+        auto bad_count_type = btk::core::JsonDoc::parse(R"({
+            "sectors": [[{"resource": "TiltingSlab", "count": 2.5}]]
+        })");
+        CHECK_THROWS_WITH(
+            btk::route::expand_route_templates(bad_count_type.root()),
+            Catch::Matchers::ContainsSubstring("count must be an integer"));
 
         auto nested = btk::core::JsonDoc::parse(R"({
             "sectors": [[

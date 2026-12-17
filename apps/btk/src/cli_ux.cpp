@@ -143,12 +143,18 @@ int validate_and_run(
     const CommandSpec& cmd,
     const std::string& full_name,
     const std::vector<std::string>& sub_args) {
+    std::vector<std::string> normalized;
+    normalized.reserve(sub_args.size());
     bool after_dd = false;
     for (std::size_t i = 0; i < sub_args.size(); ++i) {
         const auto& tok = sub_args[i];
-        if (after_dd) continue;
+        if (after_dd) {
+            normalized.push_back(tok);
+            continue;
+        }
         if (tok == "--") {
             after_dd = true;
+            normalized.push_back(tok);
             continue;
         }
         if (tok == "-h" || tok == "--help") {
@@ -165,7 +171,10 @@ int validate_and_run(
             std::all_of(tok.begin() + 1, tok.end(), [](unsigned char c) {
                 return std::isalpha(c) != 0;
             });
-        if (!is_long && !is_short_eq && !is_short_bundle) continue;
+        if (!is_long && !is_short_eq && !is_short_bundle) {
+            normalized.push_back(tok);
+            continue;
+        }
 
         auto unknown_opt = [&](const std::string& key) {
             const auto suggestion = suggest_closest(key, option_names(cmd));
@@ -196,10 +205,11 @@ int validate_and_run(
                     "run '" + full_name + " --help' for usage.");
                 return 2;
             }
+            normalized.push_back(tok);
             if (spec->takes_value() && eq == std::string::npos) {
                 if (spec->optional_value) {
                     if (i + 1 < sub_args.size() && is_uint_tok(sub_args[i + 1])) {
-                        ++i;
+                        normalized.push_back(sub_args[++i]);
                     }
                 } else {
                     if (i + 1 >= sub_args.size()) {
@@ -208,7 +218,7 @@ int validate_and_run(
                             "run '" + full_name + " --help' for usage.");
                         return 2;
                     }
-                    ++i; // Skip the option's value token cleanly (even if it begins with '-').
+                    normalized.push_back(sub_args[++i]); // Skip the option's value token cleanly.
                 }
             }
             continue;
@@ -223,6 +233,7 @@ int validate_and_run(
             }
             const OptionSpec* spec = find_option(cmd, key);
             if (!spec) return unknown_opt(key);
+            normalized.push_back(key);
             if (spec->takes_value()) {
                 if (k + 1 < tok.size()) {
                     print_error(
@@ -233,7 +244,7 @@ int validate_and_run(
                 }
                 if (spec->optional_value) {
                     if (i + 1 < sub_args.size() && is_uint_tok(sub_args[i + 1])) {
-                        ++i;
+                        normalized.push_back(sub_args[++i]);
                     }
                 } else {
                     if (i + 1 >= sub_args.size()) {
@@ -242,7 +253,7 @@ int validate_and_run(
                             "run '" + full_name + " --help' for usage.");
                         return 2;
                     }
-                    ++i;
+                    normalized.push_back(sub_args[++i]);
                 }
             }
         }
@@ -252,7 +263,7 @@ int validate_and_run(
         print_command_help(cmd, full_name);
         return 0;
     }
-    return cmd.handler(sub_args);
+    return cmd.handler(normalized);
 }
 
 } // namespace

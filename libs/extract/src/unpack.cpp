@@ -1965,7 +1965,13 @@ UnpackResult unpack_level(
         std::map<std::string, uint32_t> canonical_id_by_mat_name;
         std::map<uint32_t, std::string> mat_name_by_id;
         std::map<uint32_t, uint32_t> alias_by_id;
+        std::set<uint32_t> bound_tex_ids;
         for (const auto& m : mats) {
+            for (int slot = 0; slot < 4; ++slot) {
+                const std::string tkey = "texture_" + std::to_string(slot);
+                const uint32_t tid = static_cast<uint32_t>(field_i64_of(m, tkey.c_str(), 0));
+                if (tid != 0) bound_tex_ids.insert(tid);
+            }
             std::string mname = m.name;
             if (mname.empty()) {
                 mname = "Material_" + std::to_string(m.id);
@@ -2006,6 +2012,59 @@ UnpackResult unpack_level(
             }
             ++res.counts.materials;
         }
+        std::map<uint32_t, std::string> extra_renamed_names;
+        for (const auto& t : texs) {
+            if (bound_tex_ids.count(t.id)) continue;
+            std::string tname = t.name;
+            if (tname.empty()) {
+                tname = "Texture_" + std::to_string(t.id);
+                extra_renamed_names[t.id] = tname;
+                res.warnings.push_back("unnamed CKTexture #" + std::to_string(t.id) + " renamed to '" + tname + "'");
+            }
+            bool is_ext = false;
+            std::string tpath;
+            if (auto eit = embedded_paths.find(t.id); eit != embedded_paths.end()) {
+                tpath = eit->second;
+            } else if (!is_embedded_texture(t)) {
+                is_ext = true;
+                if (yyjson_val* sf = field_entry(t, "slot_filenames")) {
+                    if (yyjson_val* items = yyjson_obj_get(sf, "items"); items && yyjson_is_arr(items)) {
+                        yyjson_val* first = yyjson_arr_get(items, 0);
+                        if (first && yyjson_is_str(first)) {
+                            tpath = decode_slot_filename(std::string_view(yyjson_get_str(first), yyjson_get_len(first)));
+                        }
+                    }
+                }
+                if (tpath.empty()) tpath = tname + ".bmp";
+            } else {
+                continue;
+            }
+            std::string fmt;
+            if (field_bool_of(t, "has_desired_video_format", false)) {
+                const std::string dvf = field_str_of(t, "desired_video_format");
+                if (dvf == "_32_ARGB8888") fmt = "argb8888";
+                else if (dvf == "_32_RGB888") fmt = "rgb888";
+                else if (dvf == "_16_RGB565") fmt = "rgb565";
+                else if (dvf == "_16_ARGB1555") fmt = "argb1555";
+                else if (dvf == "_16_ARGB4444") fmt = "argb4444";
+            }
+            std::string carrier = "__btk_tex_" + tname;
+            int cidx = 2;
+            while (mat_json_by_name.count(carrier)) {
+                carrier = "__btk_tex_" + tname + "_" + std::to_string(cidx++);
+            }
+            yyjson_mut_val* centry = yyjson_mut_obj(mdoc.get());
+            yyjson_mut_obj_add_strcpy(mdoc.get(), centry, "name", carrier.c_str());
+            yyjson_mut_val* diff = yyjson_mut_arr(mdoc.get());
+            for (int k = 0; k < 4; ++k) yyjson_mut_arr_add_real(mdoc.get(), diff, 1.0);
+            yyjson_mut_obj_add_val(mdoc.get(), centry, "diffuse", diff);
+            if (is_ext) yyjson_mut_obj_add_str(mdoc.get(), centry, "texture_save", "external");
+            if (!fmt.empty()) yyjson_mut_obj_add_strcpy(mdoc.get(), centry, "texture_format", fmt.c_str());
+            yyjson_mut_obj_add_strcpy(mdoc.get(), centry, "texture", tpath.c_str());
+            yyjson_mut_obj_add_strcpy(mdoc.get(), centry, "texture_name", tname.c_str());
+            yyjson_mut_arr_append(mats_arr, centry);
+            mat_json_by_name[carrier] = "{}";
+        }
         yyjson_mut_obj_add_val(mdoc.get(), root, "materials", mats_arr);
 
         // Groups (preserving exact order, empty groups, and duplicate group aliases)
@@ -2016,6 +2075,7 @@ UnpackResult unpack_level(
         std::map<std::string, uint32_t> canonical_id_by_group_name;
         std::map<uint32_t, std::vector<std::string>> obj_groups_by_id;
         std::map<uint32_t, std::string> renamed_names = mat_name_by_id;
+        for (const auto& [tid, tnm] : extra_renamed_names) renamed_names.emplace(tid, tnm);
 
         if (!raw_groups.empty() || class_counts["CKGroup"] == 0) {
             for (const auto& grp : raw_groups) {
@@ -2110,6 +2170,18 @@ UnpackResult unpack_level(
                     entity_by_mesh_id[mid] = eo->id;
                 }
             }
+        }
+
+        std::vector<std::pair<uint32_t, std::string>> unattached_meshes;
+        for (const auto& ao : all_objs) {
+            if (ao.class_name != "CKMesh" || entity_by_mesh_id.count(ao.id)) continue;
+            std::string mname = ao.name;
+            if (mname.empty()) {
+                mname = "Mesh_" + std::to_string(ao.id);
+                renamed_names[ao.id] = mname;
+                res.warnings.push_back("unnamed CKMesh #" + std::to_string(ao.id) + " renamed to '" + mname + "'");
+            }
+            unattached_meshes.emplace_back(ao.id, std::move(mname));
         }
 
         ObjectAnchorTable anchors(all_objs, renamed_names, entity_by_mesh_id, alias_by_id);
@@ -2325,12 +2397,14 @@ UnpackResult unpack_level(
             yyjson_mut_obj_add_strcpy(mdoc.get(), o, "class", cls.c_str());
 
             std::map<std::string, std::string> obj_fields;
-            if (field_bool_of(*eo, "has_single_activity", false)) {
-                obj_fields["has_single_activity"] = "true";
-                obj_fields["single_activity_flags"] = std::to_string(field_flags_u32_of(*eo, "single_activity_flags"));
-            }
-            if (const int64_t prio = field_i64_of(*eo, "priority", 0); prio != 0) {
-                obj_fields["priority"] = std::to_string(prio);
+            if (cls == "CKBeObject") {
+                if (field_bool_of(*eo, "has_single_activity", false)) {
+                    obj_fields["has_single_activity"] = "true";
+                    obj_fields["single_activity_flags"] = std::to_string(field_flags_u32_of(*eo, "single_activity_flags"));
+                }
+                if (const int64_t prio = field_i64_of(*eo, "priority", 0); prio != 0) {
+                    obj_fields["priority"] = std::to_string(prio);
+                }
             }
 
             if (k3dEntityClasses.count(cls)) {
@@ -2430,6 +2504,30 @@ UnpackResult unpack_level(
             }
 
             if (auto git = obj_groups_by_id.find(eo->id); git != obj_groups_by_id.end() && !git->second.empty()) {
+                yyjson_mut_val* ga = yyjson_mut_arr(mdoc.get());
+                for (const auto& gn : git->second) yyjson_mut_arr_add_strcpy(mdoc.get(), ga, gn.c_str());
+                yyjson_mut_obj_add_val(mdoc.get(), o, "groups", ga);
+            }
+            yyjson_mut_arr_append(objs_arr, o);
+            ++res.counts.objects;
+        }
+
+        for (const auto& [mid, mname] : unattached_meshes) {
+            yyjson_mut_val* o = yyjson_mut_obj(mdoc.get());
+            if (reserved_refs.count(mname)) {
+                std::string cand = "mesh_" + std::to_string(mid);
+                int suffix = 2;
+                while (reserved_refs.count(cand)) {
+                    cand = "mesh_" + std::to_string(mid) + "_" + std::to_string(suffix++);
+                }
+                reserved_refs.insert(cand);
+                yyjson_mut_obj_add_strcpy(mdoc.get(), o, "id", cand.c_str());
+            } else {
+                reserved_refs.insert(mname);
+            }
+            yyjson_mut_obj_add_strcpy(mdoc.get(), o, "name", mname.c_str());
+            yyjson_mut_obj_add_str(mdoc.get(), o, "class", "CKMesh");
+            if (auto git = obj_groups_by_id.find(mid); git != obj_groups_by_id.end() && !git->second.empty()) {
                 yyjson_mut_val* ga = yyjson_mut_arr(mdoc.get());
                 for (const auto& gn : git->second) yyjson_mut_arr_add_strcpy(mdoc.get(), ga, gn.c_str());
                 yyjson_mut_obj_add_val(mdoc.get(), o, "groups", ga);

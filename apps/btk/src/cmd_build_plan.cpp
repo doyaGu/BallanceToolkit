@@ -23,6 +23,7 @@
 #include "btk/route/specs.hpp"
 #include "btk/verify/report.hpp"
 #include "btk/verify/shadow_render.hpp"
+#include "btk/verify/suites.hpp"
 #include "btk/view/render.hpp"
 
 #include <filesystem>
@@ -42,6 +43,19 @@ void add_string_array(yyjson_mut_doc* doc, yyjson_mut_val* obj, const char* key,
         yyjson_mut_arr_add_strcpy(doc, arr, s.c_str());
     }
     yyjson_mut_obj_add_val(doc, obj, key, arr);
+}
+
+std::map<std::string, btk::view::CameraPovDirDetail> pov_details_for(
+    const btk::verify::CameraHotspot& h) {
+    std::map<std::string, btk::view::CameraPovDirDetail> details;
+    for (const auto& dir : h.blocked) {
+        btk::view::CameraPovDirDetail d;
+        d.occluded_fraction = h.occluded_fraction > 0.0 ? h.occluded_fraction : 1.0;
+        d.primary_occluder = h.primary_occluder;
+        d.blocked = true;
+        details[dir] = std::move(d);
+    }
+    return details;
 }
 
 } // namespace
@@ -415,6 +429,13 @@ int cmd_pipeline(const std::vector<std::string>& raw) {
     }
 
     const std::filesystem::path target_level = packed_nmo.value_or(build_dir);
+    if (packed_nmo.has_value()) {
+        btk::verify::stage_native_dynamics(build_dir, packed_nmo->parent_path());
+    }
+    std::optional<std::filesystem::path> tex_dir;
+    if (game.has_value() && std::filesystem::is_directory(*game / "Textures")) {
+        tex_dir = *game / "Textures";
+    }
     const auto route_doc = btk::core::JsonDoc::parse_file(route_path);
     const auto points = btk::route::layout_route(route_doc.root()).points3d;
     if (yyjson_val* sc_v = yyjson_obj_get(spec, "shadow_check"); sc_v && yyjson_is_true(sc_v)) {
@@ -459,8 +480,11 @@ int cmd_pipeline(const std::vector<std::string>& raw) {
             const auto dir = out_dir / "camera_pov";
             std::filesystem::create_directories(dir);
             int index = 0;
-            for (auto& h : btk::verify::hotspot_points(rep, count))
-                btk::view::render_camera_pov_sheet(scene, h.position, dir / ("hotspot_" + std::to_string(++index) + ".png"), h.label, h.kind);
+            for (auto& h : btk::verify::hotspot_points(rep, count)) {
+                btk::view::render_camera_pov_sheet(
+                    scene, h.position, dir / ("hotspot_" + std::to_string(++index) + ".png"),
+                    h.label, h.kind, pov_details_for(h), 320, 240, game, tex_dir);
+            }
         }
         auto doc = btk::core::JsonDoc::parse(rep.to_json(false));
         yyjson_mut_obj_add_val(out_doc.get(), stages, "camera", yyjson_val_mut_copy(out_doc.get(), doc.root()));
@@ -563,7 +587,10 @@ int cmd_pipeline(const std::vector<std::string>& raw) {
             options.hold_frames = integer("step_frames", 35);
             options.expected_checkpoints = static_cast<int>(built.sector_count) - 1;
             options.route_points = points;
-            auto report = btk::verify::fuzz_anti_cheese(stage_nmo, *game, target_level, out_dir / "fuzz", options);
+            options.project_dir = build_dir;
+            const auto fuzz_dir = out_dir / "fuzz";
+            btk::verify::stage_native_dynamics(build_dir, fuzz_dir);
+            auto report = btk::verify::fuzz_anti_cheese(stage_nmo, *game, target_level, fuzz_dir, options);
             status = report.status;
             yyjson_mut_obj_add_uint(d, result, "seed", report.seed);
             yyjson_mut_obj_add_int(d, result, "episodes_run", report.trials_run);
@@ -585,6 +612,8 @@ int cmd_pipeline(const std::vector<std::string>& raw) {
         opts.include_iso_4way = json_bool(pv_v, "iso_4way").value_or(false);
         opts.yaw = btk::core::json_num(pv_v, "yaw").value_or(35);
         opts.pitch = btk::core::json_num(pv_v, "pitch").value_or(38);
+        opts.game_dir = game;
+        opts.textures_dir = tex_dir;
         if (auto trace = json_str(pv_v, "trace")) opts.trace_csv = base_dir / std::string(*trace);
         else if (json_bool(pv_v, "trace_from_solve").value_or(false)) opts.trace_csv = verified_trace;
         auto preview = btk::view::render_review_bundle(scene, pv_dir, opts);

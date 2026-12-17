@@ -20,7 +20,7 @@ struct TempDirGuard {
     explicit TempDirGuard(const std::string& tag) {
         static std::atomic<int> seq{0};
         path = std::filesystem::temp_directory_path() /
-               ("btk_test_m13_" + tag + "_" + std::to_string(++seq));
+               ("btk_test_layout_" + tag + "_" + std::to_string(++seq));
         std::filesystem::remove_all(path);
         std::filesystem::create_directories(path);
     }
@@ -490,4 +490,63 @@ TEST_CASE("route::layout emits 4-column route_points.json with lift_y and hints"
     }
     CHECK(found_hint);
     CHECK(found_lift);
+}
+
+TEST_CASE("route::layout emits routes_witness.json on branch roles and normalizes subdir custom textures", "[route][layout]") {
+    TempDirGuard tmp("witness_tex");
+    const auto rdir = tmp.path / "src";
+    write_text(rdir / "sub" / "tex_main.png", "PNG1");
+    write_text(rdir / "nested" / "tex_alt.png", "PNG2");
+
+    const std::string route = R"({
+        "name": "WitnessAndSubdirTex",
+        "start": {"x": 0, "y": 0, "z": 0, "heading": "+x"},
+        "materials": [
+            {
+                "name": "Floor_Top_Sub",
+                "texture": "sub/tex_main.png",
+                "textures": ["nested/tex_alt.png"],
+                "texture_format": "argb8888",
+                "texture_save": "embedded"
+            }
+        ],
+        "sectors": [[
+            {
+                "area": [15, 15],
+                "branches": [{
+                    "side": "left",
+                    "role": "decoy_deadend",
+                    "end_mode": "deadend",
+                    "route": [{"road": 10}]
+                }]
+            },
+            {"floor_path": {"segments": [{"line": [20, 0, 0]}], "width": 5.0, "bank": 0.0, "depth": 5.0}, "material": "Floor_Top_Sub"}
+        ]]
+    })";
+    auto doc = btk::core::JsonDoc::parse(route);
+    const auto out_dir = tmp.path / "out";
+    btk::route::BuildRouteOptions opts;
+    opts.route_dir = rdir;
+    btk::route::build_route_doc(doc.root(), out_dir, opts);
+
+    CHECK(std::filesystem::is_regular_file(out_dir / "routes_witness.json"));
+    CHECK(std::filesystem::is_regular_file(out_dir / "tex_main.png"));
+    CHECK(std::filesystem::is_regular_file(out_dir / "tex_alt.png"));
+
+    auto mdoc = btk::core::JsonDoc::parse(read_text(out_dir / "manifest.json"));
+    yyjson_val* mats = yyjson_obj_get(mdoc.root(), "materials");
+    bool checked_mat = false;
+    std::size_t i = 0, m = 0;
+    yyjson_val* mv = nullptr;
+    yyjson_arr_foreach(mats, i, m, mv) {
+        if (btk::core::json_str(mv, "name") == "Floor_Top_Sub") {
+            checked_mat = true;
+            CHECK(btk::core::json_str(mv, "texture") == "tex_main.png");
+            yyjson_val* ta = yyjson_obj_get(mv, "textures");
+            REQUIRE(ta != nullptr);
+            REQUIRE(yyjson_arr_size(ta) == 1);
+            CHECK(std::string_view(yyjson_get_str(yyjson_arr_get(ta, 0))) == "tex_alt.png");
+        }
+    }
+    CHECK(checked_mat);
 }

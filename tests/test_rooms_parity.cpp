@@ -156,10 +156,10 @@ btk::rooms::BoardSpec make_minimal_valid_board(bool with_checkpoint = true) {
         goal.sector = 2;
         b.add_tile(goal);
 
-        b.connect({"t_start", "t1", "+x", "open", std::nullopt, std::nullopt, 2, 3, std::nullopt, "right", std::nullopt, {"Wood", "Stone"}, 1});
-        b.connect({"t1", "cp1", "+x", "open", std::nullopt, std::nullopt, 2, 3, std::nullopt, "right", std::nullopt, {"Wood", "Stone"}, 1});
-        b.connect({"cp1", "t2", "+x", "open", std::nullopt, std::nullopt, 2, 3, std::nullopt, "right", std::nullopt, {"Wood", "Stone"}, 2});
-        b.connect({"t2", "t_goal", "+x", "open", std::nullopt, std::nullopt, 2, 3, std::nullopt, "right", std::nullopt, {"Wood", "Stone"}, 2});
+        b.connect({"t_start", "t1", "+x", "open", std::nullopt, std::nullopt, 2, 3, std::nullopt, "right", std::nullopt, {"Wood", "Stone"}, 1, ""});
+        b.connect({"t1", "cp1", "+x", "open", std::nullopt, std::nullopt, 2, 3, std::nullopt, "right", std::nullopt, {"Wood", "Stone"}, 1, ""});
+        b.connect({"cp1", "t2", "+x", "open", std::nullopt, std::nullopt, 2, 3, std::nullopt, "right", std::nullopt, {"Wood", "Stone"}, 2, ""});
+        b.connect({"t2", "t_goal", "+x", "open", std::nullopt, std::nullopt, 2, 3, std::nullopt, "right", std::nullopt, {"Wood", "Stone"}, 2, ""});
     } else {
         btk::rooms::TileNode goal;
         goal.id = "t_goal";
@@ -170,8 +170,8 @@ btk::rooms::BoardSpec make_minimal_valid_board(bool with_checkpoint = true) {
         goal.sector = 1;
         b.add_tile(goal);
 
-        b.connect({"t_start", "t1", "+x", "open", std::nullopt, std::nullopt, 2, 3, std::nullopt, "right", std::nullopt, {"Wood", "Stone"}, 1});
-        b.connect({"t1", "t_goal", "+x", "open", std::nullopt, std::nullopt, 2, 3, std::nullopt, "right", std::nullopt, {"Wood", "Stone"}, 1});
+        b.connect({"t_start", "t1", "+x", "open", std::nullopt, std::nullopt, 2, 3, std::nullopt, "right", std::nullopt, {"Wood", "Stone"}, 1, ""});
+        b.connect({"t1", "t_goal", "+x", "open", std::nullopt, std::nullopt, 2, 3, std::nullopt, "right", std::nullopt, {"Wood", "Stone"}, 1, ""});
     }
     return b;
 }
@@ -374,16 +374,16 @@ TEST_CASE("rooms: trafo lifts, geometry features (bevel, lintel, drawbridge, swi
     auto chute_dst = add_t("chute_dst", 130.61, 0.0, 35.0, 0, 2);
     b.add_tile(chute_dst);
 
-    b.connect({"s", "tw", "+x", "open", std::nullopt, std::nullopt, 2, 3, std::nullopt, "right", std::nullopt, {"Wood", "Stone"}, 1});
-    b.connect({"tw", "ts", "+x", "open", std::nullopt, std::nullopt, 2, 3, std::nullopt, "right", std::nullopt, {"Wood", "Stone"}, 1});
-    b.connect({"ts", "tp", "+x", "open", std::nullopt, std::nullopt, 2, 3, std::nullopt, "right", std::nullopt, {"Wood", "Stone"}, 1});
-    b.connect({"tp", "pit_u", "+x", "lintel", std::nullopt, std::nullopt, 2, 3, std::nullopt, "right", std::nullopt, {"Wood", "Stone"}, 1});
-    b.connect({"pit_u", "pit_v", "+x", "box_pit", std::nullopt, "p1", 1, 3, std::nullopt, "right", std::nullopt, {"Wood", "Stone"}, 1});
-    b.connect({"pit_v", "db_v", "+x", "drawbridge", "latch_db", std::nullopt, 2, 3, std::nullopt, "right", std::nullopt, {"Wood", "Stone"}, 1});
-    b.connect({"db_v", "sb_v", "+x", "switch_bridge", "latch_sb", std::nullopt, 2, 3, std::nullopt, "right", "sw_r", {"Wood", "Stone"}, 1});
-    b.connect({"sb_v", "cp1", "+x", "open", std::nullopt, std::nullopt, 2, 3, std::nullopt, "right", std::nullopt, {"Wood", "Stone"}, 1});
-    b.connect({"cp1", "lift", "+x", "open", std::nullopt, std::nullopt, 2, 3, std::nullopt, "right", std::nullopt, {"Wood", "Stone"}, 2});
-    b.connect({"lift", "upper", "+x", "paper_lift", std::nullopt, std::nullopt, 2, 3, std::nullopt, "right", std::nullopt, {"Wood", "Stone"}, 2});
+    b.connect({"s", "tw", "+x", "open", std::nullopt, std::nullopt, 2, 3, std::nullopt, "right", std::nullopt, {"Wood", "Stone"}, 1, ""});
+    b.connect({"tw", "ts", "+x", "open", std::nullopt, std::nullopt, 2, 3, std::nullopt, "right", std::nullopt, {"Wood", "Stone"}, 1, ""});
+    b.connect({"ts", "tp", "+x", "open", std::nullopt, std::nullopt, 2, 3, std::nullopt, "right", std::nullopt, {"Wood", "Stone"}, 1, ""});
+    b.connect({"tp", "pit_u", "+x", "lintel", std::nullopt, std::nullopt, 2, 3, std::nullopt, "right", std::nullopt, {"Wood", "Stone"}, 1, ""});
+    b.connect({"pit_u", "pit_v", "+x", "box_pit", std::nullopt, "p1", 1, 3, std::nullopt, "right", std::nullopt, {"Wood", "Stone"}, 1, ""});
+    b.connect({"pit_v", "db_v", "+x", "drawbridge", "latch_db", std::nullopt, 2, 3, std::nullopt, "right", std::nullopt, {"Wood", "Stone"}, 1, ""});
+    b.connect({"db_v", "sb_v", "+x", "switch_bridge", "latch_sb", std::nullopt, 2, 3, std::nullopt, "right", "sw_r", {"Wood", "Stone"}, 1, ""});
+    b.connect({"sb_v", "cp1", "+x", "open", std::nullopt, std::nullopt, 2, 3, std::nullopt, "right", std::nullopt, {"Wood", "Stone"}, 1, ""});
+    b.connect({"cp1", "lift", "+x", "open", std::nullopt, std::nullopt, 2, 3, std::nullopt, "right", std::nullopt, {"Wood", "Stone"}, 2, ""});
+    b.connect({"lift", "upper", "+x", "paper_lift", std::nullopt, std::nullopt, 2, 3, std::nullopt, "right", std::nullopt, {"Wood", "Stone"}, 2, ""});
 
     b.add_chute({"chute_src", "chute_src", "chute_dst", "+z", "ball", 2});
     b.box_starts.push_back("tw");

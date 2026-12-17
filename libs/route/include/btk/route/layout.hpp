@@ -371,7 +371,7 @@ struct RouteLayout {
     std::map<std::string, std::pair<std::string, std::string>> lamp_anchors;
     std::map<std::pair<int, std::string>, std::string> native_stopper_names;
     std::vector<BranchRecord> branch_records;
-    bool has_phase2a_routes = false;
+    bool has_branch_roles = false;
     std::vector<std::string> auto_passages_json;
     std::vector<PartRecord> parts;
 

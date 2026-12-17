@@ -229,13 +229,15 @@ std::vector<PieceMarker> collect_piece_markers(const std::filesystem::path& rout
                     const auto& span = pit->second;
                     m.entry_pos = span.entry;
                     m.end_pos = span.end;
-                    double mx = 0.5 * (span.entry.x + span.end.x);
-                    double mz = 0.5 * (span.entry.z + span.end.z);
+                    const double query_x = 0.5 * (span.entry.x + span.end.x);
+                    const double query_z = 0.5 * (span.entry.z + span.end.z);
+                    double mx = query_x;
+                    double mz = query_z;
                     if (!track_points.empty()) {
                         double best_d2 = 1e30;
                         for (const auto& tp : track_points) {
-                            const double dx = tp[0] - mx;
-                            const double dz = tp[1] - mz;
+                            const double dx = tp[0] - query_x;
+                            const double dz = tp[1] - query_z;
                             const double d2 = dx * dx + dz * dz;
                             if (d2 < best_d2) {
                                 best_d2 = d2;
@@ -1008,9 +1010,13 @@ int cmd_dev(const std::vector<std::string>& raw) {
                     std::error_code ec;
                     std::filesystem::remove_all(trial_dir, ec);
                     std::filesystem::create_directories(trial_dir);
-                    if (std::filesystem::is_directory(scene_src)) {
+                    const bool is_dir = std::filesystem::is_directory(scene_src);
+                    const std::filesystem::path src_dir =
+                        is_dir ? scene_src
+                               : (scene_src.has_parent_path() ? scene_src.parent_path() : std::filesystem::current_path());
+                    if (is_dir) {
                         btk::extract::pack_release(scene_src, trial_dir / "Level_01.NMO", nmo);
-                        for (const char* fname : {"route_points.json", "route_sectors.json", "native_dynamics.json",
+                        for (const char* fname : {"route_points.json", "route_sectors.json",
                                                   "scripts.json", "script_keyframes.json"}) {
                             if (std::filesystem::is_regular_file(scene_src / fname)) {
                                 std::filesystem::copy_file(
@@ -1022,7 +1028,15 @@ int cmd_dev(const std::vector<std::string>& raw) {
                         std::filesystem::copy_file(
                             scene_src, trial_dir / "Level_01.NMO",
                             std::filesystem::copy_options::overwrite_existing);
+                        for (const char* fname : {"route_points.json", "route_sectors.json"}) {
+                            if (std::filesystem::is_regular_file(src_dir / fname)) {
+                                std::filesystem::copy_file(
+                                    src_dir / fname, trial_dir / fname,
+                                    std::filesystem::copy_options::overwrite_existing);
+                            }
+                        }
                     }
+                    btk::verify::stage_native_dynamics(src_dir, trial_dir);
                     const auto t0 = std::chrono::steady_clock::now();
                     const auto pr = btk::verify::run_headless_play(trial_dir, 36000, nmo, *game, 1);
                     const double elapsed = std::chrono::duration<double>(

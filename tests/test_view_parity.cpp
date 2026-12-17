@@ -346,6 +346,19 @@ TEST_CASE("view::preview render_camera_pov_sheet uses +1.0u target, status heade
     CHECK(ring_px.g == 255);
     CHECK(ring_px.b == 110);
 
+    // Defensive fallback when details map is empty: occluded_pix drives red BLOCKED header vs green CLEAR header.
+    const auto out_fallback = tmp / "pov_fallback.png";
+    const Canvas fb_sheet = Canvas::read_png(render_camera_pov_sheet(
+        {blocker}, {0.0, 0.0, 0.0}, out_fallback, "SpotA", "blind_spot", {}, 160, 120));
+    const Rgba fb_hdr_x = fb_sheet.get_pixel(2, 30);
+    CHECK(fb_hdr_x.r == 110);
+    CHECK(fb_hdr_x.g == 28);
+    CHECK(fb_hdr_x.b == 28);
+    const Rgba fb_hdr_z = fb_sheet.get_pixel(166, 30);
+    CHECK(fb_hdr_z.r == 24);
+    CHECK(fb_hdr_z.g == 78);
+    CHECK(fb_hdr_z.b == 42);
+
     std::error_code ec;
     std::filesystem::remove_all(tmp, ec);
 }

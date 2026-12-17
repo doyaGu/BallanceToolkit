@@ -289,18 +289,27 @@ std::filesystem::path render_camera_pov_sheet(
         const int y0 = banner_h + row_i * (panel_h + header_h + gap);
 
         auto dit = details.find(dname);
-        const bool is_blocked = (dit != details.end()) &&
-                                dit->second.blocked &&
-                                (dit->second.occluded_fraction > 0.0 || !dit->second.primary_occluder.empty());
-        if (is_blocked) {
-            const int pct = static_cast<int>(std::lround(dit->second.occluded_fraction * 100.0));
-            const std::string occ_name = dit->second.primary_occluder.empty()
-                ? std::string("?")
-                : dit->second.primary_occluder;
-            const Rgba bar_col = (pct >= 80) ? Rgba{110, 28, 28, 255} : Rgba{120, 80, 20, 255};
-            std::string bar_txt = dname + ": BLOCKED " + std::to_string(pct) + "% (" + occ_name + ")";
+        if (dit != details.end()) {
+            const bool is_blocked = dit->second.blocked &&
+                                    (dit->second.occluded_fraction > 0.0 || !dit->second.primary_occluder.empty());
+            if (is_blocked) {
+                const int pct = static_cast<int>(std::lround(dit->second.occluded_fraction * 100.0));
+                const std::string occ_name = dit->second.primary_occluder.empty()
+                    ? std::string("?")
+                    : dit->second.primary_occluder;
+                const Rgba bar_col = (pct >= 80) ? Rgba{110, 28, 28, 255} : Rgba{120, 80, 20, 255};
+                std::string bar_txt = dname + ": BLOCKED " + std::to_string(pct) + "% (" + occ_name + ")";
+                if (bar_txt.size() > max_chars) bar_txt.resize(max_chars);
+                sheet.fill_rect(x0, y0, x0 + panel_w - 1, y0 + header_h - 1, bar_col);
+                sheet.draw_text(x0 + 6, y0 + 6, bar_txt, Rgba{255, 220, 220, 255}, 1);
+            } else {
+                sheet.fill_rect(x0, y0, x0 + panel_w - 1, y0 + header_h - 1, Rgba{24, 78, 42, 255});
+                sheet.draw_text(x0 + 6, y0 + 6, dname + ": CLEAR", Rgba{210, 255, 220, 255}, 1);
+            }
+        } else if (occluded_pix) {
+            std::string bar_txt = dname + ": BLOCKED";
             if (bar_txt.size() > max_chars) bar_txt.resize(max_chars);
-            sheet.fill_rect(x0, y0, x0 + panel_w - 1, y0 + header_h - 1, bar_col);
+            sheet.fill_rect(x0, y0, x0 + panel_w - 1, y0 + header_h - 1, Rgba{110, 28, 28, 255});
             sheet.draw_text(x0 + 6, y0 + 6, bar_txt, Rgba{255, 220, 220, 255}, 1);
         } else {
             sheet.fill_rect(x0, y0, x0 + panel_w - 1, y0 + header_h - 1, Rgba{24, 78, 42, 255});

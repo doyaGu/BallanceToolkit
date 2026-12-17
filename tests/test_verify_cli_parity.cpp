@@ -13,12 +13,24 @@
 #include "btk/verify/specialized.hpp"
 #include "btk/verify/suites.hpp"
 #include "btk/verify/traces.hpp"
+#include "btk/view/canvas.hpp"
 
+#include <array>
+#include <cctype>
 #include <chrono>
+#include <cmath>
 #include <filesystem>
 #include <fstream>
 #include <sstream>
+#include <thread>
 #include <vector>
+
+#ifndef _WIN32
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
+#include <unistd.h>
+#endif
 
 namespace {
 
@@ -70,6 +82,26 @@ btk::extract::SceneObject make_quad_object(
     obj.packed.bbox_min = {x0, y, z0};
     obj.packed.bbox_max = {x1, y, z1};
     return obj;
+}
+
+std::string make_box_obj(
+    double x0, double x1, double y0, double y1, double z0, double z1) {
+    std::ostringstream oss;
+    oss << "v " << x0 << " " << y0 << " " << z0 << "\n"
+        << "v " << x1 << " " << y0 << " " << z0 << "\n"
+        << "v " << x1 << " " << y1 << " " << z0 << "\n"
+        << "v " << x0 << " " << y1 << " " << z0 << "\n"
+        << "v " << x0 << " " << y0 << " " << z1 << "\n"
+        << "v " << x1 << " " << y0 << " " << z1 << "\n"
+        << "v " << x1 << " " << y1 << " " << z1 << "\n"
+        << "v " << x0 << " " << y1 << " " << z1 << "\n"
+        << "f 1 3 2\nf 1 4 3\n"
+        << "f 5 6 7\nf 5 7 8\n"
+        << "f 1 2 6\nf 1 6 5\n"
+        << "f 4 7 3\nf 4 8 7\n"
+        << "f 1 5 8\nf 1 8 4\n"
+        << "f 2 3 7\nf 2 7 6\n";
+    return oss.str();
 }
 
 } // namespace
@@ -578,4 +610,269 @@ TEST_CASE("CLI end-to-end: btk resources, check, verify, and help checks on synt
     yyjson_val* gates = yyjson_obj_get(vdoc.root(), "gates");
     REQUIRE(gates != nullptr);
     CHECK(yyjson_arr_size(gates) >= 15);
+}
+
+TEST_CASE("CLI bundled short flags and verify --play option boundary checks", "[cli][flags]") {
+    const auto tmp = make_temp_dir("cli_short_flags");
+    DirGuard guard{tmp};
+
+    // 1. Bundled short flags: `btk tas solve 1 -qw 99` must expand `-q -w 99` and reject
+    // out-of-bounds workers (instead of silently ignoring `-qw` or treating `99` as positional)
+    {
+        const auto res = run_cli({"tas", "solve", "1", "-qw", "99"});
+        CHECK(res.exit_code == 2);
+        const std::string combined = res.stdout_text + "\n" + res.stderr_text;
+        CHECK(combined.find("invalid solve bounds") != std::string::npos);
+        CHECK(combined.find("== sector") == std::string::npos);
+    }
+
+    // 2. Bundled value flag not last (`-wq 99`) must fail cleanly on usage
+    {
+        const auto res = run_cli({"tas", "solve", "1", "-wq", "99"});
+        CHECK(res.exit_code != 0);
+    }
+
+    // 3. `btk verify --play <built> -w=2` must not swallow `<built>` or fail option parsing
+    const auto proj = tmp / "proj";
+    const auto built = tmp / "built";
+    REQUIRE(run_cli({"new", proj.string(), "--name", "FlagsCheck"}).exit_code == 0);
+    REQUIRE(run_cli({"build", (proj / "route.json").string(), "-o", built.string(), "--name", "FlagsCheck"}).exit_code == 0);
+
+    const auto vres = run_cli({"verify", "--play", built.string(), "-w=2", "--json"});
+    REQUIRE_FALSE(vres.stdout_text.empty());
+    auto vdoc = btk::core::JsonDoc::parse(vres.stdout_text);
+    CHECK(btk::core::json_str(vdoc.root(), "status").has_value());
+    CHECK(yyjson_obj_get(vdoc.root(), "gates") != nullptr);
+}
+
+TEST_CASE("verify_level with play_frames==0 and gameplay_contracts skips gameplay cleanly", "[verify][gates]") {
+    const auto tmp = make_temp_dir("play0_gameplay");
+    DirGuard guard{tmp};
+
+    const auto proj = tmp / "proj";
+    const auto built = tmp / "built";
+    REQUIRE(run_cli({"new", proj.string(), "--name", "PlayZeroContracts"}).exit_code == 0);
+    REQUIRE(run_cli({"build", (proj / "route.json").string(), "-o", built.string(), "--name", "PlayZeroContracts"}).exit_code == 0);
+
+    // Add a valid gameplay_contracts.json to the built project directory.
+    // When verify_level runs with run_play=true and play_frames=0 (autoplay_solve branch),
+    // play_dir stays empty; gameplay gate must skip instead of failing on inspect_gameplay_contracts("").
+    write_file(built / "gameplay_contracts.json",
+               R"({"schema_version":1,"contracts":[{"id":"c1","kind":"checkpoint","sector":1}]})");
+
+    btk::verify::VerifyLevelOptions opts;
+    opts.nmo = btk::core::Nmo((tmp / "nonexistent_nmo").string(), false);
+    opts.game = tmp / "dummy_game";
+    std::filesystem::create_directories(*opts.game);
+    opts.work_dir = tmp / "work";
+    opts.run_play = true;
+    opts.play_frames = 0;
+
+    const auto rep = btk::verify::verify_level(built, opts);
+    const btk::verify::VerifyGateResult* gp_gate = nullptr;
+    for (const auto& g : rep.gates) {
+        if (g.gate_id == "gameplay") gp_gate = &g;
+    }
+    REQUIRE(gp_gate != nullptr);
+    CHECK(gp_gate->status == "skipped");
+}
+
+#ifndef _WIN32
+TEST_CASE("btk dev /state exposes distinct multi-piece and multi-sector marker coordinates", "[cli][dev]") {
+    const auto tmp = make_temp_dir("dev_markers");
+    DirGuard guard{tmp};
+
+    const auto route_path = tmp / "route.json";
+    write_file(route_path, R"({
+  "name": "MultiSectorMarkers",
+  "start": {"x": 0, "y": 0, "z": 0, "heading": "+x"},
+  "sectors": [
+    [
+      {"road": 15.0},
+      {"road": 30.0},
+      {"turn": "right"}
+    ],
+    [
+      {"turn": "left"},
+      {"road": 20.0},
+      {"road": 35.0}
+    ]
+  ]
+})");
+
+    const std::string btk_bin = BTK_BIN;
+    btk::core::ProcessOptions popts;
+    popts.cwd = tmp;
+    auto proc = btk::core::PipeProcess::spawn(
+        {btk_bin, "dev", route_path.string(), "--port", "0", "--work", (tmp / "work").string()},
+        popts);
+    struct ProcGuard {
+        btk::core::PipeProcess& p;
+        ~ProcGuard() {
+            p.kill();
+            try { p.wait(); } catch (...) {}
+        }
+    } proc_guard{proc};
+
+    int port = 0;
+    std::string line;
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(15);
+    while (std::chrono::steady_clock::now() < deadline && proc.read_line(line)) {
+        const auto pos = line.find("127.0.0.1:");
+        if (pos != std::string::npos) {
+            const std::size_t start = pos + std::string("127.0.0.1:").size();
+            std::size_t end = start;
+            while (end < line.size() && std::isdigit(static_cast<unsigned char>(line[end]))) ++end;
+            if (end > start) {
+                port = std::stoi(line.substr(start, end - start));
+                break;
+            }
+        }
+    }
+    REQUIRE(port > 0);
+
+    const int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+    REQUIRE(fd >= 0);
+    struct FdGuard {
+        int fd;
+        ~FdGuard() { if (fd >= 0) ::close(fd); }
+    } fd_guard{fd};
+
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons(static_cast<uint16_t>(port));
+    REQUIRE(::inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr) == 1);
+    REQUIRE(::connect(fd, reinterpret_cast<const sockaddr*>(&addr), sizeof(addr)) == 0);
+
+    const std::string req = "GET /state HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n";
+    REQUIRE(::send(fd, req.data(), req.size(), 0) == static_cast<ssize_t>(req.size()));
+
+    std::string raw_resp;
+    char buf[4096];
+    while (true) {
+        const ssize_t n = ::recv(fd, buf, sizeof(buf), 0);
+        if (n <= 0) break;
+        raw_resp.append(buf, static_cast<std::size_t>(n));
+    }
+    const auto hdr_end = raw_resp.find("\r\n\r\n");
+    REQUIRE(hdr_end != std::string::npos);
+    const std::string body = raw_resp.substr(hdr_end + 4);
+
+    auto doc = btk::core::JsonDoc::parse(body);
+    yyjson_val* pieces = yyjson_obj_get(doc.root(), "pieces");
+    REQUIRE(pieces != nullptr);
+    REQUIRE(yyjson_arr_size(pieces) >= 5);
+
+    std::vector<std::array<double, 3>> coords;
+    bool saw_sector_1 = false;
+    bool saw_sector_2 = false;
+    std::size_t idx = 0, mx = 0;
+    yyjson_val* item = nullptr;
+    yyjson_arr_foreach(pieces, idx, mx, item) {
+        const auto sec = btk::core::json_int(item, "sector").value_or(0);
+        if (sec == 1) saw_sector_1 = true;
+        if (sec == 2) saw_sector_2 = true;
+        yyjson_val* at = yyjson_obj_get(item, "at");
+        REQUIRE(at != nullptr);
+        REQUIRE(yyjson_arr_size(at) == 3);
+        const std::array<double, 3> p{
+            yyjson_get_num(yyjson_arr_get(at, 0)),
+            yyjson_get_num(yyjson_arr_get(at, 1)),
+            yyjson_get_num(yyjson_arr_get(at, 2)),
+        };
+        bool duplicate = false;
+        for (const auto& prev : coords) {
+            if (std::hypot(p[0] - prev[0], p[2] - prev[2]) < 1.0) {
+                duplicate = true;
+                break;
+            }
+        }
+        CHECK_FALSE(duplicate);
+        coords.push_back(p);
+    }
+    CHECK(saw_sector_1);
+    CHECK(saw_sector_2);
+}
+#endif
+
+TEST_CASE("btk check camera --pov-out draws BLOCKED red/amber header for occluded POV", "[cli][camera][view]") {
+    const auto tmp = make_temp_dir("pov_blocked_hdr");
+    DirGuard guard{tmp};
+
+    const auto built = tmp / "proj";
+    std::filesystem::create_directories(built);
+    const std::string floor_obj = make_box_obj(-20.0, 20.0, -1.0, 0.0, -20.0, 20.0);
+    const std::string roof_obj = make_box_obj(-40.0, 40.0, 10.0, 12.0, -40.0, 40.0);
+    write_file(built / "Phys_Floors_01.obj", floor_obj);
+    write_file(built / "Roof_01.obj", roof_obj);
+    write_file(built / "manifest.json", R"({
+  "schema_version": 1,
+  "name": "OccludedPovCli",
+  "scenes": [
+    {
+      "objects": [
+        {"name": "Phys_Floors_01", "groups": ["Phys_Floors"], "visible": true, "mesh": {"obj": "Phys_Floors_01.obj"}},
+        {"name": "Roof_01", "groups": ["Decoration"], "visible": true, "mesh": {"obj": "Roof_01.obj"}}
+      ]
+    }
+  ]
+})");
+    write_file(built / "route_points.json", R"([[0.0, 0.0], [5.0, 0.0]])");
+
+    const auto pov_dir = tmp / "pov";
+    const auto res = run_cli({"check", "camera", built.string(), "--pov-out", pov_dir.string(), "--pov-top", "1", "--json"});
+    CHECK(res.exit_code != 0);
+    const auto png = pov_dir / "hotspot_1.png";
+    REQUIRE(std::filesystem::is_regular_file(png));
+
+    const btk::view::Canvas img = btk::view::Canvas::read_png(png);
+    REQUIRE(img.width() >= 640);
+    REQUIRE(img.height() >= 268);
+    // All 4 panels (+X, +Z, -X, -Z) at x0 in {0, 324}, y0 in {28, 294} are blocked by the wide roof
+    for (const auto [hx, hy] : std::vector<std::pair<int, int>>{{2, 30}, {326, 30}, {2, 296}, {326, 296}}) {
+        const auto px = img.get_pixel(hx, hy);
+        CHECK(px.r > px.g);
+        CHECK(px.r >= 100);
+    }
+}
+
+TEST_CASE("btk view glb on project with spatial_constraints emits DIAG_Passages", "[cli][view][glb]") {
+    const auto tmp = make_temp_dir("view_glb_passages");
+    DirGuard guard{tmp};
+
+    const auto proj = tmp / "proj";
+    const auto built = tmp / "built";
+    REQUIRE(run_cli({"new", proj.string(), "--name", "GlbPassages"}).exit_code == 0);
+    REQUIRE(run_cli({"build", (proj / "route.json").string(), "-o", built.string(), "--name", "GlbPassages"}).exit_code == 0);
+
+    write_file(built / "spatial_constraints.json", R"({
+  "schema_version": 1,
+  "occupancy": [
+    {"kind": "floor passage", "box": [-5.0, 0.0, -5.0, 5.0, 3.0, 5.0]}
+  ]
+})");
+
+    const auto out_glb = tmp / "out.glb";
+    const auto res = run_cli({"view", "glb", built.string(), "-o", out_glb.string(), "--json"});
+    CHECK(res.exit_code == 0);
+    REQUIRE(std::filesystem::is_regular_file(out_glb));
+
+    auto doc = btk::core::JsonDoc::parse(res.stdout_text);
+    yyjson_val* layers = yyjson_obj_get(doc.root(), "layers");
+    REQUIRE(layers != nullptr);
+    bool has_passages_layer = false;
+    std::size_t idx = 0, mx = 0;
+    yyjson_val* v = nullptr;
+    yyjson_arr_foreach(layers, idx, mx, v) {
+        if (yyjson_is_str(v) && std::string_view(yyjson_get_str(v)) == "passages") {
+            has_passages_layer = true;
+        }
+    }
+    CHECK(has_passages_layer);
+
+    // Inspect GLB JSON chunk (bytes 20 .. 20+json_len) for "DIAG_Passages" node name
+    std::ifstream in(out_glb, std::ios::binary);
+    std::string glb_bytes((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    REQUIRE(glb_bytes.size() > 20);
+    CHECK(glb_bytes.find("DIAG_Passages") != std::string::npos);
 }

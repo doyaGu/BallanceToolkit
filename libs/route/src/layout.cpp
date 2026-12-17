@@ -553,7 +553,7 @@ void execute_branch_item(
     }
 
     if (crossing) {
-        layout.has_phase2a_routes = true;
+        layout.has_branch_roles = true;
         if (role != "optional" || end_mode != "rejoin" || target.empty() || visit || take ||
             !to_port.empty() || btk::core::json_bool(br, "push").value_or(false)) {
             throw std::invalid_argument("cross_sector requires an optional static rejoin to an earlier area");
@@ -566,7 +566,7 @@ void execute_branch_item(
         btr.floor = FloorKind::Road;
     }
     if (!role.empty() || !end_mode.empty()) {
-        layout.has_phase2a_routes = true;
+        layout.has_branch_roles = true;
         if (end_mode.empty()) {
             if (role == "alt_main") end_mode = "rejoin";
             else if (role == "decoy_deadend") end_mode = "deadend";
@@ -2384,7 +2384,7 @@ BuildRouteResult build_route_doc(
             assets_id = std::filesystem::is_regular_file(ip) ? btk::core::sha256_file(ip) : "unrecorded";
         }
         yyjson_mut_obj_add_strcpy(sdoc.get(), sroot, "assets", assets_id.c_str());
-        yyjson_mut_obj_add_str(sdoc.get(), sroot, "generator", "btk_route_m13");
+        yyjson_mut_obj_add_str(sdoc.get(), sroot, "generator", "btk_route_tmp");
         common_settings_json = sdoc.dump(false);
     }
 
@@ -2970,31 +2970,53 @@ BuildRouteResult build_route_doc(
                 if (!mname || mname->empty()) continue;
                 const std::string key(*mname);
                 if (!is_custom && !needed_materials.contains(key)) continue;
+                yyjson_mut_val* mut_mv = yyjson_val_mut_copy(mdoc.get(), mv);
                 if (is_custom) {
-                    if (auto tex = btk::core::json_str(mv, "texture"); tex && !tex->empty()) {
-                        std::string lower(*tex);
+                    auto stage_tex = [&](const std::string& raw_tex) -> std::string {
+                        if (raw_tex.empty()) return raw_tex;
+                        std::string lower(raw_tex);
                         std::transform(lower.begin(), lower.end(), lower.begin(),
                                        [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-                        if (!cat.retail_textures_lower.contains(lower)) {
-                            const std::filesystem::path rel_tex(*tex);
-                            std::filesystem::path src_tex = rel_tex.is_absolute() ? rel_tex : (rdir / rel_tex);
-                            if (!std::filesystem::is_regular_file(src_tex)) {
-                                src_tex = rdir / rel_tex.filename();
+                        if (cat.retail_textures_lower.contains(lower)) return raw_tex;
+                        const std::filesystem::path rel_tex(raw_tex);
+                        std::filesystem::path src_tex = rel_tex.is_absolute() ? rel_tex : (rdir / rel_tex);
+                        if (!std::filesystem::is_regular_file(src_tex)) {
+                            src_tex = rdir / rel_tex.filename();
+                        }
+                        if (std::filesystem::is_regular_file(src_tex)) {
+                            const auto dst_tex = out_dir / rel_tex.filename();
+                            std::error_code ec;
+                            if (std::filesystem::weakly_canonical(src_tex, ec) !=
+                                std::filesystem::weakly_canonical(dst_tex, ec)) {
+                                std::filesystem::copy_file(src_tex, dst_tex,
+                                                           std::filesystem::copy_options::overwrite_existing);
                             }
-                            if (std::filesystem::is_regular_file(src_tex)) {
-                                const auto dst_tex = out_dir / rel_tex.filename();
-                                std::error_code ec;
-                                if (std::filesystem::weakly_canonical(src_tex, ec) !=
-                                    std::filesystem::weakly_canonical(dst_tex, ec)) {
-                                    std::filesystem::copy_file(src_tex, dst_tex,
-                                                               std::filesystem::copy_options::overwrite_existing);
-                                }
+                            return rel_tex.filename().string();
+                        }
+                        return raw_tex;
+                    };
+                    if (auto tex = btk::core::json_str(mv, "texture"); tex && !tex->empty()) {
+                        const std::string norm = stage_tex(std::string(*tex));
+                        yyjson_mut_obj_remove_key(mut_mv, "texture");
+                        yyjson_mut_obj_add_strcpy(mdoc.get(), mut_mv, "texture", norm.c_str());
+                    }
+                    if (yyjson_mut_val* texs = yyjson_mut_obj_get(mut_mv, "textures"); texs && yyjson_mut_is_arr(texs)) {
+                        std::vector<std::string> norm_list;
+                        std::size_t ti = 0, tm = 0;
+                        yyjson_mut_val* tv = nullptr;
+                        yyjson_mut_arr_foreach(texs, ti, tm, tv) {
+                            if (yyjson_mut_is_str(tv)) {
+                                norm_list.push_back(stage_tex(std::string(yyjson_mut_get_str(tv), yyjson_mut_get_len(tv))));
                             }
+                        }
+                        yyjson_mut_arr_clear(texs);
+                        for (const auto& nt : norm_list) {
+                            yyjson_mut_arr_add_strcpy(mdoc.get(), texs, nt.c_str());
                         }
                     }
                 }
                 if (!mats_by_name.contains(key)) mat_order.push_back(key);
-                mats_by_name[key] = yyjson_val_mut_copy(mdoc.get(), mv);
+                mats_by_name[key] = mut_mv;
             }
         };
         if (auto txt = btk::core::load_asset_text("data/level_materials.json"); txt.has_value()) {
@@ -3265,7 +3287,9 @@ BuildRouteResult build_route_doc(
     if (!props_res.gltf_anchors_json.empty()) {
         write_checked(out_dir / "gltf_anchors.json", props_res.gltf_anchors_json + "\n");
     }
-    if (btk::core::json_bool(eff_route, "routes_witness").value_or(false) || !prox.hazards.empty()) {
+    if (layout.has_branch_roles ||
+        btk::core::json_bool(eff_route, "routes_witness").value_or(false) ||
+        !prox.hazards.empty()) {
         write_checked(out_dir / "routes_witness.json", compile_routes_witness_json(layout, prox) + "\n");
     }
     if (use_native_scenery) {

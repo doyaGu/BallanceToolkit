@@ -1425,7 +1425,8 @@ VerificationReport verify_level(
     }
 
     // post_play: gameplay, mechanism_motion, landings
-    if (play_succeeded && is_dir && std::filesystem::is_regular_file(level_nmo / "gameplay_contracts.json")) {
+    if (play_succeeded && is_dir && !play_dir.empty() &&
+        std::filesystem::is_regular_file(level_nmo / "gameplay_contracts.json")) {
         try {
             auto cdoc = btk::core::JsonDoc::parse_file(level_nmo / "gameplay_contracts.json");
             const auto gprep = inspect_gameplay_contracts(play_dir, cdoc.root(), opts.sector, play_finish_frame);

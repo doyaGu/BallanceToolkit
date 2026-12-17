@@ -808,11 +808,8 @@ elif args[:2] == ['parameter', 'show']:
     yyjson_val* cam1 = yyjson_arr_get(objs, 1);
     yyjson_val* sun1 = yyjson_arr_get(objs, 2);
 
-    // Active / activity flags
-    yyjson_val* pfields = yyjson_obj_get(parent_box, "fields");
-    REQUIRE(pfields != nullptr);
-    CHECK(btk::core::json_str(pfields, "has_single_activity").value_or("") == "true");
-    CHECK(btk::core::json_str(pfields, "single_activity_flags").value_or("") == "65");
+    // Activity flags are omitted on CK3dObject (unsupported by nmo_object_edit_set_fields)
+    CHECK(yyjson_obj_get(parent_box, "fields") == nullptr);
 
     // Parent, camera, and light
     CHECK(btk::core::json_str(cam1, "parent").value_or("") == "ParentBox");
@@ -886,12 +883,26 @@ if args[:2] == ['object', 'list']:
         {'id': 3, 'class_id': 2, 'class': 'CKMesh', 'name': 'MeshOne'},
         {'id': 4, 'class_id': 3, 'class': 'CK3dObject', 'name': 'ActorObj'},
         {'id': 5, 'class_id': 3, 'class': 'CK3dObject', 'name': 'RotObj'},
+        {'id': 6, 'class_id': 1, 'class': 'CKBeObject', 'name': 'HostBe'},
+        {'id': 7, 'class_id': 2, 'class': 'CKMesh', 'name': 'ColHull_Mesh'},
         {'id': 8, 'class_id': 7, 'class': 'CKBehavior', 'name': 'ActorScript'},
+        {'id': 9, 'class_id': 8, 'class': 'CKTexture', 'name': 'SmokeTex'},
         {'id': 13, 'class_id': 10, 'class': 'CKParameterLocal', 'name': 'UnlinkedTarget'},
+        {'id': 14, 'class_id': 10, 'class': 'CKParameterLocal', 'name': 'HullRef'},
+        {'id': 15, 'class_id': 10, 'class': 'CKParameterLocal', 'name': 'TexRef'},
     ]}}))
 elif args[:3] == ['object', 'export', '--class']:
     cls = args[3]
-    if cls == 'CKMesh':
+    if cls == 'CKTexture':
+        print(json.dumps({'data': {'objects': [
+            {'id': 9, 'class_name': 'CKTexture', 'name': 'SmokeTex', 'fields': [
+                {'name': 'bitmap_kind', 'value': 0},
+                {'name': 'slot_filenames', 'items': ['"SmokeTex.bmp"']},
+                {'name': 'has_desired_video_format', 'value': True},
+                {'name': 'desired_video_format', 'value': '_16_ARGB1555'}
+            ]}
+        ]}}))
+    elif cls == 'CKMesh':
         print(json.dumps({'data': {'objects': [
             {'id': 3, 'class_name': 'CKMesh', 'name': 'MeshOne', 'fields': [
                 {'name': 'vertices', 'items': [
@@ -901,7 +912,8 @@ elif args[:3] == ['object', 'export', '--class']:
                 ]},
                 {'name': 'face_vertex_indices', 'items': [0, 1, 2]},
                 {'name': 'zero_normals_stored', 'value': False}
-            ]}
+            ]},
+            {'id': 7, 'class_name': 'CKMesh', 'name': 'ColHull_Mesh', 'fields': []}
         ]}}))
     elif cls == 'CKBeObject':
         rot_hex = struct.pack('<16f', 0.0, 0.0, -1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0).hex().upper()
@@ -914,18 +926,24 @@ elif args[:3] == ['object', 'export', '--class']:
                 {'name': 'visibility_flags', 'value': 'CK_OBJECT_INTERFACEOBJ'},
                 {'name': 'has_single_activity', 'value': True},
                 {'name': 'single_activity_flags', 'value': 'CK_OBJECT_ACTIVE', 'raw_hex': '41000000'},
+                {'name': 'priority', 'value': 3},
                 {'name': 'scripts', 'items': [8]}
             ]},
             {'id': 5, 'class_name': 'CK3dObject', 'name': 'RotObj', 'fields': [
                 {'name': 'world_matrix', 'value': '[0,0,-1,0;0,1,0,0;1,0,0,0;0,0,0,1]', 'raw_hex': rot_hex},
                 {'name': 'visibility_flags', 'value': 'CK_OBJECT_INTERFACEOBJ'}
+            ]},
+            {'id': 6, 'class_name': 'CKBeObject', 'name': 'HostBe', 'fields': [
+                {'name': 'has_single_activity', 'value': True},
+                {'name': 'single_activity_flags', 'value': 'CK_OBJECT_ACTIVE', 'raw_hex': '41000000'},
+                {'name': 'priority', 'value': 7}
             ]}
         ]}}))
     elif cls == 'CKBehavior':
         print(json.dumps({'data': {'objects': [
             {'id': 8, 'class_name': 'CKBehavior', 'name': 'ActorScript', 'fields': [
                 {'name': 'flags', 'value': 'CKBEHAVIOR_SCRIPT', 'raw_hex': '02000000'},
-                {'name': 'local_parameters', 'items': [13]}
+                {'name': 'local_parameters', 'items': [13, 14, 15]}
             ]}
         ]}}))
     elif cls == 'CKParameter':
@@ -935,6 +953,18 @@ elif args[:3] == ['object', 'export', '--class']:
                 {'name': 'mode', 'value': 'CKPARAM_MODE_OBJECT'},
                 {'name': 'type_guid', 'value': '{310C15F9-09214A8F}'},
                 {'name': 'object_ref', 'value': 4294967295}
+            ]},
+            {'id': 14, 'class_name': 'CKParameterLocal', 'name': 'HullRef', 'fields': [
+                {'name': 'has_state', 'value': True},
+                {'name': 'mode', 'value': 'CKPARAM_MODE_OBJECT'},
+                {'name': 'type_guid', 'value': '{310C15F9-09214A8F}'},
+                {'name': 'object_ref', 'value': 7}
+            ]},
+            {'id': 15, 'class_name': 'CKParameterLocal', 'name': 'TexRef', 'fields': [
+                {'name': 'has_state', 'value': True},
+                {'name': 'mode', 'value': 'CKPARAM_MODE_OBJECT'},
+                {'name': 'type_guid', 'value': '{310C15F9-09214A8F}'},
+                {'name': 'object_ref', 'value': 9}
             ]}
         ]}}))
     else:
@@ -952,29 +982,50 @@ elif args[:2] == ['mesh', 'export']:
     CHECK(res.counts.scripts == 1);
 
     auto mdoc = btk::core::JsonDoc::parse_file(out_dir / "manifest.json");
+    yyjson_val* mats = yyjson_obj_get(mdoc.root(), "materials");
+    REQUIRE(yyjson_arr_size(mats) == 1);
+    yyjson_val* m0 = yyjson_arr_get(mats, 0);
+    CHECK(btk::core::json_str(m0, "texture_name").value_or("") == "SmokeTex");
+    CHECK(btk::core::json_str(m0, "texture").value_or("") == "SmokeTex.bmp");
+    CHECK(btk::core::json_str(m0, "texture_save").value_or("") == "external");
+    CHECK(btk::core::json_str(m0, "texture_format").value_or("") == "argb1555");
+
     yyjson_val* objs = yyjson_obj_get(yyjson_arr_get(yyjson_obj_get(mdoc.root(), "scenes"), 0), "objects");
-    REQUIRE(yyjson_arr_size(objs) == 2);
+    REQUIRE(yyjson_arr_size(objs) == 4);
     yyjson_val* actor = yyjson_arr_get(objs, 0);
     REQUIRE(yyjson_obj_get(actor, "mesh") != nullptr);
     yyjson_val* pos = yyjson_obj_get(yyjson_obj_get(actor, "transform"), "position");
     REQUIRE(yyjson_arr_size(pos) == 3);
     CHECK(yyjson_get_num(yyjson_arr_get(pos, 0)) == Approx(54.09562301635742).margin(1e-6));
     CHECK(yyjson_get_num(yyjson_arr_get(pos, 2)) == Approx(-153.0863037109375).margin(1e-6));
-    yyjson_val* afields = yyjson_obj_get(actor, "fields");
-    CHECK(btk::core::json_str(afields, "single_activity_flags").value_or("") == "65");
+    CHECK(yyjson_obj_get(actor, "fields") == nullptr);
 
     yyjson_val* rot = yyjson_arr_get(objs, 1);
     yyjson_val* rot_tr = yyjson_obj_get(rot, "transform");
     CHECK(yyjson_obj_get(rot_tr, "matrix") != nullptr);
 
+    yyjson_val* host_be = yyjson_arr_get(objs, 2);
+    CHECK(btk::core::json_str(host_be, "class").value_or("") == "CKBeObject");
+    yyjson_val* hfields = yyjson_obj_get(host_be, "fields");
+    REQUIRE(hfields != nullptr);
+    CHECK(btk::core::json_str(hfields, "has_single_activity").value_or("") == "true");
+    CHECK(btk::core::json_str(hfields, "single_activity_flags").value_or("") == "65");
+    CHECK(btk::core::json_str(hfields, "priority").value_or("") == "7");
+
+    yyjson_val* unattached_mesh = yyjson_arr_get(objs, 3);
+    CHECK(btk::core::json_str(unattached_mesh, "name").value_or("") == "ColHull_Mesh");
+    CHECK(btk::core::json_str(unattached_mesh, "class").value_or("") == "CKMesh");
+
     auto sgdoc = btk::core::JsonDoc::parse_file(out_dir / "script_graphs.json");
     yyjson_val* sarr = yyjson_obj_get(sgdoc.root(), "scripts");
     REQUIRE(yyjson_arr_size(sarr) == 1);
     yyjson_val* s0 = yyjson_arr_get(sarr, 0);
-    yyjson_val* lp0 = yyjson_arr_get(yyjson_obj_get(s0, "local_parameters"), 0);
-    REQUIRE(lp0 != nullptr);
-    yyjson_val* obj_val = yyjson_obj_get(lp0, "object");
+    yyjson_val* lparams = yyjson_obj_get(s0, "local_parameters");
+    REQUIRE(yyjson_arr_size(lparams) == 3);
+    yyjson_val* obj_val = yyjson_obj_get(yyjson_arr_get(lparams, 0), "object");
     REQUIRE(obj_val != nullptr);
     CHECK(yyjson_is_null(obj_val));
+    CHECK(btk::core::json_str(yyjson_obj_get(yyjson_arr_get(lparams, 1), "object"), "name").value_or("") == "ColHull_Mesh");
+    CHECK(btk::core::json_str(yyjson_obj_get(yyjson_arr_get(lparams, 2), "object"), "name").value_or("") == "SmokeTex");
 }
 

@@ -18,6 +18,7 @@
 #include "btk/verify/geometry.hpp"
 #include "btk/verify/report.hpp"
 #include "btk/verify/shadow_render.hpp"
+#include "btk/verify/suites.hpp"
 #include "btk/view/diagnostic_export.hpp"
 #include "btk/view/preview.hpp"
 #include "btk/view/render.hpp"
@@ -156,6 +157,19 @@ int benchmark_solver(const ParsedArgs& args, const btk::autoplay::SolverConfig& 
     if (!base) throw std::invalid_argument("--bench-workers requires at least one worker count");
     if (args.has_flag("--json")) std::cout << doc.dump(YYJSON_WRITE_PRETTY) << "\n";
     return 0;
+}
+
+std::map<std::string, btk::view::CameraPovDirDetail> pov_details_for(
+    const btk::verify::CameraHotspot& h) {
+    std::map<std::string, btk::view::CameraPovDirDetail> details;
+    for (const auto& dir : h.blocked) {
+        btk::view::CameraPovDirDetail d;
+        d.occluded_fraction = h.occluded_fraction > 0.0 ? h.occluded_fraction : 1.0;
+        d.primary_occluder = h.primary_occluder;
+        d.blocked = true;
+        details[dir] = std::move(d);
+    }
+    return details;
 }
 
 } // namespace
@@ -725,11 +739,17 @@ int cmd_camera(const std::vector<std::string>& raw) {
 
     if (auto pov_dir = args.get("--pov-out"); pov_dir.has_value()) {
         std::filesystem::create_directories(*pov_dir);
+        std::optional<std::filesystem::path> tex_dir;
+        if (game.has_value() && std::filesystem::is_directory(*game / "Textures")) {
+            tex_dir = *game / "Textures";
+        }
         for (std::size_t i = 0; i < hotspots.size(); ++i) {
             const auto& h = hotspots[i];
             std::filesystem::path out_png =
                 std::filesystem::path(*pov_dir) / ("hotspot_" + std::to_string(i + 1) + ".png");
-            btk::view::render_camera_pov_sheet(scene, h.position, out_png, h.label, h.kind);
+            btk::view::render_camera_pov_sheet(
+                scene, h.position, out_png, h.label, h.kind,
+                pov_details_for(h), 320, 240, game, tex_dir);
         }
     }
 
@@ -806,7 +826,11 @@ int cmd_verify(const std::vector<std::string>& raw) {
                 after_dd = true;
                 continue;
             }
-            if (t.starts_with("--") || (t.size() == 2 && t[0] == '-')) {
+            const bool is_short_opt =
+                t.size() >= 2 && t[0] == '-' &&
+                ((t[1] >= 'a' && t[1] <= 'z') || (t[1] >= 'A' && t[1] <= 'Z')) &&
+                (t.size() == 2 || t[2] == '=');
+            if (t.starts_with("--") || is_short_opt) {
                 const auto eq = t.find('=');
                 const std::string k = (eq == std::string::npos) ? t : t.substr(0, eq);
                 if (eq == std::string::npos && value_opts.count(k) > 0) {
@@ -877,10 +901,14 @@ int cmd_fuzz(const std::vector<std::string>& raw) {
         throw std::invalid_argument("invalid fuzz settings");
     btk::autoplay::select_backend(nmo, args.get_or("--backend", "auto"), fopts.workers);
     if (std::filesystem::is_directory(level.path)) {
+        fopts.project_dir = level.path;
         if (!args.has_value("--ball")) fopts.ball = btk::runtime::project_sector_ball(level.path, fopts.sector);
         auto packed = std::filesystem::absolute(work / "fuzz-input.nmo");
         btk::extract::pack_release(level.path, packed, nmo);
+        btk::verify::stage_native_dynamics(level.path, work);
         level.path = packed;
+    } else if (!level.official_level.has_value() && level.path.has_parent_path()) {
+        btk::verify::stage_native_dynamics(level.path.parent_path(), work);
     }
     auto rep = btk::verify::fuzz_anti_cheese(nmo, *game, level.path, work, fopts);
     if (args.has_flag("--json")) {
@@ -913,6 +941,14 @@ int cmd_preview(const std::vector<std::string>& raw) {
     if (auto tr = args.get("--trace"); tr.has_value()) {
         popts.trace_csv = std::filesystem::path(*tr);
     }
+    std::optional<std::filesystem::path> tex_dir;
+    if (game.has_value()) {
+        popts.game_dir = *game;
+        if (std::filesystem::is_directory(*game / "Textures")) {
+            tex_dir = *game / "Textures";
+            popts.textures_dir = tex_dir;
+        }
+    }
 
     auto nmo = resolve_nmo(args);
     auto scene = btk::extract::load_scene(level.path, nmo, true);
@@ -937,7 +973,8 @@ int cmd_preview(const std::vector<std::string>& raw) {
             std::ostringstream name;
             name << "pov_" << std::setfill('0') << std::setw(2) << ++index;
             manifest.files[name.str()] = btk::view::render_camera_pov_sheet(
-                scene, h.position, out_dir / (name.str() + "_" + h.kind + ".png"), h.label, h.kind);
+                scene, h.position, out_dir / (name.str() + "_" + h.kind + ".png"), h.label, h.kind,
+                pov_details_for(h), 320, 240, game, tex_dir);
         }
     }
     std::vector<int> frames;
@@ -1013,6 +1050,15 @@ int cmd_export_scene(const std::vector<std::string>& raw) {
     }
     if (auto tr = args.get("--trace"); tr.has_value()) {
         dopts.trace_csv = std::filesystem::path(*tr);
+    }
+    if (std::filesystem::is_directory(level.path)) {
+        dopts.project_dir = level.path;
+    }
+    if (game.has_value()) {
+        dopts.game_dir = *game;
+        if (std::filesystem::is_directory(*game / "Textures")) {
+            dopts.game_textures_dir = *game / "Textures";
+        }
     }
 
     auto nmo = resolve_nmo(args);
