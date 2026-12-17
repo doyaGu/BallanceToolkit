@@ -14,17 +14,15 @@ Balloon owns the finite departure corridor. Compatibility constants in
 List the available placement entries or inspect a complete description:
 
 ```sh
-python3 scripts/ballance_resource_catalog.py
-python3 scripts/ballance_resource_catalog.py Pusher
-python3 scripts/ballance_resource_catalog.py --json
+ballance extract resources
+ballance extract resources --json
 ```
 
-Refresh selected resources from a local game installation without re-extracting
-every unrelated module:
+Refresh extracted retail element meshes from a local game installation:
 
 ```sh
-python3 scripts/ballance_level_elements.py <GAME_ROOT> \
-  -o <ELEMENTS_DIR> --resources FanTower Balloon --nmo <path-to-nmo>
+ballance extract elements --game <GAME_ROOT> \
+  -o <ELEMENTS_DIR> --nmo <path-to-nmo>
 ```
 
 Full element extraction also writes `resource_index.json`. It binds each
@@ -226,9 +224,8 @@ SHA-256 hashes, without including native meshes. Refresh it with the local
 installation and the current CLI:
 
 ```sh
-python3 scripts/ballance_motion_catalog.py \
-  --game <GAME_ROOT> --nmo <path-to-nmo> \
-  --out data/motion_catalog.json
+ballance extract motions \
+  --game <GAME_ROOT> --nmo <path-to-nmo> --json
 ```
 
 The catalog participates in the generator fingerprint. Verification with
@@ -305,7 +302,7 @@ level and a separate generated harness. It leaves the installed levels and
 native mechanism graphs unchanged:
 
 ```sh
-python3 scripts/ballance_verify_native_motion.py \
+ballance verify motion \
   --game "$BALLANCE" --nmo "$NMO" --out out/native-motion-seven
 ```
 

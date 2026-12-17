@@ -47,7 +47,7 @@ a fresh clone does not include a map-specific suite. After building your local
 route into `out/level`, set `BALLANCE` and `NMO` to absolute paths and run:
 
 ```sh
-python3 scripts/ballance_verify_scenarios.py \
+ballance verify scenarios \
   out/level .local/ballance/scenarios.json \
   --out out/scenarios --game "$BALLANCE" --nmo "$NMO"
 ```
@@ -121,12 +121,12 @@ these files and the suite report. Exit 0 means all selected cases passed;
 Check a retained report before relying on it:
 
 ```sh
-python3 scripts/ballance_check_evidence.py out/scenarios/scenarios.json
+ballance check evidence out/scenarios
 ```
 
 Keep the suite, raw traces, reports and evidence sidecars local. The same boundary
 applies to authored tolerance and shortcut specifications used by
-`ballance_verify_tolerance.py` and `ballance_verify_shortcuts.py`. Their runners
+`ballance verify tolerance` and `ballance verify shortcuts`. Their runners
 remain tracked; concrete approaches and recorded outcomes belong to the map.
 
 These are bounded authored-input tests. They do not enumerate shortcuts,
@@ -134,10 +134,10 @@ prove that a level has no soft locks, or establish manual-play difficulty.
 
 ## Shared regression coverage
 
-The tracked [tolerance tests](../tests/test_tolerance_contracts.py)
-compile a small mechanism fixture and feed synthetic observations through the
-reporting code. They cover axis and product sampling, duplicate controls, invalid
-references, release-body identity and measured rotation. A zero-perturbation run
+The tracked [specialized verification tests](../tests/test_specialized.cpp) and
+[CLI tests](../tests/test_phase7_cli.cpp)
+compile a small mechanism fixture and exercise the scenario, shortcut, and tolerance
+verification runners without map-specific inputs.
 must reproduce the reference physics trace byte for byte; a mismatch invalidates
 the control. Death before completion, death after completion and checkpoint
 respawn remain distinct outcomes. Respawn timing alone does not prove a retry.

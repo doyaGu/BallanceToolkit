@@ -103,7 +103,7 @@ core < game < (kit, runtime, extract) < (view, route) < (rooms, plan) < autoplay
 | `route` | the route compiler, incremental builds, layered falls and scenery check | core, game, kit, extract |
 | `rooms` | room boards | core, game, kit, extract, route |
 | `plan` | the graph planner | core, game, kit, route |
-| `autoplay` | navigation, simulation pool, search, solver, refinement and policy learning | core, game, kit, runtime, extract |
+| `autoplay` | navigation, simulation pool, search, solver and beam refinement | core, game, kit, runtime, extract |
 | `verify` | verification gates, fuzzing, specialized probes and pool checks | core, game, runtime, extract, route, autoplay |
 
 The CLI in [apps/ballance/](apps/ballance/) sits on top and may link any layer.

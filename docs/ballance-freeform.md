@@ -644,30 +644,21 @@ connection to hide a gap. Native mechanism placement and physics use the separat
 
 ## Build and validate
 
-Geometry and route tests do not need a game installation:
+Geometry and route tests run via CTest without a game installation:
 
 ```sh
-python3 -m unittest discover -s tests -p test_freeform.py -v
-python3 -m unittest discover -s tests -p test_floor_transitions.py -v
+make test
 ```
 
-The floor-transition tests check thickness stations, different profile knots,
-closed walls, brick width, UV seams, rotated and mirrored ports, and inclined
-platforms with holes. Their native case skips unless physics and assets are
-enabled. With the environment below, it plays two generated routes through
-custom floors and inclined platforms, including a rail-to-floor approach.
-The other physics suite covers a helix, mirrored banked floor bends and a
-concave platform in libnmo's native gameplay harness:
+For full simulation coverage with native assets and IVP physics enabled:
 
 ```sh
 export BALLANCE=/path/to/Ballance
-export BALLANCE_ELEMENTS=/path/to/extracted-elements
 export NMO_TEST_CLI=/path/to/nmo
 export NMO_TEST_PHYSICS=1
-python3 -m unittest discover -s tests -p test_freeform_physics.py -v
-python3 -m unittest discover -s tests -p test_floor_transitions.py -v
+make test
 ```
 
 Use absolute paths. These small fixtures exercise shared code without a local
-map. Retain map-specific builds, full-route runs and reports locally; see the
-[regression coverage guide](../CONTRIBUTING.md#ballance-toolchain-regression-coverage).
+map. Retain map-specific builds, full-route runs and reports locally; see
+[CONTRIBUTING.md](../CONTRIBUTING.md).

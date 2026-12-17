@@ -43,31 +43,30 @@ explains local test discovery, archives and the optional workspace commit guard.
 - The element meshes, exported once from the original levels:
 
 ```sh
-scripts/ballance_level_elements.py <GAME_ROOT> -o <elements> --nmo <path-to-nmo>
+ballance extract elements --game <GAME_ROOT> -o <elements> --nmo <path-to-nmo>
 ```
 
   These are one mesh of each marker and element kind, the `SkyLayer` plane,
   the scenery, and the floors cut out of the originals: the start's and
   checkpoints' floors, the fan's housing, the modules' blocks and stoppers,
   the plazas of Level_01, Level_10's maze, and Level_05's octagon and
-  diamond. `ballance.extract.elements` says what each is and where it is cut
+  diamond. `libs/extract/` (`elements.cpp`) defines what each is and where it is cut
   from. Extraction also writes `resource_index.json`, which native builds
   require to check description, source and exported-mesh hashes. Refresh
-  the extraction when these inputs change; use `--resources NAME ...` to
-  refresh selected descriptions. Without native elements, the builder uses
+  the extraction when these inputs change. Without native elements, the builder uses
   boxes for markers, elements and cut floors, and lays no scenery or sky.
 
 ## From a Route to a Level
 
 ```sh
-scripts/ballance_build_level.py <route.json> <out> --elements <elements>
-nmo patch apply --project <out>/manifest.json -o <out>/Level_01.NMO
-scripts/ballance_check_level.py <out>/Level_01.NMO
-scripts/ballance_verify_level.py <out> --play 12000 --game <GAME_ROOT>
-scripts/ballance_play_level.py <out>
+ballance build <route.json> -o <out> --elements <elements>
+ballance pack <out> -o <out>/Level_01.NMO
+ballance check <out>/Level_01.NMO
+ballance verify <out> --play 12000 --game <GAME_ROOT>
+ballance play <out>
 ```
 
-`ballance_build_level.py` lays the route out and writes into `<out>`:
+`ballance build` lays the route out and writes into `<out>`:
 
 | File | Contents |
 |------|----------|
@@ -119,8 +118,8 @@ level; see [per-instance physics](ballance-native-resources.md#per-instance-plac
 
 A route is JSON: the start's place and heading, then the track sector by
 sector, each a list of pieces laid end to end. Native floors use a 2.5-unit
-grid; free-form paths and polygons can leave it. The
-docstring of `ballance_build_level.py` gives every piece and option with
+grid; free-form paths and polygons can leave it. Run `ballance pieces` (or
+`ballance pieces <name>`) to inspect every piece and option with
 its measurements; in short:
 
 - **Floors:** narrow and wide roads, coming down or climbing, with railings
@@ -179,15 +178,14 @@ over a crest asked of a rail rather than a beam.
 
 The warnings are for levels that build but play wrong:
 
-- a ball that cannot get past a mechanism (`NEEDS_BALL` in
-  `ballance.route.modules`): only paper rides a fan or crosses the slabs,
+- a ball that cannot get past a mechanism (`libs/route/`): only paper rides a fan or crosses the slabs,
   only stone clears the maze, only wood rides the lift up
   or is sure to hop between troughs, and stone falls through the hung
   plates;
 - a ball that reaches the balloon other than wood (every original turns it
   back to wood before the balloon's bridge);
 - a block standing in the ball's way through an area;
-- pieces in one another's way (`ballance.route.clashes`): anything within
+- pieces in one another's way: anything within
   4.5 above a floor, or 3.6 above a rail's middle, of a piece that does not
   follow it. A rail may pass under another, or a log reach back under the
   rail it is dropped from; sacks (`P_Modul_26`) swing into the way on
@@ -195,8 +193,8 @@ The warnings are for levels that build but play wrong:
 
 ## Verifying a Level
 
-`ballance_verify_level.py SOURCE` checks the floors of a built folder or a
-level file (`ballance.verify.geometry`): walls left open at their ends,
+`ballance verify SOURCE` checks the floors of a built folder or a
+level file (`libs/verify/`): walls left open at their ends,
 holes in floor tops, and tops of two objects lying on one another. Findings
 can reflect original geometry: the cradle's pocket is a hole, and Level_01
 has open wall ends.
@@ -250,7 +248,7 @@ of the same ball from the upper departure to the lower disc and height layer.
 Action contracts can require a sustained native hinge angle or fan-driven
 ball rise. Reward checks measure proximity, not changes to the score.
 
-Use `ballance_verify_scenarios.py` for bounded correct-play, blocked-condition
+Use `ballance verify scenarios` for bounded correct-play, blocked-condition
 and death-recovery cases. It has its own per-case traces and verdicts; a
 successful full-route run does not substitute for these checks. The
 [scenario reference](ballance-gameplay-scenarios.md) describes the suite
@@ -276,7 +274,7 @@ artifact to its recorded inputs, generator sources, CLI and available native
 resource dependencies. Check whether a saved result still applies:
 
 ```sh
-scripts/ballance_check_evidence.py <out>/validation.json
+ballance check evidence <out>
 ```
 
 This command returns 0 for `current`, 1 for `stale` and 2 for `unavailable`.
@@ -316,9 +314,9 @@ autopilot plays it as the verifier does; with `--self`, you roll the ball
 with the arrow keys:
 
 ```sh
-scripts/ballance_play_level.py <out>
-scripts/ballance_play_level.py <out> --self
-scripts/ballance_play_level.py <out> --sector 3
+ballance play <out>
+ballance play <out> --self
+ballance play <out> --sector 3
 ```
 
 The level plays as level 1, in the test base, until the window is closed;
@@ -327,11 +325,10 @@ as the verifier's headless runs do; in real
 time a marginal mechanism can go otherwise (the fan tower's ball may stay in
 its bend). `--mute` turns the sound off.
 
-To inspect a finish approach manually, let the driver reach it and then
-release control at a known frame:
+To inspect a finish approach manually, stop steering before the balloon:
 
 ```sh
-scripts/ballance_play_level.py <out> --sector 3 --approach --handoff-frame 2400
+ballance play <out> --sector 3 --approach
 ```
 
 Underneath it is `nmo behavior run --window --delta 16.667 --write <dir>
@@ -342,7 +339,7 @@ Ball_Wood,Ball_Stone,Ball_Paper <test base>`: the files are looked for in
 
 ## The Test Base
 
-`ballance.runtime.harness` writes a composition of libnmo's own to play a
+`libs/runtime/` (`harness.cpp`) writes a composition of libnmo's own to play a
 level in, in place of the game's `base.cmo`: no intro, no menu, no
 tutorial, the level built and started at once (the ball rolls by frame
 280, where the game's menu took 1000). The level's gameplay is the game's
@@ -369,31 +366,25 @@ describes loading, sector setup and isolated contact probes.
 
 ## Drawing a Level
 
-`ballance_map_view.py` draws a level, built or original, from above, the
-sides, the corners or any angle, with the game's textures if given. It names
+`ballance view` draws a level, built or original, from above, the
+sides, the corners or any angle. It names
 every mechanism, element and marker with its sector, and draws the route's
 points and a ball's `steer.csv` on top:
 
 ```sh
-scripts/ballance_map_view.py <out> --trace <out>/steer.csv --views top,iso \
-    --around P_Modul_37_01 35 --textures <GAME_ROOT>/Textures -o view.png
+ballance view <out> --trace <out>/steer.csv --views top,iso \
+    --around P_Modul_37_01:35 -o view.png
 ```
 
-## Playing an Original Level
+## Solving a Level
 
-The autoplay planner accepts an original level file and an optional local
-plan. It writes steering points for the native runner:
+Use `ballance tas solve` or `ballance tas seek` to auto-solve a custom or retail level
+and verify the result via independent replay:
 
 ```sh
-python3 scripts/ballance_autoplay.py \
-  <level-file> <local-plan.json> -o <local-route.txt> --nmo <path-to-nmo>
+ballance tas solve <level-file> --workers 8 --route-out verified.json --nmo <path-to-nmo>
+ballance tas seek 1 --mode sr --work out/tas --nmo <path-to-nmo>
 ```
-
-Without a plan, it searches from the first reset point through the checkpoints
-to the balloon. Mechanism actions and precise approaches need authored plan
-steps. Plans, their generated points and tests tied to a particular level stay
-local. The tracked `test_autoplay.py` covers reusable steering syntax; it does
-not establish completion of an original level.
 
 ## The Data
 
@@ -403,29 +394,28 @@ These five files are the tracked exceptions in `data/`:
 |------|----------|
 | `resource_catalog.json`, `motion_catalog.json` | Native resource descriptions and measured motion recipes |
 | `mechanism_parameters.json` | Allowed per-kind native physics parameters, defaults, ranges and parameter IDs |
-| `level_materials.json` | The originals' 48 shared materials, as manifest materials (`ballance_level_materials.py`) |
+| `level_materials.json` | The originals' 48 shared materials, as manifest materials (`ballance extract materials`) |
 | `base_ballance_bb_manifest.json` | For rebuilding `base.cmo` ([ballance-base-bb-rewrite.md](ballance-base-bb-rewrite.md)) |
 
-## The Package
+## Libraries
 
-The scripts in `scripts` are thin. The work is in the
-`ballance` package beside them (`ballance`), in layers, each
-using only those before it:
+The toolchain is organized into 11 C++20 libraries in `libs/` (enforced by
+`cmake/RunLayerAudit.cmake`) and the `ballance` CLI in `apps/ballance/`:
 
 | Layer | Contents |
 |-------|----------|
-| `core` | Frames, paths, polygon triangulation, triangle-distance and spatial queries, motion, project identity, evidence and the nmo CLI |
-| `specs` | Versioned JSON schemas (`*.json`) validating route specs, resource catalogs, motion catalogs, and reports |
-| `game` | The groups, element kinds and mechanisms, the measured dimensions (`measures.py`), the materials |
-| `kit` | Floors on the 2.5 grid, pieces off the grid, rails, railings |
+| `core` | Frames, paths, polygon triangulation, OBJ/shadow math, process runner, `libnmo` locator/bridge, project packing and embedded assets |
+| `game` | Groups, element kinds, mechanisms, measured dimensions and death-zone timing |
+| `kit` | Procedural floors, rails, railings, polygons and architecture |
+| `runtime` | Play harness, control sessions and run input |
+| `extract` | Native element extraction, scene loading, materials, level checks, unpack and release packing |
+| `view` | Orthographic contact sheets, review panoramas, overlays and glTF 2.0 (`.glb`) export |
+| `route` | Route compiler, ports, layered death zones, progression, incremental caching and manifest generation |
 | `rooms` | Grid-room and multi-sector room-board authoring and gameplay semantics compiler |
-| `route` | Layout, ports and endpoint solvers, floor and landing reservations, native action contracts, fall zones and manifest generation |
-| `plan` | Deterministic 3D spatial route planner (`level_graph.json` -> `route.json`) |
-| `extract` | The element meshes and floors cut from the originals, the materials, the level checks |
-| `autoplay` | Paths over a level's ground, as autopilot points |
-| `verify` | Geometry, clearance and landing traces, resources, scenery, motion, gameplay contracts, replayable scenarios and full-route play |
-| `view` | Drawing levels |
-| `cli.py` | Unified data-driven package CLI (`python3 -m ballance`) |
+| `plan` | Deterministic 3D spatial route planner (`level_graph.json` -> `route.json`) and return-road planner |
+| `autoplay` | Navigation graphs, checkpoint-pooled simulation, search, solver and multi-scale beam refinement |
+| `verify` | Geometry, shadow, 4-way camera occlusion, fuzzing, scenarios, shortcuts, tolerance and native motion probes |
+| `apps/ballance` | Single-binary `ballance` CLI with grouped commands, structured help, and shell completions |
 
 ## Not Covered Yet
 
