@@ -354,8 +354,15 @@ int cmd_editor(const std::vector<std::string> &raw) {
                     return json(g.scene.meta_json);
                 if (path == "/scene.bin")
                     return res.set_content(g.scene.bin_bytes, "application/octet-stream");
-                if (path.starts_with("/texture/"))
-                    return res.set_content(g.scene.textures_png.at(path.substr(9)), "image/png");
+                if (path.starts_with("/texture/")) {
+                    const auto key = path.substr(9);
+                    auto it = g.scene.textures_png.find(key);
+                    if (it == g.scene.textures_png.end()) {
+                        res.status = 404;
+                        return json(R"({"error":"Texture not found"})");
+                    }
+                    return res.set_content(it->second, "image/png");
+                }
                 if (path == "/level.nmo")
                     return res.set_content(read_text_file(s.packed()), "application/octet-stream");
             } else {

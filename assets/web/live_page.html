@@ -209,17 +209,19 @@ function renderRun() {
   troubles = run ? troubleList(run) : [];
   let html;
   if (!run) {
-    html = '<p class="note">No trial of this build. <code>ballance dev --try</code> has the autopilot play '
-      + 'each build through and shows here where the ball fell or stopped; <code>ballance try</code> runs one.</p>';
+    html = '<p class="note">No trial of this build. <code>btk dev --try</code> has the autopilot play '
+      + 'each build through and shows here where the ball fell or stopped; <code>btk try</code> runs one.</p>';
   } else {
     const from = run.sector > 1 ? ` from sector ${run.sector}` : '';
+    const sectors = run.sectors || [];
+    const falls = run.falls || [];
     html = run.finished
       ? `<p class="result"><strong class="finished">Finished in ${run.time}</strong>${from}`
         + `${run.ball ? `, as ${esc(run.ball.toLowerCase())}` : ''}.</p>`
       : `<p class="result"><strong class="unfinished">Did not finish</strong>${from}: `
-        + `${run.falls.length ? `fell ${run.falls.length === 1 ? 'once' : run.falls.length + ' times'}` : 'never reached the balloon'}.</p>`;
-    if (run.sectors.length) {
-      html += '<table class="times"><tbody>' + run.sectors.map(s =>
+        + `${falls.length ? `fell ${falls.length === 1 ? 'once' : falls.length + ' times'}` : 'never reached the balloon'}.</p>`;
+    if (sectors.length) {
+      html += '<table class="times"><tbody>' + sectors.map(s =>
         `<tr><td>Sector ${s.sector}</td><td>${s.time}</td></tr>`).join('') + '</tbody></table>';
     }
     if (troubles.length) {
@@ -240,8 +242,16 @@ function renderRun() {
 async function loadPath(key) {
   pathKey = key;
   if (!view) return;
-  const path = key ? await fetch('/path.json', {cache: 'no-store'}).then(r => r.json()) : {points: [], sectors: []};
-  view.setPath(new Float32Array(path.points.flat()), new Float32Array(path.sectors.flatMap(sectorRGB)));
+  const path = key
+    ? await fetch('/path.json', {cache: 'no-store'}).then(r => {
+        if (!r.ok) throw new Error(r.statusText || String(r.status));
+        return r.json();
+      })
+    : {points: [], sectors: []};
+  view.setPath(
+    new Float32Array((path.points || []).flat()),
+    new Float32Array((path.sectors || []).flatMap(sectorRGB))
+  );
 }
 
 function makeTroubleMarkers() {
@@ -314,8 +324,14 @@ async function loadScene(version) {
   sceneVersion = version;
   try {
     const [meta, data] = await Promise.all([
-      fetch('/scene.json', {cache: 'no-store'}).then(r => r.json()),
-      fetch('/scene.bin', {cache: 'no-store'}).then(r => r.arrayBuffer()),
+      fetch('/scene.json', {cache: 'no-store'}).then(r => {
+        if (!r.ok) throw new Error(r.statusText || String(r.status));
+        return r.json();
+      }),
+      fetch('/scene.bin', {cache: 'no-store'}).then(r => {
+        if (!r.ok) throw new Error(r.statusText || String(r.status));
+        return r.arrayBuffer();
+      }),
     ]);
     if (!view) view = new View3D($('canvas'), placeMarkers);
     view.load(meta, data, key => `/texture/${key}.png`);
@@ -332,7 +348,7 @@ function makeMarkers() {
   layer.replaceChildren();
   markers.clear();
   const broken = state.status === 'failed' && state.error && state.error.pointer;
-  for (const p of state.pieces) {
+  for (const p of state.pieces || []) {
     const m = document.createElement('button');
     m.type = 'button';
     m.className = 'marker' + (broken === p.pointer ? ' broken' : '')
@@ -352,9 +368,9 @@ function makeMarkers() {
 const NUMBERS_APART = 24;
 function placeMarkers(v) {
   const placed = [];
-  for (const p of state ? state.pieces : []) {
+  for (const p of state ? (state.pieces || []) : []) {
     const m = markers.get(p.pointer);
-    if (!m) continue;
+    if (!m || !p.at) continue;
     const at = v.project(p.at);
     const r = $('view').getBoundingClientRect();
     m.hidden = !at || at[0] < -20 || at[1] < -20 || at[0] > r.width + 20 || at[1] > r.height + 20;
@@ -383,12 +399,13 @@ function placeMarkers(v) {
 }
 
 function drawList() {
+  const piecesList = state.pieces || [];
   const bySector = new Map();
-  for (const p of state.pieces) {
+  for (const p of piecesList) {
     if (!bySector.has(p.sector)) bySector.set(p.sector, []);
     bySector.get(p.sector).push(p);
   }
-  $('list').innerHTML = state.pieces.length ? [...bySector].map(([sector, pieces]) =>
+  $('list').innerHTML = piecesList.length ? [...bySector].map(([sector, pieces]) =>
     `<div class="sector" style="--c:${colour(sector)}"><span class="swatch"></span>Sector ${sector}</div>`
     + `<table><tbody>${pieces.map(p => `<tr><td><button type="button" class="row" data-pointer="${esc(p.pointer)}"`
       + ` style="--c:${colour(p.sector)}"${selected === p.pointer ? ' aria-current="true"' : ''}>`
@@ -399,24 +416,24 @@ function drawList() {
 
 function select(pointer, fromList) {
   selected = pointer;
-  const p = state.pieces.find(x => x.pointer === pointer);
+  const p = (state.pieces || []).find(x => x.pointer === pointer);
   render();
   if (view) {
     view.setSector(p ? p.sector : null);
-    if (p && fromList) view.lookAt(p.at, 60);
+    if (p && fromList && p.at) view.lookAt(p.at, 60);
   }
 }
 
 function showPiece() {
-  const p = state.pieces.find(x => x.pointer === selected);
+  const p = (state.pieces || []).find(x => x.pointer === selected);
   if (!p) {
     $('piece').innerHTML = '<h2>Pieces</h2><p class="note">Pick a number on the level or in the list to see'
       + ' the piece and open it in your editor. Save route.json and this page follows the build.</p>';
     return;
   }
-  $('piece').innerHTML = `<h2>Piece ${p.n}: ${esc(p.kind)}</h2>`
+  $('piece').innerHTML = `<h2>Piece ${p.n}: ${esc(p.kind || 'piece')}</h2>`
     + `<p class="where">Sector ${p.sector}, ${esc(p.pointer)}</p>`
-    + `<pre>${esc(p.json)}</pre>${openLink(p.line)}`;
+    + `<pre>${esc(p.json || '')}</pre>${openLink(p.line)}`;
 }
 
 $('warning-list').onclick = e => { const b = e.target.closest('button'); if (b) select(b.dataset.pointer, true); };
@@ -432,7 +449,7 @@ async function poll() {
     if (next.version !== version) { version = next.version; state = next; render(); }
   } catch (e) {
     $('status').className = 'failed';
-    $('status').innerHTML = '<strong>Disconnected</strong><span>: start <code>ballance dev</code> again to reconnect.</span>';
+    $('status').innerHTML = '<strong>Disconnected</strong><span>: start <code>btk dev</code> again to reconnect.</span>';
   }
   setTimeout(poll, 700);
 }

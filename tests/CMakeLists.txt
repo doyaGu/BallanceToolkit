@@ -5,6 +5,7 @@ add_executable(btk_tests
     test_phase1_route_geom.cpp
     test_phase1_layout.cpp
     test_phase2_runtime_extract.cpp
+    test_phase2_verify_cli.cpp
     test_phase3_autoplay_core.cpp
     test_phase4_autoplay_solver.cpp
     test_autoplay_policy.cpp

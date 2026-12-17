@@ -524,6 +524,7 @@ CameraOcclusion4WayReport analyze_camera_occlusion_4way(
         {-22.0, 35.0, 0.0},
         {0.0, 35.0, -22.0},
     }};
+    static constexpr std::array<const char*, 4> kDirNames = {{"+X", "+Z", "-X", "-Z"}};
     const double ray_r = 2.0 * opts.ball_ray_radius_scale; // 1.4u
 
     struct PerSampleRes {
@@ -531,6 +532,8 @@ CameraOcclusion4WayReport analyze_camera_occlusion_4way(
         uint8_t occ_dirs = 0;
         bool lookahead_blocked = false;
         std::string primary_occ;
+        std::vector<std::string> blocked_dirs;
+        std::vector<std::string> la_blocked_dirs;
     };
     std::vector<PerSampleRes> per_sample(samples.size());
 
@@ -543,6 +546,8 @@ CameraOcclusion4WayReport analyze_camera_occlusion_4way(
             int occ_dirs = 0;
             uint8_t mask = 0;
             std::string primary_occ;
+            std::vector<std::string> blocked_dirs;
+            std::vector<std::string> la_blocked_dirs;
 
             for (int di = 0; di < 4; ++di) {
                 const btk::core::Vec3d cam{ball.x + kDirOffsets[di].x, ball.y + kDirOffsets[di].y, ball.z + kDirOffsets[di].z};
@@ -566,8 +571,12 @@ CameraOcclusion4WayReport analyze_camera_occlusion_4way(
                 }
                 const bool dir_occ = (static_cast<double>(blocked) / 5.0 >= opts.occluded_ray_fraction) ||
                                      (center_blocked && blocked >= 2);
-                if (dir_occ) ++occ_dirs;
-                else mask |= static_cast<uint8_t>(1u << di);
+                if (dir_occ) {
+                    ++occ_dirs;
+                    blocked_dirs.emplace_back(kDirNames[di]);
+                } else {
+                    mask |= static_cast<uint8_t>(1u << di);
+                }
             }
 
             bool la_blocked = false;
@@ -580,14 +589,19 @@ CameraOcclusion4WayReport analyze_camera_occlusion_4way(
                 for (int di = 0; di < 4; ++di) {
                     if (!(mask & (1u << di))) continue;
                     const btk::core::Vec3d cam{ball.x + kDirOffsets[di].x, ball.y + kDirOffsets[di].y, ball.z + kDirOffsets[di].z};
-                    if (!cast_ray_any(cam, ahead, opts.self_clearance, stack)) {
+                    if (const std::string* lh = cast_ray_any(cam, ahead, opts.self_clearance, stack)) {
+                        la_blocked_dirs.emplace_back(kDirNames[di]);
+                        if (primary_occ.empty()) primary_occ = *lh;
+                    } else {
                         any_clear_lookahead = true;
                         break;
                     }
                 }
                 la_blocked = !any_clear_lookahead;
             }
-            per_sample[si] = PerSampleRes{mask, static_cast<uint8_t>(occ_dirs), la_blocked, std::move(primary_occ)};
+            per_sample[si] = PerSampleRes{
+                mask, static_cast<uint8_t>(occ_dirs), la_blocked,
+                std::move(primary_occ), std::move(blocked_dirs), std::move(la_blocked_dirs)};
         }
     };
 
@@ -617,16 +631,20 @@ CameraOcclusion4WayReport analyze_camera_occlusion_4way(
             ++rep.blind_spots;
             ++rep.occluded_samples;
             rep.blind_spot_positions.push_back(s.position);
-            rep.all_findings.push_back(CameraHotspot{"blind_spot", s.position, s.label, ps.primary_occ, 1.0});
+            rep.all_findings.push_back(CameraHotspot{
+                "blind_spot", s.position, s.label, ps.primary_occ, 1.0, ps.blocked_dirs});
         } else if (ps.occ_dirs > 0) {
             ++rep.occluded_samples;
             rep.partial_occlusion_positions.push_back(s.position);
             rep.all_findings.push_back(CameraHotspot{
-                "partial_occlusion", s.position, s.label, ps.primary_occ, static_cast<double>(ps.occ_dirs) / 4.0});
+                "partial_occlusion", s.position, s.label, ps.primary_occ,
+                static_cast<double>(ps.occ_dirs) / 4.0, ps.blocked_dirs});
         }
         if (ps.lookahead_blocked) {
             ++rep.lookahead_blocked_samples;
-            rep.all_findings.push_back(CameraHotspot{"lookahead_blocked", s.position, s.label, ps.primary_occ, 1.0});
+            rep.all_findings.push_back(CameraHotspot{
+                "lookahead_blocked", s.position, s.label, ps.primary_occ, 1.0,
+                ps.blocked_dirs.empty() ? ps.la_blocked_dirs : ps.blocked_dirs});
         }
     }
 
@@ -637,7 +655,9 @@ CameraOcclusion4WayReport analyze_camera_occlusion_4way(
         if (d <= opts.max_chain_gap && clear_masks[i - 1] != 0 && clear_masks[i] != 0 &&
             (clear_masks[i - 1] & clear_masks[i]) == 0) {
             ++rep.forced_switches;
-            rep.all_findings.push_back(CameraHotspot{"forced_switch", samples[i].position, samples[i].label, "", 1.0});
+            rep.all_findings.push_back(CameraHotspot{
+                "forced_switch", samples[i].position, samples[i].label,
+                per_sample[i].primary_occ, 1.0, per_sample[i].blocked_dirs});
         }
     }
 
@@ -707,6 +727,10 @@ std::string CameraOcclusion4WayReport::to_json(bool pretty) const {
         auto* item = yyjson_mut_obj(doc.get());
         yyjson_mut_obj_add_strcpy(doc.get(), item, "kind", f.kind.c_str());
         yyjson_mut_obj_add_strcpy(doc.get(), item, "label", f.label.c_str());
+        yyjson_mut_obj_add_strcpy(doc.get(), item, "primary_occluder", f.primary_occluder.c_str());
+        auto* blk = yyjson_mut_arr(doc.get());
+        for (const auto& d : f.blocked) yyjson_mut_arr_add_strcpy(doc.get(), blk, d.c_str());
+        yyjson_mut_obj_add_val(doc.get(), item, "blocked", blk);
         auto* pos = yyjson_mut_arr(doc.get());
         for (auto v : {f.position.x,f.position.y,f.position.z}) yyjson_mut_arr_add_real(doc.get(), pos, v);
         yyjson_mut_obj_add_val(doc.get(), item, "position", pos);

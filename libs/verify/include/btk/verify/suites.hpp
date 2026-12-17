@@ -39,6 +39,14 @@ PlayRunResult read_play_run(
     int frames,
     int sector = 1);
 
+/// Formats a `route_points.json` array as `--steer` text preserving `[x,z[,lift_y][,hint][,wait_target]...]` columns.
+std::string format_steer_points_json(yyjson_val* points_arr);
+
+/// Copies/verifies `native_dynamics.json` and all referenced `"files"` from `src_dir` to `dst_dir`.
+void stage_native_dynamics(
+    const std::filesystem::path& src_dir,
+    const std::filesystem::path& dst_dir);
+
 PlayRunResult run_headless_play(
     const std::filesystem::path& folder,
     int frames,

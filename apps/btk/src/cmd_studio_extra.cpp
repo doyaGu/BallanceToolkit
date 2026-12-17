@@ -147,6 +147,43 @@ std::string safe_pack_stem(std::string_view name, std::string_view fallback) {
     return stem;
 }
 
+void stage_native_dynamics(const std::filesystem::path& src_dir, const std::filesystem::path& dst_dir) {
+    const auto nd_path = src_dir / "native_dynamics.json";
+    if (!std::filesystem::is_regular_file(nd_path)) return;
+    auto nd = btk::core::JsonDoc::parse_file(nd_path);
+    auto copy_rel = [&](std::string_view rel_sv) {
+        if (rel_sv.empty()) return;
+        std::filesystem::path rel(rel_sv);
+        if (rel.is_absolute()) return;
+        const auto src = src_dir / rel;
+        if (!std::filesystem::is_regular_file(src)) {
+            throw std::runtime_error("missing native dynamics dependency: " + src.string());
+        }
+        const auto dst = dst_dir / rel;
+        if (dst.has_parent_path()) std::filesystem::create_directories(dst.parent_path());
+        std::filesystem::copy_file(src, dst, std::filesystem::copy_options::overwrite_existing);
+    };
+    if (yyjson_val* files = yyjson_obj_get(nd.root(), "files")) {
+        if (yyjson_is_obj(files)) {
+            std::size_t i = 0, m = 0;
+            yyjson_val* k = nullptr;
+            yyjson_val* v = nullptr;
+            yyjson_obj_foreach(files, i, m, k, v) {
+                (void)v;
+                copy_rel(std::string_view(yyjson_get_str(k), yyjson_get_len(k)));
+            }
+        } else if (yyjson_is_arr(files)) {
+            std::size_t i = 0, m = 0;
+            yyjson_val* v = nullptr;
+            yyjson_arr_foreach(files, i, m, v) {
+                if (yyjson_is_str(v)) {
+                    copy_rel(std::string_view(yyjson_get_str(v), yyjson_get_len(v)));
+                }
+            }
+        }
+    }
+}
+
 } // namespace
 
 int cmd_new(const std::vector<std::string>& raw) {
@@ -278,10 +315,12 @@ int cmd_audit(const std::vector<std::string>& raw) {
     auto root = yyjson_mut_obj(d);
     yyjson_mut_doc_set_root(d, root);
     bool failed = false;
+    bool review = false;
     auto add = [&](const char* key, const auto& report) {
         auto part = btk::core::JsonDoc::parse(report.to_json());
         yyjson_mut_obj_add_val(d, root, key, yyjson_val_mut_copy(d, part.root()));
-        if (report.status != "passed" && report.status != "review") failed = true;
+        if (report.status == "review") review = true;
+        else if (report.status != "passed") failed = true;
     };
     if (auto prog = yyjson_obj_get(route.root(), "progression")) {
         auto sectors = yyjson_obj_get(route.root(), "sectors");
@@ -295,7 +334,7 @@ int cmd_audit(const std::vector<std::string>& raw) {
                                                        yyjson_obj_get(route.root(), "props")));
     }
     std::cout << result.dump(YYJSON_WRITE_PRETTY) << "\n";
-    return failed ? 1 : 0;
+    return failed ? 1 : review ? 3 : 0;
 }
 
 int cmd_trace(const std::vector<std::string>& raw) {
@@ -684,14 +723,23 @@ int cmd_edit(const std::vector<std::string>& raw) {
             desc = "deleted " + name;
         } else if (op == "--move") {
             std::istringstream coords(arg);
-            double x, y, z;
+            double dx, dy, dz;
             char a, b;
-            if (!(coords >> x >> a >> y >> b >> z) || a != ',' || b != ',' || !(coords >> std::ws).eof() ||
-                !std::isfinite(x) || !std::isfinite(y) || !std::isfinite(z))
+            if (!(coords >> dx >> a >> dy >> b >> dz) || a != ',' || b != ',' || !(coords >> std::ws).eof() ||
+                !std::isfinite(dx) || !std::isfinite(dy) || !std::isfinite(dz))
                 throw std::invalid_argument("--move requires NAME=X,Y,Z");
-            auto str = [](double x) { std::ostringstream os; os << std::setprecision(17) << x; return os.str(); };
-            run_edit_step({nmo.executable(), "entity", "set-position", "--id", id, str(x), str(y), str(z)});
-            desc = "moved " + name + " to (" + arg + ")";
+            auto edoc = nmo.run_json({"entity", "show", "--id", id, staging});
+            yyjson_val* data = yyjson_obj_get(edoc.root(), "data");
+            yyjson_val* pos = data ? yyjson_obj_get(data, "position") : nullptr;
+            if (!pos || !yyjson_is_arr(pos) || yyjson_arr_size(pos) < 3) {
+                throw std::runtime_error("cannot read current position of entity: " + name);
+            }
+            const double nx = yyjson_get_num(yyjson_arr_get(pos, 0)) + dx;
+            const double ny = yyjson_get_num(yyjson_arr_get(pos, 1)) + dy;
+            const double nz = yyjson_get_num(yyjson_arr_get(pos, 2)) + dz;
+            auto str = [](double v) { std::ostringstream os; os << std::setprecision(17) << v; return os.str(); };
+            run_edit_step({nmo.executable(), "entity", "set-position", "--id", id, str(nx), str(ny), str(nz)});
+            desc = "moved " + name + " by (" + arg + ") to (" + str(nx) + ", " + str(ny) + ", " + str(nz) + ")";
         } else {
             if (arg.find_first_not_of("0123456789") != std::string::npos || std::stoi(arg) < 1)
                 throw std::invalid_argument("--sector requires NAME=N with positive N");
@@ -803,24 +851,35 @@ int cmd_try(const std::vector<std::string>& raw) {
     auto nmo = resolve_nmo(args);
     const auto work = std::filesystem::absolute(resolve_work_dir(args, "try"));
     std::filesystem::path src(spec);
+    std::optional<int> official_level;
+    if (std::filesystem::is_directory(src) &&
+        !std::filesystem::is_regular_file(src / "manifest.json") &&
+        std::filesystem::is_regular_file(src / "pipeline.json")) {
+        auto pdoc = btk::core::JsonDoc::parse_file(src / "pipeline.json");
+        const std::string out_rel(btk::core::json_str(pdoc.root(), "out").value_or("build"));
+        const auto candidate_proj = src / out_rel / "project";
+        const auto candidate_out = src / out_rel;
+        if (std::filesystem::is_regular_file(candidate_proj / "manifest.json")) src = candidate_proj;
+        else if (std::filesystem::is_regular_file(candidate_out / "manifest.json")) src = candidate_out;
+        else throw std::invalid_argument("try requires a built project or packed map");
+    } else {
+        const auto resolved = resolve_level(spec, game);
+        src = resolved.path;
+        official_level = resolved.official_level;
+    }
     if (std::filesystem::is_directory(src)) {
-        if (!std::filesystem::is_regular_file(src / "manifest.json") &&
-            std::filesystem::is_regular_file(src / "pipeline.json")) {
-            auto pdoc = btk::core::JsonDoc::parse_file(src / "pipeline.json");
-            const std::string out_rel(btk::core::json_str(pdoc.root(), "out").value_or("build"));
-            const auto candidate_proj = src / out_rel / "project";
-            const auto candidate_out = src / out_rel;
-            if (std::filesystem::is_regular_file(candidate_proj / "manifest.json")) src = candidate_proj;
-            else if (std::filesystem::is_regular_file(candidate_out / "manifest.json")) src = candidate_out;
-        }
         if (!std::filesystem::is_regular_file(src / "manifest.json"))
             throw std::invalid_argument("try requires a built project or packed map");
         btk::extract::pack_release(src, work / "Level_01.NMO", nmo);
         for (const char* file : {"route_points.json", "route_sectors.json"})
             if (std::filesystem::is_regular_file(src / file))
                 std::filesystem::copy_file(src / file, work / file, std::filesystem::copy_options::overwrite_existing);
+        stage_native_dynamics(src, work);
     } else {
         std::filesystem::copy_file(src, work / "Level_01.NMO", std::filesystem::copy_options::overwrite_existing);
+        if (!official_level.has_value() && src.has_parent_path()) {
+            stage_native_dynamics(src.parent_path(), work);
+        }
     }
     const auto res = btk::verify::run_headless_play(work, args.get_int("--frames", 36000), nmo, *game, args.get_int("--sector", 1));
     if (args.has_flag("--json")) {
@@ -890,6 +949,12 @@ int cmd_motion_catalog(const std::vector<std::string>& raw) {
 int cmd_play(const std::vector<std::string>& raw) {
     auto args = parse_args(raw, {"--mute", "--approach", "--self"});
     const std::string spec = args.require_positional(0, "level");
+    if (args.has_flag("--self") && args.has_flag("--approach")) {
+        throw std::invalid_argument("--approach cannot be combined with --self");
+    }
+    if (args.has_value("--shot-frame") && !args.has_value("--shot")) {
+        throw std::invalid_argument("--shot-frame requires --shot");
+    }
     const auto game = resolve_game(args);
     if (!game.has_value()) throw std::runtime_error("play requires --game DIR");
     auto nmo = resolve_nmo(args);
@@ -914,9 +979,13 @@ int cmd_play(const std::vector<std::string>& raw) {
             std::filesystem::copy_file(resolved.path / "route_points.json", work / "route_points.json",
                                        std::filesystem::copy_options::overwrite_existing);
         }
+        stage_native_dynamics(resolved.path, work);
     } else {
         std::filesystem::copy_file(resolved.path, work / "Level_01.NMO",
                                    std::filesystem::copy_options::overwrite_existing);
+        if (!resolved.official_level.has_value() && resolved.path.has_parent_path()) {
+            stage_native_dynamics(resolved.path.parent_path(), work);
+        }
     }
 
     const auto harness_cmo = btk::runtime::ensure_harness(nmo, sector, ball);
@@ -927,31 +996,70 @@ int cmd_play(const std::vector<std::string>& raw) {
         "--write", work.string(),
         "--path", game->string(),
     };
-    if (args.has_flag("--mute")) cmd.push_back("--no-audio");
+    if (args.has_flag("--mute")) cmd.push_back("--mute");
     if (auto shot = args.get("--shot"); shot.has_value()) {
-        cmd.push_back("--screenshot");
-        cmd.push_back(*shot);
-        if (auto sf = args.get("--shot-frame"); sf.has_value()) {
-            cmd.push_back("--screenshot-frame");
-            cmd.push_back(*sf);
+        const auto at_pos = shot->rfind('@');
+        if (at_pos != std::string::npos && !args.has_value("--shot-frame")) {
+            const auto file_part = shot->substr(0, at_pos);
+            const auto frame_part = shot->substr(at_pos + 1);
+            cmd.push_back("--shot");
+            cmd.push_back(std::filesystem::absolute(file_part).string() + "@" + frame_part);
+        } else {
+            const int sf = args.get_int("--shot-frame", 4500);
+            if (sf < 1) throw std::invalid_argument("--shot-frame must be positive");
+            cmd.push_back("--shot");
+            cmd.push_back(std::filesystem::absolute(*shot).string() + "@" + std::to_string(sf));
         }
     }
-    if (!args.has_flag("--self") && std::filesystem::is_regular_file(work / "route_points.json")) {
-        auto rdoc = btk::core::JsonDoc::parse_file(work / "route_points.json");
-        if (yyjson_is_arr(rdoc.root()) && yyjson_arr_size(rdoc.root()) > 0) {
-            std::ostringstream ss;
-            std::size_t i = 0, m = 0;
-            yyjson_val* pt = nullptr;
-            yyjson_arr_foreach(rdoc.root(), i, m, pt) {
-                if (!yyjson_is_arr(pt) || yyjson_arr_size(pt) < 2) continue;
-                if (i > 0) ss << ";";
-                ss << yyjson_get_num(yyjson_arr_get(pt, 0)) << "," << yyjson_get_num(yyjson_arr_get(pt, 1));
-            }
-            if (!ss.str().empty()) {
-                cmd.push_back("--steer-object");
-                cmd.push_back("Ball_Wood,Ball_Stone,Ball_Paper");
-                cmd.push_back("--steer");
-                cmd.push_back(ss.str() + "@" + std::to_string(btk::runtime::kSteerFrom));
+    if (!args.has_flag("--self")) {
+        const auto route_points_path = work / "route_points.json";
+        if (args.has_flag("--approach") && !std::filesystem::is_regular_file(route_points_path)) {
+            throw std::invalid_argument("--approach requires route_points.json");
+        }
+        if (std::filesystem::is_regular_file(route_points_path)) {
+            auto rdoc = btk::core::JsonDoc::parse_file(route_points_path);
+            if (yyjson_is_arr(rdoc.root())) {
+                std::vector<yyjson_val*> pts;
+                std::size_t idx = 0, max_n = 0;
+                yyjson_val* pt = nullptr;
+                yyjson_arr_foreach(rdoc.root(), idx, max_n, pt) {
+                    if (yyjson_is_arr(pt) && yyjson_arr_size(pt) >= 2) pts.push_back(pt);
+                }
+                if (args.has_flag("--approach")) {
+                    if (!pts.empty()) pts.pop_back();
+                    if (pts.empty()) {
+                        throw std::invalid_argument("--approach requires at least two route points");
+                    }
+                }
+                if (!pts.empty()) {
+                    std::ostringstream ss;
+                    for (std::size_t pi = 0; pi < pts.size(); ++pi) {
+                        if (pi > 0) ss << ";";
+                        yyjson_val* p = pts[pi];
+                        const std::size_t ncols = yyjson_arr_size(p);
+                        for (std::size_t ci = 0; ci < ncols; ++ci) {
+                            if (ci > 0) ss << ",";
+                            yyjson_val* col = yyjson_arr_get(p, ci);
+                            if (yyjson_is_null(col)) {
+                                // Empty column (e.g. X,Z,,precision)
+                            } else if (yyjson_is_str(col)) {
+                                ss << std::string_view(yyjson_get_str(col), yyjson_get_len(col));
+                            } else if (yyjson_is_sint(col)) {
+                                ss << yyjson_get_sint(col);
+                            } else if (yyjson_is_uint(col)) {
+                                ss << yyjson_get_uint(col);
+                            } else if (yyjson_is_real(col)) {
+                                std::ostringstream ns;
+                                ns << std::setprecision(9) << yyjson_get_real(col);
+                                ss << ns.str();
+                            }
+                        }
+                    }
+                    cmd.push_back("--steer-object");
+                    cmd.push_back("Ball_Wood,Ball_Stone,Ball_Paper");
+                    cmd.push_back("--steer");
+                    cmd.push_back(ss.str() + "@" + std::to_string(btk::runtime::steer_from(sector)));
+                }
             }
         }
     }

@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
 #include <fstream>
 #include <regex>
 #include <sstream>
@@ -113,6 +114,83 @@ PlayRunResult read_play_run(
     return res;
 }
 
+std::string format_steer_points_json(yyjson_val* points_arr) {
+    if (!points_arr || !yyjson_is_arr(points_arr)) return {};
+    std::ostringstream os;
+    bool first_pt = true;
+    std::size_t i = 0, m = 0;
+    yyjson_val* pt = nullptr;
+    yyjson_arr_foreach(points_arr, i, m, pt) {
+        if (!yyjson_is_arr(pt) || yyjson_arr_size(pt) < 2) continue;
+        if (!first_pt) os << ";";
+        first_pt = false;
+        const std::size_t ncols = yyjson_arr_size(pt);
+        for (std::size_t c = 0; c < ncols; ++c) {
+            if (c > 0) os << ",";
+            yyjson_val* v = yyjson_arr_get(pt, c);
+            if (!v || yyjson_is_null(v)) {
+                continue;
+            } else if (yyjson_is_str(v)) {
+                os.write(yyjson_get_str(v), static_cast<std::streamsize>(yyjson_get_len(v)));
+            } else if (yyjson_is_sint(v)) {
+                os << yyjson_get_sint(v);
+            } else if (yyjson_is_uint(v)) {
+                os << yyjson_get_uint(v);
+            } else if (yyjson_is_real(v)) {
+                char buf[64];
+                std::snprintf(buf, sizeof(buf), "%g", yyjson_get_num(v));
+                os << buf;
+            } else if (yyjson_is_bool(v)) {
+                os << (yyjson_get_bool(v) ? "true" : "false");
+            }
+        }
+    }
+    return os.str();
+}
+
+void stage_native_dynamics(
+    const std::filesystem::path& src_dir,
+    const std::filesystem::path& dst_dir) {
+    const auto nd_src = src_dir / "native_dynamics.json";
+    if (!std::filesystem::is_regular_file(nd_src)) return;
+    std::error_code ec;
+    const bool same_dir = std::filesystem::equivalent(src_dir, dst_dir, ec);
+    if (!same_dir) {
+        std::filesystem::create_directories(dst_dir);
+        std::filesystem::copy_file(
+            nd_src, dst_dir / "native_dynamics.json",
+            std::filesystem::copy_options::overwrite_existing);
+    }
+    auto nd = btk::core::JsonDoc::parse_file(nd_src);
+    yyjson_val* files = yyjson_obj_get(nd.root(), "files");
+    if (!files) return;
+    auto handle_rel = [&](const std::string& rel) {
+        if (rel.empty()) return;
+        const auto s = src_dir / rel;
+        if (!std::filesystem::is_regular_file(s)) {
+            throw std::invalid_argument("missing native dynamics dependency: " + rel);
+        }
+        if (!same_dir) {
+            const auto d = dst_dir / rel;
+            std::filesystem::create_directories(d.parent_path());
+            std::filesystem::copy_file(s, d, std::filesystem::copy_options::overwrite_existing);
+        }
+    };
+    if (yyjson_is_obj(files)) {
+        std::size_t i = 0, m = 0;
+        yyjson_val *k = nullptr, *v = nullptr;
+        yyjson_obj_foreach(files, i, m, k, v) {
+            if (yyjson_is_str(k)) handle_rel(std::string(yyjson_get_str(k), yyjson_get_len(k)));
+        }
+    } else if (yyjson_is_arr(files)) {
+        std::size_t i = 0, m = 0;
+        yyjson_val* v = nullptr;
+        yyjson_arr_foreach(files, i, m, v) {
+            if (yyjson_is_str(v)) handle_rel(std::string(yyjson_get_str(v), yyjson_get_len(v)));
+        }
+    }
+}
+
 PlayRunResult run_headless_play(
     const std::filesystem::path& folder,
     int frames,
@@ -124,20 +202,14 @@ PlayRunResult run_headless_play(
     if (std::filesystem::is_regular_file(folder / "manifest.json")) {
         btk::core::pack_project_release(folder, level_nmo, nmo);
     }
-    // Build steer string from route_points.json if available
+    stage_native_dynamics(folder, folder);
+    // Build steer string from route_points.json if available (preserving all columns)
     std::string steer_arg;
     if (std::filesystem::is_regular_file(folder / "route_points.json")) {
         auto pdoc = btk::core::JsonDoc::parse_file(folder / "route_points.json");
-        if (yyjson_is_arr(pdoc.root())) {
-            std::ostringstream os;
-            std::size_t i = 0, m = 0;
-            yyjson_val* pt = nullptr;
-            yyjson_arr_foreach(pdoc.root(), i, m, pt) {
-                if (!yyjson_is_arr(pt) || yyjson_arr_size(pt) < 2) continue;
-                if (i > 0) os << ";";
-                os << yyjson_get_num(yyjson_arr_get(pt, 0)) << "," << yyjson_get_num(yyjson_arr_get(pt, 1));
-            }
-            steer_arg = os.str() + "@" + std::to_string(10 + btk::runtime::steer_from(sector));
+        const std::string pts_text = format_steer_points_json(pdoc.root());
+        if (!pts_text.empty()) {
+            steer_arg = pts_text + "@" + std::to_string(10 + btk::runtime::steer_from(sector));
         }
     }
 

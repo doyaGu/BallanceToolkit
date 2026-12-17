@@ -421,7 +421,8 @@ int cmd_pipeline(const std::vector<std::string>& raw) {
         auto nmo = resolve_nmo(args);
         auto scene = btk::extract::load_scene(target_level, nmo, true);
         auto srep = btk::verify::verify_shadow_geometry(scene);
-        if (srep.status != "passed") overall_ok = false;
+        if (srep.status == "review") review = true;
+        else if (srep.status != "passed") overall_ok = false;
         auto sdoc = btk::core::JsonDoc::parse(srep.to_json(false));
         yyjson_mut_obj_add_val(out_doc.get(), stages, "shadow_check", yyjson_val_mut_copy(out_doc.get(), sdoc.root()));
     }
@@ -602,7 +603,7 @@ int cmd_pipeline(const std::vector<std::string>& raw) {
         std::cout << "pipeline: " << (!overall_ok ? "failed" : review ? "review" : "passed")
                   << " (" << out_dir.string() << ")\n";
     }
-    return overall_ok && !review ? 0 : 1;
+    return !overall_ok ? 1 : review ? 3 : 0;
 }
 
 } // namespace btk::cli

@@ -297,14 +297,18 @@ bool supports_checkpoint_pool(const btk::core::Nmo& nmo) {
             std::istringstream out(res.stdout_text);
             std::string msg;
             int replies = 0;
+            bool bad_reply = false;
             while (std::getline(out,msg)) {
                 if (msg.empty()) continue;
                 auto reply = btk::core::JsonDoc::parse(msg);
                 if (!btk::core::json_bool(reply.root(),"ok").value_or(false) ||
-                    btk::core::json_int(reply.root(),"id").value_or(-1)!=replies+1) return false;
+                    btk::core::json_int(reply.root(),"id").value_or(-1)!=replies+1) {
+                    bad_reply = true;
+                    break;
+                }
                 ++replies;
             }
-            supported = replies==2;
+            supported = (!bad_reply && replies == 2);
         }
     } catch (...) {
         supported = false;
@@ -450,6 +454,40 @@ btk::core::PipeProcess launch_control(
         const auto dst = work_dir / rel;
         std::filesystem::create_directories(dst.parent_path());
         std::filesystem::copy_file(src, dst, std::filesystem::copy_options::overwrite_existing);
+    }
+    if (opts.runtime_files.empty()) {
+        const auto src_dir = level_nmo.parent_path();
+        const auto nd_path = src_dir / "native_dynamics.json";
+        if (!src_dir.empty() && std::filesystem::is_regular_file(nd_path)) {
+            try {
+                auto nd = btk::core::JsonDoc::parse_file(nd_path);
+                if (yyjson_val* files = yyjson_obj_get(nd.root(), "files")) {
+                    auto copy_rel = [&](const std::string& rel) {
+                        const auto src = src_dir / rel;
+                        if (!rel.empty() && std::filesystem::is_regular_file(src)) {
+                            const auto dst = work_dir / rel;
+                            std::filesystem::create_directories(dst.parent_path());
+                            std::filesystem::copy_file(
+                                src, dst, std::filesystem::copy_options::overwrite_existing);
+                        }
+                    };
+                    if (yyjson_is_obj(files)) {
+                        std::size_t i = 0, m = 0;
+                        yyjson_val *k = nullptr, *v = nullptr;
+                        yyjson_obj_foreach(files, i, m, k, v) {
+                            if (yyjson_is_str(k)) copy_rel(std::string(yyjson_get_str(k), yyjson_get_len(k)));
+                        }
+                    } else if (yyjson_is_arr(files)) {
+                        std::size_t i = 0, m = 0;
+                        yyjson_val* v = nullptr;
+                        yyjson_arr_foreach(files, i, m, v) {
+                            if (yyjson_is_str(v)) copy_rel(std::string(yyjson_get_str(v), yyjson_get_len(v)));
+                        }
+                    }
+                }
+            } catch (...) {
+            }
+        }
     }
     const auto base = opts.harness_override ? *opts.harness_override : ensure_harness(nmo, opts.sector, opts.ball);
     const auto abs_work = std::filesystem::weakly_canonical(work_dir);

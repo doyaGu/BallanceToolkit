@@ -56,6 +56,10 @@ struct ResourceFinding {
     std::string kind;
     std::string file;
     std::string reason;
+    std::string resource{};
+    std::string object{};
+    std::string instance{};
+    std::string part{};
 };
 
 struct ResourceReport {
@@ -63,6 +67,8 @@ struct ResourceReport {
     std::size_t instance_count = 0;
     bool native_sources_checked = false;
     std::vector<ResourceFinding> findings;
+    std::size_t resource_count = 0;
+    std::string scope{};
     std::string to_json(bool pretty = true) const;
 };
 

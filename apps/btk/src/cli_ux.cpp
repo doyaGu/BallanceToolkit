@@ -156,13 +156,18 @@ int validate_and_run(
             return 0;
         }
         const bool is_long = tok.starts_with("--") && tok.size() > 2;
-        const bool is_short = (tok.size() == 2 && tok[0] == '-' && std::isalpha(static_cast<unsigned char>(tok[1])));
-        if (!is_long && !is_short) continue;
+        const bool is_short_eq =
+            tok.size() >= 3 && tok[0] == '-' &&
+            std::isalpha(static_cast<unsigned char>(tok[1])) && tok[2] == '=';
+        const bool is_short_bundle =
+            !is_long && !is_short_eq && tok.size() >= 2 && tok[0] == '-' &&
+            std::isalpha(static_cast<unsigned char>(tok[1])) &&
+            std::all_of(tok.begin() + 1, tok.end(), [](unsigned char c) {
+                return std::isalpha(c) != 0;
+            });
+        if (!is_long && !is_short_eq && !is_short_bundle) continue;
 
-        const auto eq = tok.find('=');
-        const std::string key = (eq == std::string::npos) ? tok : tok.substr(0, eq);
-        const OptionSpec* spec = find_option(cmd, key);
-        if (!spec) {
+        auto unknown_opt = [&](const std::string& key) {
             const auto suggestion = suggest_closest(key, option_names(cmd));
             std::string hint;
             if (suggestion) {
@@ -172,20 +177,73 @@ int validate_and_run(
             }
             print_error("unknown option '" + key + "' for '" + full_name + "'", hint);
             return 2;
-        }
-        if (spec->takes_value() && eq == std::string::npos) {
-            if (spec->optional_value) {
-                if (i + 1 < sub_args.size() && !sub_args[i + 1].starts_with("-")) {
-                    ++i;
+        };
+
+        auto is_uint_tok = [](std::string_view s) {
+            return !s.empty() && std::all_of(s.begin(), s.end(), [](unsigned char c) {
+                return std::isdigit(c) != 0;
+            });
+        };
+
+        if (is_long || is_short_eq) {
+            const auto eq = tok.find('=');
+            const std::string key = (eq == std::string::npos) ? tok : tok.substr(0, eq);
+            const OptionSpec* spec = find_option(cmd, key);
+            if (!spec) return unknown_opt(key);
+            if (eq != std::string::npos && !spec->takes_value()) {
+                print_error(
+                    "option '" + key + "' does not accept a value",
+                    "run '" + full_name + " --help' for usage.");
+                return 2;
+            }
+            if (spec->takes_value() && eq == std::string::npos) {
+                if (spec->optional_value) {
+                    if (i + 1 < sub_args.size() && is_uint_tok(sub_args[i + 1])) {
+                        ++i;
+                    }
+                } else {
+                    if (i + 1 >= sub_args.size()) {
+                        print_error(
+                            "option '" + key + "' requires a value (<" + spec->value_hint + ">)",
+                            "run '" + full_name + " --help' for usage.");
+                        return 2;
+                    }
+                    ++i; // Skip the option's value token cleanly (even if it begins with '-').
                 }
-            } else {
-                if (i + 1 >= sub_args.size()) {
+            }
+            continue;
+        }
+
+        // Bundled or single short flags (e.g. -q, -abc, -qw 4)
+        for (std::size_t k = 1; k < tok.size(); ++k) {
+            const std::string key = std::string("-") + tok[k];
+            if (key == "-h") {
+                print_command_help(cmd, full_name);
+                return 0;
+            }
+            const OptionSpec* spec = find_option(cmd, key);
+            if (!spec) return unknown_opt(key);
+            if (spec->takes_value()) {
+                if (k + 1 < tok.size()) {
                     print_error(
-                        "option '" + key + "' requires a value (<" + spec->value_hint + ">)",
-                        "run '" + full_name + " --help' for usage.");
+                        "option '" + key + "' requires a value (<" + spec->value_hint +
+                            ">) and cannot be bundled before '" + tok.substr(k + 1) + "'",
+                        "pass it separately, e.g. '" + key + " <" + spec->value_hint + ">'.");
                     return 2;
                 }
-                ++i; // Skip the option's value token cleanly (even if it begins with '-').
+                if (spec->optional_value) {
+                    if (i + 1 < sub_args.size() && is_uint_tok(sub_args[i + 1])) {
+                        ++i;
+                    }
+                } else {
+                    if (i + 1 >= sub_args.size()) {
+                        print_error(
+                            "option '" + key + "' requires a value (<" + spec->value_hint + ">)",
+                            "run '" + full_name + " --help' for usage.");
+                        return 2;
+                    }
+                    ++i;
+                }
             }
         }
     }
@@ -563,38 +621,71 @@ std::string generate_completion_script(
         for (const auto& c : commands) {
             out << "complete -c btk -n '__fish_use_subcommand' -a '" << c.name
                 << "' -d '" << esc_single_fish(c.summary) << "'\n";
+            std::string sub_list;
+            for (const auto& sc : c.subcommands) {
+                if (!sub_list.empty()) sub_list += " ";
+                sub_list += sc.name;
+            }
             for (const auto& sc : c.subcommands) {
                 out << "complete -c btk -n '__fish_seen_subcommand_from " << c.name
+                    << "; and not __fish_seen_subcommand_from " << sub_list
                     << "' -a '" << sc.name << "' -d '" << esc_single_fish(sc.summary) << "'\n";
             }
-            for (const auto& o : c.options) {
-                if (!o.long_name.starts_with("--")) continue;
-                out << "complete -c btk -n '__fish_seen_subcommand_from " << c.name
+            auto emit_fish_opt = [&](const std::string& cond, const OptionSpec& o) {
+                if (!o.long_name.starts_with("--")) return;
+                out << "complete -c btk -n '" << cond
                     << "' -l '" << o.long_name.substr(2) << "'";
                 if (o.short_name.size() == 2 && o.short_name[0] == '-') {
                     out << " -s '" << o.short_name[1] << "'";
                 }
+                if (o.takes_value()) out << " -r";
                 out << " -d '" << esc_single_fish(o.description) << "'\n";
+            };
+            const std::string top_cond = c.subcommands.empty()
+                ? ("__fish_seen_subcommand_from " + c.name)
+                : ("__fish_seen_subcommand_from " + c.name + "; and not __fish_seen_subcommand_from " + sub_list);
+            for (const auto& o : c.options) {
+                emit_fish_opt(top_cond, o);
+            }
+            for (const auto& sc : c.subcommands) {
+                const std::string sub_cond =
+                    "__fish_seen_subcommand_from " + c.name + "; and __fish_seen_subcommand_from " + sc.name;
+                for (const auto& o : sc.options) {
+                    emit_fish_opt(sub_cond, o);
+                }
             }
         }
         return out.str();
     }
 
     if (shell == "powershell" || shell == "pwsh") {
+        auto emit_ps_opts = [&](const std::vector<OptionSpec>& opts) {
+            out << "@(";
+            bool first_opt = true;
+            for (const auto& o : opts) {
+                if (!o.long_name.empty()) {
+                    if (!first_opt) out << ", ";
+                    first_opt = false;
+                    out << "@{ Name = '" << esc_single_ps(o.long_name) << "'; Tip = '" << esc_single_ps(o.description) << "' }";
+                }
+                if (!o.short_name.empty()) {
+                    if (!first_opt) out << ", ";
+                    first_opt = false;
+                    out << "@{ Name = '" << esc_single_ps(o.short_name) << "'; Tip = '" << esc_single_ps(o.description) << "' }";
+                }
+            }
+            if (!first_opt) out << ", ";
+            out << "@{ Name = '--help'; Tip = 'Show help message' }, @{ Name = '-h'; Tip = 'Show help message' })";
+        };
+
         out << "Register-ArgumentCompleter -Native -CommandName btk -ScriptBlock {\n"
             << "  param($wordToComplete, $commandAst, $cursorPosition)\n"
-            << "  $tokens = $commandAst.CommandElements | ForEach-Object { $_.Extent.Text }\n"
+            << "  $tokens = @($commandAst.CommandElements | ForEach-Object { $_.Extent.Text })\n"
             << "  $top = @(\n";
         for (const auto& c : commands) {
             out << "    @{ Name = '" << c.name << "'; Tip = '" << esc_single_ps(c.summary) << "' }\n";
         }
         out << "  )\n"
-            << "  if ($tokens.Count -le 2 -and ($tokens.Count -lt 2 -or $wordToComplete -ne '')) {\n"
-            << "    $top | Where-Object { $_.Name -like \"$wordToComplete*\" } | ForEach-Object {\n"
-            << "      [System.Management.Automation.CompletionResult]::new($_.Name, $_.Name, 'ParameterValue', $_.Tip)\n"
-            << "    }\n"
-            << "    return\n"
-            << "  }\n"
             << "  $subMap = @{\n";
         for (const auto& c : commands) {
             if (c.subcommands.empty()) continue;
@@ -606,7 +697,40 @@ std::string generate_completion_script(
             out << ")\n";
         }
         out << "  }\n"
+            << "  $optMap = @{\n";
+        for (const auto& c : commands) {
+            out << "    '" << c.name << "' = ";
+            emit_ps_opts(c.options);
+            out << "\n";
+        }
+        out << "  }\n"
+            << "  $subOptMap = @{\n";
+        for (const auto& c : commands) {
+            for (const auto& sc : c.subcommands) {
+                out << "    '" << c.name << "/" << sc.name << "' = ";
+                emit_ps_opts(sc.options);
+                out << "\n";
+            }
+        }
+        out << "  }\n"
+            << "  if ($tokens.Count -le 2 -and ($tokens.Count -lt 2 -or $wordToComplete -ne '')) {\n"
+            << "    $top | Where-Object { $_.Name -like \"$wordToComplete*\" } | ForEach-Object {\n"
+            << "      [System.Management.Automation.CompletionResult]::new($_.Name, $_.Name, 'ParameterValue', $_.Tip)\n"
+            << "    }\n"
+            << "    return\n"
+            << "  }\n"
             << "  $cmd = $tokens[1]\n"
+            << "  $sub = if ($tokens.Count -ge 3) { $tokens[2] } else { '' }\n"
+            << "  $subKey = \"$cmd/$sub\"\n"
+            << "  if ($wordToComplete -like '-*') {\n"
+            << "    $candidates = if ($subOptMap.ContainsKey($subKey)) { $subOptMap[$subKey] }\n"
+            << "                  elseif ($optMap.ContainsKey($cmd)) { $optMap[$cmd] }\n"
+            << "                  else { @() }\n"
+            << "    $candidates | Where-Object { $_.Name -like \"$wordToComplete*\" } | ForEach-Object {\n"
+            << "      [System.Management.Automation.CompletionResult]::new($_.Name, $_.Name, 'ParameterName', $_.Tip)\n"
+            << "    }\n"
+            << "    return\n"
+            << "  }\n"
             << "  if ($subMap.ContainsKey($cmd) -and $tokens.Count -le 3) {\n"
             << "    $subMap[$cmd] | Where-Object { $_ -like \"$wordToComplete*\" } | ForEach-Object {\n"
             << "      [System.Management.Automation.CompletionResult]::new($_, $_, 'ParameterValue', $_)\n"

@@ -54,6 +54,7 @@ struct CameraHotspot {
     std::string label;
     std::string primary_occluder;
     double occluded_fraction = 1.0;
+    std::vector<std::string> blocked{};
 };
 
 struct CameraOcclusion4WayOptions {

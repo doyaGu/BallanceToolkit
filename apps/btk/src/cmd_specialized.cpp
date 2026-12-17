@@ -601,7 +601,7 @@ int cmd_verify_scenarios(const std::vector<std::string>& raw) {
         }
         std::cout << "report: " << rep.report_path.string() << "\n";
     }
-    return rep.status == "passed" ? 0 : 1;
+    return rep.status == "passed" ? 0 : rep.status == "review" ? 3 : 1;
 }
 
 int cmd_verify_shortcuts(const std::vector<std::string>& raw) {
@@ -622,7 +622,7 @@ int cmd_verify_shortcuts(const std::vector<std::string>& raw) {
         }
         std::cout << "report: " << rep.report_path.string() << "\n";
     }
-    return rep.status == "passed" ? 0 : 1;
+    return rep.status == "passed" ? 0 : rep.status == "review" ? 3 : 1;
 }
 
 int cmd_verify_native_motion(const std::vector<std::string>& raw) {
@@ -651,7 +651,7 @@ int cmd_verify_native_motion(const std::vector<std::string>& raw) {
         }
         std::cout << "report: " << rep.report_path.string() << "\n";
     }
-    return rep.status == "passed" ? 0 : 1;
+    return rep.status == "passed" ? 0 : rep.status == "review" ? 3 : 1;
 }
 
 int cmd_verify_pool_search(const std::vector<std::string>& raw) {

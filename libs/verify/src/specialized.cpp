@@ -1246,9 +1246,13 @@ PoolSearchVerifyReport run_pool_search_verification(
     const PoolSearchVerifyOptions& opts) {
     PoolSearchVerifyReport report;
     report.executable = nmo.executable();
-    report.executable_sha256 = btk::core::sha256_file(nmo.executable());
+    if (!report.executable.empty() && std::filesystem::exists(report.executable)) {
+        report.executable_sha256 = btk::core::sha256_file(report.executable);
+    }
     report.level_nmo = level_nmo.string();
-    report.level_sha256 = btk::core::sha256_file(level_nmo);
+    if (std::filesystem::is_regular_file(level_nmo)) {
+        report.level_sha256 = btk::core::sha256_file(level_nmo);
+    }
     report.ball = opts.start_ball;
 
     const auto work_root = out_json.parent_path().empty()
@@ -1271,6 +1275,12 @@ PoolSearchVerifyReport run_pool_search_verification(
         return btk::core::sha256_text(os.str());
     };
     try {
+        if (report.executable.empty() || !std::filesystem::exists(report.executable)) {
+            throw std::runtime_error("missing nmo executable: " + report.executable);
+        }
+        if (!std::filesystem::is_regular_file(level_nmo)) {
+            throw std::runtime_error("missing level file: " + level_nmo.string());
+        }
         std::set<int> widths(opts.workers.begin(), opts.workers.end());
         if (widths.empty() || widths.size() != opts.workers.size() || *widths.begin() < 1 || *widths.rbegin() > 32 ||
             opts.seed <= 0 || opts.tries <= 0 || opts.cache <= 0 || opts.sector <= 0 || opts.turn.value_or(1) <= 0)
@@ -1397,7 +1407,8 @@ PoolSearchVerifyReport run_pool_search_verification(
             report.runs.emplace(width, std::move(run));
         }
 
-        if (btk::core::sha256_file(nmo.executable()) != report.executable_sha256) {
+        if (!report.executable.empty() && std::filesystem::exists(report.executable) &&
+            btk::core::sha256_file(report.executable) != report.executable_sha256) {
             throw std::runtime_error("CLI executable changed during the search comparison");
         }
         report.passed = true;

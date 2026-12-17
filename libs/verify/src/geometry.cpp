@@ -1,5 +1,6 @@
 #include "btk/verify/geometry.hpp"
 
+#include "btk/core/embedded_assets.hpp"
 #include "btk/core/json_util.hpp"
 #include "btk/core/project.hpp"
 
@@ -443,12 +444,18 @@ std::string ResourceReport::to_json(bool pretty) const {
     yyjson_mut_val* root = yyjson_mut_obj(doc.get());
     yyjson_mut_doc_set_root(doc.get(), root);
     yyjson_mut_obj_add_strcpy(doc.get(), root, "status", status.c_str());
+    yyjson_mut_obj_add_uint(doc.get(), root, "count", resource_count);
     yyjson_mut_obj_add_uint(doc.get(), root, "instances", instance_count);
     yyjson_mut_obj_add_bool(doc.get(), root, "native_sources_checked", native_sources_checked);
+    if (!scope.empty()) yyjson_mut_obj_add_strcpy(doc.get(), root, "scope", scope.c_str());
     yyjson_mut_val* farr = yyjson_mut_arr(doc.get());
     for (const auto& f : findings) {
         yyjson_mut_val* o = yyjson_mut_obj(doc.get());
         yyjson_mut_obj_add_strcpy(doc.get(), o, "kind", f.kind.c_str());
+        if (!f.resource.empty()) yyjson_mut_obj_add_strcpy(doc.get(), o, "resource", f.resource.c_str());
+        if (!f.object.empty()) yyjson_mut_obj_add_strcpy(doc.get(), o, "object", f.object.c_str());
+        if (!f.instance.empty()) yyjson_mut_obj_add_strcpy(doc.get(), o, "instance", f.instance.c_str());
+        if (!f.part.empty()) yyjson_mut_obj_add_strcpy(doc.get(), o, "part", f.part.c_str());
         if (!f.file.empty()) yyjson_mut_obj_add_strcpy(doc.get(), o, "file", f.file.c_str());
         yyjson_mut_obj_add_strcpy(doc.get(), o, "reason", f.reason.c_str());
         yyjson_mut_arr_append(farr, o);
@@ -461,31 +468,209 @@ ResourceReport check_resources(
     const std::filesystem::path& project_dir,
     const std::optional<std::filesystem::path>& game_dir) {
     ResourceReport rep;
+    rep.native_sources_checked = game_dir.has_value();
     const auto res_path = project_dir / "resources.json";
     if (!std::filesystem::is_regular_file(res_path)) {
         rep.status = "unavailable";
         return rep;
     }
+
+    bool native_assets = false;
+    bool any_runtime_variant = false;
+    auto push_finding = [&](std::string kind, std::string file, std::string reason,
+                            std::string resource = {}, std::string object = {},
+                            std::string instance = {}, std::string part = {}) {
+        rep.findings.push_back(ResourceFinding{
+            std::move(kind), std::move(file), std::move(reason),
+            std::move(resource), std::move(object), std::move(instance), std::move(part)});
+    };
+
     try {
         auto doc = btk::core::JsonDoc::parse_file(res_path);
         yyjson_val* root = doc.root();
         if (btk::core::json_int(root, "schema_version").value_or(0) != 1) {
-            rep.findings.push_back({"schema", "resources.json", "expected schema_version == 1"});
+            push_finding("schema", "resources.json", "expected schema_version == 1");
         }
+        native_assets = btk::core::json_bool(root, "native_assets").value_or(false);
+        if (auto sc = btk::core::json_str(root, "scope"); sc.has_value()) {
+            rep.scope = std::string(*sc);
+        }
+
+        if (yyjson_val* unb = yyjson_obj_get(root, "unbound_native_objects"); unb && yyjson_is_arr(unb)) {
+            std::size_t ui = 0, um = 0;
+            yyjson_val* uv = nullptr;
+            yyjson_arr_foreach(unb, ui, um, uv) {
+                const std::string obj_name = yyjson_is_str(uv)
+                    ? std::string(yyjson_get_str(uv), yyjson_get_len(uv))
+                    : std::string();
+                push_finding("unbound native object", "", "unbound native object: " + obj_name, "", obj_name);
+            }
+        }
+
+        if (yyjson_val* res_map = yyjson_obj_get(root, "resources"); res_map && yyjson_is_obj(res_map)) {
+            rep.resource_count = yyjson_obj_size(res_map);
+            std::optional<btk::core::JsonDoc> cat_doc;
+            yyjson_val* cat_resources = nullptr;
+            if (auto cat_txt = btk::core::load_asset_text("data/resource_catalog.json"); cat_txt.has_value()) {
+                cat_doc.emplace(btk::core::JsonDoc::parse(*cat_txt));
+                cat_resources = yyjson_obj_get(cat_doc->root(), "resources");
+            }
+
+            std::size_t ri = 0, rm = 0;
+            yyjson_val *rk = nullptr, *rv = nullptr;
+            yyjson_obj_foreach(res_map, ri, rm, rk, rv) {
+                const std::string rname(yyjson_get_str(rk), yyjson_get_len(rk));
+                yyjson_val* native = yyjson_obj_get(rv, "native");
+                if (!native || yyjson_is_null(native)) {
+                    if (native_assets) {
+                        push_finding("missing native provenance", "", rname + ": missing native provenance", rname);
+                    }
+                    continue;
+                }
+                if (!yyjson_is_obj(native)) {
+                    push_finding("extracted assets", "", rname + ": invalid native provenance object", rname);
+                    continue;
+                }
+
+                // check_export parity (`ballance/game/resources.py`)
+                yyjson_val* desc = cat_resources ? yyjson_obj_getn(cat_resources, rname.data(), rname.size()) : nullptr;
+                if (!desc || !yyjson_is_obj(desc)) {
+                    push_finding("extracted assets", "", rname + ": unknown resource in catalog", rname);
+                } else {
+                    const std::string desc_sha = btk::core::canonical_json_sha256(desc);
+                    const auto rec_sha = btk::core::json_str(native, "description_sha256").value_or("");
+                    if (rec_sha != desc_sha) {
+                        push_finding("extracted assets", "",
+                                     rname + ": resource description changed; refresh the extracted resources", rname);
+                    } else {
+                        std::set<std::string> expected_assets;
+                        std::set<std::string> expected_sources;
+                        if (yyjson_val* parts = yyjson_obj_get(desc, "parts"); parts && yyjson_is_arr(parts)) {
+                            std::size_t pi = 0, pm = 0;
+                            yyjson_val* pv = nullptr;
+                            yyjson_arr_foreach(parts, pi, pm, pv) {
+                                if (auto pnm = btk::core::json_str(pv, "name"); pnm.has_value()) {
+                                    expected_assets.insert(std::string(*pnm) + ".obj");
+                                    expected_assets.insert(std::string(*pnm) + ".mtl");
+                                }
+                                if (yyjson_val* ext = yyjson_obj_get(pv, "extract"); ext && yyjson_is_obj(ext)) {
+                                    if (auto ef = btk::core::json_str(ext, "file"); ef.has_value()) {
+                                        expected_sources.emplace(*ef);
+                                    }
+                                }
+                            }
+                        }
+                        if (yyjson_val* rt = yyjson_obj_get(desc, "runtime"); rt && yyjson_is_obj(rt)) {
+                            if (auto tpl = btk::core::json_str(rt, "template"); tpl.has_value()) {
+                                expected_sources.emplace(*tpl);
+                            }
+                            if (yyjson_val* deps = yyjson_obj_get(rt, "dependencies"); deps && yyjson_is_arr(deps)) {
+                                std::size_t di = 0, dm = 0;
+                                yyjson_val* dv = nullptr;
+                                yyjson_arr_foreach(deps, di, dm, dv) {
+                                    if (yyjson_is_str(dv)) {
+                                        expected_sources.emplace(yyjson_get_str(dv), yyjson_get_len(dv));
+                                    }
+                                }
+                            }
+                        }
+
+                        std::set<std::string> actual_assets;
+                        if (yyjson_val* assets_obj = yyjson_obj_get(native, "assets"); assets_obj && yyjson_is_obj(assets_obj)) {
+                            std::size_t ai = 0, am = 0;
+                            yyjson_val *ak = nullptr, *av = nullptr;
+                            yyjson_obj_foreach(assets_obj, ai, am, ak, av) {
+                                actual_assets.emplace(yyjson_get_str(ak), yyjson_get_len(ak));
+                            }
+                        }
+                        std::set<std::string> actual_sources;
+                        if (yyjson_val* src_obj = yyjson_obj_get(native, "sources"); src_obj && yyjson_is_obj(src_obj)) {
+                            std::size_t si = 0, sm = 0;
+                            yyjson_val *sk = nullptr, *sv = nullptr;
+                            yyjson_obj_foreach(src_obj, si, sm, sk, sv) {
+                                actual_sources.emplace(yyjson_get_str(sk), yyjson_get_len(sk));
+                            }
+                        }
+
+                        if (actual_assets != expected_assets || actual_sources != expected_sources) {
+                            push_finding("extracted assets", "",
+                                         rname + ": incomplete resource extraction record; refresh resources", rname);
+                        } else if (yyjson_val* assets_obj = yyjson_obj_get(native, "assets");
+                                   assets_obj && yyjson_is_obj(assets_obj)) {
+                            std::size_t ai = 0, am = 0;
+                            yyjson_val *ak = nullptr, *av = nullptr;
+                            yyjson_obj_foreach(assets_obj, ai, am, ak, av) {
+                                const std::string fname(yyjson_get_str(ak), yyjson_get_len(ak));
+                                const std::string want = yyjson_is_str(av)
+                                    ? std::string(yyjson_get_str(av), yyjson_get_len(av))
+                                    : std::string();
+                                const auto fpath = project_dir / fname;
+                                if (!std::filesystem::is_regular_file(fpath) ||
+                                    btk::core::sha256_file(fpath) != want) {
+                                    push_finding("extracted assets", fname,
+                                                 rname + ": extracted asset changed or missing: " + fname + "; refresh resources",
+                                                 rname);
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if (game_dir.has_value()) {
+                    if (yyjson_val* sources = yyjson_obj_get(native, "sources"); sources && yyjson_is_obj(sources)) {
+                        std::size_t si = 0, sm = 0;
+                        yyjson_val *sk = nullptr, *sv = nullptr;
+                        yyjson_obj_foreach(sources, si, sm, sk, sv) {
+                            const std::string fname(yyjson_get_str(sk), yyjson_get_len(sk));
+                            const std::string want = yyjson_is_str(sv)
+                                ? std::string(yyjson_get_str(sv), yyjson_get_len(sv))
+                                : std::string();
+                            const auto src_path = *game_dir / fname;
+                            if (!std::filesystem::is_regular_file(src_path) ||
+                                btk::core::sha256_file(src_path) != want) {
+                                push_finding("native source changed or missing", fname,
+                                             rname + ": native source changed or missing: " + fname, rname);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         if (yyjson_val* inst = yyjson_obj_get(root, "instances"); inst && yyjson_is_arr(inst)) {
             rep.instance_count = yyjson_arr_size(inst);
-        }
-        if (yyjson_val* unb = yyjson_obj_get(root, "unbound_native_objects"); unb && yyjson_is_arr(unb) && yyjson_arr_size(unb) > 0) {
-            rep.findings.push_back({"unbound_native_objects", "resources.json",
-                                    std::to_string(yyjson_arr_size(unb)) + " unbound native object(s)"});
+            std::size_t ii = 0, im = 0;
+            yyjson_val* iv = nullptr;
+            yyjson_arr_foreach(inst, ii, im, iv) {
+                const std::string rname(btk::core::json_str(iv, "resource").value_or(""));
+                const std::string iid(btk::core::json_str(iv, "id").value_or(""));
+                if (yyjson_val* rv = yyjson_obj_get(iv, "runtime_variant"); rv && !yyjson_is_null(rv)) {
+                    if (yyjson_is_str(rv) ? (yyjson_get_len(rv) > 0) : (!yyjson_is_bool(rv) || yyjson_get_bool(rv))) {
+                        any_runtime_variant = true;
+                    }
+                }
+                if (yyjson_val* comps = yyjson_obj_get(iv, "components"); comps && yyjson_is_arr(comps)) {
+                    std::size_t ci = 0, cm = 0;
+                    yyjson_val* cv = nullptr;
+                    yyjson_arr_foreach(comps, ci, cm, cv) {
+                        if (btk::core::json_str(cv, "status") == "missing") {
+                            const std::string part(btk::core::json_str(cv, "part").value_or(""));
+                            push_finding("missing component", "", rname + ": missing component " + part,
+                                         rname, "", iid, part);
+                        }
+                    }
+                }
+            }
         }
     } catch (const std::exception& ex) {
-        rep.findings.push_back({"parse_error", "resources.json", ex.what()});
+        push_finding("parse_error", "resources.json", ex.what());
     }
 
     const auto dyn_path = project_dir / "native_dynamics.json";
+    if (any_runtime_variant && !std::filesystem::is_regular_file(dyn_path)) {
+        push_finding("missing native dynamics bundle", "native_dynamics.json", "missing native dynamics bundle");
+    }
     if (std::filesystem::is_regular_file(dyn_path)) {
-        rep.native_sources_checked = game_dir.has_value();
         try {
             auto ddoc = btk::core::JsonDoc::parse_file(dyn_path);
             if (yyjson_val* files = yyjson_obj_get(ddoc.root(), "files"); files && yyjson_is_obj(files)) {
@@ -493,22 +678,46 @@ ResourceReport check_resources(
                 yyjson_val* k = nullptr;
                 yyjson_val* v = nullptr;
                 yyjson_obj_foreach(files, i, m, k, v) {
-                    const std::string rel(yyjson_get_str(k));
-                    const std::string want(yyjson_get_str(v));
+                    const std::string rel(yyjson_get_str(k), yyjson_get_len(k));
+                    const std::string want = yyjson_is_str(v)
+                        ? std::string(yyjson_get_str(v), yyjson_get_len(v))
+                        : std::string();
                     const auto full = project_dir / rel;
-                    if (!std::filesystem::is_regular_file(full)) {
-                        rep.findings.push_back({"missing_file", rel, "referenced by native_dynamics.json"});
-                    } else if (btk::core::sha256_file(full) != want) {
-                        rep.findings.push_back({"sha256_mismatch", rel, "file modified after build"});
+                    if (!std::filesystem::is_regular_file(full) || btk::core::sha256_file(full) != want) {
+                        push_finding("native dynamics changed or missing", rel, "referenced by native_dynamics.json");
+                    }
+                }
+            }
+            if (game_dir.has_value()) {
+                if (yyjson_val* sources = yyjson_obj_get(ddoc.root(), "sources"); sources && yyjson_is_obj(sources)) {
+                    std::size_t i = 0, m = 0;
+                    yyjson_val* k = nullptr;
+                    yyjson_val* v = nullptr;
+                    yyjson_obj_foreach(sources, i, m, k, v) {
+                        const std::string rel(yyjson_get_str(k), yyjson_get_len(k));
+                        const std::string want = yyjson_is_str(v)
+                            ? std::string(yyjson_get_str(v), yyjson_get_len(v))
+                            : std::string();
+                        const auto full = *game_dir / rel;
+                        if (!std::filesystem::is_regular_file(full) || btk::core::sha256_file(full) != want) {
+                            push_finding("native dynamics source changed", rel,
+                                         "native dynamics source changed or missing: " + rel);
+                        }
                     }
                 }
             }
         } catch (const std::exception& ex) {
-            rep.findings.push_back({"parse_error", "native_dynamics.json", ex.what()});
+            push_finding("parse_error", "native_dynamics.json", ex.what());
         }
     }
 
-    rep.status = rep.findings.empty() ? "passed" : "failed";
+    if (!rep.findings.empty()) {
+        rep.status = "failed";
+    } else if (!native_assets || !game_dir.has_value()) {
+        rep.status = "review";
+    } else {
+        rep.status = "passed";
+    }
     return rep;
 }
 

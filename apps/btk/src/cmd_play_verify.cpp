@@ -337,7 +337,7 @@ int cmd_refine(const std::vector<std::string>& raw) {
     auto args = parse_args(
         raw,
         {"--json", "--diagonal", "--no-diagonal", "--multiscale", "--quiet"},
-        {{"-o", "--out"}, {"-w", "--workers"}});
+        {{"-o", "--out"}, {"-w", "--workers"}, {"-q", "--quiet"}});
     const auto game = resolve_game(args);
     if (!game.has_value()) {
         throw std::runtime_error("refine requires --game or $BALLANCE");
@@ -680,7 +680,7 @@ int cmd_shadow_check(const std::vector<std::string>& raw) {
                       << (f.other_object.empty() ? "" : (" vs " + f.other_object)) << "\n";
         }
     }
-    return rep.status == "passed" ? 0 : 1;
+    return rep.status == "passed" ? 0 : rep.status == "review" ? 3 : 1;
 }
 
 int cmd_camera(const std::vector<std::string>& raw) {
@@ -714,7 +714,7 @@ int cmd_camera(const std::vector<std::string>& raw) {
                       << " occluded, " << std::fixed << std::setprecision(1)
                       << (rep.occluded_fraction * 100.0) << "%)\n";
         }
-        return rep.status == "passed" ? 0 : 1;
+        return rep.status == "passed" ? 0 : rep.status == "review" ? 3 : 1;
     }
 
     btk::verify::CameraOcclusion4WayOptions opts;
@@ -748,7 +748,7 @@ int cmd_camera(const std::vector<std::string>& raw) {
                       << h.primary_occluder << "\n";
         }
     }
-    return rep.status == "failed" ? 1 : 0;
+    return rep.status == "passed" ? 0 : rep.status == "review" ? 3 : 1;
 }
 
 int cmd_verify(const std::vector<std::string>& raw);
@@ -780,8 +780,47 @@ int cmd_check(const std::vector<std::string>& raw) {
 
 int cmd_verify(const std::vector<std::string>& raw) {
     auto tokens = raw;
-    for (std::size_t i = 0; i < tokens.size(); ++i)
-        if (tokens[i] == "--play" && (i+1 == tokens.size() || tokens[i+1].starts_with("-"))) tokens[i] = "--play=0";
+    auto is_uint = [](std::string_view s) {
+        return !s.empty() && std::all_of(s.begin(), s.end(), [](unsigned char c) {
+            return c >= '0' && c <= '9';
+        });
+    };
+    const std::set<std::string> value_opts = {
+        "--sector", "--workers", "-w", "--out", "-o", "--work", "--nmo", "--game"};
+    for (std::size_t i = 0; i < tokens.size(); ++i) {
+        if (tokens[i] != "--play") continue;
+        if (i + 1 >= tokens.size() || !is_uint(tokens[i + 1])) {
+            tokens[i] = "--play=0";
+            continue;
+        }
+        bool has_other_positional = false;
+        bool after_dd = false;
+        for (std::size_t j = 0; j < tokens.size(); ++j) {
+            if (j == i || j == i + 1) continue;
+            const auto& t = tokens[j];
+            if (after_dd) {
+                has_other_positional = true;
+                break;
+            }
+            if (t == "--") {
+                after_dd = true;
+                continue;
+            }
+            if (t.starts_with("--") || (t.size() == 2 && t[0] == '-')) {
+                const auto eq = t.find('=');
+                const std::string k = (eq == std::string::npos) ? t : t.substr(0, eq);
+                if (eq == std::string::npos && value_opts.count(k) > 0) {
+                    ++j;
+                }
+                continue;
+            }
+            has_other_positional = true;
+            break;
+        }
+        if (!has_other_positional) {
+            tokens[i] = "--play=0";
+        }
+    }
     auto args = parse_args(tokens, {"--json", "--strict"}, {{"-o", "--out"}, {"-w", "--workers"}});
     const auto game = resolve_game(args);
     const auto level = resolve_level(args.require_positional(0, "level"), game);
@@ -806,7 +845,7 @@ int cmd_verify(const std::vector<std::string>& raw) {
     } else {
         std::cout << rep.to_text_summary();
     }
-    return rep.status == "passed" ? 0 : 1;
+    return rep.status == "passed" ? 0 : (rep.status == "review" && !opts.strict) ? 3 : 1;
 }
 
 int cmd_fuzz(const std::vector<std::string>& raw) {

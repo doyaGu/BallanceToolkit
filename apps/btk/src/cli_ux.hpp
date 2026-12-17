@@ -15,7 +15,7 @@ void print_error(std::string_view message, std::string_view hint = {});
 /// Prints the grouped, TTY-aware top-level help page.
 void print_root_help(const std::vector<CommandSpec>& commands);
 
-/// Prints structured help for a command or subcommand (`full_name` e.g. "ballance verify shadow").
+/// Prints structured help for a command or subcommand (`full_name` e.g. "btk verify shadow").
 void print_command_help(const CommandSpec& cmd, std::string_view full_name);
 
 /// Computes Levenshtein edit distance between two ASCII strings.
@@ -34,7 +34,7 @@ std::string generate_completion_script(
     std::string_view shell,
     const std::vector<CommandSpec>& commands);
 
-/// Prints setup instructions when `ballance completion` is run without a shell argument.
+/// Prints setup instructions when `btk completion` is run without a shell argument.
 void print_completion_guide();
 
 } // namespace btk::cli
