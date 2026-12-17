@@ -1,5 +1,6 @@
 #include "btk/route/analysis.hpp"
 
+#include "btk/core/embedded_assets.hpp"
 #include "btk/core/project.hpp"
 #include "btk/core/shadow.hpp"
 #include "btk/game/catalog.hpp"
@@ -169,6 +170,96 @@ void mirror_piece_mut(yyjson_mut_doc* doc, yyjson_mut_val* pc) {
     }
 }
 
+const btk::core::JsonDoc& resource_catalog_doc() {
+    static const btk::core::JsonDoc doc = btk::core::JsonDoc::parse(
+        btk::core::load_asset_text("data/resource_catalog.json").value());
+    return doc;
+}
+
+yyjson_mut_val* expand_resource_piece_mut(yyjson_mut_doc* doc, yyjson_mut_val* piece) {
+    if (!piece || !yyjson_mut_is_obj(piece)) return piece;
+    yyjson_val* resources = yyjson_obj_get(resource_catalog_doc().root(), "resources");
+    if (!resources || !yyjson_is_obj(resources)) return piece;
+
+    // 1. Expand top-level {"resource": "<Name>", ...} into route/module piece
+    if (yyjson_mut_val* res_v = yyjson_mut_obj_get(piece, "resource"); res_v && yyjson_mut_is_str(res_v)) {
+        const std::string name(yyjson_mut_get_str(res_v), yyjson_mut_get_len(res_v));
+        yyjson_val* spec = yyjson_obj_get(resources, name.c_str());
+        yyjson_val* placement = spec ? yyjson_obj_get(spec, "placement") : nullptr;
+        yyjson_val* route_def = placement ? yyjson_obj_get(placement, "route") : nullptr;
+        yyjson_val* mod_def = placement ? yyjson_obj_get(placement, "module") : nullptr;
+        if (!placement || (!route_def && !mod_def)) {
+            throw std::invalid_argument(
+                name + ": not a route resource; use its element or generated placement entry");
+        }
+        yyjson_val* arg_map = yyjson_obj_get(placement, "argument");
+
+        yyjson_mut_val* merged = yyjson_mut_obj(doc);
+        if (route_def && yyjson_is_obj(route_def)) {
+            std::size_t ri = 0, rm = 0;
+            yyjson_val* rk = nullptr;
+            yyjson_val* rv = nullptr;
+            yyjson_obj_foreach(route_def, ri, rm, rk, rv) {
+                yyjson_mut_obj_add(
+                    merged,
+                    yyjson_mut_strn(doc, yyjson_get_str(rk), yyjson_get_len(rk)),
+                    yyjson_val_mut_copy(doc, rv));
+            }
+        } else if (mod_def) {
+            yyjson_mut_obj_add(merged, yyjson_mut_str(doc, "module"), yyjson_val_mut_copy(doc, mod_def));
+        }
+
+        std::size_t pi = 0, pm = 0;
+        yyjson_mut_val* pk = nullptr;
+        yyjson_mut_val* pv = nullptr;
+        yyjson_mut_obj_foreach(piece, pi, pm, pk, pv) {
+            std::string_view ks(yyjson_mut_get_str(pk), yyjson_mut_get_len(pk));
+            if (ks == "resource") continue;
+            std::string target_key(ks);
+            if (arg_map && yyjson_is_obj(arg_map)) {
+                if (yyjson_val* mapped = yyjson_obj_get(arg_map, target_key.c_str());
+                    mapped && yyjson_is_str(mapped)) {
+                    target_key = yyjson_get_str(mapped);
+                }
+            }
+            yyjson_mut_val* copied_v = yyjson_mut_val_mut_copy(doc, pv);
+            if (yyjson_mut_obj_get(merged, target_key.c_str())) {
+                yyjson_mut_obj_remove_key(merged, target_key.c_str());
+            }
+            yyjson_mut_obj_add(
+                merged,
+                yyjson_mut_strncpy(doc, target_key.data(), target_key.size()),
+                copied_v);
+        }
+        piece = merged;
+    }
+
+    // 2. Expand elements: [{"resource": "<Name>", ...}] -> {"kind": "<P_...>", ...}
+    if (yyjson_mut_val* elems = yyjson_mut_obj_get(piece, "elements"); elems && yyjson_mut_is_arr(elems)) {
+        std::size_t ei = 0, em = 0;
+        yyjson_mut_val* el = nullptr;
+        yyjson_mut_arr_foreach(elems, ei, em, el) {
+            if (!yyjson_mut_is_obj(el)) continue;
+            yyjson_mut_val* rv = yyjson_mut_obj_get(el, "resource");
+            if (!rv || !yyjson_mut_is_str(rv)) continue;
+            const std::string ename(yyjson_mut_get_str(rv), yyjson_mut_get_len(rv));
+            yyjson_val* spec = yyjson_obj_get(resources, ename.c_str());
+            yyjson_val* placement = spec ? yyjson_obj_get(spec, "placement") : nullptr;
+            auto elem_kind = btk::core::json_str(placement, "element");
+            if (!elem_kind.has_value() || yyjson_mut_obj_get(el, "kind") != nullptr) {
+                throw std::invalid_argument(ename + ": not an element resource or conflicts with kind");
+            }
+            yyjson_mut_obj_remove_key(el, "resource");
+            yyjson_mut_obj_add(
+                el,
+                yyjson_mut_str(doc, "kind"),
+                yyjson_mut_strncpy(doc, elem_kind->data(), elem_kind->size()));
+        }
+    }
+
+    return piece;
+}
+
 void expand_piece_list(
     yyjson_mut_doc* doc,
     yyjson_val* list,
@@ -225,6 +316,37 @@ void expand_piece_list(
             }
             yyjson_mut_val* cloned = clone_with_params(doc, item, active_params);
             if (mirrored) mirror_piece_mut(doc, cloned);
+            cloned = expand_resource_piece_mut(doc, cloned);
+            // Also recursively expand templates & resources inside any `branches` array.
+            if (yyjson_val* orig_branches = yyjson_obj_get(item, "branches");
+                orig_branches && yyjson_is_arr(orig_branches)) {
+                yyjson_mut_val* new_branches = yyjson_mut_arr(doc);
+                std::size_t bi = 0, bm = 0;
+                yyjson_val* br = nullptr;
+                yyjson_arr_foreach(orig_branches, bi, bm, br) {
+                    if (!yyjson_is_obj(br)) continue;
+                    yyjson_mut_val* mbr = yyjson_mut_obj(doc);
+                    std::size_t bki = 0, bkm = 0;
+                    yyjson_val* bk = nullptr;
+                    yyjson_val* bv = nullptr;
+                    yyjson_obj_foreach(br, bki, bkm, bk, bv) {
+                        std::string_view bks(yyjson_get_str(bk), yyjson_get_len(bk));
+                        if ((bks == "pieces" || bks == "route") && yyjson_is_arr(bv)) {
+                            yyjson_mut_val* bp = yyjson_mut_arr(doc);
+                            expand_piece_list(doc, bv, defs, active_params, mirrored, depth + 1, leaf_count, bp);
+                            yyjson_mut_obj_add(mbr, yyjson_mut_strn(doc, bks.data(), bks.size()), bp);
+                        } else {
+                            yyjson_mut_obj_add(
+                                mbr,
+                                yyjson_mut_strn(doc, bks.data(), bks.size()),
+                                clone_with_params(doc, bv, active_params));
+                        }
+                    }
+                    yyjson_mut_arr_append(new_branches, mbr);
+                }
+                yyjson_mut_obj_remove_key(cloned, "branches");
+                yyjson_mut_obj_add_val(doc, cloned, "branches", new_branches);
+            }
             yyjson_mut_arr_append(out_arr, cloned);
         }
     }
@@ -410,6 +532,7 @@ std::vector<ClashWarning> detect_clashes(const RouteLayout& layout) {
     std::vector<ClashWarning> out;
     for (std::size_t i = 0; i < entries.size(); ++i) {
         for (std::size_t j = i + 2; j < entries.size(); ++j) {
+            if (entries[i].label == entries[j].label) continue;
             if (entries[i].sector == entries[j].sector && entries[j].part_idx <= entries[i].part_idx + 1) continue;
             const double ov = std::max(
                 box_overlap_xz(entries[i].solid, entries[j].room),
@@ -433,6 +556,7 @@ LayeredFallPolicy parse_fall_policy(yyjson_val* route_obj, bool has_vertical_pie
     yyjson_val* dz = yyjson_obj_get(route_obj, "death_zones");
     if (!dz || !yyjson_is_obj(dz)) return p;
 
+    p.enabled = false;
     if (auto mode = btk::core::json_str(dz, "mode"); mode.has_value()) {
         p.enabled = (*mode == "layered");
     } else if (auto l = btk::core::json_bool(dz, "layered"); l.has_value()) {

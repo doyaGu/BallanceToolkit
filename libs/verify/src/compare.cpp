@@ -3,6 +3,8 @@
 #include "btk/core/json_util.hpp"
 #include "btk/core/shadow.hpp"
 
+#include <algorithm>
+#include <array>
 #include <cmath>
 #include <numeric>
 
@@ -24,13 +26,44 @@ SceneSnapshot snapshot_scene(
         os.triangle_count = obj.packed.triangle_count();
         if (!obj.packed.empty()) {
             const auto& pos = obj.packed.positions;
-            const std::size_t n_verts = pos.size() / 3;
+            const std::size_t n_tris = pos.size() / 9;
+            // Hash translation-invariant, order-invariant quantized triangles so
+            // moving an object reports only `moved` and face-reordered round-trips match.
+            using QPt = std::array<int64_t, 3>;
+            using QTri = std::array<QPt, 3>;
+            auto quant = [&](float x, float y, float z) -> QPt {
+                return {
+                    static_cast<int64_t>(std::llround((static_cast<double>(x) - obj.at.x) * 1000.0)),
+                    static_cast<int64_t>(std::llround((static_cast<double>(y) - obj.at.y) * 1000.0)),
+                    static_cast<int64_t>(std::llround((static_cast<double>(z) - obj.at.z) * 1000.0)),
+                };
+            };
+            std::vector<QTri> tris;
+            tris.reserve(n_tris);
+            for (std::size_t t = 0; t < n_tris; ++t) {
+                const float* p = pos.data() + t * 9;
+                QPt a = quant(p[0], p[1], p[2]);
+                QPt b = quant(p[3], p[4], p[5]);
+                QPt c = quant(p[6], p[7], p[8]);
+                // Canonical cyclic rotation preserving winding
+                if (b <= a && b <= c) {
+                    tris.push_back({b, c, a});
+                } else if (c <= a && c <= b) {
+                    tris.push_back({c, a, b});
+                } else {
+                    tris.push_back({a, b, c});
+                }
+            }
+            std::sort(tris.begin(), tris.end());
             std::vector<btk::core::Vec3d> pts;
-            std::vector<uint32_t> idx(n_verts);
-            pts.reserve(n_verts);
-            for (std::size_t i = 0; i < n_verts; ++i) {
-                pts.push_back({pos[i * 3 + 0], pos[i * 3 + 1], pos[i * 3 + 2]});
-                idx[i] = static_cast<uint32_t>(i);
+            std::vector<uint32_t> idx(tris.size() * 3);
+            pts.reserve(tris.size() * 3);
+            for (std::size_t t = 0; t < tris.size(); ++t) {
+                for (int k = 0; k < 3; ++k) {
+                    const auto& q = tris[t][static_cast<std::size_t>(k)];
+                    pts.push_back({static_cast<double>(q[0]), static_cast<double>(q[1]), static_cast<double>(q[2])});
+                    idx[t * 3 + static_cast<std::size_t>(k)] = static_cast<uint32_t>(t * 3 + static_cast<std::size_t>(k));
+                }
             }
             os.geometry_sha256 = btk::core::geometry_digest(pts, idx);
         }

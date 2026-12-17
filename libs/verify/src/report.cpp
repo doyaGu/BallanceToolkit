@@ -249,7 +249,10 @@ VerificationReport verify_level(
     });
 
     if (opts.run_play && !opts.game) throw std::invalid_argument("--play requires --game");
-    if (opts.run_play && opts.game && opts.play_frames > 0) {
+    const bool has_waypoints = !opts.route_points.empty() ||
+        (std::filesystem::is_directory(level_nmo) &&
+         std::filesystem::is_regular_file(level_nmo / "route_points.json"));
+    if (opts.run_play && opts.game && opts.play_frames > 0 && has_waypoints) {
         const auto dir = std::filesystem::absolute(opts.work_dir / "play");
         std::filesystem::create_directories(dir);
         if (std::filesystem::is_directory(level_nmo)) {

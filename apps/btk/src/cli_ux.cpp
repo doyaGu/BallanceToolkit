@@ -174,13 +174,19 @@ int validate_and_run(
             return 2;
         }
         if (spec->takes_value() && eq == std::string::npos) {
-            if (i + 1 >= sub_args.size()) {
-                print_error(
-                    "option '" + key + "' requires a value (<" + spec->value_hint + ">)",
-                    "run '" + full_name + " --help' for usage.");
-                return 2;
+            if (spec->optional_value) {
+                if (i + 1 < sub_args.size() && !sub_args[i + 1].starts_with("-")) {
+                    ++i;
+                }
+            } else {
+                if (i + 1 >= sub_args.size()) {
+                    print_error(
+                        "option '" + key + "' requires a value (<" + spec->value_hint + ">)",
+                        "run '" + full_name + " --help' for usage.");
+                    return 2;
+                }
+                ++i; // Skip the option's value token cleanly (even if it begins with '-').
             }
-            ++i; // Skip the option's value token cleanly (even if it begins with '-').
         }
     }
 

@@ -639,7 +639,7 @@ RouteLayout layout_route(yyjson_val* route_obj) {
             lay_piece_dispatch(layout, sec_idx, sec, piece, tr, defs);
             const btk::core::Vec3d exit_pt{tr.x, tr.h, tr.z};
             bool is_vert_piece = false;
-            for (const char* vk : {"fan_shaft", "helix", "switchback", "drop_shaft", "drop"}) {
+            for (const char* vk : {"fan_shaft", "helix", "switchback", "drop_shaft"}) {
                 if (yyjson_obj_get(piece, vk)) { is_vert_piece = true; break; }
             }
             if (is_vert_piece) {
@@ -989,7 +989,7 @@ BuildRouteResult build_route_doc(
     }
 
     // 4. Death zones (legacy or layered) — detect vertical pieces & build legal corridors
-    const bool has_vertical_pieces = layout.has_vertical_pieces || !layout.housings.empty();
+    const bool has_vertical_pieces = layout.has_vertical_pieces;
     std::vector<Box6> legal_corridors = layout.vertical_corridors;
     for (std::size_t pi = 1; pi < layout.points3d.size(); ++pi) {
         const auto& a = layout.points3d[pi - 1];
@@ -1034,17 +1034,36 @@ BuildRouteResult build_route_doc(
     yyjson_mut_obj_add_val(mdoc.get(), root, "document", doc_info);
 
     yyjson_mut_val* mats_arr = yyjson_mut_arr(mdoc.get());
-    if (auto txt = btk::core::load_asset_text("data/level_materials.json"); txt.has_value()) {
-        try {
-            auto pdoc = btk::core::JsonDoc::parse(*txt);
-            if (yyjson_val* proot = pdoc.root(); proot && yyjson_is_arr(proot)) {
-                std::size_t mi = 0, mm = 0;
-                yyjson_val* mv = nullptr;
-                yyjson_arr_foreach(proot, mi, mm, mv) {
-                    yyjson_mut_arr_append(mats_arr, yyjson_val_mut_copy(mdoc.get(), mv));
-                }
+    {
+        std::map<std::string, yyjson_mut_val*> mats_by_name;
+        std::vector<std::string> mat_order;
+        auto add_mat_list = [&](yyjson_val* list) {
+            if (!list || !yyjson_is_arr(list)) return;
+            std::size_t mi = 0, mm = 0;
+            yyjson_val* mv = nullptr;
+            yyjson_arr_foreach(list, mi, mm, mv) {
+                if (!yyjson_is_obj(mv)) continue;
+                auto mname = btk::core::json_str(mv, "name");
+                if (!mname || mname->empty()) continue;
+                std::string key(*mname);
+                if (!mats_by_name.contains(key)) mat_order.push_back(key);
+                mats_by_name[key] = yyjson_val_mut_copy(mdoc.get(), mv);
             }
-        } catch (...) {
+        };
+        if (auto txt = btk::core::load_asset_text("data/level_materials.json"); txt.has_value()) {
+            try {
+                auto pdoc = btk::core::JsonDoc::parse(*txt);
+                yyjson_val* proot = pdoc.root();
+                yyjson_val* preset_arr = (proot && yyjson_is_arr(proot))
+                    ? proot
+                    : (proot ? yyjson_obj_get(proot, "materials") : nullptr);
+                add_mat_list(preset_arr);
+            } catch (...) {
+            }
+        }
+        add_mat_list(yyjson_obj_get(eff_route, "materials"));
+        for (const auto& k : mat_order) {
+            yyjson_mut_arr_append(mats_arr, mats_by_name[k]);
         }
     }
     yyjson_mut_obj_add_val(mdoc.get(), root, "materials", mats_arr);

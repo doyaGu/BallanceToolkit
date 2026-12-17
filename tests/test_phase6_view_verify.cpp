@@ -306,5 +306,29 @@ TEST_CASE("verify::geometry, 4-way camera, shadow differential, compare changes,
     CHECK(classify_ballanced_log(events.substr(events.find('\n')) + "[ToolkitProbe] probe-ready\n", 0).status == "failed");
     CHECK(classify_ballanced_log("probe_ready\nlevel_menu\nmap_requested\nmap_loaded\nlevel_started\ncontrol_enabled\nmenus_closed\nball_active\n", 0).status == "failed");
 
+    // compare_snapshots is translation-invariant (moved != reshaped) and face-order invariant
+    {
+        btk::extract::SceneObject obj_a;
+        obj_a.name = "Floor_01";
+        obj_a.visible = true;
+        obj_a.at = {0.0, 0.0, 0.0};
+        obj_a.groups = {"Phys_Floors"};
+        obj_a.packed.positions = {
+            0.0f, 0.0f, 0.0f,  1.0f, 0.0f, 0.0f,  0.0f, 0.0f, 1.0f,
+            1.0f, 0.0f, 0.0f,  1.0f, 0.0f, 1.0f,  0.0f, 0.0f, 1.0f,
+        };
+        btk::extract::SceneObject obj_b = obj_a;
+        // Permute face order and translate by +0.5 on Y
+        obj_b.at = {0.0, 0.5, 0.0};
+        obj_b.packed.positions = {
+            1.0f, 0.5f, 0.0f,  1.0f, 0.5f, 1.0f,  0.0f, 0.5f, 1.0f,
+            0.0f, 0.5f, 0.0f,  1.0f, 0.5f, 0.0f,  0.0f, 0.5f, 1.0f,
+        };
+        const auto cmp_moved = compare_snapshots(snapshot_scene({obj_a}, "a"), snapshot_scene({obj_b}, "b"));
+        REQUIRE(cmp_moved.modified.size() == 1);
+        CHECK(cmp_moved.modified[0].position_diff > 0.49);
+        CHECK(cmp_moved.modified[0].geometry_changed == false);
+    }
+
     std::filesystem::remove_all(tmp, ec);
 }

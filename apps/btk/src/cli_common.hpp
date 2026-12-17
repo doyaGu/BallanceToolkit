@@ -69,6 +69,7 @@ struct OptionSpec {
     std::string value_hint;     // e.g. "PATH" (empty => boolean flag)
     std::string description;    // concise one-line help text
     std::string default_value;  // optional default shown in help
+    bool optional_value = false;
 
     bool takes_value() const noexcept { return !value_hint.empty(); }
 };

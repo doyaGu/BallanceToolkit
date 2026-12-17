@@ -381,7 +381,7 @@ void attach_scripts_file(
         yyjson_mut_val* op = yyjson_mut_obj(pdoc.get());
         yyjson_mut_obj_add_str(pdoc.get(), op, "op", "set_parameter_value");
         add_ref_fields(pdoc.get(), op, "parameter", param);
-        yyjson_mut_obj_add_bool(pdoc.get(), op, "value", v);
+        yyjson_mut_obj_add_str(pdoc.get(), op, "value", v ? "TRUE" : "FALSE");
         push_op(op);
     };
     auto add_node = [&](const HandleRef& parent, const std::string& guid, const std::string& name,
@@ -813,7 +813,7 @@ void apply_script_graphs_file(
             yyjson_mut_obj_add_str(pdoc.get(), op, "op", "set_parameter_value");
             add_ref_fields(pdoc.get(), op, "parameter", pref);
             if (yyjson_is_bool(val)) {
-                yyjson_mut_obj_add_bool(pdoc.get(), op, "value", yyjson_get_bool(val));
+                yyjson_mut_obj_add_str(pdoc.get(), op, "value", yyjson_get_bool(val) ? "TRUE" : "FALSE");
             } else {
                 std::string s = json_scalar_value_string(val);
                 yyjson_mut_obj_add_strcpy(pdoc.get(), op, "value", s.c_str());

@@ -500,7 +500,7 @@ std::vector<CommandSpec> build_command_tree() {
         "Run physics and runtime verification gates, fuzzers, and specialized suites",
         "btk verify <level|1..13> [options]\n  btk verify <shadow|fuzz|scenarios|shortcuts|tolerance|motion|pool|client> ...",
         {
-            val("--play", "FRAMES", "Also run live headless play or autoplay solve"),
+            OptionSpec{"--play", "", "FRAMES", "Also run live headless play or autoplay solve", "", true},
             val("--sector", "N", "Starting sector", "", "1"),
             flag("--strict", "Treat review findings and warnings as failures"),
             opt_workers("4"),

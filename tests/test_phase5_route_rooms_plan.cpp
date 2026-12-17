@@ -1,6 +1,7 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include "btk/core/json_util.hpp"
+#include "btk/core/path.hpp"
 #include "btk/plan/archetypes.hpp"
 #include "btk/plan/compiler.hpp"
 #include "btk/plan/returns.hpp"
@@ -475,4 +476,98 @@ TEST_CASE("plan::route_free_segment, full graph branches/decoys/overrides, and p
     const auto ret = plan_return(rdoc.root(), "a2", "a1", "ret_1", "right", "right", 1200);
     CHECK(!ret.preview.points.empty());
     CHECK(ret.updated_route_json.find("\"ret_1\"") != std::string::npos);
+}
+
+TEST_CASE("route authoring regressions: formula paths, resource expansion, octagon branches, materials, legacy death_zones", "[phase5][route]") {
+    using namespace btk::route;
+
+    // 1. Analytic path formulas: wave, weave, eased_turn
+    for (const char* seg_json : {
+             R"({"segments":[{"wave":{"length":60,"amplitude":8,"cycles":2,"rise":2,"crest":1}}]})",
+             R"({"segments":[{"weave":{"length":80,"width":30,"lift":10,"rise":0,"hand":1}}]})",
+             R"({"segments":[{"eased_turn":{"length":50,"angle":90,"rise":-2}}]})",
+         }) {
+        auto pdoc = btk::core::JsonDoc::parse(seg_json);
+        const auto samples = btk::core::sample_path(yyjson_obj_get(pdoc.root(), "segments"));
+        REQUIRE(samples.size() > 10);
+        CHECK(samples.back().distance > 30.0);
+    }
+
+    // 2. Resource expansion (piece + element + octagon branch "route"), legacy death_zones, and manifest materials
+    const auto rdoc = btk::core::JsonDoc::parse(R"({
+        "schema_version": 1,
+        "name": "AuthoringRegression",
+        "start": {"x": 0, "y": 0, "z": 0, "heading": "+x"},
+        "death_zones": {"tile": 25, "clearance": 18, "quantum": 5, "depth": 35, "margin": 80},
+        "materials": [{"name": "Custom_Gold", "diffuse": [1.0, 0.85, 0.2, 1.0]}],
+        "sectors": [
+            [
+                {"road": 10, "elements": [{"resource": "ExtraPoint", "at": [5, 0]}]},
+                {"resource": "StoneChanger"},
+                {"road": 5},
+                {
+                    "node": "octagon",
+                    "exit": "straight",
+                    "branches": [
+                        {"side": "left", "route": [{"road": 10}, {"resource": "WoodChanger"}, {"road": 5}]}
+                    ]
+                },
+                {"road": 10}
+            ],
+            [
+                {"road": 10},
+                {"rail_path": {"segments": [{"wave": {"length": 40, "amplitude": 4, "cycles": 1}}]}},
+                {"road": 10}
+            ]
+        ]
+    })");
+
+    const auto out_dir = std::filesystem::temp_directory_path() / "btk_authoring_regression_test";
+    std::error_code ec;
+    std::filesystem::remove_all(out_dir, ec);
+    BuildRouteOptions opts;
+    opts.name = "AuthoringRegression";
+    const auto res = build_route_doc(rdoc.root(), out_dir, opts);
+    CHECK(res.sector_count == 2);
+    CHECK(std::filesystem::exists(out_dir / "manifest.json"));
+
+    // Verify manifest.json includes preset materials from level_materials.json AND custom materials
+    const auto mdoc = btk::core::JsonDoc::parse_file(out_dir / "manifest.json");
+    yyjson_val* mats = yyjson_obj_get(mdoc.root(), "materials");
+    REQUIRE(mats != nullptr);
+    REQUIRE(yyjson_is_arr(mats));
+    CHECK(yyjson_arr_size(mats) >= 20);
+    bool has_custom = false;
+    bool has_wood_trafo = false;
+    bool has_stone_trafo = false;
+    bool has_extra_point = false;
+    {
+        std::size_t i = 0, m = 0;
+        yyjson_val* mv = nullptr;
+        yyjson_arr_foreach(mats, i, m, mv) {
+            if (btk::core::json_str(mv, "name") == "Custom_Gold") has_custom = true;
+        }
+    }
+    yyjson_val* objs = yyjson_obj_get(yyjson_arr_get(yyjson_obj_get(mdoc.root(), "scenes"), 0), "objects");
+    REQUIRE(objs != nullptr);
+    {
+        std::size_t i = 0, m = 0;
+        yyjson_val* ov = nullptr;
+        yyjson_arr_foreach(objs, i, m, ov) {
+            const auto nm = btk::core::json_str(ov, "name").value_or("");
+            if (nm.starts_with("P_Trafo_Wood")) has_wood_trafo = true;
+            if (nm.starts_with("P_Trafo_Stone")) has_stone_trafo = true;
+            if (nm.starts_with("P_Extra_Point")) has_extra_point = true;
+        }
+    }
+    CHECK(has_custom);
+    CHECK(has_wood_trafo);
+    CHECK(has_stone_trafo);
+    CHECK(has_extra_point);
+
+    // Explicit legacy death_zones dict without mode=="layered" must stay in legacy mode
+    const auto dz_doc = btk::core::JsonDoc::parse_file(out_dir / "death_zones.json");
+    CHECK(btk::core::json_str(dz_doc.root(), "mode") == "legacy");
+
+    std::filesystem::remove_all(out_dir, ec);
 }

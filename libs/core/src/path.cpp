@@ -2,7 +2,9 @@
 
 #include <algorithm>
 #include <cmath>
+#include <functional>
 #include <limits>
+#include <memory>
 #include <stdexcept>
 #include <string>
 
@@ -108,6 +110,156 @@ void collect_bezier_ts(
     } else {
         ts.push_back(t1);
     }
+}
+
+double smoothstep01(double u) noexcept {
+    return u * u * (3.0 - 2.0 * u);
+}
+
+using FormulaEval = std::function<std::array<double, 3>(double)>;
+
+FormulaEval build_formula_eval(std::string_view kind, yyjson_val* spec) {
+    if (!spec || !yyjson_is_obj(spec)) {
+        throw std::invalid_argument(std::string(kind) + " segment must be an object");
+    }
+    const double length = json_num(spec, "length").value_or(100.0);
+    const double rise = json_num(spec, "rise").value_or(0.0);
+    if (length < 5.0 || length > 2000.0 || std::abs(rise) > 500.0) {
+        throw std::invalid_argument("formula length must be 5..2000 and rise within +/-500");
+    }
+
+    auto check_keys = [&](std::initializer_list<const char*> allowed) {
+        std::size_t ki = 0, km = 0;
+        yyjson_val* k = nullptr;
+        yyjson_val* v = nullptr;
+        yyjson_obj_foreach(spec, ki, km, k, v) {
+            std::string_view ks(yyjson_get_str(k), yyjson_get_len(k));
+            bool ok = false;
+            for (const char* a : allowed) {
+                if (ks == a) { ok = true; break; }
+            }
+            if (!ok) {
+                throw std::invalid_argument("unknown " + std::string(kind) + " formula option: " + std::string(ks));
+            }
+        }
+    };
+
+    if (kind == "wave") {
+        check_keys({"length", "amplitude", "cycles", "rise", "crest"});
+        const double amplitude = json_num(spec, "amplitude").value_or(12.0);
+        const double cycles_d = json_num(spec, "cycles").value_or(1.0);
+        const double crest = json_num(spec, "crest").value_or(0.0);
+        if (std::abs(amplitude) > 200.0 || cycles_d < 1.0 || cycles_d > 8.0 ||
+            std::floor(cycles_d) != cycles_d || std::abs(crest) > 100.0) {
+            throw std::invalid_argument("wave needs integer cycles 1..8, amplitude +/-200 and crest +/-100");
+        }
+        return [length, rise, amplitude, cycles_d, crest](double u) -> std::array<double, 3> {
+            const double t = 2.0 * kPi * cycles_d * u;
+            const double st = std::sin(t);
+            const double sp = std::sin(kPi * u);
+            return {
+                length * u,
+                amplitude * st * st * st,
+                rise * smoothstep01(u) + crest * sp * sp,
+            };
+        };
+    }
+
+    if (kind == "weave") {
+        check_keys({"length", "width", "lift", "rise", "hand"});
+        const double width = json_num(spec, "width").value_or(45.0);
+        const double lift = json_num(spec, "lift").value_or(14.0);
+        const double hand = json_num(spec, "hand").value_or(1.0);
+        if (width < 10.0 || width > 500.0 || std::abs(lift) > 100.0 ||
+            (hand != -1.0 && hand != 1.0)) {
+            throw std::invalid_argument("weave needs width 10..500, lift +/-100, hand +/-1");
+        }
+        const double a = length / 2.0;
+        const double b = hand * width / 2.0;
+        const double norm = std::hypot(a, 2.0 * b);
+        const double c = a / norm;
+        const double s = (2.0 * b) / norm;
+        return [a, b, c, s, lift, rise](double u) -> std::array<double, 3> {
+            const double t = 2.0 * kPi * u;
+            const double x = a * std::sin(t);
+            const double y = b * std::sin(2.0 * t);
+            return {
+                x * c + y * s,
+                -x * s + y * c,
+                lift * (1.0 - std::cos(t)) + rise * smoothstep01(u),
+            };
+        };
+    }
+
+    if (kind == "eased_turn") {
+        check_keys({"length", "angle", "rise"});
+        const double angle_deg = json_num(spec, "angle").value_or(90.0);
+        const double angle = angle_deg * (kPi / 180.0);
+        if (std::abs(angle) <= 1e-12 || std::abs(angle) > 2.0 * kPi + 1e-9) {
+            throw std::invalid_argument("eased_turn angle must be nonzero and within +/-360");
+        }
+        constexpr int kCount = 4096;
+        auto xs = std::make_shared<std::vector<double>>();
+        auto ys = std::make_shared<std::vector<double>>();
+        xs->reserve(kCount + 1);
+        ys->reserve(kCount + 1);
+        xs->push_back(0.0);
+        ys->push_back(0.0);
+        auto interval = [angle, length](double a, double b) -> std::pair<double, double> {
+            const double a0 = angle * smoothstep01(a);
+            const double am = angle * smoothstep01(0.5 * (a + b));
+            const double a1 = angle * smoothstep01(b);
+            const double scale = length * (b - a) / 6.0;
+            return {
+                scale * (std::cos(a0) + 4.0 * std::cos(am) + std::cos(a1)),
+                scale * (std::sin(a0) + 4.0 * std::sin(am) + std::sin(a1)),
+            };
+        };
+        for (int i = 0; i < kCount; ++i) {
+            const auto [dx, dy] = interval(
+                static_cast<double>(i) / static_cast<double>(kCount),
+                static_cast<double>(i + 1) / static_cast<double>(kCount));
+            xs->push_back(xs->back() + dx);
+            ys->push_back(ys->back() + dy);
+        }
+        return [xs, ys, interval, rise, kCount](double u) -> std::array<double, 3> {
+            const int i = std::clamp(static_cast<int>(u * static_cast<double>(kCount)), 0, kCount);
+            const auto [dx, dy] = interval(static_cast<double>(i) / static_cast<double>(kCount), u);
+            return {(*xs)[static_cast<std::size_t>(i)] + dx, (*ys)[static_cast<std::size_t>(i)] + dy, rise * smoothstep01(u)};
+        };
+    }
+
+    throw std::invalid_argument("unknown formula kind: " + std::string(kind));
+}
+
+void collect_formula_points(
+    const FormulaEval& eval,
+    double a,
+    const std::array<double, 3>& pa,
+    double b,
+    const std::array<double, 3>& pb,
+    double step,
+    double tolerance,
+    int depth,
+    std::vector<std::pair<double, std::array<double, 3>>>& pts) {
+    const double m = 0.5 * (a + b);
+    const auto pm = eval(m);
+    const std::array<double, 3> mid = {
+        0.5 * (pa[0] + pb[0]),
+        0.5 * (pa[1] + pb[1]),
+        0.5 * (pa[2] + pb[2]),
+    };
+    const double chord = std::hypot(pb[0] - pa[0], pb[1] - pa[1], pb[2] - pa[2]);
+    const double err = std::hypot(pm[0] - mid[0], pm[1] - mid[1], pm[2] - mid[2]);
+    if (chord <= step && err <= tolerance) {
+        pts.emplace_back(b, pb);
+        return;
+    }
+    if (depth >= 20 || pts.size() > 19900) {
+        throw std::invalid_argument("formula exceeds the sampling budget");
+    }
+    collect_formula_points(eval, a, pa, m, pm, step, tolerance, depth + 1, pts);
+    collect_formula_points(eval, m, pm, b, pb, step, tolerance, depth + 1, pts);
 }
 
 void add_unique_sample(std::vector<PathSample>& out, const PathSample& s) {
@@ -329,7 +481,60 @@ std::vector<PathSample> sample_path(
             continue;
         }
 
-        throw std::invalid_argument("unsupported path segment kind (expected line, bezier, or arc)");
+        // Analytic formula segments: wave, weave, eased_turn
+        const char* formula_kind = nullptr;
+        yyjson_val* formula_v = nullptr;
+        for (const char* fk : {"wave", "weave", "eased_turn"}) {
+            if (yyjson_val* fv = yyjson_obj_get(seg, fk)) {
+                formula_kind = fk;
+                formula_v = fv;
+                break;
+            }
+        }
+        if (formula_kind && formula_v) {
+            const auto eval = build_formula_eval(formula_kind, formula_v);
+            std::vector<std::pair<double, std::array<double, 3>>> pts;
+            pts.reserve(256);
+            pts.emplace_back(0.0, eval(0.0));
+            for (int k = 0; k < 128; ++k) {
+                const double u0 = static_cast<double>(k) / 128.0;
+                const double u1 = static_cast<double>(k + 1) / 128.0;
+                collect_formula_points(eval, u0, eval(u0), u1, eval(u1), step, tolerance, 0, pts);
+            }
+            const double rx = -cur_dz;
+            const double rz = cur_dx;
+            for (const auto& [u, p] : pts) {
+                const double lo = std::max(0.0, u - 1e-6);
+                const double hi = std::min(1.0, u + 1e-6);
+                const auto a = eval(lo);
+                const auto b = eval(hi);
+                const double ldx = b[0] - a[0];
+                const double ldy = b[1] - a[1];
+                const double ldz = b[2] - a[2];
+                const double h = std::hypot(ldx, ldy);
+                if (h < 1e-12) {
+                    throw std::invalid_argument("formula has a stationary horizontal tangent");
+                }
+                const double ux = ldx / h;
+                const double uy = ldy / h;
+                const double pf = cur[0] + p[0] * cur_dx + p[1] * rx;
+                const double pr = cur[1] + p[0] * cur_dz + p[1] * rz;
+                const double pu = cur[2] + p[2];
+                const double tdx = ux * cur_dx + uy * rx;
+                const double tdz = ux * cur_dz + uy * rz;
+                const double slope = ldz / h;
+                add_unique_sample(raw, PathSample{pf, pr, pu, tdx, tdz, 0.0, slope, 0.0});
+            }
+            const auto& last = raw.back();
+            cur = {last.fwd, last.right, last.up};
+            cur_dx = last.dx;
+            cur_dz = last.dz;
+            has_prev_dir = true;
+            continue;
+        }
+
+        throw std::invalid_argument(
+            "unsupported path segment kind (expected line, bezier, arc, wave, weave, or eased_turn)");
     }
 
     if (raw.size() < 2) {

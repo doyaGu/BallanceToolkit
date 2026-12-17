@@ -345,7 +345,9 @@ std::optional<RampSpec> lay_node(
             sec.add_grid(bq.first, bq.second);
             btr.grid_idx = sec.grids.size() - 1;
             open_grid_edge(sec.grids[btr.grid_idx], bq.first, bq.second, bd, btk::kit::kFloorNarrow);
-            if (yyjson_val* bpieces = yyjson_obj_get(br, "pieces"); bpieces && yyjson_is_arr(bpieces)) {
+            yyjson_val* bpieces = yyjson_obj_get(br, "route");
+            if (!bpieces) bpieces = yyjson_obj_get(br, "pieces");
+            if (bpieces && yyjson_is_arr(bpieces)) {
                 std::size_t pi = 0, pm = 0;
                 yyjson_val* bp = nullptr;
                 yyjson_arr_foreach(bpieces, pi, pm, bp) {
