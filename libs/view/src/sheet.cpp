@@ -1,6 +1,7 @@
 #include "btk/view/sheet.hpp"
 
 #include "btk/game/catalog.hpp"
+#include "btk/view/render.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -18,8 +19,9 @@ constexpr int kGap = 8;
 constexpr int kTitleH = 18;
 constexpr int kLegendLineH = 16;
 constexpr Rgba kSheetBg{12, 12, 16, 255};
-constexpr Rgba kPanelBg{18, 22, 28, 255};
+constexpr Rgba kPanelBg{24, 26, 32, 255};
 constexpr Rgba kTitleText{220, 220, 220, 255};
+constexpr std::array<float, 3> kLightDir{0.34815531f, 0.79578357f, -0.49736473f};
 
 struct OrthoCam {
     double yaw_deg = 0.0;
@@ -98,70 +100,123 @@ struct OrthoCam {
     }
 };
 
-btk::core::Vec3d vec3_unit(btk::core::Vec3d v) noexcept {
-    const double l = btk::core::v_len(v);
-    return l > 1e-12 ? btk::core::Vec3d{v.x / l, v.y / l, v.z / l} : btk::core::Vec3d{0.0, 1.0, 0.0};
-}
-
-Rgba object_base_color(const btk::extract::SceneObject& obj) {
-    auto has_group = [&](std::string_view g) {
-        return std::find(obj.groups.begin(), obj.groups.end(), g) != obj.groups.end();
-    };
-    if (obj.name.rfind("PS_", 0) == 0) return Rgba{90, 230, 120, 255};
-    if (obj.name.rfind("PC_", 0) == 0) return Rgba{255, 200, 60, 255};
-    if (obj.name.rfind("PE_", 0) == 0) return Rgba{255, 110, 210, 255};
-    if (obj.name.rfind("P_Trafo_", 0) == 0) return Rgba{90, 180, 255, 255};
-    if (btk::game::element_kind(obj.name).has_value()) return Rgba{240, 140, 60, 255};
-    if (has_group("Phys_FloorRails")) return Rgba{170, 185, 200, 255};
-    if (has_group("Phys_FloorStopper")) return Rgba{175, 130, 82, 255};
-    if (has_group("Phys_Floors")) return Rgba{142, 148, 158, 255};
-    return Rgba{120, 124, 132, 255};
+std::string_view material_name_for_tri(const btk::core::PackedGeometry& packed, std::size_t t) noexcept {
+    if (t >= packed.tri_material_id.size()) return {};
+    const uint32_t mid = packed.tri_material_id[t];
+    if (mid == 0) return {};
+    auto it = packed.material_names_by_id.find(mid);
+    if (it == packed.material_names_by_id.end()) return {};
+    return it->second;
 }
 
 Canvas render_ortho_panel(
     const std::vector<btk::extract::SceneObject>& scene,
+    const TextureBank& textures,
     const OrthoCam& cam,
     const std::array<double, 6>& bounds,
     const std::vector<OverlayItem>& overlays) {
     Canvas canvas(cam.width, cam.height, kPanelBg);
     canvas.enable_depth();
 
-    const btk::core::Vec3d light = vec3_unit({0.35, 0.85, 0.40});
     for (const auto& obj : scene) {
         if (!obj.visible || obj.packed.empty()) continue;
-        if (obj.name == "SkyLayer" || obj.name.rfind("SkyLayer", 0) == 0) continue;
-        const Rgba base = object_base_color(obj);
-        const bool is_floor = std::find(obj.groups.begin(), obj.groups.end(), "Phys_Floors") != obj.groups.end();
+        if (obj.name.rfind("SkyLayer", 0) == 0 || obj.has_group("SkyLayer")) continue;
         const auto& pos = obj.packed.positions;
         const std::size_t n_tris = pos.size() / 9;
+        const bool has_norm = obj.packed.normals.size() == n_tris * 9;
+        const bool has_uv = obj.packed.uvs.size() == n_tris * 6;
+
         for (std::size_t t = 0; t < n_tris; ++t) {
             const float* p = pos.data() + t * 9;
             const btk::core::Vec3d a{p[0], p[1], p[2]};
             const btk::core::Vec3d b{p[3], p[4], p[5]};
             const btk::core::Vec3d c{p[6], p[7], p[8]};
-            const auto nrm = vec3_unit(btk::core::v_cross(btk::core::v_sub(b, a), btk::core::v_sub(c, a)));
-            double shade = 0.45 + 0.55 * std::max(0.0, std::abs(btk::core::v_dot(nrm, light)));
-            if (is_floor && std::abs(nrm.y) < 0.5) shade *= 0.72; // darker walls
-            const Rgba col{
-                static_cast<uint8_t>(std::clamp(base.r * shade, 0.0, 255.0)),
-                static_cast<uint8_t>(std::clamp(base.g * shade, 0.0, 255.0)),
-                static_cast<uint8_t>(std::clamp(base.b * shade, 0.0, 255.0)),
-                255,
+
+            const double t_min_x = std::min({a.x, b.x, c.x});
+            const double t_max_x = std::max({a.x, b.x, c.x});
+            const double t_min_y = std::min({a.y, b.y, c.y});
+            const double t_max_y = std::max({a.y, b.y, c.y});
+            const double t_min_z = std::min({a.z, b.z, c.z});
+            const double t_max_z = std::max({a.z, b.z, c.z});
+            if (t_max_x < bounds[0] || t_min_x > bounds[1] ||
+                t_max_z < bounds[4] || t_min_z > bounds[5] ||
+                t_max_y < bounds[2] - 50.0 || t_min_y > bounds[3] + 50.0) {
+                continue;
+            }
+
+            const auto fn = btk::core::v_cross(btk::core::v_sub(b, a), btk::core::v_sub(c, a));
+            const double flen = btk::core::v_len(fn);
+            if (flen < 1e-9) continue;
+            const btk::core::Vec3d ufn = btk::core::v_scale(fn, 1.0 / flen);
+
+            const std::string_view mat = material_name_for_tri(obj.packed, t);
+            const bool rail = is_rail_material(obj, mat);
+
+            TriangleShading shading;
+            shading.base_color = rail ? Rgba{175, 185, 210, 255} : colour_of_object(obj, mat);
+            shading.is_rail = rail;
+            shading.perspective = false;
+            shading.flat_normal = {static_cast<float>(ufn.x), static_cast<float>(ufn.y), static_cast<float>(ufn.z)};
+            shading.light_dir = kLightDir;
+            shading.view_dir = {
+                static_cast<float>(cam.forward.x),
+                static_cast<float>(cam.forward.y),
+                static_cast<float>(cam.forward.z),
             };
+            if (!rail && has_uv) {
+                shading.texture = textures.get(mat);
+            }
+
+            std::array<std::array<float, 3>, 3> vnorms{};
+            if (has_norm) {
+                const float* np = obj.packed.normals.data() + t * 9;
+                bool all_ok = true;
+                bool differs = false;
+                for (int k = 0; k < 3; ++k) {
+                    const float nx = np[k * 3 + 0];
+                    const float ny = np[k * 3 + 1];
+                    const float nz = np[k * 3 + 2];
+                    const float nl = std::sqrt(nx * nx + ny * ny + nz * nz);
+                    if (nl < 1e-6f) {
+                        all_ok = false;
+                        break;
+                    }
+                    vnorms[static_cast<std::size_t>(k)] = {nx / nl, ny / nl, nz / nl};
+                    const float dot = vnorms[static_cast<std::size_t>(k)][0] * shading.flat_normal[0] +
+                                      vnorms[static_cast<std::size_t>(k)][1] * shading.flat_normal[1] +
+                                      vnorms[static_cast<std::size_t>(k)][2] * shading.flat_normal[2];
+                    if (dot < 0.999f) differs = true;
+                }
+                if (all_ok && differs) {
+                    shading.smooth_normals = true;
+                }
+            }
+
+            const float* uvp = has_uv ? (obj.packed.uvs.data() + t * 6) : nullptr;
             const auto pa = cam.project(a);
             const auto pb = cam.project(b);
             const auto pc = cam.project(c);
-            canvas.fill_triangle_z(
+            const LitVertex lv0{
                 static_cast<float>(pa[0]), static_cast<float>(pa[1]), static_cast<float>(pa[2]),
+                uvp ? uvp[0] : 0.0f, uvp ? uvp[1] : 0.0f,
+                vnorms[0][0], vnorms[0][1], vnorms[0][2],
+            };
+            const LitVertex lv1{
                 static_cast<float>(pb[0]), static_cast<float>(pb[1]), static_cast<float>(pb[2]),
+                uvp ? uvp[2] : 0.0f, uvp ? uvp[3] : 0.0f,
+                vnorms[1][0], vnorms[1][1], vnorms[1][2],
+            };
+            const LitVertex lv2{
                 static_cast<float>(pc[0]), static_cast<float>(pc[1]), static_cast<float>(pc[2]),
-                col);
+                uvp ? uvp[4] : 0.0f, uvp ? uvp[5] : 0.0f,
+                vnorms[2][0], vnorms[2][1], vnorms[2][2],
+            };
+            canvas.fill_triangle_lit(lv0, lv1, lv2, shading);
         }
     }
 
     auto inside_bounds = [&](btk::core::Vec3d pt) noexcept {
         return pt.x >= bounds[0] - 1e-3 && pt.x <= bounds[1] + 1e-3 &&
-               pt.y >= bounds[2] - 1e-3 && pt.y <= bounds[3] + 1e-3 &&
                pt.z >= bounds[4] - 1e-3 && pt.z <= bounds[5] + 1e-3;
     };
     draw_overlays(canvas, overlays, [&](btk::core::Vec3d pt) {
@@ -207,7 +262,7 @@ ViewFrame compute_view_frame(
     std::vector<btk::core::Vec3d> all_pts;
     for (const auto& obj : scene) {
         if (!obj.visible || obj.packed.empty()) continue;
-        if (obj.name == "SkyLayer") continue;
+        if (obj.name.rfind("SkyLayer", 0) == 0 || obj.has_group("SkyLayer")) continue;
         const bool is_floor = std::find(obj.groups.begin(), obj.groups.end(), "Phys_Floors") != obj.groups.end();
         const auto& pos = obj.packed.positions;
         for (std::size_t i = 0; i + 2 < pos.size(); i += 3) {
@@ -326,6 +381,7 @@ MapViewResult render_map_view_sheet(
     }
     const ViewFrame framed = compute_view_frame(scene, opts.route_points, eff_box, opts.heights);
     auto [labels, present] = mechanism_labels(scene, framed.box());
+    const auto textures = TextureBank::load(opts.textures_dir, opts.game_dir);
 
     std::vector<OverlayItem> overlays = route_overlays(opts.route_points, framed);
     auto traces = trace_overlays(opts.trace_samples);
@@ -369,7 +425,7 @@ MapViewResult render_map_view_sheet(
         std::vector<PanelEntry> drawn;
         for (const auto& pr : presets) {
             OrthoCam cam(pr.yaw, pr.pitch, framed.bounds(), opts.scale, opts.max_panel_dim);
-            Canvas img = render_ortho_panel(scene, cam, framed.bounds(), overlays);
+            Canvas img = render_ortho_panel(scene, textures, cam, framed.bounds(), overlays);
             drawn.push_back(PanelEntry{pr.title + "  (" + cam.axes_label() + ")", std::move(img), presets.size() == 1});
             ++panel_count;
         }
@@ -389,27 +445,23 @@ MapViewResult render_map_view_sheet(
         std::string label;
         Rgba colour;
     };
-    auto legend_colour = [](std::string_view name) -> Rgba {
-        if (name.rfind("PS_", 0) == 0) return Rgba{90, 230, 120, 255};
-        if (name.rfind("PC_", 0) == 0) return Rgba{255, 200, 60, 255};
-        if (name.rfind("PE_", 0) == 0) return Rgba{255, 110, 210, 255};
-        if (name.rfind("P_Trafo_", 0) == 0) return Rgba{90, 180, 255, 255};
-        if (name.rfind("P_Ball_", 0) == 0) return Rgba{140, 220, 255, 255};
-        if (name.rfind("P_Box", 0) == 0) return Rgba{210, 150, 90, 255};
-        if (name.rfind("P_Extra_", 0) == 0) return Rgba{255, 230, 90, 255};
-        return Rgba{240, 140, 60, 255};
-    };
     std::vector<LegendRow> legend;
-    for (const auto& [name, count] : present) {
-        if (count <= 0) continue;
+    int max_legend_w = 0;
+    for (const auto& mech : btk::game::mechanisms()) {
+        auto it = present.find(mech.key);
+        if (it == present.end() || it->second <= 0) continue;
+        std::string key_disp = mech.key;
+        while (!key_disp.empty() && key_disp.back() == '_') key_disp.pop_back();
+        std::string label = mech.name + " (" + key_disp + ") x" + std::to_string(it->second) + ": " + mech.note;
+        max_legend_w = std::max(max_legend_w, kGap + 16 + static_cast<int>(label.size()) * 6 + kGap);
         legend.push_back({
-            name + " x" + std::to_string(count),
-            legend_colour(name),
+            std::move(label),
+            Rgba{mech.colour[0], mech.colour[1], mech.colour[2], 255},
         });
     }
 
     const int legend_h = legend.empty() ? 0 : (static_cast<int>(legend.size()) * kLegendLineH + kGap * 2);
-    int total_w = legend.empty() ? 0 : 560;
+    int total_w = legend.empty() ? 0 : std::max(560, max_legend_w);
     int total_h = kGap + legend_h;
     for (const auto& row : rows) {
         int row_w = kGap;

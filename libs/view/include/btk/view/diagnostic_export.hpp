@@ -14,9 +14,12 @@ namespace btk::view {
 
 struct DiagnosticExportOptions {
     std::set<std::string> layers{"death_zones", "markers", "shadow_chunks", "passages", "anchors"};
-    std::optional<std::filesystem::path> trace_csv;     // Hard invariant: zero trace nodes if nullopt!
-    std::optional<std::filesystem::path> passages_json; // Optional route passages / route_points JSON
-    std::optional<std::filesystem::path> anchors_json;  // Optional gltf_anchors.json
+    std::optional<std::filesystem::path> trace_csv;          // Hard invariant: zero trace nodes if nullopt!
+    std::optional<std::filesystem::path> passages_json;      // Optional spatial_constraints.json / passages JSON
+    std::optional<std::filesystem::path> anchors_json;       // Optional gltf_anchors.json
+    std::optional<std::filesystem::path> game_dir;           // Optional Ballance game directory (loads Textures/)
+    std::optional<std::filesystem::path> game_textures_dir;  // Optional explicit Textures/ directory
+    std::optional<std::filesystem::path> project_dir;        // Optional built project directory (sidecars & textures)
 };
 
 struct DiagnosticExportReport {

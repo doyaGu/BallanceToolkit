@@ -258,4 +258,74 @@ std::optional<std::string> element_kind(std::string_view name) {
     return std::nullopt;
 }
 
+const std::vector<MechanismSpec>& mechanisms() {
+    static const std::vector<MechanismSpec> table = {
+        {
+            "P_Modul_01",
+            "pusher",
+            {255, 120, 60},
+            "stone key in a groove under the road and a frame with a target; woken near the ball",
+        },
+        {"P_Modul_03", "gate", {190, 140, 255}, "walls and a gate on a floor of its own"},
+        {"P_Modul_08", "swing", {120, 220, 120}, "a swing hung from a fixed frame"},
+        {"P_Modul_17", "rotating arms", {255, 90, 160}, "arms turning over the track"},
+        {"P_Modul_18", "fan", {80, 200, 255}, "lifts a paper ball 21 up"},
+        {"P_Modul_19", "flaps", {230, 200, 90}, "flaps on an axle"},
+        {"P_Modul_25", "drawbridge", {255, 170, 60}, "plank the ball pushes over a gap 10 long"},
+        {"P_Modul_26", "sack", {200, 120, 70}, "swings across the track"},
+        {"P_Modul_29", "plates", {140, 200, 200}, "nine plates"},
+        {"P_Modul_30", "seesaw", {170, 230, 70}, "a seesaw"},
+        {
+            "P_Modul_34",
+            "stone on box",
+            {180, 180, 220},
+            "stands on a box in a lower channel; drops flush when the box is pushed out",
+        },
+        {
+            "P_Modul_37",
+            "switch",
+            {255, 60, 60},
+            "a stone ball on the target tips the plank across the cross track's gap",
+        },
+        {
+            "P_Modul_41",
+            "slabs",
+            {60, 220, 200},
+            "tip under a wood or stone ball; paper crosses",
+        },
+        {"P_Trafo_Paper", "to paper", {245, 245, 245}, "ball changer"},
+        {"P_Trafo_Stone", "to stone", {150, 150, 160}, "ball changer"},
+        {"P_Trafo_Wood", "to wood", {190, 130, 70}, "ball changer"},
+        {"P_Ball_Paper", "paper ball", {235, 235, 210}, "loose ball to push"},
+        {"P_Ball_Stone", "stone ball", {120, 120, 130}, "loose ball to push"},
+        {"P_Ball_Wood", "wood ball", {170, 110, 50}, "loose ball to push"},
+        {"P_Box", "box", {150, 95, 50}, "box to push"},
+        {"P_Dome", "dome", {90, 170, 90}, "dome"},
+        {"P_Extra_Point", "extra point", {250, 220, 40}, "points"},
+        {"P_Extra_Life", "extra life", {250, 120, 200}, "a life"},
+        {"PS_", "start", {230, 40, 40}, "the level starts here"},
+        {"PC_", "checkpoint", {230, 40, 40}, "ends a sector"},
+        {"PR_", "reset point", {240, 110, 110}, "the ball comes back here"},
+        {"PE_", "balloon", {230, 40, 40}, "the level ends here"},
+    };
+    return table;
+}
+
+std::optional<MechanismSpec> mechanism_of(
+    std::string_view name,
+    const std::vector<std::string>& groups) {
+    for (const auto& mech : mechanisms()) {
+        if ((!mech.key.empty() && mech.key.back() == '_' && name.starts_with(mech.key)) ||
+            std::find(groups.begin(), groups.end(), mech.key) != groups.end()) {
+            return mech;
+        }
+    }
+    return std::nullopt;
+}
+
+std::optional<MechanismSpec> mechanism_of(std::string_view name) {
+    static const std::vector<std::string> empty;
+    return mechanism_of(name, empty);
+}
+
 } // namespace btk::game

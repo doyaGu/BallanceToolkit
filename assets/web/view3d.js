@@ -2,7 +2,7 @@
 /* A built level in 3D, for the live preview and the piece gallery.
 
    new View3D(canvas, onFrame) draws into a canvas; load(meta, buffer, textureUrl)
-   takes what ballance/view/web3d.py writes.  Drag to turn, right-drag or
+   takes what btk::view::build_web_scene (btk) writes.  Drag to turn, right-drag or
    shift-drag to pan, wheel to zoom; with the canvas focused, arrow keys turn
    (shift: pan), + and - zoom, F frames the level and T looks down on it.
    Ballance's world is left-handed (yaw 0 looks along +Z with +X on the

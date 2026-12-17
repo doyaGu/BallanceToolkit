@@ -17,8 +17,8 @@ struct WebScene {
     std::size_t triangle_count = 0;
 };
 
-/// Packs `scene` into the exact `/scene.json` + `/scene.bin` + `/texture/<key>.png` format
-/// consumed by `ballance/view3d.js` and `ballance/live_page.html`.
+/// Packs `scene` into the `/scene.json` + `/scene.bin` + `/texture/<key>.png` format
+/// consumed by `assets/web/view3d.js` and `assets/web/live_page.html`.
 WebScene build_web_scene(
     const std::vector<btk::extract::SceneObject>& scene,
     const std::optional<std::filesystem::path>& game_textures_dir = std::nullopt,

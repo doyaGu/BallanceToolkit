@@ -2,6 +2,7 @@
 
 #include "btk/core/embedded_assets.hpp"
 #include "btk/core/json_util.hpp"
+#include "btk/game/catalog.hpp"
 
 #include <stb_image.h>
 #include <stb_image_write.h>
@@ -39,34 +40,71 @@ std::string safe_tex_key(std::string_view fname) {
 int sector_of_obj(const btk::extract::SceneObject& obj) {
     for (const auto& g : obj.groups) {
         if (g.rfind("Sector_", 0) == 0) {
-            try { return std::stoi(g.substr(7)); } catch (...) {}
+            const std::size_t start = 7;
+            std::size_t end = g.find('_', start);
+            if (end == std::string::npos) end = g.size();
+            if (end > start) {
+                bool all_digits = true;
+                for (std::size_t i = start; i < end; ++i) {
+                    if (!std::isdigit(static_cast<unsigned char>(g[i]))) {
+                        all_digits = false;
+                        break;
+                    }
+                }
+                if (all_digits) {
+                    try { return std::stoi(g.substr(start, end - start)); } catch (...) {}
+                }
+            }
         }
     }
     if (obj.name.size() >= 3 && obj.name[0] == 'A' &&
         std::isdigit(static_cast<unsigned char>(obj.name[1]))) {
-        try { return std::stoi(obj.name.substr(1, 2)); } catch (...) {}
+        std::size_t pos = 1;
+        while (pos < obj.name.size() &&
+               std::isdigit(static_cast<unsigned char>(obj.name[pos]))) {
+            ++pos;
+        }
+        if (pos > 1 && pos < obj.name.size() && obj.name[pos] == '_') {
+            try { return std::stoi(obj.name.substr(1, pos - 1)); } catch (...) {}
+        }
     }
     return 0;
 }
 
-std::array<double, 3> colour_of_obj(const btk::extract::SceneObject& obj, std::string_view mat) {
-    if (mat.find("Rail") != std::string_view::npos) return {0.72, 0.75, 0.80};
-    if (mat.find("Wood") != std::string_view::npos) return {0.74, 0.56, 0.34};
-    if (mat.find("Stone") != std::string_view::npos) return {0.58, 0.60, 0.64};
-    if (mat.find("Paper") != std::string_view::npos) return {0.88, 0.85, 0.76};
-    for (const auto& g : obj.groups) {
-        if (g == "Phys_FloorRails") return {0.72, 0.74, 0.78};
-        if (g == "Phys_FloorStopper") return {0.82, 0.62, 0.36};
-        if (g == "DepthTestCubes") return {0.85, 0.25, 0.25};
+std::array<uint8_t, 3> colour_of_obj_u8(const btk::extract::SceneObject& obj, std::string_view mat) {
+    if (auto mech = btk::game::mechanism_of(obj.name, obj.groups); mech.has_value()) {
+        return mech->colour;
     }
-    return {0.74, 0.68, 0.56};
+    for (const auto& g : obj.groups) {
+        if (g == "Phys_FloorRails") return {175, 185, 210};
+        if (g == "Phys_FloorStopper") return {150, 100, 55};
+        if (g == "DepthTestCubes") return {217, 64, 64};
+    }
+    if (obj.has_group("Phys_Floors")) {
+        return (mat == "Floor_Side")
+            ? std::array<uint8_t, 3>{140, 120, 95}
+            : std::array<uint8_t, 3>{205, 190, 155};
+    }
+    if (mat.find("Rail") != std::string_view::npos) return {175, 185, 210};
+    if (mat.find("Wood") != std::string_view::npos) return {189, 143, 87};
+    if (mat.find("Stone") != std::string_view::npos) return {148, 153, 163};
+    if (mat.find("Paper") != std::string_view::npos) return {224, 217, 194};
+    return {130, 130, 130};
+}
+
+std::array<double, 3> u8_to_rgb_rounded(const std::array<uint8_t, 3>& rgb) noexcept {
+    return {
+        std::round((rgb[0] / 255.0) * 1000.0) / 1000.0,
+        std::round((rgb[1] / 255.0) * 1000.0) / 1000.0,
+        std::round((rgb[2] / 255.0) * 1000.0) / 1000.0,
+    };
 }
 
 struct MatPreset {
     std::string texture_file;
     std::array<double, 3> diffuse{0.75, 0.75, 0.75};
-    std::array<double,3> emissive{}, specular{};
-    double alpha=1.0;
+    std::array<double, 3> emissive{}, specular{};
+    double alpha = 1.0;
     double shininess = 16.0;
     bool blend = false;
 };
@@ -77,7 +115,7 @@ std::map<std::string, MatPreset> load_material_presets() {
     if (!txt.has_value()) return out;
     try {
         auto doc = btk::core::JsonDoc::parse(*txt);
-        yyjson_val* root = yyjson_obj_get(doc.root(),"materials");
+        yyjson_val* root = yyjson_obj_get(doc.root(), "materials");
         if (!root || !yyjson_is_arr(root)) return out;
         std::size_t i = 0, m = 0;
         yyjson_val* item = nullptr;
@@ -95,15 +133,21 @@ std::map<std::string, MatPreset> load_material_presets() {
                     yyjson_get_num(yyjson_arr_get(diff, 1)),
                     yyjson_get_num(yyjson_arr_get(diff, 2)),
                 };
+                if (yyjson_arr_size(diff) >= 4) {
+                    yyjson_val* alpha = yyjson_arr_get(diff, 3);
+                    if (yyjson_is_num(alpha)) p.alpha = yyjson_get_num(alpha);
+                }
             }
-            auto vec = [&](const char* key, auto& rgb) {
-                auto values=yyjson_obj_get(item,key);
-                for(size_t k=0;k<3;++k) rgb[k]=yyjson_get_num(yyjson_arr_get(values,k));
+            auto vec = [&](const char* key, std::array<double, 3>& rgb) {
+                yyjson_val* values = yyjson_obj_get(item, key);
+                if (values && yyjson_is_arr(values) && yyjson_arr_size(values) >= 3) {
+                    for (std::size_t k = 0; k < 3; ++k) {
+                        rgb[k] = yyjson_get_num(yyjson_arr_get(values, k));
+                    }
+                }
             };
-            vec("emissive",p.emissive);
-            vec("specular",p.specular);
-            auto alpha=yyjson_arr_get(yyjson_obj_get(item,"diffuse"),3);
-            if (yyjson_is_num(alpha)) p.alpha=yyjson_get_num(alpha);
+            vec("emissive", p.emissive);
+            vec("specular", p.specular);
             p.shininess = std::max(1.0, btk::core::json_num(item, "specular_power").value_or(16.0));
             if (yyjson_obj_get(item, "blend") != nullptr || yyjson_obj_get(item, "alpha") != nullptr) {
                 p.blend = true;
@@ -136,10 +180,31 @@ std::optional<std::pair<std::string, bool>> encode_texture_png(const std::filesy
     }
     std::string png;
     png.reserve(n / 2);
-    if (!stbi_write_png_to_func(png_write_cb, &png, w, h, 4, px, w * 4)) {
-        return std::nullopt;
+    if (has_alpha) {
+        if (!stbi_write_png_to_func(png_write_cb, &png, w, h, 4, px, w * 4)) {
+            return std::nullopt;
+        }
+    } else {
+        std::vector<unsigned char> rgb(n * 3);
+        for (std::size_t i = 0; i < n; ++i) {
+            rgb[i * 3 + 0] = px[i * 4 + 0];
+            rgb[i * 3 + 1] = px[i * 4 + 1];
+            rgb[i * 3 + 2] = px[i * 4 + 2];
+        }
+        if (!stbi_write_png_to_func(png_write_cb, &png, w, h, 3, rgb.data(), w * 3)) {
+            return std::nullopt;
+        }
     }
     return std::make_pair(std::move(png), has_alpha);
+}
+
+bool is_see_through_material(std::string_view material) noexcept {
+    constexpr std::array<std::string_view, 4> kSeeThroughMaterials{
+        "Glas", "Schatten", "_fade", "Verlauf"};
+    for (const auto mark : kSeeThroughMaterials) {
+        if (material.find(mark) != std::string_view::npos) return true;
+    }
+    return false;
 }
 
 } // namespace
@@ -160,6 +225,17 @@ WebScene build_web_scene(
         }
     }
 
+    struct BatchKey {
+        int sector = 0;
+        std::string material;
+        std::array<uint8_t, 3> colour{};
+        bool operator<(const BatchKey& o) const noexcept {
+            if (sector != o.sector) return sector < o.sector;
+            if (material != o.material) return material < o.material;
+            return colour < o.colour;
+        }
+    };
+
     struct BatchData {
         int sector = 0;
         std::string material;
@@ -169,7 +245,7 @@ WebScene build_web_scene(
         std::vector<float> uvs;
     };
 
-    std::map<std::pair<int, std::string>, BatchData> groups;
+    std::map<BatchKey, BatchData> groups;
     float min_p[3] = {1e30f, 1e30f, 1e30f};
     float max_p[3] = {-1e30f, -1e30f, -1e30f};
     bool has_framed = false;
@@ -198,11 +274,12 @@ WebScene build_web_scene(
             if (mat.empty()) {
                 mat = obj.groups.empty() ? std::string("Default") : obj.groups.front();
             }
-            auto& b = groups[{sec, mat}];
+            const auto col_u8 = colour_of_obj_u8(obj, mat);
+            auto& b = groups[BatchKey{sec, mat, col_u8}];
             if (b.material.empty()) {
                 b.sector = sec;
                 b.material = mat;
-                b.colour = colour_of_obj(obj, mat);
+                b.colour = u8_to_rgb_rounded(col_u8);
             }
             const float* p = pos.data() + t * 9;
             b.positions.insert(b.positions.end(), p, p + 9);
@@ -219,19 +296,35 @@ WebScene build_web_scene(
                 }
             }
             has_any = true;
+            bool tri_has_norm = false;
             if (has_norm) {
                 const float* n = obj.packed.normals.data() + t * 9;
-                b.normals.insert(b.normals.end(), n, n + 9);
-            } else {
+                for (int k = 0; k < 9; ++k) {
+                    if (std::abs(n[k]) > 1e-7f) {
+                        tri_has_norm = true;
+                        break;
+                    }
+                }
+                if (tri_has_norm) {
+                    b.normals.insert(b.normals.end(), n, n + 9);
+                }
+            }
+            if (!tri_has_norm) {
                 const float ux = p[3] - p[0], uy = p[4] - p[1], uz = p[5] - p[2];
                 const float vx = p[6] - p[0], vy = p[7] - p[1], vz = p[8] - p[2];
                 float nx = uy * vz - uz * vy;
                 float ny = uz * vx - ux * vz;
                 float nz = ux * vy - uy * vx;
                 const float len = std::sqrt(nx * nx + ny * ny + nz * nz);
-                if (len > 1e-6f) { nx /= len; ny /= len; nz /= len; }
+                if (len > 1e-6f) {
+                    nx /= len; ny /= len; nz /= len;
+                } else {
+                    nx = 0.0f; ny = 0.0f; nz = 0.0f;
+                }
                 for (int c = 0; c < 3; ++c) {
-                    b.normals.push_back(nx); b.normals.push_back(ny); b.normals.push_back(nz);
+                    b.normals.push_back(nx);
+                    b.normals.push_back(ny);
+                    b.normals.push_back(nz);
                 }
             }
             if (has_uv) {
@@ -260,15 +353,15 @@ WebScene build_web_scene(
         all_uv.insert(all_uv.end(), b.uvs.begin(), b.uvs.end());
 
         std::string tex_key;
-        bool blend = false;
+        bool blend = is_see_through_material(b.material);
         MatPreset material;
-        material.shininess=1.0;
+        material.shininess = 1.0;
         std::array<double, 3> col = b.colour;
         if (auto pit = presets.find(b.material); pit != presets.end()) {
             const auto& pr = pit->second;
             col = pr.diffuse;
             material = pr;
-            blend = pr.blend;
+            if (pr.blend) blend = true;
             if (!pr.texture_file.empty()) {
                 auto fit = tex_files.find(to_lower(std::filesystem::path(pr.texture_file).filename().string()));
                 if (fit != tex_files.end()) {
@@ -295,17 +388,19 @@ WebScene build_web_scene(
         yyjson_mut_val* carr = yyjson_mut_arr(jdoc.get());
         for (double c : col) yyjson_mut_arr_add_real(jdoc.get(), carr, c);
         yyjson_mut_obj_add_val(jdoc.get(), bo, "colour", carr);
-        auto colour = [&](const char* name, const auto& rgb) {
-            auto array=yyjson_mut_obj_add_arr(jdoc.get(),bo,name);
-            for(double v:rgb) yyjson_mut_arr_add_real(jdoc.get(),array,v);
+        auto add_vec3 = [&](const char* name, const std::array<double, 3>& rgb) {
+            auto* array = yyjson_mut_obj_add_arr(jdoc.get(), bo, name);
+            for (double v : rgb) yyjson_mut_arr_add_real(jdoc.get(), array, v);
             return array;
         };
-        auto rgba=colour("diffuse",col);
-        yyjson_mut_arr_add_real(jdoc.get(),rgba,material.alpha);
-        colour("emissive",material.emissive);
-        colour("specular",material.specular);
-        yyjson_mut_obj_add_real(jdoc.get(),bo,"power",material.shininess);
-        yyjson_mut_obj_add_bool(jdoc.get(),bo,"environment",to_lower(material.texture_file).find("_environment")!=std::string::npos);
+        auto* rgba = add_vec3("diffuse", col);
+        yyjson_mut_arr_add_real(jdoc.get(), rgba, material.alpha);
+        add_vec3("emissive", material.emissive);
+        add_vec3("specular", material.specular);
+        yyjson_mut_obj_add_real(jdoc.get(), bo, "power", material.shininess);
+        yyjson_mut_obj_add_bool(
+            jdoc.get(), bo, "environment",
+            to_lower(material.texture_file).find("_environment") != std::string::npos);
         yyjson_mut_obj_add_bool(jdoc.get(), bo, "blend", blend);
         yyjson_mut_obj_add_uint(jdoc.get(), bo, "first", first);
         yyjson_mut_obj_add_uint(jdoc.get(), bo, "count", count);

@@ -161,6 +161,8 @@ PreviewBundleManifest render_review_bundle(
     RenderOptions ropts;
     ropts.width = opts.width;
     ropts.height = opts.height;
+    ropts.textures_dir = opts.textures_dir;
+    ropts.game_dir = opts.game_dir;
 
     // 1. Clean panorama
     auto pano = render_scene_perspective(scene, eye, mid, 50.0, ropts);
@@ -195,6 +197,8 @@ PreviewBundleManifest render_review_bundle(
         RenderOptions iopts;
         iopts.width = std::max(320, opts.width / 2);
         iopts.height = std::max(240, opts.height / 2);
+        iopts.textures_dir = opts.textures_dir;
+        iopts.game_dir = opts.game_dir;
         std::vector<std::pair<std::string, Canvas>> panels;
         for (double ydeg : {45.0, 135.0, 225.0, 315.0}) {
             const double yr = ydeg * std::numbers::pi / 180.0;
@@ -227,7 +231,9 @@ std::filesystem::path render_camera_pov_sheet(
     std::string_view kind,
     const std::map<std::string, CameraPovDirDetail>& details,
     int panel_w,
-    int panel_h) {
+    int panel_h,
+    std::optional<std::filesystem::path> game_dir,
+    std::optional<std::filesystem::path> textures_dir) {
     const int banner_h = 28;
     const int header_h = 22;
     const int gap = 4;
@@ -252,12 +258,30 @@ std::filesystem::path render_camera_pov_sheet(
     RenderOptions ropts;
     ropts.width = panel_w;
     ropts.height = panel_h;
+    ropts.textures_dir = textures_dir;
+    ropts.game_dir = game_dir;
+    ropts.horizontal_fov = true;
+    ropts.skip_pov_ignored_groups = true;
+    const std::size_t max_chars = static_cast<std::size_t>(std::max(8, (panel_w - 12) / 6));
+
     for (std::size_t idx = 0; idx < 4; ++idx) {
         const auto& [dname, off] = dirs[idx];
         const btk::core::Vec3d eye{ball_pos.x + off.x, ball_pos.y + off.y, ball_pos.z + off.z};
         auto panel = render_scene_perspective(scene, eye, ball_pos, 58.0, ropts);
-        // Mark ball center
-        panel.fill_circle(panel_w / 2, panel_h / 2, 4, Rgba{255, 230, 60, 255});
+
+        // Depth-aware POV target ball marker: green ring when clear, red ring + crosshair when occluded.
+        const int pcx = panel_w / 2;
+        const int pcy = panel_h / 2;
+        const float ball_dist = static_cast<float>(btk::core::v_dist(eye, ball_pos));
+        const float t_inv_z = (ball_dist > 1e-6f) ? (1.0f / ball_dist) : 0.0f;
+        const bool occluded_pix = panel.is_inv_depth() && (panel.depth_at(pcx, pcy) > t_inv_z + 1e-4f);
+        const Rgba marker_col = occluded_pix ? Rgba{255, 70, 70, 255} : Rgba{80, 255, 110, 255};
+        const int r = 10;
+        panel.draw_circle(pcx, pcy, r, marker_col, 2);
+        if (occluded_pix) {
+            panel.draw_line(pcx - r - 4, pcy, pcx + r + 4, pcy, marker_col, 2);
+            panel.draw_line(pcx, pcy - r - 4, pcx, pcy + r + 4, marker_col, 2);
+        }
 
         const int col_i = static_cast<int>(idx % 2);
         const int row_i = static_cast<int>(idx / 2);
@@ -265,14 +289,19 @@ std::filesystem::path render_camera_pov_sheet(
         const int y0 = banner_h + row_i * (panel_h + header_h + gap);
 
         auto dit = details.find(dname);
-        if (dit != details.end()) {
+        const bool is_blocked = (dit != details.end()) &&
+                                dit->second.blocked &&
+                                (dit->second.occluded_fraction > 0.0 || !dit->second.primary_occluder.empty());
+        if (is_blocked) {
             const int pct = static_cast<int>(std::lround(dit->second.occluded_fraction * 100.0));
-            Rgba bar_col = (pct >= 80) ? Rgba{110, 28, 28, 255} : Rgba{120, 80, 20, 255};
+            const std::string occ_name = dit->second.primary_occluder.empty()
+                ? std::string("?")
+                : dit->second.primary_occluder;
+            const Rgba bar_col = (pct >= 80) ? Rgba{110, 28, 28, 255} : Rgba{120, 80, 20, 255};
+            std::string bar_txt = dname + ": BLOCKED " + std::to_string(pct) + "% (" + occ_name + ")";
+            if (bar_txt.size() > max_chars) bar_txt.resize(max_chars);
             sheet.fill_rect(x0, y0, x0 + panel_w - 1, y0 + header_h - 1, bar_col);
-            sheet.draw_text(
-                x0 + 6, y0 + 6,
-                dname + ": BLOCKED " + std::to_string(pct) + "% (" + dit->second.primary_occluder + ")",
-                Rgba{255, 220, 220, 255}, 1);
+            sheet.draw_text(x0 + 6, y0 + 6, bar_txt, Rgba{255, 220, 220, 255}, 1);
         } else {
             sheet.fill_rect(x0, y0, x0 + panel_w - 1, y0 + header_h - 1, Rgba{24, 78, 42, 255});
             sheet.draw_text(x0 + 6, y0 + 6, dname + ": CLEAR", Rgba{210, 255, 220, 255}, 1);

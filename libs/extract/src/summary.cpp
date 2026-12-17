@@ -201,11 +201,14 @@ LevelSummary summarize_level(
         }
     }
 
+    const std::vector<std::string> empty_groups;
     auto count_kinds = [&](const std::vector<std::string>& names) {
         std::map<std::string, int> counts;
         for (const auto& n : names) {
-            if (auto k = btk::game::element_kind(n); k.has_value()) {
-                counts[*k]++;
+            auto git = member_groups.find(n);
+            const auto& m_groups = (git != member_groups.end()) ? git->second : empty_groups;
+            if (auto mech = btk::game::mechanism_of(n, m_groups); mech.has_value()) {
+                counts[mech->name]++;
             }
         }
         return counts;
@@ -249,8 +252,8 @@ LevelSummary summarize_level(
     out.physics["stoppers"] = group_size("Phys_FloorStopper");
 
     std::vector<std::string> every_element;
-    for (const auto& [mname, _] : member_groups) {
-        if (btk::game::element_kind(mname).has_value()) {
+    for (const auto& [mname, mgroups] : member_groups) {
+        if (btk::game::mechanism_of(mname, mgroups).has_value()) {
             every_element.push_back(mname);
         }
     }
@@ -350,7 +353,12 @@ std::string LevelSummary::to_json(bool pretty) const {
         yyjson_mut_obj_add_int(doc.get(), so, "sector", s.sector);
         yyjson_mut_obj_add_uint(doc.get(), so, "objects", s.objects);
         yyjson_mut_val* ho = yyjson_mut_obj(doc.get());
-        for (const auto& [k, v] : s.holds) {
+        std::vector<std::pair<std::string, int>> hsorted(s.holds.begin(), s.holds.end());
+        std::sort(hsorted.begin(), hsorted.end(), [](const auto& a, const auto& b) {
+            if (a.second != b.second) return a.second > b.second;
+            return a.first < b.first;
+        });
+        for (const auto& [k, v] : hsorted) {
             yyjson_mut_obj_add(ho, yyjson_mut_strcpy(doc.get(), k.c_str()), yyjson_mut_int(doc.get(), v));
         }
         yyjson_mut_obj_add_val(doc.get(), so, "holds", ho);
@@ -358,15 +366,26 @@ std::string LevelSummary::to_json(bool pretty) const {
     }
     yyjson_mut_obj_add_val(doc.get(), root, "sectors", sarr);
 
-    auto add_map = [&](const char* key, const std::map<std::string, int>& mp) {
+    auto add_map = [&](const char* key, const std::map<std::string, int>& mp, bool sort_desc = false) {
         yyjson_mut_val* o = yyjson_mut_obj(doc.get());
-        for (const auto& [k, v] : mp) {
-            yyjson_mut_obj_add(o, yyjson_mut_strcpy(doc.get(), k.c_str()), yyjson_mut_int(doc.get(), v));
+        if (sort_desc) {
+            std::vector<std::pair<std::string, int>> vs(mp.begin(), mp.end());
+            std::sort(vs.begin(), vs.end(), [](const auto& a, const auto& b) {
+                if (a.second != b.second) return a.second > b.second;
+                return a.first < b.first;
+            });
+            for (const auto& [k, v] : vs) {
+                yyjson_mut_obj_add(o, yyjson_mut_strcpy(doc.get(), k.c_str()), yyjson_mut_int(doc.get(), v));
+            }
+        } else {
+            for (const auto& [k, v] : mp) {
+                yyjson_mut_obj_add(o, yyjson_mut_strcpy(doc.get(), k.c_str()), yyjson_mut_int(doc.get(), v));
+            }
         }
         yyjson_mut_obj_add_val(doc.get(), root, key, o);
     };
     add_map("markers", markers);
-    add_map("elements", elements);
+    add_map("elements", elements, true);
     add_map("physics", physics);
 
     yyjson_mut_val* to = yyjson_mut_obj(doc.get());
@@ -408,8 +427,13 @@ std::vector<std::string> LevelSummary::summary_lines(std::optional<std::string_v
         if (s.holds.empty()) {
             oss << "nothing placed";
         } else {
+            std::vector<std::pair<std::string, int>> hsorted(s.holds.begin(), s.holds.end());
+            std::sort(hsorted.begin(), hsorted.end(), [](const auto& a, const auto& b) {
+                if (a.second != b.second) return a.second > b.second;
+                return a.first < b.first;
+            });
             bool first = true;
-            for (const auto& [k, v] : s.holds) {
+            for (const auto& [k, v] : hsorted) {
                 if (!first) oss << ", ";
                 first = false;
                 oss << k;

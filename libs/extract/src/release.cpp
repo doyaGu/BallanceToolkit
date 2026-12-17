@@ -43,7 +43,9 @@ btk::core::PackReleaseResult pack_release(
                     }
                     if (sc || has_shadow_prop) {
                         auto scene = load_scene(staged, runner, true);
-                        auto srep = inspect_surfaces(scene, sc, props);
+                        auto fallback_sc = btk::core::JsonDoc::parse(R"({"receivers":[]})");
+                        yyjson_val* eff_sc = (sc && yyjson_is_obj(sc)) ? sc : fallback_sc.root();
+                        auto srep = inspect_surfaces(scene, eff_sc, props);
                         for (const auto& f : srep.findings) {
                             rep.add(f.severity, f.kind, "Packed surface check (" + f.object + "): " + f.detail);
                         }

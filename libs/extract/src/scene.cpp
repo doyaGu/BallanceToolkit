@@ -26,6 +26,48 @@ bool is_token_delim(char c) noexcept {
            c == '(' || c == ')' || c == '[' || c == ']' || c == ',' || c == ';';
 }
 
+struct NormalMatrix3 {
+    double n00 = 1.0, n01 = 0.0, n02 = 0.0;
+    double n10 = 0.0, n11 = 1.0, n12 = 0.0;
+    double n20 = 0.0, n21 = 0.0, n22 = 1.0;
+
+    static NormalMatrix3 from_mat4(const btk::core::Mat4d& m) noexcept {
+        const double m0 = m[0], m1 = m[1], m2 = m[2];
+        const double m4 = m[4], m5 = m[5], m6 = m[6];
+        const double m8 = m[8], m9 = m[9], m10 = m[10];
+        const double c00 = m5 * m10 - m6 * m9;
+        const double c01 = m6 * m8 - m4 * m10;
+        const double c02 = m4 * m9 - m5 * m8;
+        const double c10 = m9 * m2 - m10 * m1;
+        const double c11 = m10 * m0 - m8 * m2;
+        const double c12 = m8 * m1 - m9 * m0;
+        const double c20 = m1 * m6 - m2 * m5;
+        const double c21 = m2 * m4 - m0 * m6;
+        const double c22 = m0 * m5 - m1 * m4;
+        const double det = m0 * c00 + m1 * c01 + m2 * c02;
+        if (std::abs(det) > 1e-12) {
+            const double inv_det = 1.0 / det;
+            return {
+                c00 * inv_det, c01 * inv_det, c02 * inv_det,
+                c10 * inv_det, c11 * inv_det, c12 * inv_det,
+                c20 * inv_det, c21 * inv_det, c22 * inv_det,
+            };
+        }
+        return {m0, m1, m2, m4, m5, m6, m8, m9, m10};
+    }
+
+    btk::core::Vec3d transform(btk::core::Vec3d n) const noexcept {
+        const double rx = n.x * n00 + n.y * n10 + n.z * n20;
+        const double ry = n.x * n01 + n.y * n11 + n.z * n21;
+        const double rz = n.x * n02 + n.y * n12 + n.z * n22;
+        const double ln = std::sqrt(rx * rx + ry * ry + rz * rz);
+        if (ln > 1e-12) {
+            return {rx / ln, ry / ln, rz / ln};
+        }
+        return {0.0, 0.0, 0.0};
+    }
+};
+
 } // namespace
 
 btk::core::Mat4d parse_matrix_text(std::string_view text) {
@@ -143,21 +185,27 @@ std::vector<SceneObject> load_manifest_project(
         return {};
     }
 
-    // Collect top-level group memberships (group.members -> object id/name)
+    // Collect top-level group memberships (group.objects and group.members -> object id/name)
     std::map<std::string, std::vector<std::string>> extra_groups_by_ref;
     if (yyjson_val* grps = yyjson_obj_get(root, "groups"); grps && yyjson_is_arr(grps)) {
         std::size_t gi = 0, gm = 0;
         yyjson_val* g = nullptr;
         yyjson_arr_foreach(grps, gi, gm, g) {
             auto gname = btk::core::json_str(g, "name");
-            yyjson_val* mems = yyjson_obj_get(g, "members");
-            if (!gname || !mems || !yyjson_is_arr(mems)) continue;
-            std::size_t mi = 0, mm = 0;
-            yyjson_val* mv = nullptr;
-            yyjson_arr_foreach(mems, mi, mm, mv) {
-                if (yyjson_is_str(mv)) {
-                    extra_groups_by_ref[std::string(yyjson_get_str(mv), yyjson_get_len(mv))]
-                        .emplace_back(*gname);
+            if (!gname || gname->empty()) continue;
+            for (const char* key : {"objects", "members"}) {
+                yyjson_val* mems = yyjson_obj_get(g, key);
+                if (!mems || !yyjson_is_arr(mems)) continue;
+                std::size_t mi = 0, mm = 0;
+                yyjson_val* mv = nullptr;
+                yyjson_arr_foreach(mems, mi, mm, mv) {
+                    if (yyjson_is_str(mv)) {
+                        std::string ref(yyjson_get_str(mv), yyjson_get_len(mv));
+                        auto& vec = extra_groups_by_ref[ref];
+                        if (std::find(vec.begin(), vec.end(), *gname) == vec.end()) {
+                            vec.emplace_back(*gname);
+                        }
+                    }
                 }
             }
         }
@@ -275,6 +323,7 @@ std::vector<SceneObject> load_manifest_project(
         if (obj_path.has_value() && std::filesystem::is_regular_file(*obj_path)) {
             auto tris = btk::core::read_obj(*obj_path);
             if (has_mat4) {
+                const auto nmat = NormalMatrix3::from_mat4(mat4);
                 for (auto& t : tris) {
                     for (auto& pt : t.points) {
                         pt = btk::core::Vec3d{
@@ -285,12 +334,7 @@ std::vector<SceneObject> load_manifest_project(
                     }
                     if (t.normals.has_value()) {
                         for (auto& n : *t.normals) {
-                            btk::core::Vec3d wn{
-                                n.x * mat4[0] + n.y * mat4[4] + n.z * mat4[8],
-                                n.x * mat4[1] + n.y * mat4[5] + n.z * mat4[9],
-                                n.x * mat4[2] + n.y * mat4[6] + n.z * mat4[10],
-                            };
-                            n = btk::core::obj_unit(wn);
+                            n = nmat.transform(n);
                         }
                     }
                 }
@@ -305,27 +349,36 @@ std::vector<SceneObject> load_manifest_project(
                     const double cx = std::cos(rot_x_deg * kDeg2Rad), sx = std::sin(rot_x_deg * kDeg2Rad);
                     const double cy = std::cos(rot_y_deg * kDeg2Rad), sy = std::sin(rot_y_deg * kDeg2Rad);
                     const double cz = std::cos(rot_z_deg * kDeg2Rad), sz = std::sin(rot_z_deg * kDeg2Rad);
-                    auto rotate_vec = [&](btk::core::Vec3d& v) {
+                    auto rotate_vec = [&](btk::core::Vec3d v) {
                         double y1 = v.y * cx - v.z * sx;
                         double z1 = v.y * sx + v.z * cx;
                         double x2 = v.x * cy + z1 * sy;
                         double z2 = -v.x * sy + z1 * cy;
                         double x3 = x2 * cz - y1 * sz;
                         double y3 = x2 * sz + y1 * cz;
-                        v = {x3, y3, z2};
+                        return btk::core::Vec3d{x3, y3, z2};
                     };
+                    btk::core::Mat4d comp = btk::core::kIdentityMat4d;
+                    if (has_scale || has_rot) {
+                        const btk::core::Vec3d ax = rotate_vec({scale.x, 0.0, 0.0});
+                        const btk::core::Vec3d ay = rotate_vec({0.0, scale.y, 0.0});
+                        const btk::core::Vec3d az = rotate_vec({0.0, 0.0, scale.z});
+                        comp[0] = ax.x; comp[1] = ax.y; comp[2] = ax.z;
+                        comp[4] = ay.x; comp[5] = ay.y; comp[6] = ay.z;
+                        comp[8] = az.x; comp[9] = az.y; comp[10] = az.z;
+                    }
+                    const auto nmat = NormalMatrix3::from_mat4(comp);
                     for (auto& t : tris) {
                         for (auto& pt : t.points) {
                             if (has_scale) { pt.x *= scale.x; pt.y *= scale.y; pt.z *= scale.z; }
-                            if (has_rot) rotate_vec(pt);
+                            if (has_rot) pt = rotate_vec(pt);
                             pt.x += obj.at.x;
                             pt.y += obj.at.y;
                             pt.z += obj.at.z;
                         }
-                        if (has_rot && t.normals.has_value()) {
+                        if ((has_scale || has_rot) && t.normals.has_value()) {
                             for (auto& n : *t.normals) {
-                                rotate_vec(n);
-                                n = btk::core::obj_unit(n);
+                                n = nmat.transform(n);
                             }
                         }
                     }
@@ -345,34 +398,123 @@ std::vector<SceneObject> load_level_cli_fallback(
 
     std::unordered_map<uint32_t, std::vector<btk::core::Triangle>> mesh_tris;
     if (bridge) {
+        std::unordered_map<uint32_t, std::string> mat_names_by_id;
+        try {
+            for (const auto& o : nmo.object_list(path)) {
+                if (o.class_name == "CKMaterial") {
+                    mat_names_by_id.emplace(o.id, o.name);
+                }
+            }
+        } catch (...) {
+        }
         std::set<uint32_t> mids;
         for (const auto& o : objs) {
             if (o.mesh_id.has_value() && *o.mesh_id != 0) mids.insert(*o.mesh_id);
         }
         for (uint32_t mid : mids) {
             try {
-                if (auto mv = bridge->mesh_view(path, mid); mv.has_value() && !mv->indices.empty()) {
+                if (auto mv = bridge->mesh_view(path, mid); mv.has_value() && !mv->indices.empty() && mv->vertex_count > 0) {
+                    const std::size_t n_verts = mv->vertex_count;
+                    if (mv->vertices.size() < n_verts * 8) continue;
+
+                    std::vector<btk::core::Vec3d> v_pos(n_verts);
+                    std::vector<btk::core::Vec3d> v_nrm(n_verts);
+                    std::vector<btk::core::Vec2d> v_uv(n_verts);
+                    bool all_zero_normals = true;
+                    for (std::size_t vi = 0; vi < n_verts; ++vi) {
+                        const float* vp = mv->vertices.data() + vi * 8;
+                        v_pos[vi] = {vp[0], vp[1], vp[2]};
+                        v_nrm[vi] = {vp[3], vp[4], vp[5]};
+                        v_uv[vi] = {vp[6], vp[7]};
+                        if (all_zero_normals && (vp[3] != 0.0f || vp[4] != 0.0f || vp[5] != 0.0f)) {
+                            all_zero_normals = false;
+                        }
+                    }
+
+                    if (all_zero_normals) {
+                        bool zero_normals_stored = false;
+                        try {
+                            auto mdoc = bridge->export_object_json(path, mid);
+                            if (yyjson_val* flds = yyjson_obj_get(mdoc.root(), "fields"); flds && yyjson_is_arr(flds)) {
+                                std::size_t fi = 0, fm = 0;
+                                yyjson_val* fv = nullptr;
+                                yyjson_arr_foreach(flds, fi, fm, fv) {
+                                    if (btk::core::json_str(fv, "name").value_or("") == "zero_normals_stored") {
+                                        zero_normals_stored = btk::core::json_bool(fv, "value").value_or(false);
+                                        break;
+                                    }
+                                }
+                            }
+                        } catch (...) {
+                        }
+                        if (!zero_normals_stored) {
+                            std::vector<btk::core::Vec3d> acc(n_verts, {0.0, 0.0, 0.0});
+                            for (std::size_t k = 0; k + 2 < mv->indices.size(); k += 3) {
+                                const uint16_t ia = mv->indices[k];
+                                const uint16_t ib = mv->indices[k + 1];
+                                const uint16_t ic = mv->indices[k + 2];
+                                if (ia >= n_verts || ib >= n_verts || ic >= n_verts) continue;
+                                const auto& pa = v_pos[ia];
+                                const auto& pb = v_pos[ib];
+                                const auto& pc = v_pos[ic];
+                                const double ux = pb.x - pa.x, uy = pb.y - pa.y, uz = pb.z - pa.z;
+                                const double vx = pc.x - pa.x, vy = pc.y - pa.y, vz = pc.z - pa.z;
+                                const double nx = uy * vz - uz * vy;
+                                const double ny = uz * vx - ux * vz;
+                                const double nz = ux * vy - uy * vx;
+                                const double ln = std::sqrt(nx * nx + ny * ny + nz * nz);
+                                if (ln > 1e-12) {
+                                    const double ix = nx / ln, iy = ny / ln, iz = nz / ln;
+                                    acc[ia].x += ix; acc[ia].y += iy; acc[ia].z += iz;
+                                    acc[ib].x += ix; acc[ib].y += iy; acc[ib].z += iz;
+                                    acc[ic].x += ix; acc[ic].y += iy; acc[ic].z += iz;
+                                }
+                            }
+                            for (std::size_t vi = 0; vi < n_verts; ++vi) {
+                                const double ln = btk::core::v_len(acc[vi]);
+                                v_nrm[vi] = (ln > 1e-12)
+                                    ? btk::core::Vec3d{acc[vi].x / ln, acc[vi].y / ln, acc[vi].z / ln}
+                                    : btk::core::Vec3d{0.0, 0.0, 0.0};
+                            }
+                        }
+                    }
+
+                    std::vector<std::string> mat_slots;
+                    mat_slots.reserve(mv->material_ids.size());
+                    for (std::size_t gi = 0; gi < mv->material_ids.size(); ++gi) {
+                        const uint32_t mobj_id = mv->material_ids[gi];
+                        std::string mname;
+                        if (mobj_id != 0) {
+                            if (auto mit = mat_names_by_id.find(mobj_id); mit != mat_names_by_id.end()) {
+                                mname = mit->second;
+                            }
+                        }
+                        if (mname.empty()) {
+                            mname = "material_" + std::to_string(gi);
+                        }
+                        mat_slots.push_back(std::move(mname));
+                    }
+                    const std::optional<std::string> default_mat =
+                        mat_slots.empty() ? std::nullopt : std::optional<std::string>(mat_slots[0]);
+
                     std::vector<btk::core::Triangle> ts;
-                    ts.reserve(mv->indices.size() / 3);
-                    for (std::size_t k = 0; k + 2 < mv->indices.size(); k += 3) {
-                        const uint16_t ia = mv->indices[k];
-                        const uint16_t ib = mv->indices[k + 1];
-                        const uint16_t ic = mv->indices[k + 2];
-                        if (static_cast<std::size_t>(std::max({ia, ib, ic})) * 8 + 5 >= mv->vertices.size()) continue;
-                        const float* va = mv->vertices.data() + static_cast<std::size_t>(ia) * 8;
-                        const float* vb = mv->vertices.data() + static_cast<std::size_t>(ib) * 8;
-                        const float* vc = mv->vertices.data() + static_cast<std::size_t>(ic) * 8;
+                    const std::size_t tri_count = mv->indices.size() / 3;
+                    ts.reserve(tri_count);
+                    for (std::size_t fi = 0; fi < tri_count; ++fi) {
+                        const uint16_t ia = mv->indices[fi * 3];
+                        const uint16_t ib = mv->indices[fi * 3 + 1];
+                        const uint16_t ic = mv->indices[fi * 3 + 2];
+                        if (ia >= n_verts || ib >= n_verts || ic >= n_verts) continue;
                         btk::core::Triangle t;
-                        t.points = std::array<btk::core::Vec3d, 3>{{
-                            {va[0], va[1], va[2]},
-                            {vb[0], vb[1], vb[2]},
-                            {vc[0], vc[1], vc[2]},
-                        }};
-                        t.normals = std::array<btk::core::Vec3d, 3>{{
-                            {va[3], va[4], va[5]},
-                            {vb[3], vb[4], vb[5]},
-                            {vc[3], vc[4], vc[5]},
-                        }};
+                        if (fi < mv->face_materials.size()) {
+                            const uint32_t gi = mv->face_materials[fi];
+                            t.material = (gi < mat_slots.size()) ? std::optional<std::string>(mat_slots[gi]) : default_mat;
+                        } else {
+                            t.material = default_mat;
+                        }
+                        t.points = std::array<btk::core::Vec3d, 3>{{v_pos[ia], v_pos[ib], v_pos[ic]}};
+                        t.uvs = std::array<btk::core::Vec2d, 3>{{v_uv[ia], v_uv[ib], v_uv[ic]}};
+                        t.normals = std::array<btk::core::Vec3d, 3>{{v_nrm[ia], v_nrm[ib], v_nrm[ic]}};
                         ts.push_back(std::move(t));
                     }
                     mesh_tris.emplace(mid, std::move(ts));
@@ -449,6 +591,7 @@ std::vector<SceneObject> load_level_cli_fallback(
         if (info.mesh_id.has_value()) {
             if (auto it = mesh_tris.find(*info.mesh_id); it != mesh_tris.end() && !it->second.empty()) {
                 auto tris = it->second;
+                const auto nmat = NormalMatrix3::from_mat4(info.matrix);
                 for (auto& t : tris) {
                     for (auto& pt : t.points) {
                         pt = btk::core::Vec3d{
@@ -459,12 +602,7 @@ std::vector<SceneObject> load_level_cli_fallback(
                     }
                     if (t.normals.has_value()) {
                         for (auto& n : *t.normals) {
-                            btk::core::Vec3d wn{
-                                n.x * info.matrix[0] + n.y * info.matrix[4] + n.z * info.matrix[8],
-                                n.x * info.matrix[1] + n.y * info.matrix[5] + n.z * info.matrix[9],
-                                n.x * info.matrix[2] + n.y * info.matrix[6] + n.z * info.matrix[10],
-                            };
-                            n = btk::core::obj_unit(wn);
+                            n = nmat.transform(n);
                         }
                     }
                 }

@@ -24,6 +24,8 @@ struct PreviewBundleOptions {
     std::vector<btk::core::Vec3d> partial_occlusion_points;
     std::vector<btk::core::Vec3d> blind_spot_points;
     std::optional<std::filesystem::path> trace_csv;
+    std::optional<std::filesystem::path> textures_dir{};
+    std::optional<std::filesystem::path> game_dir{};
 };
 
 struct PreviewBundleManifest {
@@ -46,6 +48,7 @@ PreviewBundleManifest render_review_bundle(
 struct CameraPovDirDetail {
     double occluded_fraction = 1.0;
     std::string primary_occluder;
+    bool blocked = true;
 };
 
 /// Renders a 2x2 retail-FOV (`InGameCam` 58 deg, +22/+35) player-POV diagnostic sheet for
@@ -58,6 +61,8 @@ std::filesystem::path render_camera_pov_sheet(
     std::string_view kind = "hotspot",
     const std::map<std::string, CameraPovDirDetail>& details = {},
     int panel_w = 320,
-    int panel_h = 240);
+    int panel_h = 240,
+    std::optional<std::filesystem::path> game_dir = std::nullopt,
+    std::optional<std::filesystem::path> textures_dir = std::nullopt);
 
 } // namespace btk::view

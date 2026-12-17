@@ -2,6 +2,8 @@
 
 #include "btk/core/types.hpp"
 
+#include <array>
+#include <cstdint>
 #include <map>
 #include <optional>
 #include <set>
@@ -10,6 +12,15 @@
 #include <vector>
 
 namespace btk::game {
+
+struct MechanismSpec {
+    std::string key;
+    std::string name;
+    std::array<uint8_t, 3> colour{};
+    std::string note;
+
+    bool operator==(const MechanismSpec&) const = default;
+};
 
 struct GameCatalog {
     std::map<std::string, std::map<std::string, double>> ride_penalties;
@@ -51,5 +62,16 @@ std::optional<std::string> finish_balloon_ball_error(std::string_view ball);
 
 /// Extracts the element kind prefix from a placeholder name ("P_Box_03" -> "P_Box").
 std::optional<std::string> element_kind(std::string_view name);
+
+/// Returns all 27 mechanisms, elements, and markers in canonical catalog order.
+const std::vector<MechanismSpec>& mechanisms();
+
+/// Identifies the mechanism, element, or marker an object is, by its groups or (for a marker) its name prefix.
+std::optional<MechanismSpec> mechanism_of(
+    std::string_view name,
+    const std::vector<std::string>& groups);
+
+/// Convenience overload when no groups are supplied (matches marker name prefixes).
+std::optional<MechanismSpec> mechanism_of(std::string_view name);
 
 } // namespace btk::game

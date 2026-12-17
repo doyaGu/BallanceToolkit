@@ -49,6 +49,8 @@ struct MapViewOptions {
     int max_panel_dim = 1600;
     std::vector<RoutePointEntry> route_points;
     std::vector<TraceSample> trace_samples;
+    std::optional<std::filesystem::path> textures_dir{};
+    std::optional<std::filesystem::path> game_dir{};
 };
 
 struct MapViewResult {

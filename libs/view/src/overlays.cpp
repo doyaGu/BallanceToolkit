@@ -59,7 +59,7 @@ void draw_overlays(
                     canvas.draw_line(
                         static_cast<int>(std::lround(a[0])), static_cast<int>(std::lround(a[1])),
                         static_cast<int>(std::lround(b[0])), static_cast<int>(std::lround(b[1])),
-                        it.colour);
+                        it.colour, std::max(1, it.width_or_radius));
                 }
             }
         } else if (it.kind == OverlayItem::Kind::Dot && !it.points.empty()) {
@@ -140,27 +140,37 @@ std::pair<std::vector<OverlayItem>, std::map<std::string, int>> mechanism_labels
     std::vector<OverlayItem> labels;
     std::map<std::string, int> present;
     for (const auto& obj : scene) {
-        auto kind = btk::game::element_kind(obj.name);
-        if (!kind.has_value()) {
-            if (obj.name.rfind("PS_", 0) == 0) kind = "Start";
-            else if (obj.name.rfind("PC_", 0) == 0) kind = "Checkpoint";
-            else if (obj.name.rfind("PE_", 0) == 0) kind = "Finish";
-            else continue;
+        auto mech = btk::game::mechanism_of(obj.name, obj.groups);
+        if (!mech.has_value()) {
+            if (auto ek = btk::game::element_kind(obj.name); ek.has_value()) {
+                mech = btk::game::mechanism_of(obj.name, {*ek});
+            }
         }
+        if (!mech.has_value()) continue;
+
         double cx = obj.at.x, cy = obj.at.y + 0.5, cz = obj.at.z;
         if (!obj.packed.empty()) {
-            cx = 0.5 * (obj.packed.bbox_min.x + obj.packed.bbox_max.x);
-            cy = obj.packed.bbox_max.y + 0.5;
-            cz = 0.5 * (obj.packed.bbox_min.z + obj.packed.bbox_max.z);
+            const auto& pos = obj.packed.positions;
+            const std::size_t n_verts = pos.size() / 3;
+            if (n_verts > 0) {
+                double sx = 0.0, sz = 0.0;
+                double max_y = -1e30;
+                for (std::size_t i = 0; i < n_verts; ++i) {
+                    sx += pos[i * 3 + 0];
+                    max_y = std::max(max_y, static_cast<double>(pos[i * 3 + 1]));
+                    sz += pos[i * 3 + 2];
+                }
+                cx = sx / static_cast<double>(n_verts);
+                cy = max_y + 0.5;
+                cz = sz / static_cast<double>(n_verts);
+            }
         }
         if (cx < box_xz[0] || cx > box_xz[1] || cz < box_xz[2] || cz > box_xz[3]) continue;
         const std::string stag = sector_tag(obj);
-        const std::string text = *kind + (stag.empty() ? "" : (" " + stag));
-        Rgba col = (*kind == "Start" || *kind == "Finish") ? Rgba{110, 240, 140, 255}
-                 : (kind->rfind("P_Trafo_", 0) == 0 ? Rgba{120, 200, 255, 255}
-                                                    : Rgba{255, 210, 90, 255});
+        const std::string text = mech->name + (stag.empty() ? "" : (" " + stag));
+        const Rgba col{mech->colour[0], mech->colour[1], mech->colour[2], 255};
         labels.push_back(OverlayItem{OverlayItem::Kind::Label, {{cx, cy, cz}}, col, 1, text});
-        present[*kind]++;
+        present[mech->key]++;
     }
     return {std::move(labels), std::move(present)};
 }

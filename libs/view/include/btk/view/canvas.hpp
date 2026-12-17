@@ -25,6 +25,39 @@ struct ImageDiff {
     double diff_fraction = 0.0;
 };
 
+struct TextureView {
+    const uint8_t* pixels = nullptr;
+    int width = 0;
+    int height = 0;
+    int channels = 3;
+
+    bool valid() const noexcept {
+        return pixels != nullptr && width > 0 && height > 0 && (channels == 3 || channels == 4);
+    }
+};
+
+struct LitVertex {
+    float x = 0.0f;
+    float y = 0.0f;
+    float z_or_inv_z = 0.0f;
+    float u = 0.0f;
+    float v = 0.0f;
+    float nx = 0.0f;
+    float ny = 0.0f;
+    float nz = 0.0f;
+};
+
+struct TriangleShading {
+    Rgba base_color{130, 130, 130, 255};
+    TextureView texture{};
+    bool is_rail = false;
+    bool smooth_normals = false;
+    bool perspective = false;
+    std::array<float, 3> flat_normal{0.0f, 1.0f, 0.0f};
+    std::array<float, 3> light_dir{0.348155f, 0.795783f, -0.497365f};
+    std::array<float, 3> view_dir{0.0f, 1.0f, 0.0f};
+};
+
 /// Fast RGBA software framebuffer with optional Z-buffer, vector primitives, bitmap text, and PNG I/O.
 class Canvas {
 public:
@@ -36,10 +69,16 @@ public:
     bool empty() const noexcept { return width_ <= 0 || height_ <= 0; }
     const std::vector<uint8_t>& pixels() const noexcept { return pixels_; }
     std::vector<uint8_t>& pixels() noexcept { return pixels_; }
+    const std::vector<float>& depth() const noexcept { return depth_; }
+    std::vector<float>& depth() noexcept { return depth_; }
 
     void clear(Rgba color);
     void enable_depth();
     void clear_depth();
+    void enable_inv_depth();
+    void clear_inv_depth();
+    bool is_inv_depth() const noexcept { return inv_depth_; }
+    float depth_at(int x, int y) const noexcept;
 
     void set_pixel(int x, int y, Rgba color) noexcept;
     void blend_pixel(int x, int y, Rgba color) noexcept;
@@ -48,6 +87,7 @@ public:
     void fill_rect(int x0, int y0, int x1, int y1, Rgba color);
     void draw_line(int x0, int y0, int x1, int y1, Rgba color, int thickness = 1);
     void fill_circle(int cx, int cy, int radius, Rgba color);
+    void draw_circle(int cx, int cy, int radius, Rgba color, int thickness = 1);
 
     /// Rasterizes a screen-space triangle `(x, y, z)` using Z-buffer test if enabled.
     void fill_triangle_z(
@@ -55,6 +95,20 @@ public:
         float x1, float y1, float z1,
         float x2, float y2, float z2,
         Rgba color);
+
+    /// Rasterizes a screen-space triangle `(x, y, inv_z)` using 1/z depth test (larger inv_z = closer).
+    void fill_triangle_inv_z(
+        float x0, float y0, float iz0,
+        float x1, float y1, float iz1,
+        float x2, float y2, float iz2,
+        Rgba color);
+
+    /// Rasterizes a lit/textured/specular triangle with either ortho `z` or perspective `1/z` depth.
+    void fill_triangle_lit(
+        const LitVertex& v0,
+        const LitVertex& v1,
+        const LitVertex& v2,
+        const TriangleShading& shading);
 
     /// Draws crisp 5x7 ASCII bitmap text at `(x, y)` scaled by `scale`.
     void draw_text(int x, int y, std::string_view text, Rgba color, int scale = 1);
@@ -68,6 +122,7 @@ public:
 private:
     int width_ = 0;
     int height_ = 0;
+    bool inv_depth_ = false;
     std::vector<uint8_t> pixels_;
     std::vector<float> depth_;
 };

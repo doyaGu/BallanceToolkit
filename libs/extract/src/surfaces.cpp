@@ -124,12 +124,74 @@ std::array<int64_t, 3> quant_pt(Vec3d p) {
     };
 }
 
+struct FaceKey {
+    std::string material;
+    std::array<float, 9> points{};
+    std::array<float, 6> uvs{};
+
+    bool operator==(const FaceKey& o) const noexcept = default;
+    bool operator<(const FaceKey& o) const noexcept {
+        if (material != o.material) return material < o.material;
+        if (points != o.points) return points < o.points;
+        return uvs < o.uvs;
+    }
+};
+
+std::string tri_material_name(const btk::core::PackedGeometry& packed, std::size_t t) {
+    if (t < packed.tri_material_id.size()) {
+        const uint32_t mid = packed.tri_material_id[t];
+        if (mid != 0) {
+            auto it = packed.material_names_by_id.find(mid);
+            if (it != packed.material_names_by_id.end()) return it->second;
+            if (t < packed.tri_material_slot.size()) {
+                return "material_" + std::to_string(packed.tri_material_slot[t]);
+            }
+        }
+    }
+    if (t < packed.tri_material_slot.size() && packed.tri_material_slot[t] != 0xFFFFFFFFu) {
+        auto it = packed.material_names_by_id.find(
+            t < packed.tri_material_id.size() ? packed.tri_material_id[t] : 0u);
+        if (it != packed.material_names_by_id.end()) return it->second;
+    }
+    return {};
+}
+
+std::map<FaceKey, int> face_multiset(const SceneObject& obj) {
+    std::map<FaceKey, int> counts;
+    const auto& pos = obj.packed.positions;
+    const auto& uvs = obj.packed.uvs;
+    const std::size_t nt = pos.size() / 9;
+    for (std::size_t t = 0; t < nt; ++t) {
+        FaceKey fk;
+        fk.material = tri_material_name(obj.packed, t);
+        for (std::size_t k = 0; k < 9; ++k) {
+            float v = pos[t * 9 + k];
+            fk.points[k] = (v == 0.0f) ? 0.0f : v;
+        }
+        if (t * 6 + 5 < uvs.size()) {
+            for (std::size_t k = 0; k < 6; ++k) {
+                float v = uvs[t * 6 + k];
+                fk.uvs[k] = (v == 0.0f) ? 0.0f : v;
+            }
+        }
+        counts[std::move(fk)]++;
+    }
+    return counts;
+}
+
 } // namespace
 
 SurfaceReport inspect_surfaces(
     const std::vector<SceneObject>& scene,
     yyjson_val* spec_obj,
     yyjson_val* props_arr) {
+    if (spec_obj && yyjson_is_null(spec_obj)) {
+        spec_obj = nullptr;
+    }
+    if (spec_obj && !yyjson_is_obj(spec_obj)) {
+        throw std::invalid_argument("surface_checks must be a JSON object or null");
+    }
+
     SurfaceReport rep;
     std::map<std::string, const SceneObject*> objects;
     std::set<std::string> duplicates;
@@ -143,6 +205,9 @@ SurfaceReport inspect_surfaces(
         rep.tolerance = btk::core::json_num(spec_obj, "tolerance").value_or(1e-4);
     }
     const double eps = rep.tolerance;
+    if (!(eps > 0.0 && eps <= 0.1)) {
+        throw std::invalid_argument("Joint tolerance must be positive and <= 0.1");
+    }
 
     // 1. Sweeps
     if (spec_obj && yyjson_is_obj(spec_obj)) {
@@ -278,10 +343,15 @@ SurfaceReport inspect_surfaces(
     // 3. Receivers
     std::vector<const SceneObject*> receivers;
     std::set<std::string> explicit_receivers;
-    if (spec_obj && yyjson_is_obj(spec_obj) && yyjson_obj_get(spec_obj, "receivers") != nullptr) {
+    if (spec_obj && yyjson_is_obj(spec_obj) && yyjson_obj_get(spec_obj, "receivers") != nullptr &&
+        !yyjson_is_null(yyjson_obj_get(spec_obj, "receivers"))) {
         for (const auto& name : parse_names(yyjson_obj_get(spec_obj, "receivers"))) {
+            auto it = objects.find(name);
+            if (it == objects.end()) {
+                throw std::invalid_argument("Unknown or ambiguous receiver '" + name + "'");
+            }
             explicit_receivers.insert(name);
-            if (auto it = objects.find(name); it != objects.end()) receivers.push_back(it->second);
+            receivers.push_back(it->second);
         }
     } else {
         for (const auto& obj : scene) {
@@ -332,28 +402,94 @@ SurfaceReport inspect_surfaces(
             }
         }
     }
+    std::map<std::string, yyjson_val*> required_layered;
+    if (props_arr && yyjson_is_arr(props_arr)) {
+        std::size_t pi = 0, pm = 0;
+        yyjson_val* pv = nullptr;
+        yyjson_arr_foreach(props_arr, pi, pm, pv) {
+            if (btk::core::json_str(pv, "shadow").value_or("") == "layered") {
+                if (auto pname = btk::core::json_str(pv, "name"); pname && !pname->empty()) {
+                    required_layered[std::string(*pname)] = pv;
+                }
+            }
+        }
+    }
+    std::set<std::string> layered_names;
+    for (const auto& [base, _] : views) layered_names.insert(base);
+    for (const auto& [base, _] : required_layered) layered_names.insert(base);
+
     rep.layered_objects = views.size();
-    for (const auto& [base, parts] : views) {
-        const auto* orig = objects.at(base);
+    for (const auto& base : layered_names) {
+        auto orig_it = objects.find(base);
+        auto vit = views.find(base);
+        const std::vector<const SceneObject*> empty_parts;
+        const auto& parts = (vit != views.end()) ? vit->second : empty_parts;
         bool any_shadow = false;
-        std::size_t part_tris = 0;
         for (const auto* part : parts) {
-            if (has_group(*part, "Shadow")) any_shadow = true;
+            if (has_group(*part, "Shadow")) {
+                any_shadow = true;
+                break;
+            }
+        }
+        if (orig_it == objects.end() || orig_it->second->visible || !any_shadow) {
+            rep.findings.push_back(SurfaceFinding{"missing_layered_views", "error", base, "no Shadow view layer"});
+            continue;
+        }
+        const auto* orig = orig_it->second;
+        auto expected = face_multiset(*orig);
+        std::map<FaceKey, int> actual;
+        for (const auto* part : parts) {
+            for (const auto& [fk, cnt] : face_multiset(*part)) {
+                actual[fk] += cnt;
+            }
+        }
+        if (expected != actual) {
+            rep.findings.push_back(SurfaceFinding{
+                "changed_surface", "error", base,
+                "layered views surface differs from original"});
+        } else {
+            rep.triangles_matched += orig->triangle_count();
+        }
+
+        auto req_it = required_layered.find(base);
+        std::optional<std::set<std::string>> shadow_mats;
+        if (req_it != required_layered.end()) {
+            if (yyjson_val* sm = yyjson_obj_get(req_it->second, "shadow_materials"); sm && yyjson_is_arr(sm)) {
+                shadow_mats.emplace();
+                std::size_t mi = 0, mm = 0;
+                yyjson_val* mv = nullptr;
+                yyjson_arr_foreach(sm, mi, mm, mv) {
+                    if (yyjson_is_str(mv)) {
+                        shadow_mats->emplace(yyjson_get_str(mv), yyjson_get_len(mv));
+                    }
+                }
+            }
+        }
+        for (const auto* part : parts) {
             if (!part->visible || has_group(*part, "Phys_Floors")) {
                 rep.findings.push_back(SurfaceFinding{
                     "invalid_display_layer", "error", part->name,
                     "layered view must be visible and not in Phys_Floors"});
             }
-            part_tris += part->triangle_count();
-        }
-        if (!any_shadow) {
-            rep.findings.push_back(SurfaceFinding{"missing_layered_views", "error", base, "no Shadow view layer"});
-        } else if (part_tris != orig->triangle_count()) {
-            rep.findings.push_back(SurfaceFinding{
-                "changed_surface", "error", base,
-                "layered views triangle count differs from original"});
-        } else {
-            rep.triangles_matched += part_tris;
+            if (req_it != required_layered.end()) {
+                const bool part_shadow = has_group(*part, "Shadow");
+                const auto& pos = part->packed.positions;
+                const std::size_t nt = pos.size() / 9;
+                for (std::size_t t = 0; t < nt; ++t) {
+                    const std::string mat = tri_material_name(part->packed, t);
+                    const bool mat_ok = !shadow_mats.has_value() || (!mat.empty() && shadow_mats->count(mat) > 0);
+                    const float* p = pos.data() + t * 9;
+                    const Vec3d a{p[0], p[1], p[2]}, b{p[3], p[4], p[5]}, c{p[6], p[7], p[8]};
+                    const bool upward = btk::core::v_cross(btk::core::v_sub(b, a), btk::core::v_sub(c, a)).y > 1e-10;
+                    const bool receives = mat_ok && upward;
+                    if (receives != part_shadow) {
+                        rep.findings.push_back(SurfaceFinding{
+                            "incorrect_receiver_layer", "error", part->name,
+                            "layered view triangle shadow receiver mismatch"});
+                        break;
+                    }
+                }
+            }
         }
     }
 
@@ -363,7 +499,9 @@ SurfaceReport inspect_surfaces(
         rep.solids = solids.size();
         for (const auto& name : solids) {
             auto oit = objects.find(name);
-            if (oit == objects.end()) continue;
+            if (oit == objects.end()) {
+                throw std::invalid_argument("Unknown or ambiguous solid '" + name + "'");
+            }
             const auto& pos = oit->second->packed.positions;
             const std::size_t nt = pos.size() / 9;
             using QPt = std::array<int64_t, 3>;

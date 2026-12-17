@@ -66,6 +66,17 @@ std::array<uint8_t, 7> glyph_for(char ch) noexcept {
         case ':': return {0x00, 0x0C, 0x0C, 0x00, 0x0C, 0x0C, 0x00};
         case '/': return {0x01, 0x02, 0x02, 0x04, 0x08, 0x08, 0x10};
         case '_': return {0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x1F};
+        case '%': return {0x18, 0x19, 0x02, 0x04, 0x08, 0x13, 0x03};
+        case '(': return {0x02, 0x04, 0x08, 0x08, 0x08, 0x04, 0x02};
+        case ')': return {0x08, 0x04, 0x02, 0x02, 0x02, 0x04, 0x08};
+        case ',': return {0x00, 0x00, 0x00, 0x00, 0x0C, 0x04, 0x08};
+        case ';': return {0x00, 0x0C, 0x0C, 0x00, 0x0C, 0x04, 0x08};
+        case '\'': return {0x04, 0x04, 0x08, 0x00, 0x00, 0x00, 0x00};
+        case '?': return {0x0E, 0x11, 0x01, 0x02, 0x04, 0x00, 0x04};
+        case '@': return {0x0E, 0x11, 0x17, 0x15, 0x17, 0x10, 0x0E};
+        case '|': return {0x04, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04};
+        case '=': return {0x00, 0x00, 0x1F, 0x00, 0x1F, 0x00, 0x00};
+        case '!': return {0x04, 0x04, 0x04, 0x04, 0x04, 0x00, 0x04};
         default:  return {0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00};
     }
 }
@@ -89,13 +100,39 @@ void Canvas::clear(Rgba color) {
 }
 
 void Canvas::enable_depth() {
+    inv_depth_ = false;
     depth_.assign(
         static_cast<std::size_t>(width_) * static_cast<std::size_t>(height_),
         std::numeric_limits<float>::infinity());
 }
 
 void Canvas::clear_depth() {
-    std::fill(depth_.begin(), depth_.end(), std::numeric_limits<float>::infinity());
+    std::fill(
+        depth_.begin(), depth_.end(),
+        inv_depth_ ? 0.0f : std::numeric_limits<float>::infinity());
+}
+
+void Canvas::enable_inv_depth() {
+    inv_depth_ = true;
+    depth_.assign(
+        static_cast<std::size_t>(width_) * static_cast<std::size_t>(height_),
+        0.0f);
+}
+
+void Canvas::clear_inv_depth() {
+    inv_depth_ = true;
+    if (depth_.size() != static_cast<std::size_t>(width_) * static_cast<std::size_t>(height_)) {
+        enable_inv_depth();
+        return;
+    }
+    std::fill(depth_.begin(), depth_.end(), 0.0f);
+}
+
+float Canvas::depth_at(int x, int y) const noexcept {
+    if (x < 0 || y < 0 || x >= width_ || y >= height_ || depth_.empty()) {
+        return inv_depth_ ? 0.0f : std::numeric_limits<float>::infinity();
+    }
+    return depth_[static_cast<std::size_t>(y) * static_cast<std::size_t>(width_) + static_cast<std::size_t>(x)];
 }
 
 void Canvas::set_pixel(int x, int y, Rgba color) noexcept {
@@ -173,6 +210,28 @@ void Canvas::fill_circle(int cx, int cy, int radius, Rgba color) {
     }
 }
 
+void Canvas::draw_circle(int cx, int cy, int radius, Rgba color, int thickness) {
+    if (radius < 0) return;
+    thickness = std::max(1, thickness);
+    const float r_out = static_cast<float>(radius) + 0.5f;
+    const float r_in = std::max(0.0f, static_cast<float>(radius) - static_cast<float>(thickness) + 0.5f);
+    const float r_out2 = r_out * r_out;
+    const float r_in2 = r_in * r_in;
+    const int pad = radius + 1;
+    const int y0 = std::max(0, cy - pad);
+    const int y1 = std::min(height_ - 1, cy + pad);
+    const int x0 = std::max(0, cx - pad);
+    const int x1 = std::min(width_ - 1, cx + pad);
+    for (int y = y0; y <= y1; ++y) {
+        const float dy = static_cast<float>(y - cy);
+        for (int x = x0; x <= x1; ++x) {
+            const float dx = static_cast<float>(x - cx);
+            const float d2 = dx * dx + dy * dy;
+            if (d2 <= r_out2 && d2 >= r_in2) blend_pixel(x, y, color);
+        }
+    }
+}
+
 void Canvas::fill_triangle_z(
     float x0, float y0, float z0,
     float x1, float y1, float z1,
@@ -225,6 +284,214 @@ void Canvas::fill_triangle_z(
     }
     (void)dy0;
     (void)dy1;
+}
+
+void Canvas::fill_triangle_inv_z(
+    float x0, float y0, float iz0,
+    float x1, float y1, float iz1,
+    float x2, float y2, float iz2,
+    Rgba color) {
+    const float denom = (y1 - y2) * (x0 - x2) + (x2 - x1) * (y0 - y2);
+    if (std::abs(denom) < 1e-6f) return;
+    const float inv_denom = 1.0f / denom;
+
+    const float f_min_x = std::floor(std::min({x0, x1, x2}));
+    const float f_max_x = std::ceil(std::max({x0, x1, x2}));
+    const float f_min_y = std::floor(std::min({y0, y1, y2}));
+    const float f_max_y = std::ceil(std::max({y0, y1, y2}));
+    if (!std::isfinite(f_min_x) || !std::isfinite(f_max_x) ||
+        !std::isfinite(f_min_y) || !std::isfinite(f_max_y)) {
+        return;
+    }
+    if (f_max_x < 0.0f || f_min_x > static_cast<float>(width_ - 1) ||
+        f_max_y < 0.0f || f_min_y > static_cast<float>(height_ - 1)) {
+        return;
+    }
+    const int min_x = static_cast<int>(std::clamp(f_min_x, 0.0f, static_cast<float>(width_ - 1)));
+    const int max_x = static_cast<int>(std::clamp(f_max_x, 0.0f, static_cast<float>(width_ - 1)));
+    const int min_y = static_cast<int>(std::clamp(f_min_y, 0.0f, static_cast<float>(height_ - 1)));
+    const int max_y = static_cast<int>(std::clamp(f_max_y, 0.0f, static_cast<float>(height_ - 1)));
+    const bool use_z = !depth_.empty();
+    const bool write_z = use_z && (color.a == 255);
+
+    const float dx0 = (y1 - y2) * inv_denom;
+    const float dx1 = (y2 - y0) * inv_denom;
+
+    for (int y = min_y; y <= max_y; ++y) {
+        const float py = static_cast<float>(y) + 0.5f;
+        const float px0 = static_cast<float>(min_x) + 0.5f;
+        float w0 = ((y1 - y2) * (px0 - x2) + (x2 - x1) * (py - y2)) * inv_denom;
+        float w1 = ((y2 - y0) * (px0 - x2) + (x0 - x2) * (py - y2)) * inv_denom;
+        for (int x = min_x; x <= max_x; ++x, w0 += dx0, w1 += dx1) {
+            const float w2 = 1.0f - w0 - w1;
+            if (w0 < -1e-4f || w1 < -1e-4f || w2 < -1e-4f) continue;
+            if (use_z) {
+                const float iz = w0 * iz0 + w1 * iz1 + w2 * iz2;
+                const std::size_t zi = static_cast<std::size_t>(y) * static_cast<std::size_t>(width_) + static_cast<std::size_t>(x);
+                if (iz <= depth_[zi]) continue;
+                if (write_z) depth_[zi] = iz;
+            }
+            blend_pixel(x, y, color);
+        }
+    }
+}
+
+void Canvas::fill_triangle_lit(
+    const LitVertex& v0,
+    const LitVertex& v1,
+    const LitVertex& v2,
+    const TriangleShading& shading) {
+    const float denom = (v1.y - v2.y) * (v0.x - v2.x) + (v2.x - v1.x) * (v0.y - v2.y);
+    if (std::abs(denom) < 1e-6f) return;
+    const float inv_denom = 1.0f / denom;
+
+    const float f_min_x = std::floor(std::min({v0.x, v1.x, v2.x}));
+    const float f_max_x = std::ceil(std::max({v0.x, v1.x, v2.x}));
+    const float f_min_y = std::floor(std::min({v0.y, v1.y, v2.y}));
+    const float f_max_y = std::ceil(std::max({v0.y, v1.y, v2.y}));
+    if (!std::isfinite(f_min_x) || !std::isfinite(f_max_x) ||
+        !std::isfinite(f_min_y) || !std::isfinite(f_max_y)) {
+        return;
+    }
+    if (f_max_x < 0.0f || f_min_x > static_cast<float>(width_ - 1) ||
+        f_max_y < 0.0f || f_min_y > static_cast<float>(height_ - 1)) {
+        return;
+    }
+    const int min_x = static_cast<int>(std::clamp(f_min_x, 0.0f, static_cast<float>(width_ - 1)));
+    const int max_x = static_cast<int>(std::clamp(f_max_x, 0.0f, static_cast<float>(width_ - 1)));
+    const int min_y = static_cast<int>(std::clamp(f_min_y, 0.0f, static_cast<float>(height_ - 1)));
+    const int max_y = static_cast<int>(std::clamp(f_max_y, 0.0f, static_cast<float>(height_ - 1)));
+
+    const bool use_z = !depth_.empty();
+    const bool write_z = use_z && (shading.base_color.a == 255);
+    const bool persp = shading.perspective;
+    const bool has_tex = !shading.is_rail && shading.texture.valid();
+
+    const float lx = shading.light_dir[0];
+    const float ly = shading.light_dir[1];
+    const float lz = shading.light_dir[2];
+
+    float hx = lx + shading.view_dir[0];
+    float hy = ly + shading.view_dir[1];
+    float hz = lz + shading.view_dir[2];
+    const float hlen = std::sqrt(hx * hx + hy * hy + hz * hz);
+    if (hlen > 1e-6f) {
+        hx /= hlen;
+        hy /= hlen;
+        hz /= hlen;
+    } else {
+        hx = 0.0f;
+        hy = 1.0f;
+        hz = 0.0f;
+    }
+
+    const float fnx = shading.flat_normal[0];
+    const float fny = shading.flat_normal[1];
+    const float fnz = shading.flat_normal[2];
+    const float flat_ndotl = std::abs(fnx * lx + fny * ly + fnz * lz);
+    const float flat_shade = (persp ? 0.50f : 0.55f) + (persp ? 0.50f : 0.45f) * flat_ndotl;
+
+    // Pre-divide attributes by z (= multiply by inv_z) when perspective is enabled.
+    const float iz0 = persp ? v0.z_or_inv_z : 1.0f;
+    const float iz1 = persp ? v1.z_or_inv_z : 1.0f;
+    const float iz2 = persp ? v2.z_or_inv_z : 1.0f;
+    const float u0 = v0.u * iz0, u1 = v1.u * iz1, u2 = v2.u * iz2;
+    const float vt0 = v0.v * iz0, vt1 = v1.v * iz1, vt2 = v2.v * iz2;
+    const float nx0 = v0.nx * iz0, nx1 = v1.nx * iz1, nx2 = v2.nx * iz2;
+    const float ny0 = v0.ny * iz0, ny1 = v1.ny * iz1, ny2 = v2.ny * iz2;
+    const float nz0 = v0.nz * iz0, nz1 = v1.nz * iz1, nz2 = v2.nz * iz2;
+
+    const float dx0 = (v1.y - v2.y) * inv_denom;
+    const float dx1 = (v2.y - v0.y) * inv_denom;
+
+    for (int y = min_y; y <= max_y; ++y) {
+        const float py = static_cast<float>(y) + 0.5f;
+        const float px0 = static_cast<float>(min_x) + 0.5f;
+        float w0 = ((v1.y - v2.y) * (px0 - v2.x) + (v2.x - v1.x) * (py - v2.y)) * inv_denom;
+        float w1 = ((v2.y - v0.y) * (px0 - v2.x) + (v0.x - v2.x) * (py - v2.y)) * inv_denom;
+        for (int x = min_x; x <= max_x; ++x, w0 += dx0, w1 += dx1) {
+            const float w2 = 1.0f - w0 - w1;
+            if (w0 < -1e-4f || w1 < -1e-4f || w2 < -1e-4f) continue;
+            const float dval = w0 * v0.z_or_inv_z + w1 * v1.z_or_inv_z + w2 * v2.z_or_inv_z;
+            const std::size_t zi = static_cast<std::size_t>(y) * static_cast<std::size_t>(width_) + static_cast<std::size_t>(x);
+            if (use_z) {
+                if (persp || inv_depth_) {
+                    if (dval <= depth_[zi]) continue;
+                } else {
+                    if (dval >= depth_[zi]) continue;
+                }
+            }
+
+            float inv_iz = 1.0f;
+            if (persp) {
+                if (dval <= 1e-9f) continue;
+                inv_iz = 1.0f / dval;
+            }
+
+            float nx = fnx, ny = fny, nz = fnz;
+            if (shading.smooth_normals) {
+                nx = (w0 * nx0 + w1 * nx1 + w2 * nx2) * inv_iz;
+                ny = (w0 * ny0 + w1 * ny1 + w2 * ny2) * inv_iz;
+                nz = (w0 * nz0 + w1 * nz1 + w2 * nz2) * inv_iz;
+                const float nlen = std::sqrt(nx * nx + ny * ny + nz * nz);
+                if (nlen > 1e-6f) {
+                    nx /= nlen;
+                    ny /= nlen;
+                    nz /= nlen;
+                } else {
+                    nx = fnx;
+                    ny = fny;
+                    nz = fnz;
+                }
+            }
+
+            float r = 0.0f, g = 0.0f, b = 0.0f;
+            if (shading.is_rail) {
+                const float ndotl = std::abs(nx * lx + ny * ly + nz * lz);
+                const float ndoth = std::abs(nx * hx + ny * hy + nz * hz);
+                const float diff = 0.45f + 0.55f * ndotl;
+                const float spec = 220.0f * std::pow(ndoth, 24.0f);
+                r = static_cast<float>(shading.base_color.r) * diff + spec;
+                g = static_cast<float>(shading.base_color.g) * diff + spec;
+                b = static_cast<float>(shading.base_color.b) * diff + spec;
+            } else {
+                const float shade = shading.smooth_normals
+                    ? ((persp ? 0.50f : 0.55f) + (persp ? 0.50f : 0.45f) * std::abs(nx * lx + ny * ly + nz * lz))
+                    : flat_shade;
+                float br = static_cast<float>(shading.base_color.r);
+                float bg = static_cast<float>(shading.base_color.g);
+                float bb = static_cast<float>(shading.base_color.b);
+                if (has_tex) {
+                    const float u = (w0 * u0 + w1 * u1 + w2 * u2) * inv_iz;
+                    const float v = (w0 * vt0 + w1 * vt1 + w2 * vt2) * inv_iz;
+                    const float uf = u - std::floor(u);
+                    const float vf = v - std::floor(v);
+                    int tx = static_cast<int>(uf * static_cast<float>(shading.texture.width)) % shading.texture.width;
+                    int ty = static_cast<int>(vf * static_cast<float>(shading.texture.height)) % shading.texture.height;
+                    if (tx < 0) tx += shading.texture.width;
+                    if (ty < 0) ty += shading.texture.height;
+                    const std::size_t tidx =
+                        (static_cast<std::size_t>(ty) * static_cast<std::size_t>(shading.texture.width) +
+                         static_cast<std::size_t>(tx)) *
+                        static_cast<std::size_t>(shading.texture.channels);
+                    br = static_cast<float>(shading.texture.pixels[tidx + 0]);
+                    bg = static_cast<float>(shading.texture.pixels[tidx + 1]);
+                    bb = static_cast<float>(shading.texture.pixels[tidx + 2]);
+                }
+                r = br * shade;
+                g = bg * shade;
+                b = bb * shade;
+            }
+
+            if (write_z) depth_[zi] = dval;
+            blend_pixel(x, y, Rgba{
+                static_cast<uint8_t>(std::clamp(r, 0.0f, 255.0f)),
+                static_cast<uint8_t>(std::clamp(g, 0.0f, 255.0f)),
+                static_cast<uint8_t>(std::clamp(b, 0.0f, 255.0f)),
+                shading.base_color.a,
+            });
+        }
+    }
 }
 
 void Canvas::draw_text(int x, int y, std::string_view text, Rgba color, int scale) {
