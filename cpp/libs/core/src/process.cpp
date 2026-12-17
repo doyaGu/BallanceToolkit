@@ -14,6 +14,8 @@
 #endif
 #include <windows.h>
 #include <psapi.h>
+#include <cwctype>
+#include <thread>
 #else
 #include <fcntl.h>
 #include <poll.h>
@@ -610,6 +612,44 @@ void close_win_handle(void*& h) noexcept {
     }
 }
 
+std::wstring build_win_env_block(const std::map<std::string, std::string>& overrides) {
+    if (overrides.empty()) return {};
+    auto upper_key = [](const std::wstring& s) {
+        std::wstring u = s;
+        for (auto& ch : u) ch = static_cast<wchar_t>(::towupper(ch));
+        return u;
+    };
+    // Case-insensitive map keyed by uppercase name, storing original name -> value.
+    std::map<std::wstring, std::pair<std::wstring, std::wstring>> env;
+    if (LPWCH raw = ::GetEnvironmentStringsW()) {
+        const wchar_t* p = raw;
+        while (*p != L'\0') {
+            std::wstring entry(p);
+            p += entry.size() + 1;
+            const auto eq = entry.find(L'=', 1);
+            if (eq != std::wstring::npos) {
+                std::wstring k = entry.substr(0, eq);
+                std::wstring v = entry.substr(eq + 1);
+                env[upper_key(k)] = {std::move(k), std::move(v)};
+            }
+        }
+        ::FreeEnvironmentStringsW(raw);
+    }
+    for (const auto& [k, v] : overrides) {
+        std::wstring wk = utf8_to_wide(k);
+        env[upper_key(wk)] = {wk, utf8_to_wide(v)};
+    }
+    std::wstring block;
+    for (const auto& [_, kv] : env) {
+        block += kv.first;
+        block.push_back(L'=');
+        block += kv.second;
+        block.push_back(L'\0');
+    }
+    block.push_back(L'\0');
+    return block;
+}
+
 } // namespace
 
 ProcessResult run_process(const std::vector<std::string>& argv, const ProcessOptions& opts) {
@@ -643,9 +683,12 @@ ProcessResult run_process(const std::vector<std::string>& argv, const ProcessOpt
     PROCESS_INFORMATION pi{};
     std::wstring cmd = build_win_cmdline(argv);
     std::wstring cwd_w = opts.cwd.has_value() ? opts.cwd->wstring() : std::wstring();
+    std::wstring env_block = build_win_env_block(opts.env_overrides);
+    DWORD flags = CREATE_NO_WINDOW | (env_block.empty() ? 0 : CREATE_UNICODE_ENVIRONMENT);
     BOOL ok = ::CreateProcessW(
-        nullptr, cmd.data(), nullptr, nullptr, TRUE, CREATE_NO_WINDOW,
-        nullptr, cwd_w.empty() ? nullptr : cwd_w.c_str(), &si, &pi);
+        nullptr, cmd.data(), nullptr, nullptr, TRUE, flags,
+        env_block.empty() ? nullptr : env_block.data(),
+        cwd_w.empty() ? nullptr : cwd_w.c_str(), &si, &pi);
     ::CloseHandle(in_r);
     ::CloseHandle(out_w);
     ::CloseHandle(err_w);
@@ -655,21 +698,36 @@ ProcessResult run_process(const std::vector<std::string>& argv, const ProcessOpt
     }
     ::CloseHandle(pi.hThread);
 
-    if (!opts.stdin_data.empty()) {
-        DWORD written = 0;
-        ::WriteFile(in_w, opts.stdin_data.data(), static_cast<DWORD>(opts.stdin_data.size()), &written, nullptr);
-    }
-    ::CloseHandle(in_w);
-
     ProcessResult res;
+    std::thread err_thread([&]() {
+        char ebuf[8192];
+        DWORD enread = 0;
+        while (::ReadFile(err_r, ebuf, sizeof(ebuf), &enread, nullptr) && enread > 0) {
+            res.stderr_text.append(ebuf, enread);
+        }
+    });
+    std::thread in_thread([&]() {
+        if (!opts.stdin_data.empty()) {
+            std::size_t off = 0;
+            while (off < opts.stdin_data.size()) {
+                DWORD written = 0;
+                DWORD chunk = static_cast<DWORD>(std::min<std::size_t>(opts.stdin_data.size() - off, 65536));
+                if (!::WriteFile(in_w, opts.stdin_data.data() + off, chunk, &written, nullptr) || written == 0) {
+                    break;
+                }
+                off += written;
+            }
+        }
+        ::CloseHandle(in_w);
+    });
+
     char buf[8192];
     DWORD nread = 0;
     while (::ReadFile(out_r, buf, sizeof(buf), &nread, nullptr) && nread > 0) {
         res.stdout_text.append(buf, nread);
     }
-    while (::ReadFile(err_r, buf, sizeof(buf), &nread, nullptr) && nread > 0) {
-        res.stderr_text.append(buf, nread);
-    }
+    in_thread.join();
+    err_thread.join();
     ::CloseHandle(out_r);
     ::CloseHandle(err_r);
 
@@ -756,9 +814,12 @@ PipeProcess PipeProcess::spawn(const std::vector<std::string>& argv, const Proce
     PROCESS_INFORMATION pi{};
     std::wstring cmd = build_win_cmdline(argv);
     std::wstring cwd_w = opts.cwd.has_value() ? opts.cwd->wstring() : std::wstring();
+    std::wstring env_block = build_win_env_block(opts.env_overrides);
+    DWORD flags = CREATE_NO_WINDOW | (env_block.empty() ? 0 : CREATE_UNICODE_ENVIRONMENT);
     BOOL ok = ::CreateProcessW(
-        nullptr, cmd.data(), nullptr, nullptr, TRUE, CREATE_NO_WINDOW,
-        nullptr, cwd_w.empty() ? nullptr : cwd_w.c_str(), &si, &pi);
+        nullptr, cmd.data(), nullptr, nullptr, TRUE, flags,
+        env_block.empty() ? nullptr : env_block.data(),
+        cwd_w.empty() ? nullptr : cwd_w.c_str(), &si, &pi);
     if (log != INVALID_HANDLE_VALUE) ::CloseHandle(log);
     ::CloseHandle(in_r);
     ::CloseHandle(out_w);

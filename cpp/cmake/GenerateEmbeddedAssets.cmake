@@ -30,11 +30,17 @@ foreach(_spec IN LISTS ASSET_SPECS)
     # Format hex pairs as 0xNN, bytes using regex (fast in CMake)
     string(REGEX REPLACE "([0-9a-f][0-9a-f])" "0x\\1," _bytes "${_hex}")
 
-    file(APPEND "${_out_tmp}"
-        "constexpr uint8_t kAsset_${_idx}[${_fsize}] = {\n"
-        "${_bytes}\n"
-        "};\n\n"
-    )
+    if(_fsize EQUAL 0)
+        file(APPEND "${_out_tmp}"
+            "constexpr uint8_t kAsset_${_idx}[1] = {0};\n\n"
+        )
+    else()
+        file(APPEND "${_out_tmp}"
+            "constexpr uint8_t kAsset_${_idx}[${_fsize}] = {\n"
+            "${_bytes}\n"
+            "};\n\n"
+        )
+    endif()
     string(APPEND _table_entries
         "    EmbeddedAsset{\"${_logical}\", kAsset_${_idx}, ${_fsize}},\n"
     )

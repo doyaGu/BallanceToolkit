@@ -13,6 +13,15 @@
 
 namespace btk::core {
 
+namespace detail {
+bool has_project_extras(const std::filesystem::path& folder);
+std::filesystem::path apply_project_extras(
+    const std::filesystem::path& folder,
+    const std::filesystem::path& raw_nmo,
+    const std::filesystem::path& stage_dir,
+    const Nmo& nmo);
+} // namespace detail
+
 namespace {
 
 constexpr std::array<uint32_t, 64> kSha256K = {
@@ -316,7 +325,21 @@ void record_project_build(
     for (const auto& w : warnings) yyjson_mut_arr_add_strcpy(doc.get(), warr, w.c_str());
     yyjson_mut_obj_add_val(doc.get(), root, "warnings", warr);
     auto* tools = yyjson_mut_obj_add_obj(doc.get(), root, "tools");
-    for (const auto* name : {"data/level_materials.json", "data/resource_catalog.json", "data/motion_catalog.json"}) {
+    for (const auto* name : {
+             "specs/game_rules.json",
+             "specs/gltf_rules.json",
+             "specs/mechanism_rules.json",
+             "specs/physics_calibration.json",
+             "specs/piece_catalog.json",
+             "specs/plan_archetypes.json",
+             "specs/room_catalog.json",
+             "specs/script_rules.json",
+             "data/base_ballance_bb_manifest.json",
+             "data/level_materials.json",
+             "data/mechanism_parameters.json",
+             "data/motion_catalog.json",
+             "data/resource_catalog.json",
+         }) {
         if (auto asset = load_asset_text(name))
             yyjson_mut_obj_add_strcpy(doc.get(), tools, name, sha256_text(*asset).c_str());
     }
@@ -464,22 +487,56 @@ PackReleaseResult pack_project_release(
     } cleanup{stage_dir};
 
     const auto staged = stage_dir / "packed.nmo";
-    std::vector<std::string> args = {
-        "patch", "apply",
-        "--project", (folder / "manifest.json").string(),
-        "--compress", std::to_string(opts.compress),
-    };
-    if (opts.optimize) {
-        args.push_back("--optimize");
-        args.push_back("--keep-unique-groups");
-        args.push_back("Shadow");
-        args.push_back("--collider-groups");
-        args.push_back("DepthTestCubes");
+    const bool has_extras = detail::has_project_extras(folder);
+    std::filesystem::path final_staged = staged;
+    if (has_extras) {
+        const auto raw = stage_dir / "raw.nmo";
+        (void)nmo.run({
+            "patch", "apply",
+            "--project", (folder / "manifest.json").string(),
+            "--compress", "0",
+            "--fast-save",
+            "-o", raw.string(),
+        });
+        const auto built = detail::apply_project_extras(folder, raw, stage_dir, nmo);
+        if (opts.compress > 0 || opts.optimize) {
+            std::vector<std::string> cargs = {
+                "convert", "copy",
+                "--compress", std::to_string(opts.compress),
+                "--validate",
+            };
+            if (opts.optimize) {
+                cargs.push_back("--optimize");
+                cargs.push_back("--keep-unique-groups");
+                cargs.push_back("Shadow");
+                cargs.push_back("--collider-groups");
+                cargs.push_back("DepthTestCubes");
+            }
+            cargs.push_back("-o");
+            cargs.push_back(staged.string());
+            cargs.push_back(built.string());
+            (void)nmo.run(cargs);
+        } else {
+            final_staged = built;
+        }
+    } else {
+        std::vector<std::string> args = {
+            "patch", "apply",
+            "--project", (folder / "manifest.json").string(),
+            "--compress", std::to_string(opts.compress),
+        };
+        if (opts.optimize) {
+            args.push_back("--optimize");
+            args.push_back("--keep-unique-groups");
+            args.push_back("Shadow");
+            args.push_back("--collider-groups");
+            args.push_back("DepthTestCubes");
+        }
+        args.push_back("-o");
+        args.push_back(staged.string());
+        (void)nmo.run(args);
     }
-    args.push_back("-o");
-    args.push_back(staged.string());
-    (void)nmo.run(args);
-    (void)nmo.run({"validate", "all", staged.string()});
+    (void)nmo.run({"validate", "all", final_staged.string()});
 
     PackReleaseResult res;
     res.output = output;
@@ -489,7 +546,7 @@ PackReleaseResult pack_project_release(
     res.checked = static_cast<bool>(opts.checker);
 
     if (opts.checker) {
-        auto sum = opts.checker(staged, nmo);
+        auto sum = opts.checker(final_staged, nmo);
         res.errors = sum.errors;
         res.warnings = sum.warnings;
         res.notes = sum.notes;
@@ -509,13 +566,13 @@ PackReleaseResult pack_project_release(
         }
     }
 
-    res.nmo_sha256 = sha256_file(staged);
+    res.nmo_sha256 = sha256_file(final_staged);
     std::error_code ren_ec;
-    std::filesystem::rename(staged, output, ren_ec);
+    std::filesystem::rename(final_staged, output, ren_ec);
     if (ren_ec) {
         std::error_code rm_ec;
         std::filesystem::remove(output, rm_ec);
-        std::filesystem::rename(staged, output);
+        std::filesystem::rename(final_staged, output);
     }
     res.size_bytes = static_cast<std::size_t>(std::filesystem::file_size(output));
     return res;

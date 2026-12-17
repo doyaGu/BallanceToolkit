@@ -103,7 +103,10 @@ JsonDoc Nmo::run_json(const std::vector<std::string>& args) const {
 
 std::vector<NmoObjectSummary> Nmo::object_list(const std::filesystem::path& path) const {
     if (auto bridge = native_bridge()) {
-        return bridge->object_list(path);
+        try {
+            return bridge->object_list(path);
+        } catch (const NativeNmoError&) {
+        }
     }
     auto doc = run_json({"object", "list", path.string()});
     std::vector<NmoObjectSummary> out;
@@ -126,7 +129,10 @@ std::vector<NmoObjectSummary> Nmo::object_list(const std::filesystem::path& path
 
 std::vector<JsonDoc> Nmo::objects(const std::filesystem::path& path, std::string_view class_name) const {
     if (auto bridge = native_bridge()) {
-        return bridge->export_class_json(path, class_name, true);
+        try {
+            return bridge->export_class_json(path, class_name, true);
+        } catch (const NativeNmoError&) {
+        }
     }
     auto doc = run_json({"object", "export", "--class", std::string(class_name), path.string()});
     std::vector<JsonDoc> out;
@@ -150,7 +156,10 @@ std::vector<JsonDoc> Nmo::objects(const std::filesystem::path& path, std::string
 
 std::map<std::string, std::vector<NmoObjectSummary>> Nmo::groups(const std::filesystem::path& path) const {
     if (auto bridge = native_bridge()) {
-        return bridge->groups(path);
+        try {
+            return bridge->groups(path);
+        } catch (const NativeNmoError&) {
+        }
     }
     std::map<std::string, std::vector<NmoObjectSummary>> out;
     auto doc = run_json({"group", "list", path.string()});
@@ -190,7 +199,11 @@ std::optional<NativeSceneGeometry> Nmo::extract_scene_geometry(
     if (!bridge || !bridge->has_scene_extract()) {
         return std::nullopt;
     }
-    return bridge->extract_scene_geometry(path, flags);
+    try {
+        return bridge->extract_scene_geometry(path, flags);
+    } catch (const NativeNmoError&) {
+        return std::nullopt;
+    }
 }
 
 } // namespace btk::core

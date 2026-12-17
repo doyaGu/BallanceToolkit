@@ -416,7 +416,8 @@ void LibNmoBridge::invalidate(const std::optional<std::filesystem::path>& path) 
     }
     std::error_code ec;
     auto resolved = std::filesystem::weakly_canonical(*path, ec);
-    const std::string key = (ec ? *path : resolved).string();
+    const auto u8_key = (ec ? *path : resolved).u8string();
+    const std::string key(reinterpret_cast<const char*>(u8_key.data()), u8_key.size());
     if (auto it = impl_->index.find(key); it != impl_->index.end()) {
         if (it->second->handle) impl_->fn.nmo_document_release(it->second->handle);
         impl_->lru.erase(it->second);

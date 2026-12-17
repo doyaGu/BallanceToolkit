@@ -10,6 +10,7 @@ add_library(btk_core ${BTK_LIB_TYPE}
     src/path.cpp
     src/process.cpp
     src/project.cpp
+    src/project_extras.cpp
     src/registry.cpp
     src/shadow.cpp
     "${BTK_EMBEDDED_GENERATED_CPP}"
