@@ -47,7 +47,7 @@ a fresh clone does not include a map-specific suite. After building your local
 route into `out/level`, set `BALLANCE` and `NMO` to absolute paths and run:
 
 ```sh
-ballance verify scenarios \
+btk verify scenarios \
   out/level .local/ballance/scenarios.json \
   --out out/scenarios --game "$BALLANCE" --nmo "$NMO"
 ```
@@ -121,12 +121,12 @@ these files and the suite report. Exit 0 means all selected cases passed;
 Check a retained report before relying on it:
 
 ```sh
-ballance check evidence out/scenarios
+btk check evidence out/scenarios
 ```
 
 Keep the suite, raw traces, reports and evidence sidecars local. The same boundary
 applies to authored tolerance and shortcut specifications used by
-`ballance verify tolerance` and `ballance verify shortcuts`. Their runners
+`btk verify tolerance` and `btk verify shortcuts`. Their runners
 remain tracked; concrete approaches and recorded outcomes belong to the map.
 
 These are bounded authored-input tests. They do not enumerate shortcuts,

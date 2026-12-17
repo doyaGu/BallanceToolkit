@@ -7,7 +7,7 @@ CMAKE_ARGS ?=
 
 build:
 	cmake -S . -B "$(BTK_BUILD_DIR)" -DCMAKE_BUILD_TYPE=Release $(CMAKE_ARGS)
-	cmake --build "$(BTK_BUILD_DIR)" --target ballance --parallel
+	cmake --build "$(BTK_BUILD_DIR)" --target btk --parallel
 
 native: build
 

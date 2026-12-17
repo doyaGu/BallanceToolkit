@@ -33,7 +33,7 @@ FetchContent_Declare(
     GIT_TAG        f58f558c120e9b32c217290b80bad1a0729fbb2c
 )
 
-# 4) cpp-httplib (MIT) — header-only HTTP server for `ballance dev` live 3D preview
+# 4) cpp-httplib (MIT) — header-only HTTP server for `btk dev` live 3D preview
 FetchContent_Declare(
     httplib
     GIT_REPOSITORY https://github.com/yhirose/cpp-httplib.git

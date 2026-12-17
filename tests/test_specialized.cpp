@@ -26,7 +26,7 @@ std::filesystem::path make_temp_dir(std::string_view tag) {
 
 btk::core::ProcessResult run_cli(const std::vector<std::string>& args) {
     std::vector<std::string> argv;
-    argv.emplace_back(BTK_BALLANCE_BIN);
+    argv.emplace_back(BTK_BIN);
     for (const auto& a : args) argv.push_back(a);
     btk::core::ProcessOptions opts;
     return btk::core::run_process(argv, opts);
@@ -219,7 +219,7 @@ TEST_CASE("CLI specialized subcommands: distinct help pages and view sheet execu
         auto h = run_cli(args);
         REQUIRE(h.exit_code == 0);
         REQUIRE(h.stdout_text.find("Options") != std::string::npos);
-        REQUIRE(h.stdout_text.find(std::string("ballance ") + args[1]) != std::string::npos);
+        REQUIRE(h.stdout_text.find(std::string("btk ") + args[1]) != std::string::npos);
     }
 
     auto tmp = make_temp_dir("spec_cli");

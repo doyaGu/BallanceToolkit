@@ -43,7 +43,7 @@ explains local test discovery, archives and the optional workspace commit guard.
 - The element meshes, exported once from the original levels:
 
 ```sh
-ballance extract elements --game <GAME_ROOT> -o <elements> --nmo <path-to-nmo>
+btk extract elements --game <GAME_ROOT> -o <elements> --nmo <path-to-nmo>
 ```
 
   These are one mesh of each marker and element kind, the `SkyLayer` plane,
@@ -59,14 +59,14 @@ ballance extract elements --game <GAME_ROOT> -o <elements> --nmo <path-to-nmo>
 ## From a Route to a Level
 
 ```sh
-ballance build <route.json> -o <out> --elements <elements>
-ballance pack <out> -o <out>/Level_01.NMO
-ballance check <out>/Level_01.NMO
-ballance verify <out> --play 12000 --game <GAME_ROOT>
-ballance play <out>
+btk build <route.json> -o <out> --elements <elements>
+btk pack <out> -o <out>/Level_01.NMO
+btk check <out>/Level_01.NMO
+btk verify <out> --play 12000 --game <GAME_ROOT>
+btk play <out>
 ```
 
-`ballance build` lays the route out and writes into `<out>`:
+`btk build` lays the route out and writes into `<out>`:
 
 | File | Contents |
 |------|----------|
@@ -118,8 +118,8 @@ level; see [per-instance physics](ballance-native-resources.md#per-instance-plac
 
 A route is JSON: the start's place and heading, then the track sector by
 sector, each a list of pieces laid end to end. Native floors use a 2.5-unit
-grid; free-form paths and polygons can leave it. Run `ballance pieces` (or
-`ballance pieces <name>`) to inspect every piece and option with
+grid; free-form paths and polygons can leave it. Run `btk pieces` (or
+`btk pieces <name>`) to inspect every piece and option with
 its measurements; in short:
 
 - **Floors:** narrow and wide roads, coming down or climbing, with railings
@@ -193,7 +193,7 @@ The warnings are for levels that build but play wrong:
 
 ## Verifying a Level
 
-`ballance verify SOURCE` checks the floors of a built folder or a
+`btk verify SOURCE` checks the floors of a built folder or a
 level file (`libs/verify/`): walls left open at their ends,
 holes in floor tops, and tops of two objects lying on one another. Findings
 can reflect original geometry: the cradle's pocket is a hole, and Level_01
@@ -248,7 +248,7 @@ of the same ball from the upper departure to the lower disc and height layer.
 Action contracts can require a sustained native hinge angle or fan-driven
 ball rise. Reward checks measure proximity, not changes to the score.
 
-Use `ballance verify scenarios` for bounded correct-play, blocked-condition
+Use `btk verify scenarios` for bounded correct-play, blocked-condition
 and death-recovery cases. It has its own per-case traces and verdicts; a
 successful full-route run does not substitute for these checks. The
 [scenario reference](ballance-gameplay-scenarios.md) describes the suite
@@ -274,7 +274,7 @@ artifact to its recorded inputs, generator sources, CLI and available native
 resource dependencies. Check whether a saved result still applies:
 
 ```sh
-ballance check evidence <out>
+btk check evidence <out>
 ```
 
 This command returns 0 for `current`, 1 for `stale` and 2 for `unavailable`.
@@ -314,9 +314,9 @@ autopilot plays it as the verifier does; with `--self`, you roll the ball
 with the arrow keys:
 
 ```sh
-ballance play <out>
-ballance play <out> --self
-ballance play <out> --sector 3
+btk play <out>
+btk play <out> --self
+btk play <out> --sector 3
 ```
 
 The level plays as level 1, in the test base, until the window is closed;
@@ -328,7 +328,7 @@ its bend). `--mute` turns the sound off.
 To inspect a finish approach manually, stop steering before the balloon:
 
 ```sh
-ballance play <out> --sector 3 --approach
+btk play <out> --sector 3 --approach
 ```
 
 Underneath it is `nmo behavior run --window --delta 16.667 --write <dir>
@@ -366,24 +366,24 @@ describes loading, sector setup and isolated contact probes.
 
 ## Drawing a Level
 
-`ballance view` draws a level, built or original, from above, the
+`btk view` draws a level, built or original, from above, the
 sides, the corners or any angle. It names
 every mechanism, element and marker with its sector, and draws the route's
 points and a ball's `steer.csv` on top:
 
 ```sh
-ballance view <out> --trace <out>/steer.csv --views top,iso \
+btk view <out> --trace <out>/steer.csv --views top,iso \
     --around P_Modul_37_01:35 -o view.png
 ```
 
 ## Solving a Level
 
-Use `ballance tas solve` or `ballance tas seek` to auto-solve a custom or retail level
+Use `btk tas solve` or `btk tas seek` to auto-solve a custom or retail level
 and verify the result via independent replay:
 
 ```sh
-ballance tas solve <level-file> --workers 8 --route-out verified.json --nmo <path-to-nmo>
-ballance tas seek 1 --mode sr --work out/tas --nmo <path-to-nmo>
+btk tas solve <level-file> --workers 8 --route-out verified.json --nmo <path-to-nmo>
+btk tas seek 1 --mode sr --work out/tas --nmo <path-to-nmo>
 ```
 
 ## The Data
@@ -394,13 +394,13 @@ These five files are the tracked exceptions in `data/`:
 |------|----------|
 | `resource_catalog.json`, `motion_catalog.json` | Native resource descriptions and measured motion recipes |
 | `mechanism_parameters.json` | Allowed per-kind native physics parameters, defaults, ranges and parameter IDs |
-| `level_materials.json` | The originals' 48 shared materials, as manifest materials (`ballance extract materials`) |
+| `level_materials.json` | The originals' 48 shared materials, as manifest materials (`btk extract materials`) |
 | `base_ballance_bb_manifest.json` | For rebuilding `base.cmo` ([ballance-base-bb-rewrite.md](ballance-base-bb-rewrite.md)) |
 
 ## Libraries
 
 The toolchain is organized into 11 C++20 libraries in `libs/` (enforced by
-`cmake/RunLayerAudit.cmake`) and the `ballance` CLI in `apps/ballance/`:
+`cmake/RunLayerAudit.cmake`) and the `btk` CLI in `apps/btk/`:
 
 | Layer | Contents |
 |-------|----------|
@@ -415,7 +415,7 @@ The toolchain is organized into 11 C++20 libraries in `libs/` (enforced by
 | `plan` | Deterministic 3D spatial route planner (`level_graph.json` -> `route.json`) and return-road planner |
 | `autoplay` | Navigation graphs, checkpoint-pooled simulation, search, solver and multi-scale beam refinement |
 | `verify` | Geometry, shadow, 4-way camera occlusion, fuzzing, scenarios, shortcuts, tolerance and native motion probes |
-| `apps/ballance` | Single-binary `ballance` CLI with grouped commands, structured help, and shell completions |
+| `apps/btk` | Single-binary `btk` CLI with grouped commands, structured help, and shell completions |
 
 ## Not Covered Yet
 

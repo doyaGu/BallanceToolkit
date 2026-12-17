@@ -1,6 +1,6 @@
 # Making a Ballance Map
 
-This guide walks through making a level with the `ballance` command: setting
+This guide walks through making a level with the `btk` command: setting
 up, building a first level piece by piece, reading what the tools tell you,
 and getting the level into the game. Every command and output below comes
 from a real run.
@@ -13,13 +13,13 @@ For the details behind it, see [the level builder](ballance-level-builder.md)
 
 You need Python 3.11 or newer, a libnmo build (its `nmo` command), and a copy
 of Ballance. The toolkit takes the game's meshes and textures from your copy;
-it never changes your game files unless you run `ballance install`.
+it never changes your game files unless you run `btk install`.
 
 ```sh
 pip install -e .                                   # in this repository
-ballance config set nmo /path/to/libnmo-build/cli/nmo
-ballance config set game /path/to/Ballance
-ballance doctor --fix
+btk config set nmo /path/to/libnmo-build/cli/nmo
+btk config set game /path/to/Ballance
+btk doctor --fix
 ```
 
 `doctor` checks each part and says what is missing and how to fix it. With
@@ -30,14 +30,14 @@ To watch a level in a window or play it yourself, the libnmo build needs
 `-DNMO_VIEWER=ON`. Everything else works without it.
 
 Tab completion saves remembering 40 commands and their options:
-`ballance completion` says how to turn it on for zsh, bash or PowerShell.
+`btk completion` says how to turn it on for zsh, bash or PowerShell.
 
 ## Your first level
 
 ```sh
-ballance new first-level
+btk new first-level
 cd first-level
-ballance dev --try
+btk dev --try
 ```
 
 `new` writes three things: `route.json`, the level itself; `pipeline.json`,
@@ -76,11 +76,11 @@ stopped. Each sector but the last ends in a checkpoint, and the last ends at
 the balloon; the builder puts those in for you. To add a checkpoint, start a
 new sector.
 
-`ballance pieces` lists every piece, and `ballance pieces NAME` explains one
+`btk pieces` lists every piece, and `btk pieces NAME` explains one
 with its fields and an example you can paste:
 
 ```
-$ ballance pieces area
+$ btk pieces area
 Area (area, floors)
   A square or oblong floor, entered at one side's middle and left straight on or from a side. Areas hold fans, branches and blocks.
   fields:
@@ -92,7 +92,7 @@ Area (area, floors)
     {"area": [25, 25], "exit": "left", "railings": true, "elements": [{"kind": "P_Extra_Point", "at": [12.5, 5]}]},
 ```
 
-`ballance pieces --gallery pieces/ --open` builds every example and puts them
+`btk pieces --gallery pieces/ --open` builds every example and puts them
 on one page, each with a picture and a 3D view.
 
 ### Step 1: an area, a turn and a slope
@@ -226,7 +226,7 @@ The views it worried about are in `build/camera_pov/`.
 
 ### What the trial says
 
-`ballance try` plays the last build through without a window (`dev --try`
+`btk try` plays the last build through without a window (`dev --try`
 does it after every build). It prints the time to each checkpoint and to the
 balloon, then each place something went wrong, with the nearest piece:
 
@@ -234,7 +234,7 @@ balloon, then each place something went wrong, with the nearest piece:
 - **stood still N s**: the ball made no progress. About 2 seconds on a ball
   changer is normal. Minutes at a mechanism mean the ball cannot get past it,
   usually because it is the wrong ball. When the run ends this way, it says
-  `did not finish` and `ballance try` exits with 1.
+  `did not finish` and `btk try` exits with 1.
 - **passed X by**: a reward the line the ball takes misses.
 
 `--sector N` starts at a later sector, which is quicker when you are working
@@ -285,17 +285,17 @@ A group of pieces you lay more than once can go in `definitions` at the top of
 ## Trying it in the game
 
 ```sh
-ballance play build/project --sector 2              # watch the autopilot, from sector 2
-ballance play build/project --self                  # play it yourself
-ballance dev --play                                 # a window after every build
-ballance install build/first-level.nmo
+btk play build/project --sector 2              # watch the autopilot, from sector 2
+btk play build/project --self                  # play it yourself
+btk dev --play                                 # a window after every build
+btk install build/first-level.nmo
 ```
 
 `build/project` is the built level's folder that `dev` writes. `install`
 copies the packed level into the game's `ModLoader/Maps` folder, so it needs
-Ballance Mod Loader installed. `ballance install build/first-level.nmo --slot 3` replaces the
+Ballance Mod Loader installed. `btk install build/first-level.nmo --slot 3` replaces the
 game's third level instead, after saving the original beside it as
-`Level_03.NMO.orig`; `ballance install --restore 3` puts the original back.
+`Level_03.NMO.orig`; `btk install --restore 3` puts the original back.
 While an original is replaced, the toolkit will not extract meshes again from
 your game, since it takes them from the originals.
 
@@ -305,7 +305,7 @@ These commands take an original's number, a `.nmo` file or a project folder,
 and need no project:
 
 ```
-$ ballance info build/first-level.nmo
+$ btk info build/first-level.nmo
 first-level.nmo  (68 KB, 191 objects, 22 groups)
   2 sectors, 1 checkpoint
   sector  1: extra point
@@ -320,10 +320,10 @@ never brings them in), checkpoint counts that do not fit the sectors, and
 textures that name files the game lacks.
 
 ```sh
-ballance compare old.nmo build/first-level.nmo     # what changed, object by object
-ballance textures 3 --export pngs/                  # every texture as a PNG
-ballance textures LEVEL --set Floor_Side=me.png -o out.nmo
-ballance edit LEVEL -o out.nmo --move P_Box_01=10,0,4 --sector P_Box_01=2
+btk compare old.nmo build/first-level.nmo     # what changed, object by object
+btk textures 3 --export pngs/                  # every texture as a PNG
+btk textures LEVEL --set Floor_Side=me.png -o out.nmo
+btk edit LEVEL -o out.nmo --move P_Box_01=10,0,4 --sector P_Box_01=2
 ```
 
 `compare` lists objects added, removed, renamed, moved or moved between

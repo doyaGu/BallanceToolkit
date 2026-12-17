@@ -45,7 +45,7 @@ add_subdirectory(libs/plan)
 add_subdirectory(libs/autoplay)
 add_subdirectory(libs/verify)
 
-add_subdirectory(apps/ballance)
+add_subdirectory(apps/btk)
 add_subdirectory(apps/bench_autoplay)
 
 if(BTK_BUILD_TESTS)

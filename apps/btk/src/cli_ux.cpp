@@ -204,12 +204,12 @@ void print_error(std::string_view message, std::string_view hint) {
 
 void print_root_help(const std::vector<CommandSpec>& commands) {
     const Style st(false);
-    std::cout << st.bold("ballance") << " " << st.dim(btk::core::kToolkitVersion)
+    std::cout << st.bold("btk") << " " << st.dim(btk::core::kToolkitVersion)
               << " — Ballance level toolchain\n\n"
               << st.heading("Usage") << "\n"
-              << "  ballance <command> [subcommand] [options]\n"
-              << "  ballance help <command> [subcommand]\n"
-              << "  ballance --version\n\n";
+              << "  btk <command> [subcommand] [options]\n"
+              << "  btk help <command> [subcommand]\n"
+              << "  btk --version\n\n";
 
     std::size_t max_w = 0;
     for (const auto& c : commands) max_w = std::max(max_w, c.name.size());
@@ -237,7 +237,7 @@ void print_root_help(const std::vector<CommandSpec>& commands) {
         }
         std::cout << "\n";
     }
-    std::cout << st.dim("Run 'ballance <command> --help' for subcommands, options, and examples.") << "\n";
+    std::cout << st.dim("Run 'btk <command> --help' for subcommands, options, and examples.") << "\n";
 }
 
 void print_command_help(const CommandSpec& cmd, std::string_view full_name) {
@@ -331,41 +331,41 @@ std::optional<std::string> suggest_closest(
 
 std::optional<std::string> find_retired_hint(std::string_view cmd_name) {
     static const std::unordered_map<std::string_view, std::string_view> kHints = {
-        {"init",                 "'init' was merged into 'new' — run 'ballance new <dir>'"},
-        {"summary",              "'summary' was merged into 'info' — run 'ballance info <level> --geometry'"},
-        {"analyze",              "'analyze' was merged into 'info' — run 'ballance info <level> --full'"},
-        {"connect",              "'connect' moved to 'plan return' — run 'ballance plan return <route.json> ...'"},
-        {"preview",              "'preview' moved to 'view preview' — run 'ballance view preview <level> -o <dir>'"},
-        {"export-scene",         "'export-scene' moved to 'view glb' — run 'ballance view glb <level> -o <out.glb>'"},
-        {"trace",                "'trace' moved to 'view trace' — run 'ballance view trace <steer.csv>'"},
-        {"audit",                "'audit' moved to 'check audit' — run 'ballance check audit <source>'"},
-        {"progression",          "'progression' moved to 'check progression' — run 'ballance check progression <file>'"},
-        {"camera",               "'camera' moved to 'check camera' — run 'ballance check camera <level>'"},
-        {"check-evidence",       "'check-evidence' moved to 'check evidence' — run 'ballance check evidence [dir]'"},
-        {"shadow-check",         "'shadow-check' moved to 'verify shadow' — run 'ballance verify shadow <level>'"},
-        {"fuzz",                 "'fuzz' moved to 'verify fuzz' — run 'ballance verify fuzz <level>'"},
-        {"verify-scenarios",     "'verify-scenarios' moved to 'verify scenarios' — run 'ballance verify scenarios ...'"},
-        {"verify-shortcuts",     "'verify-shortcuts' moved to 'verify shortcuts' — run 'ballance verify shortcuts ...'"},
-        {"verify-tolerance",     "'verify-tolerance' moved to 'verify tolerance' — run 'ballance verify tolerance ...'"},
-        {"verify-native-motion", "'verify-native-motion' moved to 'verify motion' — run 'ballance verify motion ...'"},
-        {"verify-pool-search",   "'verify-pool-search' moved to 'verify pool' — run 'ballance verify pool ...'"},
-        {"client",               "'client' moved to 'verify client' — run 'ballance verify client <level>'"},
-        {"elements",             "'elements' moved to 'extract elements' — run 'ballance extract elements ...'"},
-        {"materials",            "'materials' moved to 'extract materials' — run 'ballance extract materials <level>'"},
-        {"resources",            "'resources' moved to 'extract resources' — run 'ballance extract resources ...'"},
-        {"motion-catalog",       "'motion-catalog' moved to 'extract motions' — run 'ballance extract motions ...'"},
-        {"schema",               "'schema' moved to 'meta schema' — run 'ballance meta schema'"},
-        {"catalog",              "'catalog' moved to 'meta catalog' — run 'ballance meta catalog'"},
-        {"assets",               "'assets' moved to 'meta assets' — run 'ballance meta assets'"},
-        {"--list-assets",        "'--list-assets' moved to 'meta assets' — run 'ballance meta assets'"},
-        {"solve",                "'solve' moved to 'tas solve' — run 'ballance tas solve <level>'"},
-        {"seek",                 "'seek' moved to 'tas seek' — run 'ballance tas seek <level>'"},
-        {"refine",               "'refine' moved to 'tas refine' — run 'ballance tas refine <level> --route <file>'"},
-        {"records",              "'records' moved to 'tas records' — run 'ballance tas records'"},
+        {"init",                 "'init' was merged into 'new' — run 'btk new <dir>'"},
+        {"summary",              "'summary' was merged into 'info' — run 'btk info <level> --geometry'"},
+        {"analyze",              "'analyze' was merged into 'info' — run 'btk info <level> --full'"},
+        {"connect",              "'connect' moved to 'plan return' — run 'btk plan return <route.json> ...'"},
+        {"preview",              "'preview' moved to 'view preview' — run 'btk view preview <level> -o <dir>'"},
+        {"export-scene",         "'export-scene' moved to 'view glb' — run 'btk view glb <level> -o <out.glb>'"},
+        {"trace",                "'trace' moved to 'view trace' — run 'btk view trace <steer.csv>'"},
+        {"audit",                "'audit' moved to 'check audit' — run 'btk check audit <source>'"},
+        {"progression",          "'progression' moved to 'check progression' — run 'btk check progression <file>'"},
+        {"camera",               "'camera' moved to 'check camera' — run 'btk check camera <level>'"},
+        {"check-evidence",       "'check-evidence' moved to 'check evidence' — run 'btk check evidence [dir]'"},
+        {"shadow-check",         "'shadow-check' moved to 'verify shadow' — run 'btk verify shadow <level>'"},
+        {"fuzz",                 "'fuzz' moved to 'verify fuzz' — run 'btk verify fuzz <level>'"},
+        {"verify-scenarios",     "'verify-scenarios' moved to 'verify scenarios' — run 'btk verify scenarios ...'"},
+        {"verify-shortcuts",     "'verify-shortcuts' moved to 'verify shortcuts' — run 'btk verify shortcuts ...'"},
+        {"verify-tolerance",     "'verify-tolerance' moved to 'verify tolerance' — run 'btk verify tolerance ...'"},
+        {"verify-native-motion", "'verify-native-motion' moved to 'verify motion' — run 'btk verify motion ...'"},
+        {"verify-pool-search",   "'verify-pool-search' moved to 'verify pool' — run 'btk verify pool ...'"},
+        {"client",               "'client' moved to 'verify client' — run 'btk verify client <level>'"},
+        {"elements",             "'elements' moved to 'extract elements' — run 'btk extract elements ...'"},
+        {"materials",            "'materials' moved to 'extract materials' — run 'btk extract materials <level>'"},
+        {"resources",            "'resources' moved to 'extract resources' — run 'btk extract resources ...'"},
+        {"motion-catalog",       "'motion-catalog' moved to 'extract motions' — run 'btk extract motions ...'"},
+        {"schema",               "'schema' moved to 'meta schema' — run 'btk meta schema'"},
+        {"catalog",              "'catalog' moved to 'meta catalog' — run 'btk meta catalog'"},
+        {"assets",               "'assets' moved to 'meta assets' — run 'btk meta assets'"},
+        {"--list-assets",        "'--list-assets' moved to 'meta assets' — run 'btk meta assets'"},
+        {"solve",                "'solve' moved to 'tas solve' — run 'btk tas solve <level>'"},
+        {"seek",                 "'seek' moved to 'tas seek' — run 'btk tas seek <level>'"},
+        {"refine",               "'refine' moved to 'tas refine' — run 'btk tas refine <level> --route <file>'"},
+        {"records",              "'records' moved to 'tas records' — run 'btk tas records'"},
         {"history",              "'history' was retired (external zip/unzip snapshot tool removed)"},
-        {"learn",                "'learn' was retired — use 'ballance tas solve' or 'ballance tas seek'"},
-        {"explore",              "'explore' was retired — use 'ballance tas solve' or 'ballance tas seek'"},
-        {"autopilot",            "'autopilot' was retired — use 'ballance try' or 'ballance tas solve'"},
+        {"learn",                "'learn' was retired — use 'btk tas solve' or 'btk tas seek'"},
+        {"explore",              "'explore' was retired — use 'btk tas solve' or 'btk tas seek'"},
+        {"autopilot",            "'autopilot' was retired — use 'btk try' or 'btk tas solve'"},
     };
     if (auto it = kHints.find(cmd_name); it != kHints.end()) {
         return std::string(it->second);
@@ -381,7 +381,7 @@ int dispatch_cli(const std::vector<CommandSpec>& commands, const std::vector<std
 
     const std::string_view first = tokens[0];
     if (first == "--version" || first == "-V") {
-        std::cout << "ballance " << btk::core::kToolkitVersion << "\n";
+        std::cout << "btk " << btk::core::kToolkitVersion << "\n";
         return 0;
     }
     if (first == "--help" || first == "-h") {
@@ -403,7 +403,7 @@ int dispatch_cli(const std::vector<CommandSpec>& commands, const std::vector<std
             for (const auto& c : commands) names.push_back(c.name);
             auto sug = suggest_closest(tokens[1], names);
             print_error("unknown command '" + tokens[1] + "'",
-                        sug ? ("did you mean '" + *sug + "'?") : "run 'ballance --help' for all commands.");
+                        sug ? ("did you mean '" + *sug + "'?") : "run 'btk --help' for all commands.");
             return 2;
         }
         if (tokens.size() >= 3 && !cmd->subcommands.empty()) {
@@ -412,14 +412,14 @@ int dispatch_cli(const std::vector<CommandSpec>& commands, const std::vector<std
                 std::vector<std::string> snames;
                 for (const auto& s : cmd->subcommands) snames.push_back(s.name);
                 auto sug = suggest_closest(tokens[2], snames);
-                print_error("unknown subcommand '" + tokens[2] + "' for 'ballance " + cmd->name + "'",
-                            sug ? ("did you mean '" + *sug + "'?") : ("run 'ballance " + cmd->name + " --help'"));
+                print_error("unknown subcommand '" + tokens[2] + "' for 'btk " + cmd->name + "'",
+                            sug ? ("did you mean '" + *sug + "'?") : ("run 'btk " + cmd->name + " --help'"));
                 return 2;
             }
-            print_command_help(*sub, "ballance " + cmd->name + " " + sub->name);
+            print_command_help(*sub, "btk " + cmd->name + " " + sub->name);
             return 0;
         }
-        print_command_help(*cmd, "ballance " + cmd->name);
+        print_command_help(*cmd, "btk " + cmd->name);
         return 0;
     }
 
@@ -433,8 +433,8 @@ int dispatch_cli(const std::vector<CommandSpec>& commands, const std::vector<std
         for (const auto& c : commands) names.push_back(c.name);
         auto sug = suggest_closest(first, names);
         std::string hint = sug
-            ? ("did you mean '" + *sug + "'? Run 'ballance --help' for all commands.")
-            : "run 'ballance --help' for available commands.";
+            ? ("did you mean '" + *sug + "'? Run 'btk --help' for all commands.")
+            : "run 'btk --help' for available commands.";
         print_error("unknown command '" + std::string(first) + "'", hint);
         return 2;
     }
@@ -445,27 +445,27 @@ int dispatch_cli(const std::vector<CommandSpec>& commands, const std::vector<std
     if (!cmd->subcommands.empty()) {
         if (rest.empty()) {
             if (!cmd->handler) {
-                print_command_help(*cmd, "ballance " + cmd->name);
+                print_command_help(*cmd, "btk " + cmd->name);
                 return 0;
             }
         } else {
             const std::string& maybe_sub = rest[0];
             if (maybe_sub == "-h" || maybe_sub == "--help") {
-                print_command_help(*cmd, "ballance " + cmd->name);
+                print_command_help(*cmd, "btk " + cmd->name);
                 return 0;
             }
             if (const CommandSpec* sub = find_command(cmd->subcommands, maybe_sub)) {
                 std::vector<std::string> sub_rest(rest.begin() + 1, rest.end());
-                return validate_and_run(*sub, "ballance " + cmd->name + " " + sub->name, sub_rest);
+                return validate_and_run(*sub, "btk " + cmd->name + " " + sub->name, sub_rest);
             }
             std::vector<std::string> snames;
             for (const auto& s : cmd->subcommands) snames.push_back(s.name);
             const auto sug = suggest_closest(maybe_sub, snames);
             if (!cmd->handler) {
                 std::string hint = sug
-                    ? ("did you mean '" + *sug + "'? Run 'ballance " + cmd->name + " --help'.")
-                    : ("run 'ballance " + cmd->name + " --help' to list subcommands.");
-                print_error("unknown subcommand '" + maybe_sub + "' for 'ballance " + cmd->name + "'", hint);
+                    ? ("did you mean '" + *sug + "'? Run 'btk " + cmd->name + " --help'.")
+                    : ("run 'btk " + cmd->name + " --help' to list subcommands.");
+                print_error("unknown subcommand '" + maybe_sub + "' for 'btk " + cmd->name + "'", hint);
                 return 2;
             }
             // For dual-mode commands (default <level> + subcommands), catch obvious subcommand typos
@@ -477,14 +477,14 @@ int dispatch_cli(const std::vector<CommandSpec>& commands, const std::vector<std
             if (sug.has_value() && !maybe_sub.starts_with('-') && !is_num &&
                 !std::filesystem::exists(std::filesystem::path(maybe_sub))) {
                 print_error(
-                    "unknown subcommand '" + maybe_sub + "' for 'ballance " + cmd->name + "'",
-                    "did you mean '" + *sug + "'? Run 'ballance " + cmd->name + " --help' for usage.");
+                    "unknown subcommand '" + maybe_sub + "' for 'btk " + cmd->name + "'",
+                    "did you mean '" + *sug + "'? Run 'btk " + cmd->name + " --help' for usage.");
                 return 2;
             }
         }
     }
 
-    return validate_and_run(*cmd, "ballance " + cmd->name, rest);
+    return validate_and_run(*cmd, "btk " + cmd->name, rest);
 }
 
 std::string generate_completion_script(
@@ -492,8 +492,8 @@ std::string generate_completion_script(
     const std::vector<CommandSpec>& commands) {
     std::ostringstream out;
     if (shell == "zsh") {
-        out << "#compdef ballance\n"
-            << "_ballance() {\n"
+        out << "#compdef btk\n"
+            << "_btk() {\n"
             << "  local -a commands\n"
             << "  commands=(\n";
         for (const auto& c : commands) {
@@ -558,12 +558,12 @@ std::string generate_completion_script(
         }
         out << "  esac\n"
             << "}\n"
-            << "compdef _ballance ballance\n";
+            << "compdef _btk btk\n";
         return out.str();
     }
 
     if (shell == "bash") {
-        out << "_ballance_complete() {\n"
+        out << "_btk_complete() {\n"
             << "  local cur cmd sub\n"
             << "  cur=\"${COMP_WORDS[COMP_CWORD]}\"\n"
             << "  if [[ ${COMP_CWORD} -eq 1 ]]; then\n"
@@ -616,21 +616,21 @@ std::string generate_completion_script(
         }
         out << "  esac\n"
             << "}\n"
-            << "complete -o default -F _ballance_complete ballance\n";
+            << "complete -o default -F _btk_complete btk\n";
         return out.str();
     }
 
     if (shell == "fish") {
         for (const auto& c : commands) {
-            out << "complete -c ballance -n '__fish_use_subcommand' -a '" << c.name
+            out << "complete -c btk -n '__fish_use_subcommand' -a '" << c.name
                 << "' -d '" << esc_single_fish(c.summary) << "'\n";
             for (const auto& sc : c.subcommands) {
-                out << "complete -c ballance -n '__fish_seen_subcommand_from " << c.name
+                out << "complete -c btk -n '__fish_seen_subcommand_from " << c.name
                     << "' -a '" << sc.name << "' -d '" << esc_single_fish(sc.summary) << "'\n";
             }
             for (const auto& o : c.options) {
                 if (o.hidden || !o.long_name.starts_with("--")) continue;
-                out << "complete -c ballance -n '__fish_seen_subcommand_from " << c.name
+                out << "complete -c btk -n '__fish_seen_subcommand_from " << c.name
                     << "' -l '" << o.long_name.substr(2) << "'";
                 if (o.short_name.size() == 2 && o.short_name[0] == '-') {
                     out << " -s '" << o.short_name[1] << "'";
@@ -642,7 +642,7 @@ std::string generate_completion_script(
     }
 
     if (shell == "powershell" || shell == "pwsh") {
-        out << "Register-ArgumentCompleter -Native -CommandName ballance -ScriptBlock {\n"
+        out << "Register-ArgumentCompleter -Native -CommandName btk -ScriptBlock {\n"
             << "  param($wordToComplete, $commandAst, $cursorPosition)\n"
             << "  $tokens = $commandAst.CommandElements | ForEach-Object { $_.Extent.Text }\n"
             << "  $top = @(\n";
@@ -687,13 +687,13 @@ void print_completion_guide() {
     const Style st(false);
     std::cout << st.bold("Shell completion setup") << "\n\n"
               << st.heading("zsh") << " (~/.zshrc)\n"
-              << "  eval \"$(ballance completion zsh)\"\n\n"
+              << "  eval \"$(btk completion zsh)\"\n\n"
               << st.heading("bash") << " (~/.bashrc)\n"
-              << "  eval \"$(ballance completion bash)\"\n\n"
-              << st.heading("fish") << " (~/.config/fish/completions/ballance.fish)\n"
-              << "  ballance completion fish > ~/.config/fish/completions/ballance.fish\n\n"
+              << "  eval \"$(btk completion bash)\"\n\n"
+              << st.heading("fish") << " (~/.config/fish/completions/btk.fish)\n"
+              << "  btk completion fish > ~/.config/fish/completions/btk.fish\n\n"
               << st.heading("powershell") << " ($PROFILE)\n"
-              << "  ballance completion powershell | Out-String | Invoke-Expression\n";
+              << "  btk completion powershell | Out-String | Invoke-Expression\n";
 }
 
 } // namespace btk::cli

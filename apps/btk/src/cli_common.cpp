@@ -209,7 +209,7 @@ std::filesystem::path require_game(const ParsedArgs& args, std::string_view comm
     if (auto g = resolve_game(args); g.has_value()) return *g;
     throw CliError(
         std::string(command_name) + " requires the Ballance game directory",
-        "run 'ballance config set game /path/to/Ballance' or pass --game <DIR>",
+        "run 'btk config set game /path/to/Ballance' or pass --game <DIR>",
         2);
 }
 
@@ -249,7 +249,7 @@ ResolvedLevel resolve_level(
             if (!game.has_value()) {
                 throw CliError(
                     "official level number " + std::to_string(num) + " requires the Ballance game directory",
-                    "run 'ballance config set game /path/to/Ballance' or pass --game <DIR>",
+                    "run 'btk config set game /path/to/Ballance' or pass --game <DIR>",
                     2);
             }
             std::ostringstream oss;

@@ -41,7 +41,7 @@ separate contacts even when they belong to the same route element.
 
 ## Static verification
 
-For a built folder with a route snapshot, `ballance verify` adds a
+For a built folder with a route snapshot, `btk verify` adds a
 `clearance` check. It compares continuous radius-2 sphere sweeps with the
 actual world triangles in `Phys_Floors`, `Phys_FloorStopper` and
 `Phys_FloorRails`. A penetration greater than 0.05 units is reported. Mesh
@@ -125,9 +125,9 @@ After building your own route into `out/level`, run a fresh native check with
 `BALLANCE` and `NMO` set to absolute paths:
 
 ```sh
-ballance verify out/level \
+btk verify out/level \
   --play 24000 --game "$BALLANCE" --nmo "$NMO"
-ballance check evidence out/level
+btk check evidence out/level
 ```
 
 Choose a frame budget that covers the intended run. Without `--play`, static

@@ -25,7 +25,7 @@ std::filesystem::path make_temp_dir(std::string_view tag) {
 btk::core::ProcessResult run_cli(const std::vector<std::string>& args) {
     std::vector<std::string> argv;
     argv.reserve(args.size() + 1);
-    argv.emplace_back(BTK_BALLANCE_BIN);
+    argv.emplace_back(BTK_BIN);
     for (const auto& a : args) argv.push_back(a);
     btk::core::ProcessOptions opts;
     return btk::core::run_process(argv, opts);
@@ -36,7 +36,7 @@ btk::core::ProcessResult run_cli(const std::vector<std::string>& args) {
 TEST_CASE("Phase 7 CLI version, grouped help, DX hints, meta, config, completion", "[phase7][cli]") {
     auto ver = run_cli({"--version"});
     REQUIRE(ver.exit_code == 0);
-    REQUIRE(ver.stdout_text.find("ballance ") != std::string::npos);
+    REQUIRE(ver.stdout_text.find("btk ") != std::string::npos);
 
     auto help = run_cli({"--help"});
     REQUIRE(help.exit_code == 0);
@@ -67,7 +67,7 @@ TEST_CASE("Phase 7 CLI version, grouped help, DX hints, meta, config, completion
     // DX: retired/relocated commands produce clear migration hints
     auto old_init = run_cli({"init", "demo"});
     REQUIRE(old_init.exit_code == 2);
-    REQUIRE(old_init.stderr_text.find("ballance new") != std::string::npos);
+    REQUIRE(old_init.stderr_text.find("btk new") != std::string::npos);
 
     auto old_hist = run_cli({"history", "."});
     REQUIRE(old_hist.exit_code == 2);
@@ -109,19 +109,19 @@ TEST_CASE("Phase 7 CLI version, grouped help, DX hints, meta, config, completion
     // Completions: guide + zsh, bash, fish, powershell
     auto comp_guide = run_cli({"completion"});
     REQUIRE(comp_guide.exit_code == 0);
-    REQUIRE(comp_guide.stdout_text.find("ballance completion zsh") != std::string::npos);
+    REQUIRE(comp_guide.stdout_text.find("btk completion zsh") != std::string::npos);
 
     auto zsh = run_cli({"completion", "zsh"});
     REQUIRE(zsh.exit_code == 0);
-    REQUIRE(zsh.stdout_text.find("#compdef ballance") != std::string::npos);
+    REQUIRE(zsh.stdout_text.find("#compdef btk") != std::string::npos);
 
     auto bash = run_cli({"completion", "bash"});
     REQUIRE(bash.exit_code == 0);
-    REQUIRE(bash.stdout_text.find("_ballance_complete") != std::string::npos);
+    REQUIRE(bash.stdout_text.find("_btk_complete") != std::string::npos);
 
     auto fish = run_cli({"completion", "fish"});
     REQUIRE(fish.exit_code == 0);
-    REQUIRE(fish.stdout_text.find("complete -c ballance") != std::string::npos);
+    REQUIRE(fish.stdout_text.find("complete -c btk") != std::string::npos);
 
     auto pwsh = run_cli({"completion", "powershell"});
     REQUIRE(pwsh.exit_code == 0);

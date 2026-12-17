@@ -31,9 +31,9 @@ jobs:
         run: |
           cmake --install "$RUNNER_TEMP/build" --config Release --prefix "$RUNNER_TEMP/install" --component cli
           cd "$RUNNER_TEMP"
-          ./install/bin/ballance --version
-          ./install/bin/ballance new demo --template route
-          ./install/bin/ballance build demo/route.json -o built
+          ./install/bin/btk --version
+          ./install/bin/btk new demo --template route
+          ./install/bin/btk build demo/route.json -o built
           test -s built/manifest.json
 
   asan:

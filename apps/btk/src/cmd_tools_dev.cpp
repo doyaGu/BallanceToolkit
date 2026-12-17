@@ -253,7 +253,7 @@ int cmd_doctor(const std::vector<std::string>& raw) {
         yyjson_mut_obj_add_uint(doc.get(), root, "embedded_assets", btk::core::embedded_assets().size());
         std::cout << doc.dump(true) << "\n";
     } else {
-        std::cout << "ballance " << btk::core::kToolkitVersion << "\n";
+        std::cout << "btk " << btk::core::kToolkitVersion << "\n";
         std::cout << "  status: " << status << "\n  elements: " << elements.string() << (element_ok?" [OK]":" [MISSING]") << "\n";
         for (const auto& action : fixed) std::cout << "  " << action << "\n";
         std::cout << "  nmo CLI:       " << nmo.executable() << (cli_ok ? " [OK]" : " [MISSING]") << "\n";
@@ -588,7 +588,7 @@ int cmd_dev(const std::vector<std::string>& raw) {
         if (port <= 0 || !svr.bind_to_port(host,port)) actual = svr.bind_to_any_port(host);
         if (actual<1) throw std::runtime_error("cannot bind preview server");
         auto url = "http://"+host+":"+std::to_string(actual)+"/";
-        std::cout << "ballance dev listening at " << url << " (Ctrl+C to stop)" << std::endl;
+        std::cout << "btk dev listening at " << url << " (Ctrl+C to stop)" << std::endl;
         if (args.has_flag("--open")) open_page(url);
         if (!g_stop_dev.load() && !svr.listen_after_bind()) throw std::runtime_error("preview server stopped");
     }

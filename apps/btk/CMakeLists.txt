@@ -1,4 +1,4 @@
-add_executable(ballance
+add_executable(btk
     src/main.cpp
     src/cli_common.cpp
     src/cli_ux.cpp
@@ -16,7 +16,7 @@ add_executable(ballance
     src/cmd_tools_dev.cpp
 )
 
-target_link_libraries(ballance
+target_link_libraries(btk
     PRIVATE
         btk_build_options
         btk::view
@@ -26,4 +26,4 @@ target_link_libraries(ballance
         httplib::httplib
 )
 
-install(TARGETS ballance RUNTIME DESTINATION bin COMPONENT cli)
+install(TARGETS btk RUNTIME DESTINATION bin COMPONENT cli)

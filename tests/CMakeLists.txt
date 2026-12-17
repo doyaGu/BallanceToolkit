@@ -12,10 +12,10 @@ add_executable(btk_tests
     test_specialized.cpp
 )
 
-add_dependencies(btk_tests ballance)
+add_dependencies(btk_tests btk)
 target_compile_definitions(btk_tests
     PRIVATE
-        BTK_BALLANCE_BIN="$<TARGET_FILE:ballance>"
+        BTK_BIN="$<TARGET_FILE:btk>"
 )
 
 target_link_libraries(btk_tests

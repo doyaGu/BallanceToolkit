@@ -14,14 +14,14 @@ Balloon owns the finite departure corridor. Compatibility constants in
 List the available placement entries or inspect a complete description:
 
 ```sh
-ballance extract resources
-ballance extract resources --json
+btk extract resources
+btk extract resources --json
 ```
 
 Refresh extracted retail element meshes from a local game installation:
 
 ```sh
-ballance extract elements --game <GAME_ROOT> \
+btk extract elements --game <GAME_ROOT> \
   -o <ELEMENTS_DIR> --nmo <path-to-nmo>
 ```
 
@@ -224,7 +224,7 @@ SHA-256 hashes, without including native meshes. Refresh it with the local
 installation and the current CLI:
 
 ```sh
-ballance extract motions \
+btk extract motions \
   --game <GAME_ROOT> --nmo <path-to-nmo> --json
 ```
 
@@ -302,7 +302,7 @@ level and a separate generated harness. It leaves the installed levels and
 native mechanism graphs unchanged:
 
 ```sh
-ballance verify motion \
+btk verify motion \
   --game "$BALLANCE" --nmo "$NMO" --out out/native-motion-seven
 ```
 

@@ -73,7 +73,7 @@ of `PS_FourFlames` and `PC_TwoFlames` hold no mesh: the game draws the start's
 flame pillars and the checkpoints with the level object's own mesh, so these
 two need the game's meshes, not a box.
 
-`ballance extract elements --game <GAME_ROOT> -o <dir>` exports one
+`btk extract elements --game <GAME_ROOT> -o <dir>` exports one
 mesh of each kind from the original levels, and the `SkyLayer` plane, as
 `<Kind>.obj`. The meshes are the game's, so they come from a local
 installation; nothing of them is kept with libnmo.
@@ -87,7 +87,7 @@ Where a road meets them, the rim has a gap, 2.6 wide at the start and 1.74 at
 a checkpoint. Level_01's start and first checkpoint have no such gap for a
 floor road (its checkpoint meets rails), but Level_03's do: its start opens
 on its +X side 7.39 from the marker, and its first checkpoint on both X sides
-4.92 from it. `ballance extract elements` cuts these two out of Level_03's
+4.92 from it. `btk extract elements` cuts these two out of Level_03's
 floors and writes them around the marker, as `Floor_Start.obj` and
 `Floor_Checkpoint.obj`. In Level_03 the floors are unturned, the road runs
 along +X, the start is turned -90 degrees (its X axis along +Z) and the
@@ -284,7 +284,7 @@ it:
 road under the sacks (`strip()`) and a narrow road of any length off the
 grid, where a piece lands between grid lines (`channel()`);
 `Floors::hole()` leaves a fan housing's cells out of an area.
-`ballance extract elements` cuts the floors the modules stand on out of the
+`btk extract elements` cuts the floors the modules stand on out of the
 originals, in the modules' own frames: the fan's housing as
 `Floor_Modul_18.obj`, the drawbridge's blocks and stopper as
 `Floor_Modul_25.obj` and `Floor_Stopper_25.obj` (Level_03), the switch's as
@@ -312,7 +312,7 @@ poles, each a copy of the same meshes, moved (measured on all 13 levels):
 - Level_01, Level_02, Level_04 and Level_13 stand three pairs of striped
   poles (`Stick_Top`, `Stick_Bottom`) by the balloon.
 
-`ballance extract elements` cuts one pillar, one tower and one pole out of
+`btk extract elements` cuts one pillar, one tower and one pole out of
 Level_01 as `Pillar.obj`, `Tower.obj` and `Stick.obj`.
 
 ## Writing a Level with libnmo
@@ -358,7 +358,7 @@ The original levels share one set of 48 materials, named like
 written by
 
 ```sh
-ballance extract materials 1 --game <GAME_ROOT> --json
+btk extract materials 1 --game <GAME_ROOT> --json
 ```
 
 Root `materials` are shared: each becomes one CKMaterial with its own name.
@@ -388,7 +388,7 @@ nmo patch apply --project manifest.json -o Level_01.NMO
 The generated file also holds a CKScene and an object named after the
 document. They made no difference in the engine runs.
 
-`ballance build` writes such a manifest from
+`btk build` writes such a manifest from
 a route, the track as the ball rolls it, following the rules in this
 document. [ballance-level-builder.md](ballance-level-builder.md) describes
 it and the tools around it: routes, checks, playing a level through and
@@ -397,7 +397,7 @@ watching it.
 ## Checking a Level
 
 ```sh
-ballance check [--json] Level_01.NMO
+btk check [--json] Level_01.NMO
 ```
 
 reads a level with the nmo CLI and reports what this document's rules say:

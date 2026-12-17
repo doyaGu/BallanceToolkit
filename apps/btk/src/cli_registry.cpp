@@ -57,7 +57,7 @@ std::vector<CommandSpec> build_command_tree() {
     cmds.push_back(CommandSpec{
         "new", CommandGroup::Authoring,
         "Create a starter route, graph, or room level project",
-        "ballance new [dir] [options]",
+        "btk new [dir] [options]",
         {
             val("--template", "KIND", "Starter template: route, graph, or room", "", "route"),
             val("--name", "NAME", "Project and level name"),
@@ -66,9 +66,9 @@ std::vector<CommandSpec> build_command_tree() {
             opt_json(),
         },
         {
-            "ballance new my-level",
-            "ballance new . --template room",
-            "ballance new demo --template graph --name DemoGraph",
+            "btk new my-level",
+            "btk new . --template room",
+            "btk new demo --template graph --name DemoGraph",
         },
         {}, cmd_new,
     });
@@ -76,7 +76,7 @@ std::vector<CommandSpec> build_command_tree() {
     cmds.push_back(CommandSpec{
         "build", CommandGroup::Authoring,
         "Compile route.json into a Virtools level project folder",
-        "ballance build <route.json> -o <out_dir> [options]",
+        "btk build <route.json> -o <out_dir> [options]",
         {
             opt_out("Output project directory", "DIR"),
             val("--name", "NAME", "Override level name"),
@@ -89,8 +89,8 @@ std::vector<CommandSpec> build_command_tree() {
             opt_nmo(), opt_game(), opt_json(),
         },
         {
-            "ballance build route.json -o build/project",
-            "ballance build route.json -o build/project --incremental --pack build/level.nmo",
+            "btk build route.json -o build/project",
+            "btk build route.json -o build/project --incremental --pack build/level.nmo",
         },
         {}, cmd_build,
     });
@@ -98,7 +98,7 @@ std::vector<CommandSpec> build_command_tree() {
     cmds.push_back(CommandSpec{
         "pack", CommandGroup::Authoring,
         "Pack a built project directory into a validated release .nmo",
-        "ballance pack <project_dir> -o <out.nmo> [options]",
+        "btk pack <project_dir> -o <out.nmo> [options]",
         {
             opt_out("Output .nmo file", "FILE"),
             val("--compress", "N", "NMO compression level (0-9)", "", "9"),
@@ -109,7 +109,7 @@ std::vector<CommandSpec> build_command_tree() {
             opt_nmo(), opt_json(),
         },
         {
-            "ballance pack build/project -o build/my-level.nmo",
+            "btk pack build/project -o build/my-level.nmo",
         },
         {}, cmd_pack,
     });
@@ -117,21 +117,21 @@ std::vector<CommandSpec> build_command_tree() {
     cmds.push_back(CommandSpec{
         "plan", CommandGroup::Authoring,
         "Compile level_graph.json into route.json (or plan return roads)",
-        "ballance plan <level_graph.json> [options]\n  ballance plan return <route.json> --from A --to B --id EDGE [options]",
+        "btk plan <level_graph.json> [options]\n  btk plan return <route.json> --from A --to B --id EDGE [options]",
         {
             opt_out("Output route.json path", "FILE"),
             val("--max-expansions", "N", "Maximum 3D A* corridor expansions"),
             opt_json(),
         },
         {
-            "ballance plan level_graph.json -o route.json",
-            "ballance plan return route.json --from hub_a --to hub_b --id ret_1",
+            "btk plan level_graph.json -o route.json",
+            "btk plan return route.json --from hub_a --to hub_b --id ret_1",
         },
         {
             CommandSpec{
                 "return", CommandGroup::Authoring,
                 "Plan a collision-free return road between named areas across sectors",
-                "ballance plan return <route.json> --from A --to B --id EDGE [options]",
+                "btk plan return <route.json> --from A --to B --id EDGE [options]",
                 {
                     val("--from", "AREA", "Starting named area"),
                     val("--to", "AREA", "Destination named area"),
@@ -142,7 +142,7 @@ std::vector<CommandSpec> build_command_tree() {
                     opt_out("Write updated route JSON to file", "FILE"),
                     opt_json(),
                 },
-                {"ballance plan return route.json --from plaza --to start_pad --id loop_1 -o out.json"},
+                {"btk plan return route.json --from plaza --to start_pad --id loop_1 -o out.json"},
                 {}, cmd_connect,
             },
         },
@@ -152,16 +152,16 @@ std::vector<CommandSpec> build_command_tree() {
     cmds.push_back(CommandSpec{
         "pipeline", CommandGroup::Authoring,
         "Run a declarative pipeline.json (plan -> build -> pack -> verify -> preview)",
-        "ballance pipeline [dir|pipeline.json] [options]",
+        "btk pipeline [dir|pipeline.json] [options]",
         {opt_nmo(), opt_game(), opt_json()},
-        {"ballance pipeline .", "ballance pipeline my-level --json"},
+        {"btk pipeline .", "btk pipeline my-level --json"},
         {}, cmd_pipeline,
     });
 
     cmds.push_back(CommandSpec{
         "dev", CommandGroup::Authoring,
         "Watch project files, auto-rebuild, and serve live 3D web preview",
-        "ballance dev [dir|route.json|level.nmo] [options]",
+        "btk dev [dir|route.json|level.nmo] [options]",
         {
             val("--host", "ADDR", "HTTP bind address", "", "127.0.0.1"),
             val("--port", "PORT", "HTTP server port", "", "8765"),
@@ -173,28 +173,28 @@ std::vector<CommandSpec> build_command_tree() {
             val("--interval", "MS", "File poll interval in milliseconds"),
             opt_work(), opt_nmo(), opt_game(),
         },
-        {"ballance dev --try --open", "ballance dev route.json --once"},
+        {"btk dev --try --open", "btk dev route.json --once"},
         {}, cmd_dev,
     });
 
     cmds.push_back(CommandSpec{
         "editor", CommandGroup::Authoring,
         "Launch local interactive route editor and live play workbench",
-        "ballance editor <route.json> <workspace> [options]",
+        "btk editor <route.json> <workspace> [options]",
         {
             val("--port", "PORT", "HTTP server port"),
             flag("--open", "Open editor in your browser"),
             val("--elements", "DIR", "Extracted retail element meshes directory"),
             opt_nmo(), opt_game(),
         },
-        {"ballance editor route.json .editor --open"},
+        {"btk editor route.json .editor --open"},
         {}, cmd_editor,
     });
 
     cmds.push_back(CommandSpec{
         "pieces", CommandGroup::Authoring,
         "List or describe route pieces, or generate a 3D piece gallery",
-        "ballance pieces [name] [options]",
+        "btk pieces [name] [options]",
         {
             val("--gallery", "DIR", "Build an offline HTML/3D gallery of every piece"),
             flag("--open", "Open generated gallery in your browser"),
@@ -202,9 +202,9 @@ std::vector<CommandSpec> build_command_tree() {
             opt_nmo(), opt_game(), opt_json(),
         },
         {
-            "ballance pieces",
-            "ballance pieces P_Modul_03",
-            "ballance pieces --gallery out/pieces --open",
+            "btk pieces",
+            "btk pieces P_Modul_03",
+            "btk pieces --gallery out/pieces --open",
         },
         {}, cmd_pieces,
     });
@@ -215,7 +215,7 @@ std::vector<CommandSpec> build_command_tree() {
     cmds.push_back(CommandSpec{
         "info", CommandGroup::LevelPlay,
         "Inspect level structure, geometry metrics, rolling regions, and problems",
-        "ballance info <level|1..13> [options]",
+        "btk info <level|1..13> [options]",
         {
             flag("--geometry", "Include mesh triangle counts, bounds, and geometry faults"),
             flag("--regions", "Include rolling region counts and ball-plan transitions"),
@@ -224,9 +224,9 @@ std::vector<CommandSpec> build_command_tree() {
             opt_nmo(), opt_game(), opt_json(),
         },
         {
-            "ballance info 1",
-            "ballance info build/my-level.nmo --geometry",
-            "ballance info 3 --full --json",
+            "btk info 1",
+            "btk info build/my-level.nmo --geometry",
+            "btk info 3 --full --json",
         },
         {}, cmd_info,
     });
@@ -234,20 +234,20 @@ std::vector<CommandSpec> build_command_tree() {
     cmds.push_back(CommandSpec{
         "compare", CommandGroup::LevelPlay,
         "Compare two levels object-by-object (renames, moves, reshapes, or raw diff)",
-        "ballance compare <expected> <actual> [options]",
+        "btk compare <expected> <actual> [options]",
         {
             flag("--raw", "Emit raw vertex/geometry differences instead of semantic summary"),
             val("--tol", "EPS", "Numeric comparison tolerance", "", "1e-4"),
             opt_nmo(), opt_game(), opt_json(),
         },
-        {"ballance compare 1 edited.nmo", "ballance compare a.nmo b.nmo --raw --json"},
+        {"btk compare 1 edited.nmo", "btk compare a.nmo b.nmo --raw --json"},
         {}, cmd_compare,
     });
 
     cmds.push_back(CommandSpec{
         "edit", CommandGroup::LevelPlay,
         "Apply ordered rename, move, delete, or sector edits to a level copy",
-        "ballance edit <level|1..13> -o <out.nmo> [options]",
+        "btk edit <level|1..13> -o <out.nmo> [options]",
         {
             opt_out("Output modified .nmo file", "FILE"),
             val("--rename", "OLD=NEW", "Rename an object (repeatable)"),
@@ -256,14 +256,14 @@ std::vector<CommandSpec> build_command_tree() {
             val("--sector", "OBJ=N", "Move an element into sector N (repeatable)"),
             opt_nmo(), opt_game(), opt_json(),
         },
-        {"ballance edit 1 -o out.nmo --move P_Box_01=5,0,0 --sector P_Box_01=2"},
+        {"btk edit 1 -o out.nmo --move P_Box_01=5,0,0 --sector P_Box_01=2"},
         {}, cmd_edit,
     });
 
     cmds.push_back(CommandSpec{
         "textures", CommandGroup::LevelPlay,
         "List, export, or replace textures in a level",
-        "ballance textures <level|1..13> [options]",
+        "btk textures <level|1..13> [options]",
         {
             val("--export", "DIR", "Export every texture as PNG into DIR"),
             val("--set", "NAME=PNG", "Replace texture NAME with image file (repeatable)"),
@@ -271,8 +271,8 @@ std::vector<CommandSpec> build_command_tree() {
             opt_nmo(), opt_game(), opt_json(),
         },
         {
-            "ballance textures 1 --export pngs/",
-            "ballance textures 1 --set Floor_Side=custom.png -o out.nmo",
+            "btk textures 1 --export pngs/",
+            "btk textures 1 --set Floor_Side=custom.png -o out.nmo",
         },
         {}, cmd_textures,
     });
@@ -280,7 +280,7 @@ std::vector<CommandSpec> build_command_tree() {
     cmds.push_back(CommandSpec{
         "unpack", CommandGroup::LevelPlay,
         "Unpack a .nmo level into an editable manifest + OBJ project folder",
-        "ballance unpack <level|1..13> -o <dir> [options]",
+        "btk unpack <level|1..13> -o <dir> [options]",
         {
             opt_out("Output project directory", "DIR"),
             flag("--overwrite", "Overwrite existing files in output directory"),
@@ -289,14 +289,14 @@ std::vector<CommandSpec> build_command_tree() {
             val("--compress", "N", "Compression level used for round-trip check", "", "9"),
             opt_nmo(), opt_game(), opt_json(),
         },
-        {"ballance unpack 1 -o unpacked_l1 --verify-roundtrip"},
+        {"btk unpack 1 -o unpacked_l1 --verify-roundtrip"},
         {}, cmd_unpack,
     });
 
     cmds.push_back(CommandSpec{
         "install", CommandGroup::LevelPlay,
         "Install a packed .nmo into ModLoader/Maps or official slot 1..13",
-        "ballance install [level.nmo] [options]",
+        "btk install [level.nmo] [options]",
         {
             val("--slot", "1..13", "Install into an official Level_NN.NMO slot (backs up original)"),
             val("--name", "NAME", "Custom filename under ModLoader/Maps"),
@@ -304,9 +304,9 @@ std::vector<CommandSpec> build_command_tree() {
             opt_nmo(), opt_game(), opt_json(),
         },
         {
-            "ballance install build/my-level.nmo",
-            "ballance install build/my-level.nmo --slot 1",
-            "ballance install --restore 1",
+            "btk install build/my-level.nmo",
+            "btk install build/my-level.nmo --slot 1",
+            "btk install --restore 1",
         },
         {}, cmd_install,
     });
@@ -314,7 +314,7 @@ std::vector<CommandSpec> build_command_tree() {
     cmds.push_back(CommandSpec{
         "play", CommandGroup::LevelPlay,
         "Launch interactive windowed IVP playback via the Ballance harness",
-        "ballance play <level|1..13> [options]",
+        "btk play <level|1..13> [options]",
         {
             val("--sector", "N", "Starting sector", "", "1"),
             val("--ball", "BALL", "Starting ball (Wood|Stone|Paper)"),
@@ -325,27 +325,27 @@ std::vector<CommandSpec> build_command_tree() {
             val("--shot-frame", "N", "Frame number at which to capture screenshot"),
             opt_work(), opt_nmo(), opt_game(),
         },
-        {"ballance play build/my-level.nmo --self", "ballance play 1 --sector 2"},
+        {"btk play build/my-level.nmo --self", "btk play 1 --sector 2"},
         {}, cmd_play,
     });
 
     cmds.push_back(CommandSpec{
         "try", CommandGroup::LevelPlay,
         "Run a fast headless autopilot trial and report falls, stalls, and finish time",
-        "ballance try [level|dir] [options]",
+        "btk try [level|dir] [options]",
         {
             val("--sector", "N", "Starting sector", "", "1"),
             val("--frames", "N", "Maximum simulation frames", "", "3600"),
             opt_work(), opt_nmo(), opt_game(), opt_json(),
         },
-        {"ballance try .", "ballance try build/my-level.nmo --frames 4000 --json"},
+        {"btk try .", "btk try build/my-level.nmo --frames 4000 --json"},
         {}, cmd_try,
     });
 
     cmds.push_back(CommandSpec{
         "view", CommandGroup::LevelPlay,
         "Render orthographic sheets, review previews, glTF 3D exports, or trace timelines",
-        "ballance view <source> -o <out.png> [options]\n  ballance view <preview|glb|trace> ...",
+        "btk view <source> -o <out.png> [options]\n  btk view <preview|glb|trace> ...",
         {
             opt_out("Output PNG image path", "FILE"),
             val("--views", "LIST", "Panels to render: top,front,side,iso,view", "", "top,front,side,iso"),
@@ -361,16 +361,16 @@ std::vector<CommandSpec> build_command_tree() {
             opt_nmo(), opt_game(), opt_json(),
         },
         {
-            "ballance view build/project -o sheet.png --views top,iso",
-            "ballance view preview 1 -o out/previews --iso-4way",
-            "ballance view glb build/project -o scene.glb",
-            "ballance view trace steer.csv --html timeline.html",
+            "btk view build/project -o sheet.png --views top,iso",
+            "btk view preview 1 -o out/previews --iso-4way",
+            "btk view glb build/project -o scene.glb",
+            "btk view trace steer.csv --html timeline.html",
         },
         {
             CommandSpec{
                 "preview", CommandGroup::LevelPlay,
                 "Render review previews (panorama, overview, optional 4-way isometric)",
-                "ballance view preview <level|1..13> -o <out_dir> [options]",
+                "btk view preview <level|1..13> -o <out_dir> [options]",
                 {
                     opt_out("Output directory for PNGs and preview_manifest.json", "DIR"),
                     val("--scale", "S", "Overview pixels per world unit"),
@@ -388,13 +388,13 @@ std::vector<CommandSpec> build_command_tree() {
                     val("--trace", "CSV", "Overlay ball trace CSV"),
                     opt_nmo(), opt_game(), opt_json(),
                 },
-                {"ballance view preview build/my-level.nmo -o out/preview --iso-4way"},
+                {"btk view preview build/my-level.nmo -o out/preview --iso-4way"},
                 {}, cmd_preview,
             },
             CommandSpec{
                 "glb", CommandGroup::LevelPlay,
                 "Export a level and optional diagnostic overlays to binary glTF 2.0 (.glb)",
-                "ballance view glb <level|1..13> -o <out.glb> [options]",
+                "btk view glb <level|1..13> -o <out.glb> [options]",
                 {
                     opt_out("Output .glb file path", "FILE"),
                     val("--layers", "LIST", "Diagnostic layers (death_zones,markers,shadow_chunks)"),
@@ -402,13 +402,13 @@ std::vector<CommandSpec> build_command_tree() {
                     val("--trace", "CSV", "Embed ball trajectory ribbon from trace CSV"),
                     opt_nmo(), opt_game(), opt_json(),
                 },
-                {"ballance view glb build/project -o scene.glb --layers death_zones,markers"},
+                {"btk view glb build/project -o scene.glb --layers death_zones,markers"},
                 {}, cmd_export_scene,
             },
             CommandSpec{
                 "trace", CommandGroup::LevelPlay,
                 "Inspect steer.csv pacing spans, compare traces, and emit offline HTML timelines",
-                "ballance view trace <steer.csv> [options]",
+                "btk view trace <steer.csv> [options]",
                 {
                     val("--compare", "CSV", "Second trace CSV to diff against"),
                     val("--html", "FILE", "Write interactive offline HTML timeline"),
@@ -420,7 +420,7 @@ std::vector<CommandSpec> build_command_tree() {
                     val("--step", "N", "Frame sampling stride"),
                     opt_nmo(), opt_json(),
                 },
-                {"ballance view trace steer.csv --html timeline.html"},
+                {"btk view trace steer.csv --html timeline.html"},
                 {}, cmd_trace,
             },
         },
@@ -433,44 +433,44 @@ std::vector<CommandSpec> build_command_tree() {
     cmds.push_back(CommandSpec{
         "check", CommandGroup::CheckVerify,
         "Run fast static checks on a level, route, progression, camera, or evidence",
-        "ballance check <level|1..13> [options]\n  ballance check <audit|progression|camera|evidence> ...",
+        "btk check <level|1..13> [options]\n  btk check <audit|progression|camera|evidence> ...",
         {
             flag("--strict", "Fail on warnings as well as errors"),
             opt_nmo(), opt_game(), opt_json(),
         },
         {
-            "ballance check build/my-level.nmo --strict",
-            "ballance check camera build/my-level.nmo",
-            "ballance check audit build/project",
+            "btk check build/my-level.nmo --strict",
+            "btk check camera build/my-level.nmo",
+            "btk check audit build/project",
         },
         {
             CommandSpec{
                 "audit", CommandGroup::CheckVerify,
                 "Inspect floor joints, solids, shadow receivers, or route progression",
-                "ballance check audit <source> [options]",
+                "btk check audit <source> [options]",
                 {
                     val("--route", "FILE", "Route JSON to cross-check against scene"),
                     opt_nmo(), opt_json(),
                 },
-                {"ballance check audit build/project --json"},
+                {"btk check audit build/project --json"},
                 {}, cmd_audit,
             },
             CommandSpec{
                 "progression", CommandGroup::CheckVerify,
                 "Analyze puzzle progression graph for reachability and softlocks",
-                "ballance check progression <spec_or_route.json> [options]",
+                "btk check progression <spec_or_route.json> [options]",
                 {
                     val("--sectors", "N", "Expected sector count"),
                     val("--limit", "N", "Maximum state-space exploration nodes", "", "50000"),
                     opt_json(),
                 },
-                {"ballance check progression progression.json --sectors 3"},
+                {"btk check progression progression.json --sectors 3"},
                 {}, cmd_progression,
             },
             CommandSpec{
                 "camera", CommandGroup::CheckVerify,
                 "Run 4-way overhead camera occlusion analysis or trace sightline checks",
-                "ballance check camera <level|1..13> [options]",
+                "btk check camera <level|1..13> [options]",
                 {
                     val("--trace", "CSV", "Evaluate sightlines along a recorded trace CSV"),
                     val("--step", "DIST", "Path sampling interval", "", "2.5"),
@@ -481,15 +481,15 @@ std::vector<CommandSpec> build_command_tree() {
                     val("--max-occluded", "FRAC", "Maximum allowed occluded fraction", "", "0.05"),
                     opt_nmo(), opt_game(), opt_json(),
                 },
-                {"ballance check camera build/my-level.nmo --strict"},
+                {"btk check camera build/my-level.nmo --strict"},
                 {}, cmd_camera,
             },
             CommandSpec{
                 "evidence", CommandGroup::CheckVerify,
                 "Verify project build_info.json SHA-256 provenance integrity",
-                "ballance check evidence [project_dir] [options]",
+                "btk check evidence [project_dir] [options]",
                 {opt_json()},
-                {"ballance check evidence build/project"},
+                {"btk check evidence build/project"},
                 {}, cmd_check_evidence,
             },
         },
@@ -499,7 +499,7 @@ std::vector<CommandSpec> build_command_tree() {
     cmds.push_back(CommandSpec{
         "verify", CommandGroup::CheckVerify,
         "Run physics and runtime verification gates, fuzzers, and specialized suites",
-        "ballance verify <level|1..13> [options]\n  ballance verify <shadow|fuzz|scenarios|shortcuts|tolerance|motion|pool|client> ...",
+        "btk verify <level|1..13> [options]\n  btk verify <shadow|fuzz|scenarios|shortcuts|tolerance|motion|pool|client> ...",
         {
             val("--play", "FRAMES", "Also run live headless play or autoplay solve"),
             val("--sector", "N", "Starting sector", "", "1"),
@@ -509,15 +509,15 @@ std::vector<CommandSpec> build_command_tree() {
             opt_work(), opt_nmo(), opt_game(), opt_json(),
         },
         {
-            "ballance verify build/my-level.nmo --strict",
-            "ballance verify shadow build/my-level.nmo",
-            "ballance verify motion --resources Pusher -o out/motion",
+            "btk verify build/my-level.nmo --strict",
+            "btk verify shadow build/my-level.nmo",
+            "btk verify motion --resources Pusher -o out/motion",
         },
         {
             CommandSpec{
                 "shadow", CommandGroup::CheckVerify,
                 "Compare headless shadow rendering against a shadow-off control or audit gaps",
-                "ballance verify shadow <level|1..13> [options]",
+                "btk verify shadow <level|1..13> [options]",
                 {
                     val("--gap", "DIST", "Geometry gap audit threshold", "", "2.5"),
                     val("--ball-height", "Y", "Ball probe height", "", "4.0"),
@@ -528,13 +528,13 @@ std::vector<CommandSpec> build_command_tree() {
                     val("--diff-out", "FILE", "Save pixel diff image"),
                     opt_nmo(), opt_game(), opt_json(),
                 },
-                {"ballance verify shadow build/my-level.nmo --gap 2.5"},
+                {"btk verify shadow build/my-level.nmo --gap 2.5"},
                 {}, cmd_shadow_check,
             },
             CommandSpec{
                 "fuzz", CommandGroup::CheckVerify,
                 "Run deterministic SplitMix64 anti-cheese fuzzer over SimPool",
-                "ballance verify fuzz <level|1..13> [options]",
+                "btk verify fuzz <level|1..13> [options]",
                 {
                     val("--seed", "N", "Deterministic PRNG seed", "", "1"),
                     val("--episodes", "N", "Number of fuzz episodes", "", "24"),
@@ -549,48 +549,48 @@ std::vector<CommandSpec> build_command_tree() {
                     opt_workers("1"),
                     opt_work(), opt_nmo(), opt_game(), opt_json(),
                 },
-                {"ballance verify fuzz build/my-level.nmo --episodes 32 --seed 7"},
+                {"btk verify fuzz build/my-level.nmo --episodes 32 --seed 7"},
                 {}, cmd_fuzz,
             },
             CommandSpec{
                 "scenarios", CommandGroup::CheckVerify,
                 "Replay an authored gameplay scenario suite against a built project",
-                "ballance verify scenarios <project_dir> <suite.json> -o <out_dir> [options]",
+                "btk verify scenarios <project_dir> <suite.json> -o <out_dir> [options]",
                 {
                     opt_out("Output report directory", "DIR"),
                     val("--scenario", "ID", "Run only a single scenario ID"),
                     opt_nmo(), opt_game(), opt_json(),
                 },
-                {"ballance verify scenarios build/project scenarios.json -o out/sc"},
+                {"btk verify scenarios build/project scenarios.json -o out/sc"},
                 {}, cmd_verify_scenarios,
             },
             CommandSpec{
                 "shortcuts", CommandGroup::CheckVerify,
                 "Verify same-sector speedrun cuts and measure frame savings",
-                "ballance verify shortcuts <project_dir> <shortcuts.json> -o <out_dir> [options]",
+                "btk verify shortcuts <project_dir> <shortcuts.json> -o <out_dir> [options]",
                 {
                     opt_out("Output report directory", "DIR"),
                     opt_nmo(), opt_game(), opt_json(),
                 },
-                {"ballance verify shortcuts build/project shortcuts.json -o out/cuts"},
+                {"btk verify shortcuts build/project shortcuts.json -o out/cuts"},
                 {}, cmd_verify_shortcuts,
             },
             CommandSpec{
                 "tolerance", CommandGroup::CheckVerify,
                 "Measure fixed-key gameplay tolerance against a perturbation grid",
-                "ballance verify tolerance <source> <suite.json> -o <out_dir> [options]",
+                "btk verify tolerance <source> <suite.json> -o <out_dir> [options]",
                 {
                     opt_out("Output report directory", "DIR"),
                     val("--experiment", "ID", "Run only a single experiment ID"),
                     opt_nmo(), opt_game(), opt_json(),
                 },
-                {"ballance verify tolerance build/project tol.json -o out/tol"},
+                {"btk verify tolerance build/project tol.json -o out/tol"},
                 {}, cmd_verify_tolerance,
             },
             CommandSpec{
                 "motion", CommandGroup::CheckVerify,
                 "Probe the 7 native retail mechanisms (Pusher, Lift, Swing, Flaps, Plates, Seesaw, StoneBox)",
-                "ballance verify motion -o <out_dir> [options]",
+                "btk verify motion -o <out_dir> [options]",
                 {
                     opt_out("Output probe directory", "DIR"),
                     val("--resources", "LIST", "Comma-separated mechanism names to probe"),
@@ -598,13 +598,13 @@ std::vector<CommandSpec> build_command_tree() {
                     flag("--recovery", "Also verify Plates recovery behavior"),
                     opt_nmo(), opt_game(), opt_json(),
                 },
-                {"ballance verify motion --resources Pusher,Lift -o out/motion"},
+                {"btk verify motion --resources Pusher,Lift -o out/motion"},
                 {}, cmd_verify_native_motion,
             },
             CommandSpec{
                 "pool", CommandGroup::CheckVerify,
                 "Verify checkpoint-pool search determinism across worker widths (1, 4, 8)",
-                "ballance verify pool -o <report.json> [options]",
+                "btk verify pool -o <report.json> [options]",
                 {
                     opt_out("Output JSON report file", "FILE"),
                     val("--output", "FILE", "Alias for --out", "", "", true),
@@ -618,13 +618,13 @@ std::vector<CommandSpec> build_command_tree() {
                     val("--ball", "BALL", "Starting ball override"),
                     opt_nmo(), opt_game(), opt_json(),
                 },
-                {"ballance verify pool --level 2 --sector 1 -o pool_report.json"},
+                {"btk verify pool --level 2 --sector 1 -o pool_report.json"},
                 {}, cmd_verify_pool_search,
             },
             CommandSpec{
                 "client", CommandGroup::CheckVerify,
                 "Run a real game client (Ballanced or Wine) smoke check on a level",
-                "ballance verify client <level|1..13> [options]",
+                "btk verify client <level|1..13> [options]",
                 {
                     val("--ballanced", "DIR", "Native Ballanced runtime directory"),
                     val("--wine", "PATH", "Wine executable for retail Windows Player.exe"),
@@ -636,7 +636,7 @@ std::vector<CommandSpec> build_command_tree() {
                     val("--classify-log", "FILE", "Classify an existing client log file"),
                     opt_nmo(), opt_game(), opt_json(),
                 },
-                {"ballance verify client build/my-level.nmo --ballanced /path/to/Ballanced"},
+                {"btk verify client build/my-level.nmo --ballanced /path/to/Ballanced"},
                 {}, cmd_client,
             },
         },
@@ -649,44 +649,44 @@ std::vector<CommandSpec> build_command_tree() {
     cmds.push_back(CommandSpec{
         "extract", CommandGroup::ExtractMeta,
         "Extract meshes, materials, resources, and motion envelopes from retail Ballance",
-        "ballance extract <elements|materials|resources|motions> [options]",
+        "btk extract <elements|materials|resources|motions> [options]",
         {},
         {
-            "ballance extract elements --game /path/to/Ballance",
-            "ballance extract materials 1 --json",
-            "ballance extract resources build/project",
+            "btk extract elements --game /path/to/Ballance",
+            "btk extract materials 1 --json",
+            "btk extract resources build/project",
         },
         {
             CommandSpec{
                 "elements", CommandGroup::ExtractMeta,
                 "Export or locate cached native Ballance element meshes",
-                "ballance extract elements [options]",
+                "btk extract elements [options]",
                 {opt_out("Custom output cache directory", "DIR"), opt_nmo(), opt_game(), opt_json()},
-                {"ballance extract elements --json"},
+                {"btk extract elements --json"},
                 {}, cmd_elements,
             },
             CommandSpec{
                 "materials", CommandGroup::ExtractMeta,
                 "Extract decoded Virtools material definitions from a level",
-                "ballance extract materials <level|1..13> [options]",
+                "btk extract materials <level|1..13> [options]",
                 {opt_nmo(), opt_game(), opt_json()},
-                {"ballance extract materials 1 --json"},
+                {"btk extract materials 1 --json"},
                 {}, cmd_materials,
             },
             CommandSpec{
                 "resources", CommandGroup::ExtractMeta,
                 "Inspect the retail resource catalog or verify project resource provenance",
-                "ballance extract resources [project_dir] [options]",
+                "btk extract resources [project_dir] [options]",
                 {opt_game(), opt_json()},
-                {"ballance extract resources", "ballance extract resources build/project --json"},
+                {"btk extract resources", "btk extract resources build/project --json"},
                 {}, cmd_resources,
             },
             CommandSpec{
                 "motions", CommandGroup::ExtractMeta,
                 "Measure native PH/*.nmo mechanism motion envelopes",
-                "ballance extract motions [options]",
+                "btk extract motions [options]",
                 {opt_nmo(), opt_game(), opt_json()},
-                {"ballance extract motions --json"},
+                {"btk extract motions --json"},
                 {}, cmd_motion_catalog,
             },
         },
@@ -696,42 +696,42 @@ std::vector<CommandSpec> build_command_tree() {
     cmds.push_back(CommandSpec{
         "meta", CommandGroup::ExtractMeta,
         "Inspect declarative route JSON Schema, catalogs, and embedded assets",
-        "ballance meta <schema|catalog|assets> [options]",
+        "btk meta <schema|catalog|assets> [options]",
         {},
         {
-            "ballance meta schema -o route.schema.json",
-            "ballance meta catalog pieces --json",
-            "ballance meta assets",
+            "btk meta schema -o route.schema.json",
+            "btk meta catalog pieces --json",
+            "btk meta assets",
         },
         {
             CommandSpec{
                 "schema", CommandGroup::ExtractMeta,
                 "Emit JSON Schema for route.json",
-                "ballance meta schema [options]",
+                "btk meta schema [options]",
                 {
                     opt_out("Write schema to file", "FILE"),
                     flag("--compact", "Emit minified JSON without indentation"),
                 },
-                {"ballance meta schema -o .ballance/route.schema.json"},
+                {"btk meta schema -o .ballance/route.schema.json"},
                 {}, cmd_schema,
             },
             CommandSpec{
                 "catalog", CommandGroup::ExtractMeta,
                 "Inspect piece, room, plan, calibration, and asset catalogs",
-                "ballance meta catalog [all|pieces|rooms|plan|calibration|gltf|camera|shadow_regression|assets] [options]",
+                "btk meta catalog [all|pieces|rooms|plan|calibration|gltf|camera|shadow_regression|assets] [options]",
                 {opt_json()},
-                {"ballance meta catalog --json", "ballance meta catalog pieces"},
+                {"btk meta catalog --json", "btk meta catalog pieces"},
                 {}, cmd_catalog,
             },
             CommandSpec{
                 "assets", CommandGroup::ExtractMeta,
                 "List or dump embedded specs, catalogs, and web assets",
-                "ballance meta assets [options]",
+                "btk meta assets [options]",
                 {
                     val("--dump", "PATH", "Print the raw contents of an embedded asset"),
                     opt_json(),
                 },
-                {"ballance meta assets", "ballance meta assets --dump specs/game_rules.json"},
+                {"btk meta assets", "btk meta assets --dump specs/game_rules.json"},
                 {}, cmd_assets,
             },
         },
@@ -744,18 +744,18 @@ std::vector<CommandSpec> build_command_tree() {
     cmds.push_back(CommandSpec{
         "tas", CommandGroup::Tas,
         "Auto-solve levels, seek SR/HR TAS routes, refine inputs, and view records",
-        "ballance tas <solve|seek|refine|records> [options]",
+        "btk tas <solve|seek|refine|records> [options]",
         {},
         {
-            "ballance tas solve 1 -w 8",
-            "ballance tas seek 1 --mode sr --work out/tas",
-            "ballance tas records --work out/tas",
+            "btk tas solve 1 -w 8",
+            "btk tas seek 1 --mode sr --work out/tas",
+            "btk tas records --work out/tas",
         },
         {
             CommandSpec{
                 "solve", CommandGroup::Tas,
                 "Auto-solve a level with checkpoint-pooled parallel search and independent replay",
-                "ballance tas solve <level|1..13> [options]",
+                "btk tas solve <level|1..13> [options]",
                 {
                     val("--level", "1..13", "Official level number (alternative to positional)"),
                     opt_workers("1"),
@@ -786,15 +786,15 @@ std::vector<CommandSpec> build_command_tree() {
                     flag("--quiet", "Suppress progress logs", "-q"),
                 },
                 {
-                    "ballance tas solve 1 -w 8 --quick",
-                    "ballance tas solve build/project --route-out verified.json --trace-csv trace.csv",
+                    "btk tas solve 1 -w 8 --quick",
+                    "btk tas solve build/project --route-out verified.json --trace-csv trace.csv",
                 },
                 {}, cmd_solve,
             },
             CommandSpec{
                 "seek", CommandGroup::Tas,
                 "Seek and refine TAS routes (frames, SR active time, or HR max score)",
-                "ballance tas seek <level|1..13> [options]",
+                "btk tas seek <level|1..13> [options]",
                 {
                     val("--mode", "MODE", "Optimization objective: frames, sr, or hr", "", "frames"),
                     flag("--full-rewards", "Require all pickups/pieces (with --mode hr)"),
@@ -824,15 +824,15 @@ std::vector<CommandSpec> build_command_tree() {
                     flag("--quiet", "Suppress progress logs", "-q"),
                 },
                 {
-                    "ballance tas seek 1 --mode sr --work out/tas",
-                    "ballance tas seek 1 --mode hr --full-rewards --work out/tas",
+                    "btk tas seek 1 --mode sr --work out/tas",
+                    "btk tas seek 1 --mode hr --full-rewards --work out/tas",
                 },
                 {}, cmd_seek,
             },
             CommandSpec{
                 "refine", CommandGroup::Tas,
                 "Refine an existing route into pure arrow-key step sequences via beam search",
-                "ballance tas refine <level|1..13> --route <file> [options]",
+                "btk tas refine <level|1..13> --route <file> [options]",
                 {
                     val("--route", "FILE", "Input route JSON or route.ctl"),
                     val("--level", "1..13", "Official level number (alternative to positional)"),
@@ -852,15 +852,15 @@ std::vector<CommandSpec> build_command_tree() {
                     opt_work(), opt_nmo(), opt_game(), opt_json(),
                     flag("--quiet", "Suppress progress logs", "-q"),
                 },
-                {"ballance tas refine 1 --route verified.json --multiscale -w 8"},
+                {"btk tas refine 1 --route verified.json --multiscale -w 8"},
                 {}, cmd_refine,
             },
             CommandSpec{
                 "records", CommandGroup::Tas,
                 "Display replayed SR times and HR scores for all 13 retail levels",
-                "ballance tas records [options]",
+                "btk tas records [options]",
                 {opt_work(), opt_json()},
-                {"ballance tas records --work out/tas"},
+                {"btk tas records --work out/tas"},
                 {}, cmd_records,
             },
         },
@@ -873,15 +873,15 @@ std::vector<CommandSpec> build_command_tree() {
     cmds.push_back(CommandSpec{
         "config", CommandGroup::Setup,
         "Inspect or save nmo, game, and elements paths in ballance.toml or user config",
-        "ballance config [path | set <nmo|game|elements> <value> [--project]] [options]",
+        "btk config [path | set <nmo|game|elements> <value> [--project]] [options]",
         {
             flag("--project", "Write setting to ./ballance.toml instead of user config"),
             opt_json(),
         },
         {
-            "ballance config",
-            "ballance config set nmo /path/to/nmo",
-            "ballance config set game /path/to/Ballance",
+            "btk config",
+            "btk config set nmo /path/to/nmo",
+            "btk config set game /path/to/Ballance",
         },
         {}, cmd_config,
     });
@@ -889,25 +889,25 @@ std::vector<CommandSpec> build_command_tree() {
     cmds.push_back(CommandSpec{
         "doctor", CommandGroup::Setup,
         "Diagnose nmo CLI, libnmo shared library, game assets, and embedded data",
-        "ballance doctor [options]",
+        "btk doctor [options]",
         {
             flag("--fix", "Extract missing cached retail element meshes automatically"),
             flag("--elements", "Check extracted element mesh cache"),
             opt_nmo(), opt_game(), opt_json(),
         },
-        {"ballance doctor", "ballance doctor --fix"},
+        {"btk doctor", "btk doctor --fix"},
         {}, cmd_doctor,
     });
 
     cmds.push_back(CommandSpec{
         "completion", CommandGroup::Setup,
         "Print shell completion script (zsh, bash, fish, powershell) or setup guide",
-        "ballance completion [zsh|bash|fish|powershell]",
+        "btk completion [zsh|bash|fish|powershell]",
         {},
         {
-            "ballance completion",
-            "eval \"$(ballance completion zsh)\"",
-            "ballance completion powershell | Out-String | Invoke-Expression",
+            "btk completion",
+            "eval \"$(btk completion zsh)\"",
+            "btk completion powershell | Out-String | Invoke-Expression",
         },
         {}, cmd_completion,
     });
