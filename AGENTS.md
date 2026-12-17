@@ -10,8 +10,8 @@
 
 ## Building
 
-- Build out-of-tree only (for example `/Volumes/RamBuild/ballance-toolkit-release` or
-  `/tmp/ballance-toolkit-release`); never build inside the repository working tree.
+- Build out-of-tree only (for example `/Volumes/RamBuild/btk-release` or
+  `/tmp/btk-release`); never build inside the repository working tree.
 - Use `-DBTK_BUILD_SHARED=ON` for Debug/ASan/UBSan test builds and static Release builds
   for single-binary portable CLI installation.
 

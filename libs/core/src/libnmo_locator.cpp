@@ -86,7 +86,7 @@ std::optional<std::filesystem::path> find_executable_on_path(std::string_view na
 
 std::vector<std::string> cli_candidates() {
     std::vector<std::string> out;
-    for (const char* var : {"NMO", "NMO_BIN", "NMO_TEST_CLI"}) {
+    for (const char* var : {"NMO", "NMO_TEST_CLI"}) {
         if (auto val = get_env(var); !val.empty()) {
             out.push_back(std::move(val));
         }

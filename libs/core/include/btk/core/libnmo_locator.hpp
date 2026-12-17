@@ -12,7 +12,7 @@ namespace btk::core {
 std::optional<std::filesystem::path> find_executable_on_path(std::string_view name);
 
 /// Returns candidate `nmo` CLI executables in precedence order:
-/// $NMO, $NMO_BIN, $NMO_TEST_CLI, saved ballance config, `nmo` on PATH.
+/// $NMO, $NMO_TEST_CLI, saved btk config, `nmo` on PATH.
 std::vector<std::string> cli_candidates();
 
 /// Returns libnmo's metadata `data/` directory beside a given CLI executable, if valid.

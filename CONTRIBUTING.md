@@ -5,7 +5,7 @@ shared library built beside it (`-DNMO_BUILD_SHARED=ON`, used in process when
 present) and libnmo's Virtools tables. `libs/core/` (`libnmo_locator.cpp`,
 `libnmo_bridge.cpp`, `nmo.cpp`) finds them:
 
-- the CLI from `--nmo`, `$NMO`, `$NMO_BIN`, `$NMO_TEST_CLI` or `nmo` on PATH;
+- the CLI from `--nmo`, `$NMO`, `$NMO_TEST_CLI` or `nmo` on PATH;
 - the shared library from `$NMO_LIBRARY` or next to the CLI;
 - the tables from `$NMO_DATA_DIR`, else beside the CLI the way nmo finds its
   own (`share/libnmo/data` of an install, `data/` of a build tree), else
@@ -30,8 +30,8 @@ make test
 make test-asan
 ```
 
-By default `Makefile` builds into `/Volumes/RamBuild/ballance-toolkit-*` when
-available, otherwise `/tmp/ballance-toolkit-*`. Use `-DBTK_BUILD_SHARED=ON` for
+By default `Makefile` builds into `/Volumes/RamBuild/btk-*` when
+available, otherwise `/tmp/btk-*`. Use `-DBTK_BUILD_SHARED=ON` for
 Debug/ASan test builds so test binaries share library objects, and static
 Release builds for single-binary portable CLI installation (`make install`).
 

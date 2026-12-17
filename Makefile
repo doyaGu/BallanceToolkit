@@ -1,6 +1,6 @@
 PREFIX ?= $(HOME)/.local
-BTK_BUILD_DIR ?= $(shell if test -w /Volumes/RamBuild; then echo /Volumes/RamBuild/ballance-toolkit-release; else echo /tmp/ballance-toolkit-release; fi)
-BTK_ASAN_DIR ?= $(shell if test -w /Volumes/RamBuild; then echo /Volumes/RamBuild/ballance-toolkit-debug-asan; else echo /tmp/ballance-toolkit-debug-asan; fi)
+BTK_BUILD_DIR ?= $(shell if test -w /Volumes/RamBuild; then echo /Volumes/RamBuild/btk-release; else echo /tmp/btk-release; fi)
+BTK_ASAN_DIR ?= $(shell if test -w /Volumes/RamBuild; then echo /Volumes/RamBuild/btk-debug-asan; else echo /tmp/btk-debug-asan; fi)
 CMAKE_ARGS ?=
 
 .PHONY: build install test test-asan
