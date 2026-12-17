@@ -615,7 +615,7 @@ class CppParityTests(unittest.TestCase):
             self.assertTrue(result['finished'] and result['replay_ok'])
             self.assertTrue(json.loads(route.read_text())['replay_verified'])
             expected = work / 'expected.csv'
-            rows = extract_ball_trace_csv(work / 'verified-physics.csv', expected, min_frame=360)
+            rows = extract_ball_trace_csv(work / 'verified-physics.csv', expected, min_frame=276)
             self.assertEqual(rows, result['trace_rows'])
             self.assertGreater(rows, len(result['commands']))
             self.assertEqual(trace.read_bytes(), expected.read_bytes())

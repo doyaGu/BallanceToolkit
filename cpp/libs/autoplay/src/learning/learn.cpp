@@ -660,22 +660,66 @@ LearnSummary run_learn_session(const LearnConfig& cfg) {
     for (std::size_t i = 0; i < std::min(goals.size(), resets.size()); ++i) {
         auto g = std::make_unique<Guide>(static_w, ground.marks.at(goals[i]));
         auto r = ground.marks.at(resets[i]);
-        g->start_from({r.x, r.y - 1.6, r.z}, cfg.start_ball);
+        // Warm Dijkstra without locking a narrow origin so arbitrary off-track states still get distances
         g->remaining(r, cfg.start_ball);
         guides.push_back(std::move(g));
     }
     if (guides.empty()) throw std::runtime_error("no sector goals found for learn session");
 
+    auto commands = std::move(raw_lines);
+    const bool has_steer_cmds = std::any_of(commands.begin(), commands.end(), [](const std::string& c) {
+        return c.rfind("steer ", 0) == 0;
+    });
+    const auto demo_trace_csv = cfg.work / "demo_steer.csv";
+    if (has_steer_cmds) {
+        std::error_code ec;
+        std::filesystem::remove(demo_trace_csv, ec);
+    }
+
     auto sim0 = PoolSim::start(
-        cfg.nmo, cfg.game, level.path(), cfg.work / "game", 1, cfg.start_ball, std::max(1, cfg.workers));
+        cfg.nmo, cfg.game, level.path(), cfg.work / "game", 1, cfg.start_ball,
+        std::max(1, cfg.workers));
     const auto opening = sim0->opening();
     const int base_frame = sim0->state().frame;
     const int base_marks = sim0->state().checkpoints;
 
-    auto commands = std::move(raw_lines);
     if (btk::runtime::strip_route_opening(commands, opening) &&
         !commands.empty() && commands.back() == "step 300 0") {
         commands.pop_back();
+    }
+
+    if (has_steer_cmds) {
+        // Record the steer key log on a short-lived single-stream control process
+        // (--steer-log is unsupported under --pool and flushes cleanly on exit).
+        btk::runtime::LaunchControlOptions lopts;
+        lopts.sector = 1;
+        lopts.ball = cfg.start_ball;
+        lopts.region = false;
+        lopts.pool = 0;
+        lopts.steer_log = demo_trace_csv;
+        auto proc = btk::runtime::launch_control(
+            cfg.nmo, cfg.game, level.path(), cfg.work / "demo_trace", lopts);
+        auto send_cmd = [&](const std::string& cmd) -> btk::runtime::State {
+            proc.write_line(cmd);
+            std::string line;
+            if (!proc.read_line(line)) {
+                throw std::runtime_error("demo steer replay ended unexpectedly on: " + cmd);
+            }
+            return btk::runtime::read_state(line);
+        };
+        std::string first_line;
+        if (proc.read_line(first_line)) {
+            std::vector<std::string> rec_opening;
+            auto st = btk::runtime::advance_opening(
+                btk::runtime::read_state(first_line), 1, rec_opening, send_cmd);
+            for (const auto& cmd : commands) {
+                if (st.finished) break;
+                st = send_cmd(cmd);
+            }
+        }
+        proc.close_stdin();
+        (void)proc.read_remaining();
+        (void)proc.wait();
     }
 
     auto guide_for = [&](const btk::runtime::State& st) -> Guide& {
@@ -723,6 +767,29 @@ LearnSummary run_learn_session(const LearnConfig& cfg) {
     }
     const int route_frames = sim0->state().frame - base_frame;
     sim0->close();
+
+    // If the route used `steer` commands, parse the recorded steer trace so BC warm-start
+    // collects real (observation, key) demonstrations instead of 0 samples.
+    if (has_steer_cmds && std::filesystem::is_regular_file(demo_trace_csv)) {
+        const auto key_by_frame = parse_learn_steer_log(demo_trace_csv);
+        if (!key_by_frame.empty()) {
+            auto trace_sim = starts[0]->fork();
+            int f = trace_sim->state().frame;
+            const int end_f = key_by_frame.rbegin()->first;
+            while (f <= end_f && !trace_sim->state().finished) {
+                auto kit = key_by_frame.lower_bound(f);
+                const int raw_mask = (kit != key_by_frame.end()) ? kit->second : 0;
+                const int norm_mask = normalize_key_mask(raw_mask);
+                if (!trace_sim->state().ball.empty()) {
+                    demo_obs.push_back(extract_learn_observation(trace_sim->state(), ground, guide_for(trace_sim->state())));
+                    demo_act.push_back(key_mask_to_index(norm_mask));
+                }
+                const auto& st = trace_sim->step(kLearnHold, norm_mask);
+                f = st.frame;
+            }
+            trace_sim->close();
+        }
+    }
 
     PolicyNetwork net(cfg.hidden, 1);
     if (cfg.model_path.has_value()) {
@@ -777,15 +844,40 @@ LearnSummary run_learn_session(const LearnConfig& cfg) {
 
     struct EnvSlot {
         std::shared_ptr<PoolSim> sim;
+        std::size_t start_idx = 0;
         int deaths = 0;
         int marks = 0;
         int steps = 0;
         int since_progress = 0;
         double best_left = std::numeric_limits<double>::infinity();
+        double prev_left = std::numeric_limits<double>::infinity();
     };
-    auto reset_env = [&](EnvSlot& e) {
-        if (e.sim) e.sim->close();
-        const std::size_t pick = static_cast<std::size_t>(splitmix64(rng) % starts.size());
+    std::vector<double> start_attempts(starts.size(), 1.0);
+    std::vector<double> start_fails(starts.size(), 1.0);
+
+    auto pick_weighted_start = [&]() -> std::size_t {
+        double total_w = 0.0;
+        std::vector<double> weights(starts.size(), 1.0);
+        for (std::size_t i = 0; i < starts.size(); ++i) {
+            weights[i] = 0.25 + (start_fails[i] / start_attempts[i]);
+            total_w += weights[i];
+        }
+        double r = (static_cast<double>(splitmix64(rng) & 0xFFFFFFu) / static_cast<double>(0x1000000u)) * total_w;
+        for (std::size_t i = 0; i < starts.size(); ++i) {
+            r -= weights[i];
+            if (r <= 0.0) return i;
+        }
+        return starts.size() - 1;
+    };
+
+    auto reset_env = [&](EnvSlot& e, bool failed_last) {
+        if (e.sim) {
+            start_attempts[e.start_idx] += 1.0;
+            if (failed_last) start_fails[e.start_idx] += 1.0;
+            e.sim->close();
+        }
+        const std::size_t pick = pick_weighted_start();
+        e.start_idx = pick;
         e.sim = starts[pick]->fork();
         e.deaths = e.sim->state().deaths;
         e.marks = e.sim->state().checkpoints;
@@ -793,10 +885,11 @@ LearnSummary run_learn_session(const LearnConfig& cfg) {
         e.since_progress = 0;
         const double l = guide_for(e.sim->state()).remaining(e.sim->state().at, e.sim->state().ball);
         e.best_left = (l < kNowhere) ? l : std::numeric_limits<double>::infinity();
+        e.prev_left = e.best_left;
     };
 
     std::vector<EnvSlot> envs(static_cast<std::size_t>(n_envs));
-    for (auto& e : envs) reset_env(e);
+    for (auto& e : envs) reset_env(e, false);
 
     const auto t_start = std::chrono::steady_clock::now();
     const double budget_sec = std::max(0.0, cfg.minutes * 60.0);
@@ -835,18 +928,21 @@ LearnSummary run_learn_session(const LearnConfig& cfg) {
 
                 float rew = -0.01f;
                 bool done = false;
+                bool failed_ep = false;
                 if (st.finished && st.deaths == e.deaths) {
                     rew += 50.0f;
                     done = true;
                 } else if (st.deaths != e.deaths) {
                     rew -= 10.0f;
                     done = true;
+                    failed_ep = true;
                 } else if (st.checkpoints > e.marks) {
                     rew += 15.0f;
                     e.marks = st.checkpoints;
                     e.since_progress = 0;
                     const double l = guide_for(st).remaining(st.at, st.ball);
                     e.best_left = (l < kNowhere) ? l : std::numeric_limits<double>::infinity();
+                    e.prev_left = e.best_left;
                 } else {
                     const double l = st.ball.empty() ? kNowhere : guide_for(st).remaining(st.at, st.ball);
                     if (l < kNowhere && l < e.best_left - 0.1) {
@@ -854,13 +950,20 @@ LearnSummary run_learn_session(const LearnConfig& cfg) {
                         e.best_left = l;
                         e.since_progress = 0;
                     } else {
+                        if (l < kNowhere && e.prev_left < kNowhere && l > e.prev_left + 0.2) {
+                            rew -= 0.05f;
+                        }
                         ++e.since_progress;
                     }
-                    if (e.since_progress >= kLearnStuck || e.steps >= kLearnLongest) done = true;
+                    if (l < kNowhere) e.prev_left = l;
+                    if (e.since_progress >= kLearnStuck || e.steps >= kLearnLongest) {
+                        done = true;
+                        failed_ep = true;
+                    }
                 }
                 traj_rew[slot] = rew;
                 traj_done[slot] = done ? 1.0f : 0.0f;
-                if (done) reset_env(e);
+                if (done) reset_env(e, failed_ep);
             }
         }
 
@@ -883,8 +986,37 @@ LearnSummary run_learn_session(const LearnConfig& cfg) {
             }
         }
 
+        // Shuffled mini-batch PPO updates
+        std::vector<std::size_t> mb_order(total);
+        std::iota(mb_order.begin(), mb_order.end(), 0);
+        const std::size_t mb_size = std::min<std::size_t>(64, total);
         for (int ep = 0; ep < 4; ++ep) {
-            net.ppo_step(traj_obs, traj_act, traj_logp, traj_adv, traj_ret);
+            for (std::size_t i = mb_order.size() - 1; i > 0; --i) {
+                std::swap(mb_order[i], mb_order[static_cast<std::size_t>(splitmix64(rng) % (i + 1))]);
+            }
+            for (std::size_t off = 0; off < total; off += mb_size) {
+                const std::size_t end = std::min(total, off + mb_size);
+                std::vector<std::array<float, kLearnObsSize>> bo;
+                std::vector<int> ba;
+                std::vector<float> blp, badv, bret;
+                bo.reserve(end - off); ba.reserve(end - off);
+                blp.reserve(end - off); badv.reserve(end - off); bret.reserve(end - off);
+                for (std::size_t j = off; j < end; ++j) {
+                    const std::size_t idx = mb_order[j];
+                    bo.push_back(traj_obs[idx]);
+                    ba.push_back(traj_act[idx]);
+                    blp.push_back(traj_logp[idx]);
+                    badv.push_back(traj_adv[idx]);
+                    bret.push_back(traj_ret[idx]);
+                }
+                net.ppo_step(bo, ba, blp, badv, bret);
+            }
+        }
+        if (summary.lessons % 10 == 0) {
+            net.save(summary.model_out);
+            if (cfg.log) {
+                cfg.log("lesson " + std::to_string(summary.lessons) + " saved checkpoint to " + summary.model_out.string());
+            }
         }
     }
 

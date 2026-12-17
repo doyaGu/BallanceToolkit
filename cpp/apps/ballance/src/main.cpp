@@ -96,10 +96,15 @@ int main(int argc, char** argv) {
                 std::vector<std::string> sub_args;
                 sub_args.reserve(static_cast<std::size_t>(argc - 2));
                 bool want_help = false;
+                bool after_dd = false;
                 for (int i = 2; i < argc; ++i) {
                     std::string arg(argv[i]);
-                    if (arg == "-h" || arg == "--help") {
-                        want_help = true;
+                    if (arg == "--") after_dd = true;
+                    else if (!after_dd && (arg == "-h" || arg == "--help")) {
+                        const bool prev_is_val_opt = !sub_args.empty() &&
+                            sub_args.back().starts_with("--") && sub_args.back().find('=') == std::string::npos &&
+                            sub_args.back() != "--json" && sub_args.back() != "--force" && sub_args.back() != "--quiet";
+                        if (!prev_is_val_opt) want_help = true;
                     }
                     sub_args.push_back(std::move(arg));
                 }
@@ -107,9 +112,16 @@ int main(int argc, char** argv) {
                     print_command_help(c);
                     return 0;
                 }
-                for (const auto& arg : sub_args) {
+                for (std::size_t ai = 0; ai < sub_args.size(); ++ai) {
+                    const auto& arg = sub_args[ai];
                     if (arg == "--") break;
                     if (!arg.starts_with("--") && !(arg.size() == 2 && arg[0] == '-' && std::isalpha(static_cast<unsigned char>(arg[1])))) continue;
+                    if (ai > 0 && sub_args[ai - 1].find('=') == std::string::npos) {
+                        const auto& prev = sub_args[ai - 1];
+                        if (prev == "--delete" || prev == "--rename" || prev == "--move" || prev == "--name" || prev == "--box") {
+                            continue;
+                        }
+                    }
                     const auto key = arg.substr(0, arg.find('='));
                     if (std::find(c.options.begin(), c.options.end(), key) == c.options.end()) {
                         std::cerr << "ballance " << first << ": unknown option " << key << "\n";

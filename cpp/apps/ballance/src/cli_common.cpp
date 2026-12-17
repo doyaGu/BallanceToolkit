@@ -1,5 +1,6 @@
 #include <cmath>
 #include "cli_common.hpp"
+#include "btk/core/project.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -261,10 +262,21 @@ ResolvedLevel resolve_level(
     if (!std::filesystem::exists(p)) {
         throw std::runtime_error("level path not found: " + p.string());
     }
-    // Infer official level number if filename matches Level_XX.NMO
+    // Infer official level number only when the file resides inside the game's Level directory
     std::string fname = p.filename().string();
     std::optional<int> official;
-    if (fname.size() >= 8 && fname.rfind("Level_", 0) == 0) {
+    bool under_game = !game.has_value();
+    if (game.has_value()) {
+        std::error_code ec1, ec2;
+        const auto cp = std::filesystem::weakly_canonical(p, ec1);
+        const auto cg = std::filesystem::weakly_canonical(*game, ec2);
+        if (!ec1 && !ec2) {
+            const auto s_p = cp.string();
+            const auto s_g = cg.string();
+            under_game = (s_p.rfind(s_g, 0) == 0);
+        }
+    }
+    if (under_game && fname.size() >= 8 && fname.rfind("Level_", 0) == 0) {
         int num = 0;
         auto [ptr, ec] = std::from_chars(fname.data() + 6, fname.data() + 8, num);
         if (ec == std::errc{} && num >= 1 && num <= 13) {
@@ -303,26 +315,13 @@ std::size_t pack_project_dir(
     const std::filesystem::path& project_dir,
     const std::filesystem::path& out_nmo,
     int compress) {
-    std::filesystem::path manifest =
-        std::filesystem::is_directory(project_dir) ? (project_dir / "manifest.json") : project_dir;
-    if (!std::filesystem::exists(manifest)) {
-        throw std::runtime_error("manifest.json not found in: " + project_dir.string());
-    }
-    if (out_nmo.has_parent_path()) {
-        std::filesystem::create_directories(out_nmo.parent_path());
-    }
-    std::vector<std::string> cmd = {
-        "patch",
-        "apply",
-        "--project",
-        manifest.string(),
-        "-o",
-        out_nmo.string(),
-        "--compress",
-        std::to_string(compress),
-    };
-    (void)nmo.run(cmd);
-    return static_cast<std::size_t>(std::filesystem::file_size(out_nmo));
+    const std::filesystem::path folder =
+        std::filesystem::is_directory(project_dir) ? project_dir : project_dir.parent_path();
+    btk::core::PackReleaseOptions opts;
+    opts.compress = compress;
+    opts.optimize = false;
+    const auto res = btk::core::pack_project_release(folder, out_nmo, nmo, opts);
+    return res.size_bytes;
 }
 
 } // namespace btk::cli

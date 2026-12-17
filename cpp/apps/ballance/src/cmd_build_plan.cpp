@@ -387,18 +387,28 @@ int cmd_pipeline(const std::vector<std::string>& raw) {
     if (yyjson_val* pack_v = yyjson_obj_get(spec, "pack"); enabled("pack") || enabled("solve") || enabled("fuzz")) {
         auto nmo = resolve_nmo(args);
         std::string pack_name = level_name + ".nmo";
-        int compress = 9;
+        btk::extract::ReleasePackOptions popts;
+        popts.compress = 9;
+        popts.optimize = false;
+        popts.check = true;
+        popts.strict = false;
         if (yyjson_is_obj(pack_v)) {
             if (auto o = btk::core::json_str(pack_v, "out"); o.has_value()) pack_name = std::string(*o);
-            compress = static_cast<int>(btk::core::json_int(pack_v, "compress").value_or(9));
+            popts.compress = static_cast<int>(btk::core::json_int(pack_v, "compress").value_or(9));
+            popts.optimize = btk::core::json_bool(pack_v, "optimize").value_or(false);
+            popts.strict = btk::core::json_bool(pack_v, "strict").value_or(false);
+            popts.check = btk::core::json_bool(pack_v, "check").value_or(true);
         }
         packed_nmo = out_dir / pack_name;
-        std::size_t sz = pack_project_dir(nmo, build_dir, *packed_nmo, compress);
+        const auto pres = btk::extract::pack_release(build_dir, *packed_nmo, nmo, popts);
         yyjson_mut_val* st = yyjson_mut_obj(out_doc.get());
         auto pstr = packed_nmo->string();
         yyjson_mut_obj_add_strcpy(out_doc.get(), st, "output", pstr.c_str());
-        yyjson_mut_obj_add_uint(out_doc.get(), st, "size_bytes", sz);
-        yyjson_mut_obj_add_strcpy(out_doc.get(), st, "nmo_sha256", btk::core::sha256_file(*packed_nmo).c_str());
+        yyjson_mut_obj_add_uint(out_doc.get(), st, "size_bytes", pres.size_bytes);
+        yyjson_mut_obj_add_strcpy(out_doc.get(), st, "nmo_sha256", pres.nmo_sha256.c_str());
+        yyjson_mut_obj_add_bool(out_doc.get(), st, "optimized", pres.optimized);
+        yyjson_mut_obj_add_int(out_doc.get(), st, "errors", pres.errors);
+        yyjson_mut_obj_add_int(out_doc.get(), st, "warnings", pres.warnings);
         yyjson_mut_obj_add_val(out_doc.get(), stages, "pack", st);
     }
 

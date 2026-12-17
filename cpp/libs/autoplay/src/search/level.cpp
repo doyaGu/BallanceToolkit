@@ -54,10 +54,30 @@ LevelExplorer::LevelExplorer(
     scene_ = base;
     scene_.insert(scene_.end(), parts_placed_.begin(), parts_placed_.end());
 
+    // Separate fixed mechanism platforms from loose/pushable obstacles (boxes, loose balls)
+    // so routes can pass through pushable boxes with push holds instead of dead-ending.
+    std::vector<btk::extract::SceneObject> fixed_parts;
+    std::vector<btk::extract::SceneObject> loose_parts;
+    for (const auto& obj : parts_placed_) {
+        const bool is_loose = (obj.name.rfind("P_Box", 0) == 0) ||
+                              (obj.name.rfind("P_Ball_", 0) == 0);
+        if (is_loose) {
+            loose_parts.push_back(obj);
+            loose_boxes_.push_back(obj.at);
+        } else {
+            fixed_parts.push_back(obj);
+        }
+    }
+    for (const auto& obj : base) {
+        if (obj.name.rfind("P_Box", 0) == 0 || obj.name.rfind("P_Ball_", 0) == 0) {
+            loose_boxes_.push_back(obj.at);
+        }
+    }
+
     for (const auto& ff : fan_fields(level_nmo_, game_, nmo_)) {
         lifts_.push_back({(ff.low.x + ff.high.x) * 0.5, ff.low.y, (ff.low.z + ff.high.z) * 0.5});
     }
-    ground_ = build_ground(base, parts_placed_);
+    ground_ = build_ground(base, fixed_parts);
     parts_ = compute_patches(ground_);
     links_ = compute_links(ground_, parts_, lifts_);
     explorer_ = std::make_unique<Explorer>(
@@ -118,7 +138,15 @@ ExploreSectorResult LevelExplorer::play_sector(int k, const std::string& ball) {
 
     std::set<std::pair<std::string, std::string>> banned;
     std::vector<std::pair<double, double>> rushes;
+    std::vector<std::tuple<double, double, int>> pushes;
     std::optional<btk::core::Vec3d> last_where;
+
+    auto near_loose_box = [&](double x, double z, double r = 7.5) {
+        for (const auto& lb : loose_boxes_) {
+            if (std::hypot(lb.x - x, lb.z - z) < r) return true;
+        }
+        return false;
+    };
 
     for (int attempt = 0; attempt < kExploreAttempts; ++attempt) {
         auto goal_node = terrain_nearest(ground_, g_pos, 4);
@@ -141,9 +169,20 @@ ExploreSectorResult LevelExplorer::play_sector(int k, const std::string& ball) {
             gp.z = g_pos.z;
             points.push_back(gp);
         }
+        // Automatically mark points passing through loose boxes as push targets
+        for (auto& pt : points) {
+            if (pt.hold == 0 && near_loose_box(pt.x, pt.z, 5.5)) {
+                pt.hold = 180;
+            }
+        }
         for (const auto& [rx, rz] : rushes) {
             for (auto& pt : points) {
                 if (std::hypot(pt.x - rx, pt.z - rz) < 1.5) pt.hold = -1;
+            }
+        }
+        for (const auto& [px, pz, ph] : pushes) {
+            for (auto& pt : points) {
+                if (std::hypot(pt.x - px, pt.z - pz) < 3.0) pt.hold = ph;
             }
         }
         const std::string run_name = "s" + std::to_string(k) + "_a" + std::to_string(attempt);
@@ -158,6 +197,17 @@ ExploreSectorResult LevelExplorer::play_sector(int k, const std::string& ball) {
 
         const auto [where, index] = out.failure();
         result.failed_at = where;
+
+        // If stuck near a loose box, escalate push duration instead of excising the floor
+        if (index >= 0 && static_cast<std::size_t>(index) < points.size() && near_loose_box(where.x, where.z, 8.5)) {
+            const auto& aim = points[static_cast<std::size_t>(index)];
+            const int cur_h = std::max(180, aim.hold);
+            if (cur_h < 420) {
+                pushes.emplace_back(aim.x, aim.z, cur_h + 120);
+                if (log_) log_("  escalating box push at point " + std::to_string(index) + " to " + std::to_string(cur_h + 120));
+                continue;
+            }
+        }
 
         // Check if failure occurred near a non-static link and ban it
         double best_link_d = kNearLink;

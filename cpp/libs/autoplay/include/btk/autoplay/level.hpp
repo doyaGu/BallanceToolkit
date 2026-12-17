@@ -59,6 +59,7 @@ private:
 
     std::vector<btk::extract::SceneObject> scene_;
     std::vector<btk::extract::SceneObject> parts_placed_;
+    std::vector<btk::core::Vec3d> loose_boxes_;
     std::vector<btk::core::Vec3d> lifts_;
     Terrain ground_;
     Patches parts_;

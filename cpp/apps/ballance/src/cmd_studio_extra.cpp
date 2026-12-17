@@ -3,6 +3,8 @@
 #include <iomanip>
 #include "cli_common.hpp"
 
+#include "btk/autoplay/level_analysis.hpp"
+#include "btk/autoplay/regions.hpp"
 #include "btk/autoplay/solve.hpp"
 #include "btk/core/embedded_assets.hpp"
 #include "btk/core/json_util.hpp"
@@ -118,11 +120,17 @@ std::string starter_route(bool room) {
 
 int cmd_new(const std::vector<std::string>& raw) {
     auto args = parse_args(raw, {"--force", "--json"});
-    const std::filesystem::path dir = args.positionals.empty()
+    const std::filesystem::path raw_dir = args.positionals.empty()
         ? std::filesystem::current_path()
         : std::filesystem::path(args.positionals[0]);
+    const std::filesystem::path dir = std::filesystem::absolute(raw_dir).lexically_normal();
+    std::filesystem::path dir_clean = dir;
+    while (!dir_clean.empty() && dir_clean.filename().empty() && dir_clean.has_parent_path() && dir_clean != dir_clean.parent_path()) {
+        dir_clean = dir_clean.parent_path();
+    }
     const std::string tmpl = args.get_or("--template", "route");
-    const std::string name = args.get_or("--name", dir.filename().empty() ? "MyLevel" : dir.filename().string());
+    const std::string default_name = dir_clean.filename().empty() ? "MyLevel" : dir_clean.filename().string();
+    const std::string name = args.get_or("--name", default_name);
     const bool force = args.has_flag("--force");
 
     if (tmpl != "route" && tmpl != "graph" && tmpl != "room") throw std::invalid_argument("unknown project template");
@@ -190,8 +198,9 @@ int cmd_unpack(const std::vector<std::string>& raw) {
     opts.allow_unsupported = args.has_flag("--allow-unsupported");
     const auto res = btk::extract::unpack_level(resolved.path, out_dir, nmo, opts);
 
+    const bool verify_rt = args.has_flag("--verify-roundtrip");
     bool roundtrip_ok = true;
-    if (args.has_flag("--verify-roundtrip")) {
+    if (verify_rt) {
         const auto tmp_nmo = out_dir / "_roundtrip.nmo";
         btk::core::PackReleaseOptions popts;
         popts.compress = args.get_int("--compress", 9);
@@ -203,12 +212,23 @@ int cmd_unpack(const std::vector<std::string>& raw) {
     }
 
     if (args.has_flag("--json")) {
-        std::cout << res.to_json(true) << "\n";
+        auto parsed = btk::core::JsonDoc::parse(res.to_json(false));
+        btk::core::JsonMutDoc jdoc;
+        yyjson_mut_val* root = yyjson_val_mut_copy(jdoc.get(), parsed.root());
+        yyjson_mut_doc_set_root(jdoc.get(), root);
+        if (verify_rt) {
+            yyjson_mut_val* rt = yyjson_mut_obj_add_obj(jdoc.get(), root, "roundtrip");
+            yyjson_mut_obj_add_bool(jdoc.get(), rt, "checked", true);
+            yyjson_mut_obj_add_bool(jdoc.get(), rt, "identical", roundtrip_ok);
+        }
+        std::cout << jdoc.dump(true) << "\n";
     } else {
         std::cout << "Unpacked " << resolved.path.filename().string() << " -> " << res.out_dir.string()
                   << " (" << res.counts.objects << " objects, " << res.counts.meshes
                   << " meshes, " << (res.counts.textures_embedded + res.counts.textures_external)
-                  << " textures)\n";
+                  << " textures)";
+        if (verify_rt) std::cout << " [roundtrip=" << (roundtrip_ok ? "identical" : "differs") << "]";
+        std::cout << "\n";
     }
     return roundtrip_ok ? 0 : 1;
 }
@@ -378,16 +398,51 @@ int cmd_pieces(const std::vector<std::string>& raw) {
 
     if (!args.positionals.empty()) {
         const std::string& nm = args.positionals[0];
-        const auto* spec = cat.get(nm);
-        if (!spec) throw std::runtime_error("unknown piece kind: " + nm);
-        if (args.has_flag("--json")) {
-            std::cout << "{\"kind\":\"" << spec->kind << "\",\"category\":\"" << spec->category
-                      << "\",\"snappable\":" << (spec->snappable ? "true" : "false")
-                      << ",\"arbitrary_heading\":" << (spec->arbitrary_heading ? "true" : "false") << "}\n";
-        } else {
-            std::cout << spec->kind << " [" << spec->category << "]\n";
+        if (const auto* spec = cat.get(nm)) {
+            if (args.has_flag("--json")) {
+                btk::core::JsonMutDoc jdoc;
+                yyjson_mut_val* r = yyjson_mut_obj(jdoc.get());
+                yyjson_mut_doc_set_root(jdoc.get(), r);
+                yyjson_mut_obj_add_strcpy(jdoc.get(), r, "kind", spec->kind.c_str());
+                yyjson_mut_obj_add_strcpy(jdoc.get(), r, "category", spec->category.c_str());
+                yyjson_mut_obj_add_bool(jdoc.get(), r, "snappable", spec->snappable);
+                yyjson_mut_obj_add_bool(jdoc.get(), r, "arbitrary_heading", spec->arbitrary_heading);
+                std::cout << jdoc.dump(true) << "\n";
+            } else {
+                std::cout << spec->kind << " [" << spec->category << "]\n";
+            }
+            return 0;
         }
-        return 0;
+        if (auto gtxt = btk::core::load_asset_text("route/piece_guide.json"); gtxt.has_value()) {
+            auto gdoc = btk::core::JsonDoc::parse(*gtxt);
+            if (yyjson_val* entries = yyjson_obj_get(gdoc.root(), "entries"); entries && yyjson_is_arr(entries)) {
+                auto lower = [](std::string_view s) {
+                    std::string o(s);
+                    for (char& c : o) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+                    return o;
+                };
+                const std::string q = lower(nm);
+                std::size_t ei = 0, em = 0;
+                yyjson_val* ent = nullptr;
+                yyjson_arr_foreach(entries, ei, em, ent) {
+                    const std::string id(btk::core::json_str(ent, "id").value_or(""));
+                    const std::string title(btk::core::json_str(ent, "title").value_or(""));
+                    const std::string stripped = id.rfind("module:", 0) == 0 ? id.substr(7) : id;
+                    if (lower(id) == q || lower(stripped) == q || lower(title) == q) {
+                        if (args.has_flag("--json")) {
+                            btk::core::JsonMutDoc jdoc;
+                            yyjson_mut_doc_set_root(jdoc.get(), yyjson_val_mut_copy(jdoc.get(), ent));
+                            std::cout << jdoc.dump(true) << "\n";
+                        } else {
+                            std::cout << title << " (" << id << "): "
+                                      << btk::core::json_str(ent, "summary").value_or("") << "\n";
+                        }
+                        return 0;
+                    }
+                }
+            }
+        }
+        throw std::runtime_error("unknown piece kind: " + nm);
     }
 
     if (args.has_flag("--json")) {
@@ -541,7 +596,7 @@ int cmd_edit(const std::vector<std::string>& raw) {
         throw std::runtime_error("edit output path must differ from input level");
     }
 
-    const auto before = btk::extract::summarize_level(resolved.path, nmo);
+    const auto before = btk::extract::summarize_level(resolved.path, nmo, game);
     if (out_nmo.has_parent_path()) std::filesystem::create_directories(out_nmo.parent_path());
     const auto staging = out_nmo.string() + ".partial";
     struct Cleanup {
@@ -623,7 +678,7 @@ int cmd_edit(const std::vector<std::string>& raw) {
         yyjson_mut_arr_add_strcpy(report.get(), done, desc.c_str());
     }
     if (!yyjson_mut_arr_size(done)) throw std::invalid_argument("no edits given");
-    const auto after = btk::extract::summarize_level(staging, nmo);
+    const auto after = btk::extract::summarize_level(staging, nmo, game);
     auto* problems = yyjson_mut_arr(report.get());
     yyjson_mut_obj_add_val(report.get(), root, "new_problems", problems);
     for (const auto& problem : after.problems) {
@@ -715,8 +770,17 @@ int cmd_try(const std::vector<std::string>& raw) {
     if (!game.has_value()) throw std::runtime_error("try requires --game DIR");
     auto nmo = resolve_nmo(args);
     const auto work = std::filesystem::absolute(resolve_work_dir(args, "try"));
-    const std::filesystem::path src(spec);
+    std::filesystem::path src(spec);
     if (std::filesystem::is_directory(src)) {
+        if (!std::filesystem::is_regular_file(src / "manifest.json") &&
+            std::filesystem::is_regular_file(src / "pipeline.json")) {
+            auto pdoc = btk::core::JsonDoc::parse_file(src / "pipeline.json");
+            const std::string out_rel(btk::core::json_str(pdoc.root(), "out").value_or("build"));
+            const auto candidate_proj = src / out_rel / "project";
+            const auto candidate_out = src / out_rel;
+            if (std::filesystem::is_regular_file(candidate_proj / "manifest.json")) src = candidate_proj;
+            else if (std::filesystem::is_regular_file(candidate_out / "manifest.json")) src = candidate_out;
+        }
         if (!std::filesystem::is_regular_file(src / "manifest.json"))
             throw std::invalid_argument("try requires a built project or packed map");
         btk::extract::pack_release(src, work / "Level_01.NMO", nmo);
@@ -747,7 +811,16 @@ int cmd_elements(const std::vector<std::string>& raw) {
         btk::extract::RetailLevels retail(*game, nmo);
         btk::extract::export_elements(retail, out_dir);
     }
-    std::cout << out_dir.string() << "\n";
+    if (args.has_flag("--json")) {
+        btk::core::JsonMutDoc jdoc;
+        yyjson_mut_val* r = yyjson_mut_obj(jdoc.get());
+        yyjson_mut_doc_set_root(jdoc.get(), r);
+        auto ds = out_dir.string();
+        yyjson_mut_obj_add_strcpy(jdoc.get(), r, "dir", ds.c_str());
+        std::cout << jdoc.dump(true) << "\n";
+    } else {
+        std::cout << out_dir.string() << "\n";
+    }
     return 0;
 }
 
@@ -783,32 +856,141 @@ int cmd_motion_catalog(const std::vector<std::string>& raw) {
 }
 
 int cmd_play(const std::vector<std::string>& raw) {
-    auto args = parse_args(raw, {"--mute", "--approach"});
+    auto args = parse_args(raw, {"--mute", "--approach", "--self"});
     const std::string spec = args.require_positional(0, "level");
     const auto game = resolve_game(args);
     if (!game.has_value()) throw std::runtime_error("play requires --game DIR");
     auto nmo = resolve_nmo(args);
     const auto resolved = resolve_level(spec, game);
-    const auto proc = btk::core::run_process({
-        nmo.executable(), "behavior", "run", "--window", "--physics", "ivp",
-        "--path", game->string(), resolved.path.string()});
+    const int sector = args.get_int("--sector", 1);
+    const auto work = std::filesystem::absolute(resolve_work_dir(args, "play"));
+    std::filesystem::create_directories(work);
+
+    std::string ball = args.get_or(
+        "--ball",
+        resolved.official_level.has_value()
+            ? btk::runtime::retail_start_ball(*resolved.official_level)
+            : std::string("Wood"));
+    if (std::filesystem::is_directory(resolved.path)) {
+        if (std::filesystem::is_regular_file(resolved.path / "route_sectors.json") && !args.has_value("--ball")) {
+            ball = btk::runtime::project_sector_ball(resolved.path, sector);
+        }
+        btk::extract::ReleasePackOptions popts;
+        popts.check = false;
+        btk::extract::pack_release(resolved.path, work / "Level_01.NMO", nmo, popts);
+        if (std::filesystem::is_regular_file(resolved.path / "route_points.json")) {
+            std::filesystem::copy_file(resolved.path / "route_points.json", work / "route_points.json",
+                                       std::filesystem::copy_options::overwrite_existing);
+        }
+    } else {
+        std::filesystem::copy_file(resolved.path, work / "Level_01.NMO",
+                                   std::filesystem::copy_options::overwrite_existing);
+    }
+
+    const auto harness_cmo = btk::runtime::ensure_harness(nmo, sector, ball);
+    std::vector<std::string> cmd = {
+        nmo.executable(), "behavior", "run",
+        "--window", "--physics", "ivp",
+        "--delta", "16.667",
+        "--write", work.string(),
+        "--path", game->string(),
+    };
+    if (args.has_flag("--mute")) cmd.push_back("--no-audio");
+    if (auto shot = args.get("--shot"); shot.has_value()) {
+        cmd.push_back("--screenshot");
+        cmd.push_back(*shot);
+        if (auto sf = args.get("--shot-frame"); sf.has_value()) {
+            cmd.push_back("--screenshot-frame");
+            cmd.push_back(*sf);
+        }
+    }
+    if (!args.has_flag("--self") && std::filesystem::is_regular_file(work / "route_points.json")) {
+        auto rdoc = btk::core::JsonDoc::parse_file(work / "route_points.json");
+        if (yyjson_is_arr(rdoc.root()) && yyjson_arr_size(rdoc.root()) > 0) {
+            std::ostringstream ss;
+            std::size_t i = 0, m = 0;
+            yyjson_val* pt = nullptr;
+            yyjson_arr_foreach(rdoc.root(), i, m, pt) {
+                if (!yyjson_is_arr(pt) || yyjson_arr_size(pt) < 2) continue;
+                if (i > 0) ss << ";";
+                ss << yyjson_get_num(yyjson_arr_get(pt, 0)) << "," << yyjson_get_num(yyjson_arr_get(pt, 1));
+            }
+            if (!ss.str().empty()) {
+                cmd.push_back("--steer-object");
+                cmd.push_back("Ball_Wood,Ball_Stone,Ball_Paper");
+                cmd.push_back("--steer");
+                cmd.push_back(ss.str() + "@" + std::to_string(btk::runtime::kSteerFrom));
+            }
+        }
+    }
+    cmd.push_back(harness_cmo.string());
+
+    btk::core::ProcessOptions popts;
+    popts.cwd = *game;
+    popts.env_overrides = btk::runtime::harness_run_env(nmo);
+    const auto proc = btk::core::run_process(cmd, popts);
+    if (!proc.stderr_text.empty()) std::cerr << proc.stderr_text;
     return proc.exit_code;
 }
 
 int cmd_analyze(const std::vector<std::string>& raw) {
-    auto args = parse_args(raw, {"--json"});
+    auto args = parse_args(raw, {"--json", "--no-mechanisms"});
     const std::string spec = args.require_positional(0, "level");
     const auto game = resolve_game(args);
     auto nmo = resolve_nmo(args);
     const auto resolved = resolve_level(spec, game);
-    const auto sum = btk::extract::summarize_level(resolved.path, nmo);
+    const auto sum = btk::extract::summarize_level(resolved.path, nmo, game);
     const auto scene = btk::extract::load_scene(resolved.path, nmo, true);
     const auto geom = btk::verify::check_geometry(scene, false);
+
+    btk::core::JsonMutDoc jdoc;
+    yyjson_mut_val* root = yyjson_mut_obj(jdoc.get());
+    yyjson_mut_doc_set_root(jdoc.get(), root);
+    {
+        auto sdoc = btk::core::JsonDoc::parse(sum.to_json(false));
+        yyjson_mut_obj_add_val(jdoc.get(), root, "summary", yyjson_val_mut_copy(jdoc.get(), sdoc.root()));
+    }
+    {
+        auto gdoc = btk::core::JsonDoc::parse(geom.to_json(false));
+        yyjson_mut_obj_add_val(jdoc.get(), root, "geometry", yyjson_val_mut_copy(jdoc.get(), gdoc.root()));
+    }
+
+    int region_total = 0;
+    int sector_plans = 0;
+    if (game.has_value() && std::filesystem::is_regular_file(resolved.path)) {
+        try {
+            const auto work = std::filesystem::temp_directory_path() / "btk_analyze_cache";
+            btk::autoplay::LevelAnalysis analysis(nmo, *game, resolved.path, work);
+            const auto& ways = *analysis.static_ways();
+            const auto regions = btk::autoplay::compute_rolling_regions(ways);
+            const auto plan = btk::autoplay::plan_level_balls(
+                ways, analysis.ground().marks, analysis.goals());
+            yyjson_mut_val* robj = yyjson_mut_obj_add_obj(jdoc.get(), root, "regions");
+            static constexpr const char* kBallNames[3] = {"Paper", "Stone", "Wood"};
+            for (int b = 0; b < 3; ++b) {
+                region_total += static_cast<int>(regions.regions[static_cast<std::size_t>(b)].size());
+                yyjson_mut_obj_add_uint(jdoc.get(), robj, kBallNames[b],
+                                        regions.regions[static_cast<std::size_t>(b)].size());
+            }
+            yyjson_mut_val* pobj = yyjson_mut_obj_add_obj(jdoc.get(), root, "ball_plan");
+            for (const auto& [sec, trans] : plan.transitions) {
+                ++sector_plans;
+                std::string sk = "sector_" + std::to_string(sec);
+                yyjson_mut_obj_add(pobj, yyjson_mut_strcpy(jdoc.get(), sk.c_str()),
+                                   yyjson_mut_uint(jdoc.get(), trans.size()));
+            }
+        } catch (...) {
+        }
+    }
+
     if (args.has_flag("--json")) {
-        std::cout << "{\"summary\":" << sum.to_json(false) << ",\"geometry\":" << geom.to_json(false) << "}\n";
+        std::cout << jdoc.dump(true) << "\n";
     } else {
         for (const auto& l : sum.summary_lines()) std::cout << l << "\n";
         std::cout << "Geometry: " << geom.status << " (" << geom.findings.size() << " findings)\n";
+        if (region_total > 0) {
+            std::cout << "Regions: " << region_total << " across 3 balls, " << sector_plans << " planned sector transitions\n";
+        }
     }
     return 0;
 }
@@ -965,16 +1147,16 @@ void register_studio_extra_commands(std::vector<CommandSpec>& out) {
     });
     out.push_back(CommandSpec{
         "play",
-        "Launch windowed IVP playback of a level",
-        "ballance play <level> --game DIR [--nmo PATH]",
-        {"--game", "--nmo", "--mute", "--approach"},
+        "Launch windowed IVP playback of a level via the Ballance runtime harness",
+        "ballance play <level> --game DIR [--sector 1] [--ball Wood] [--self] [--mute] [--approach] [--shot FILE] [--shot-frame N] [--work DIR] [--nmo PATH]",
+        {"--game", "--nmo", "--sector", "--ball", "--self", "--mute", "--approach", "--shot", "--shot-frame", "--work"},
         cmd_play,
     });
     out.push_back(CommandSpec{
         "analyze",
-        "Summarize level structure and run geometry fault analysis",
-        "ballance analyze <level> [--nmo PATH] [--game DIR] [--json]",
-        {"--nmo", "--game", "--json"},
+        "Summarize level structure, geometry faults, rolling regions, and ball-plan reachability",
+        "ballance analyze <level> [--nmo PATH] [--game DIR] [--ball Wood] [--sector N] [--no-mechanisms] [--json]",
+        {"--nmo", "--game", "--ball", "--sector", "--no-mechanisms", "--json"},
         cmd_analyze,
     });
     out.push_back(CommandSpec{

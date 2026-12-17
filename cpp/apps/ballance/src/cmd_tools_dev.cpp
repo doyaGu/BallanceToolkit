@@ -596,6 +596,24 @@ int cmd_dev(const std::vector<std::string>& raw) {
 std::string make_completion_script(
     std::string_view shell,
     const std::vector<CommandSpec>& commands) {
+    auto esc_single_posix = [](std::string_view s) {
+        std::string out;
+        out.reserve(s.size());
+        for (char c : s) {
+            if (c == '\'') out += "'\\''";
+            else out.push_back(c);
+        }
+        return out;
+    };
+    auto esc_single_fish = [](std::string_view s) {
+        std::string out;
+        out.reserve(s.size());
+        for (char c : s) {
+            if (c == '\'' || c == '\\') out.push_back('\\');
+            out.push_back(c);
+        }
+        return out;
+    };
     std::ostringstream out;
     if (shell == "zsh") {
         out << "#compdef ballance\n"
@@ -603,7 +621,7 @@ std::string make_completion_script(
             << "  local -a commands\n"
             << "  commands=(\n";
         for (const auto& c : commands) {
-            out << "    '" << c.name << ":" << c.summary << "'\n";
+            out << "    '" << c.name << ":" << esc_single_posix(c.summary) << "'\n";
         }
         out << "  )\n"
             << "  if (( CURRENT == 2 )); then\n"
@@ -648,7 +666,7 @@ std::string make_completion_script(
     if (shell == "fish") {
         for (const auto& c : commands) {
             out << "complete -c ballance -n '__fish_use_subcommand' -a '" << c.name
-                << "' -d '" << c.summary << "'\n";
+                << "' -d '" << esc_single_fish(c.summary) << "'\n";
         }
         return out.str();
     }
