@@ -75,6 +75,7 @@ void inspect_rotation(Window &window, const CompiledScenario &c, yyjson_val *rot
     std::ifstream stream(folder / "physics.csv");
     std::string line, id;
     bool rest = !recovery;
+    int rest_streak = 0;
     while (std::getline(stream, line)) {
         if (line.find(body) == std::string::npos) continue;
         std::istringstream fields(line);
@@ -91,8 +92,9 @@ void inspect_rotation(Window &window, const CompiledScenario &c, yyjson_val *rot
             if (!std::getline(fields, token, ',') || !std::isfinite(val = std::stod(token)))
                 throw std::runtime_error("invalid body pose");
         }
+        const Vec3d pos{m[12], m[13], m[14]};
         if (object != id) {
-            if (distance({m[12], m[13], m[14]}, expected) >= 1) continue;
+            if (distance(pos, expected) >= 1) continue;
             if (!id.empty()) throw std::runtime_error("ambiguous hinge identity");
             id = object;
         }
@@ -111,7 +113,13 @@ void inspect_rotation(Window &window, const CompiledScenario &c, yyjson_val *rot
         Vec3d cross{a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x};
         double deg = std::atan2(dot(cross, axis), dot(a, b)) * 180 / std::numbers::pi;
         int frame = std::stoi(frame_s);
-        if (recovery && frame == window.first - 1) rest = std::abs(deg) < 3;
+        if (recovery && !rest && frame < window.first) {
+            if (std::abs(deg) < 3.0 && distance(pos, expected) < 0.15) {
+                if (++rest_streak >= 30) rest = true;
+            } else {
+                rest_streak = 0;
+            }
+        }
         double magnitude = direction == "either" ? std::abs(deg) : direction == "positive" ? deg : -deg;
         window.observe(frame, magnitude >= min_angle);
     }

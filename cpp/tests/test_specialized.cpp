@@ -162,27 +162,40 @@ TEST_CASE("verify::specialized compiles scenarios/shortcuts, checks native probe
     REQUIRE(compiled_sc.size() == 1);
     CHECK(compiled_sc[0].id == "sc_1");
 
-    // 2. Shortcuts compiler
-    auto cdoc = btk::core::JsonDoc::parse(R"({
-        "version": 1,
-        "shortcuts": [{
-            "id": "cut_1",
-            "leave_after": {"owner": "hub1", "at": [-10, 0]},
-            "resume_before": {"owner": "hub1", "at": [20, 0]},
-            "waypoints": [{"owner": "hub1", "at": [5, 2], "drive": 30}],
-            "departure": {"owner": "hub1", "at": [0, 0, 5]},
-            "landing": {"owner": "hub1", "at": [15, 0, 0]},
-            "landing_radius": 2.0,
-            "ball": "Wood",
-            "minimum_saved_frames": 30,
-            "tradeoff": "skips outer rail loop"
-        }]
-    })");
+    // 2. Shortcuts compiler (exact route point anchors + unknown owner rejection)
+    const auto& hub = layout.named.at("hub1");
+    REQUIRE(layout.points3d.size() >= 3);
+    const double dx0 = layout.points3d[0].x - hub.position.x;
+    const double dz0 = layout.points3d[0].z - hub.position.z;
+    const double dx2 = layout.points3d[2].x - hub.position.x;
+    const double dz2 = layout.points3d[2].z - hub.position.z;
+    std::ostringstream sc_json;
+    sc_json << R"({"version": 1, "shortcuts": [{"id": "cut_1",)"
+            << R"("leave_after": {"owner": "hub1", "at": [)" << dx0 << "," << dz0 << R"(]},)"
+            << R"("resume_before": {"owner": "hub1", "at": [)" << dx2 << "," << dz2 << R"(]},)"
+            << R"("waypoints": [{"owner": "hub1", "at": [5, 2], "drive": 30}],)"
+            << R"("departure": {"owner": "hub1", "at": [0, 0, 5]},)"
+            << R"("landing": {"owner": "hub1", "at": [15, 0, 0]},)"
+            << R"("landing_radius": 2.0, "ball": "Wood", "minimum_saved_frames": 30, "tradeoff": "skips outer rail loop"}]})";
+    auto cdoc = btk::core::JsonDoc::parse(sc_json.str());
     auto cuts = btk::verify::compile_shortcuts(cdoc.root(), layout);
     REQUIRE(cuts.size() == 1);
     CHECK(cuts[0].id == "cut_1");
     auto spliced = btk::verify::splice_shortcut_points(layout.points3d, cuts);
     CHECK(!spliced.empty());
+    auto bad_cdoc = btk::core::JsonDoc::parse(R"({
+        "version": 1,
+        "shortcuts": [{
+            "id": "bad_1",
+            "leave_after": {"owner": "nonexistent_hub", "at": [0, 0]},
+            "resume_before": {"owner": "hub1", "at": [0, 0]},
+            "waypoints": [{"owner": "hub1", "at": [0, 0]}],
+            "departure": {"owner": "hub1", "at": [0, 0, 0]},
+            "landing": {"owner": "hub1", "at": [1, 0, 0]},
+            "landing_radius": 2.0, "ball": "Wood", "minimum_saved_frames": 10, "tradeoff": "bad"
+        }]
+    })");
+    REQUIRE_THROWS(btk::verify::compile_shortcuts(bad_cdoc.root(), layout));
 
     // 3. Native motion probe specs
     CHECK(btk::verify::native_motion_probe_specs().size() == 7);

@@ -153,16 +153,21 @@ PlayRunResult run_headless_play(
         "--write", folder.string(),
         "--path", game_dir.string(),
         "-n", std::to_string(frames),
-        "--steer-object", "Ball_Wood,Ball_Stone,Ball_Paper",
-        "--steer-log", (folder / "steer.csv").string(),
         "--physics-log", (folder / "physics.csv").string(),
     };
     if (!steer_arg.empty()) {
+        args.push_back("--steer-object");
+        args.push_back("Ball_Wood,Ball_Stone,Ball_Paper");
+        args.push_back("--steer-log");
+        args.push_back((folder / "steer.csv").string());
         args.push_back("--steer");
         args.push_back(steer_arg);
     }
     if (!std::filesystem::is_regular_file(level_nmo)) throw std::invalid_argument("missing staged level");
-    const auto ball = btk::runtime::project_sector_ball(folder, sector);
+    std::string ball = "Wood";
+    if (std::filesystem::is_regular_file(folder / "route_sectors.json")) {
+        ball = btk::runtime::project_sector_ball(folder, sector);
+    }
     args.push_back(btk::runtime::ensure_harness(nmo, sector, ball).string());
 
     btk::core::ProcessOptions popts;

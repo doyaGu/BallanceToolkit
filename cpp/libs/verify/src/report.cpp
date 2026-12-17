@@ -53,7 +53,18 @@ FuzzReport fuzz_anti_cheese(
         seqs.reserve(static_cast<std::size_t>(opts.trials));
         for (int t = 0; t < opts.trials; ++t) {
             std::vector<std::string> cmds;
-            cmds.reserve(static_cast<std::size_t>(opts.steps_per_trial));
+            cmds.reserve(static_cast<std::size_t>(opts.steps_per_trial + 1));
+            if (!opts.route_points.empty() && (t % 2 == 1)) {
+                // Perturb from a point along the nominal route before random exploration
+                const std::size_t prefix_len = std::max<std::size_t>(
+                    1, static_cast<std::size_t>(rng.next() % opts.route_points.size()));
+                std::ostringstream steer;
+                for (std::size_t p = 0; p < prefix_len; ++p) {
+                    if (p > 0) steer << ";";
+                    steer << opts.route_points[p].x << "," << opts.route_points[p].z;
+                }
+                cmds.push_back("steer " + std::to_string(opts.hold_frames * 6) + " " + steer.str());
+            }
             for (int s = 0; s < opts.steps_per_trial; ++s) {
                 const int key = btk::autoplay::kActionKeys[rng.next() % btk::autoplay::kActionKeys.size()];
                 cmds.push_back("step " + std::to_string(opts.hold_frames) + " " + std::to_string(key));
@@ -211,7 +222,7 @@ VerificationReport verify_level(
         std::to_string(scene.size()) + " objects extracted",
     });
 
-    const auto geom_rep = check_geometry(scene, false);
+    const auto geom_rep = check_geometry(scene, opts.strict);
     rep.gates.push_back(VerifyGateResult{
         "geometry",
         geom_rep.status,
@@ -226,7 +237,9 @@ VerificationReport verify_level(
         std::to_string(shadow_rep.findings.size()) + " findings",
     });
 
-    const auto cam_rep = analyze_camera_occlusion_4way(scene, sample_camera_path(opts.route_points, 2.5));
+    CameraOcclusion4WayOptions cam_opts;
+    cam_opts.strict = opts.strict;
+    const auto cam_rep = analyze_camera_occlusion_4way(scene, sample_camera_path(opts.route_points, 2.5), cam_opts);
     rep.gates.push_back(VerifyGateResult{
         "camera_occlusion",
         cam_rep.status,

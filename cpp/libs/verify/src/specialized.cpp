@@ -395,6 +395,12 @@ ScenarioSuiteReport run_compiled_scenarios(const std::filesystem::path& source_d
             throw std::invalid_argument(cs.id + ": scenario requires a resolved mechanism and guard");
         const auto folder = out_dir / cs.id;
         std::filesystem::create_directories(folder);
+        {
+            std::error_code ec;
+            std::filesystem::remove(folder / "steer.csv", ec);
+            std::filesystem::remove(folder / "physics.csv", ec);
+            std::filesystem::remove_all(folder / "3D Entities", ec);
+        }
         std::filesystem::copy_file(packed_nmo, folder / "Level_01.NMO",
                                    std::filesystem::copy_options::overwrite_existing);
         const auto base = folder / "probe.cmo";
@@ -445,9 +451,13 @@ ScenarioSuiteReport run_compiled_scenarios(const std::filesystem::path& source_d
         if (cs.expect == "recover") {
             ok = ok && !play.falls.empty();
             if (ok) {
-                const auto checkpoint = cs.sector == 1
-                    ? btk::core::Vec3d{layout.start.first, layout.marker_y + btk::route::kFirstResetAbove, layout.start.second}
-                    : layout.checkpoints.at(cs.sector - 2).position;
+                btk::core::Vec3d checkpoint{};
+                if (cs.sector == 1) {
+                    checkpoint = {layout.start.first, layout.marker_y + btk::route::kFirstResetAbove, layout.start.second};
+                } else {
+                    const auto& cp_pos = layout.checkpoints.at(cs.sector - 2).position;
+                    checkpoint = {cp_pos.x, cp_pos.y + btk::route::kResetAbove, cp_pos.z};
+                }
                 const int next = play.falls.size() > 1 ? play.falls[1] : cs.frames;
                 auto respawn = std::find_if(play.trace.begin(), play.trace.end(), [&](const auto& row) {
                     return row.frame > play.falls[0] && row.frame < std::min(next, play.falls[0] + 900) &&
@@ -491,11 +501,13 @@ std::vector<CompiledShortcut> compile_shortcuts(
         if (owner.empty() || !atv || !yyjson_is_arr(atv) || static_cast<int>(yyjson_arr_size(atv)) != dims) {
             throw std::invalid_argument("shortcut position needs valid owner and coordinates");
         }
-        btk::core::Vec3d origin{layout.start.first, layout.marker_y, layout.start.second};
-        btk::core::Heading2 heading = layout.heading;
+        btk::core::Vec3d origin{};
+        btk::core::Heading2 heading{};
         if (auto it = layout.named.find(owner); it != layout.named.end()) {
             origin = it->second.position;
             heading = it->second.heading;
+        } else {
+            throw std::invalid_argument("unknown shortcut owner: " + owner);
         }
         const double along = yyjson_get_num(yyjson_arr_get(atv, 0));
         const double aside = yyjson_get_num(yyjson_arr_get(atv, 1));
@@ -520,19 +532,14 @@ std::vector<CompiledShortcut> compile_shortcuts(
             }
         }
         std::size_t best_idx = 0;
-        if (!matches.empty()) {
-            const int occ = static_cast<int>(btk::core::json_int(anc, "occurrence").value_or(0));
-            if (occ < 0 || static_cast<std::size_t>(occ) >= matches.size()) {
-                throw std::invalid_argument("shortcut anchor occurrence out of range");
-            }
-            best_idx = matches[static_cast<std::size_t>(occ)];
-        } else if (!layout.points3d.empty()) {
-            double best_d = 1e30;
-            for (std::size_t i = 0; i < layout.points3d.size(); ++i) {
-                const double d = std::hypot(layout.points3d[i].x - pt.x, layout.points3d[i].z - pt.z);
-                if (d < best_d) { best_d = d; best_idx = i; }
-            }
+        if (matches.empty()) {
+            throw std::invalid_argument("shortcut anchor does not match any route point for owner " + owner);
         }
+        const int occ = static_cast<int>(btk::core::json_int(anc, "occurrence").value_or(0));
+        if (occ < 0 || static_cast<std::size_t>(occ) >= matches.size()) {
+            throw std::invalid_argument("shortcut anchor occurrence out of range");
+        }
+        best_idx = matches[static_cast<std::size_t>(occ)];
         const int adv = static_cast<int>(btk::core::json_int(anc, "advance").value_or(0));
         if (adv < 0 || adv > 8) throw std::invalid_argument("shortcut anchor advance must be 0..8");
         return {std::min(layout.points3d.empty() ? 0 : layout.points3d.size() - 1,
@@ -653,6 +660,12 @@ std::string ShortcutSuiteReport::to_json(bool pretty) const {
         yyjson_mut_val* fls = yyjson_mut_arr(doc.get());
         for (int f : p.falls) yyjson_mut_arr_add_int(doc.get(), fls, f);
         yyjson_mut_obj_add_val(doc.get(), o, "falls", fls);
+        yyjson_mut_val* mr = yyjson_mut_arr(doc.get());
+        for (const auto& s : p.missed_optional_rewards) yyjson_mut_arr_add_strcpy(doc.get(), mr, s.c_str());
+        yyjson_mut_obj_add_val(doc.get(), o, "missed_optional_rewards", mr);
+        yyjson_mut_val* trs = yyjson_mut_arr(doc.get());
+        for (const auto& s : p.tradeoffs) yyjson_mut_arr_add_strcpy(doc.get(), trs, s.c_str());
+        yyjson_mut_obj_add_val(doc.get(), o, "tradeoffs", trs);
         yyjson_mut_arr_append(arr, o);
     }
     yyjson_mut_obj_add_val(doc.get(), root, "profiles", arr);
@@ -740,6 +753,16 @@ ShortcutSuiteReport run_shortcut_suite(
                 landings_ok = false;
             }
         }
+        bool contracts_ok = true;
+        if (std::filesystem::is_regular_file(source_dir / "gameplay_contracts.json")) {
+            try {
+                auto cdoc = btk::core::JsonDoc::parse_file(source_dir / "gameplay_contracts.json");
+                if (yyjson_val* req = yyjson_obj_get(cdoc.root(), "required_checkpoints"); req && yyjson_is_int(req)) {
+                    if (static_cast<int>(play.checkpoint_frames.size()) < yyjson_get_sint(req)) contracts_ok = false;
+                }
+            } catch (...) {
+            }
+        }
         int min_save = 0;
         for (const auto& c : selected) min_save += c.minimum_saved_frames;
         bool passed = (res.exit_code == 0) &&
@@ -747,6 +770,7 @@ ShortcutSuiteReport run_shortcut_suite(
                       play.falls.empty() &&
                       play.checkpoint_frames.size() + 1 == layout.sectors.size() &&
                       landings_ok &&
+                      contracts_ok &&
                       (selected.empty() ? play.missed_rewards.empty() : saving >= min_save);
         if (!passed) all_passed = false;
 
@@ -887,12 +911,21 @@ NativeMotionProbeReport probe_native_motion(
     const auto target = place_local(pspec->local_target, marker_pos, marker_yaw);
 
     std::filesystem::create_directories(out_dir);
+    {
+        std::error_code ec;
+        std::filesystem::remove(out_dir / "steer.csv", ec);
+        std::filesystem::remove(out_dir / "physics.csv", ec);
+    }
     const std::filesystem::path level_copy = out_dir / "Level_01.NMO";
     rep.source_sha256 = btk::core::sha256_file(source);
     std::filesystem::copy_file(source, level_copy, std::filesystem::copy_options::overwrite_existing);
 
     const std::filesystem::path base = out_dir / "probe_base.cmo";
-    btk::runtime::write_harness(base, nmo, sector, pspec->ball);
+    btk::runtime::ProbePlacement probe_place;
+    probe_place.game = game_dir;
+    probe_place.position = start;
+    probe_place.delay_frames = 0;
+    btk::runtime::write_harness(base, nmo, sector, pspec->ball, std::nullopt, probe_place);
 
     const int first = 370 + static_cast<int>(std::ceil(btk::runtime::harness_setup_ms(sector) / 16.667));
     std::ostringstream steer;
@@ -921,11 +954,17 @@ NativeMotionProbeReport probe_native_motion(
     }
 
     const auto rows = read_trace_csv(out_dir / "steer.csv");
-    rep.spawn_observed = !rows.empty() && rows.front().object_name == "Ball_" + pspec->ball;
+    rep.spawn_observed = !rows.empty() && rows.front().object_name == "Ball_" + pspec->ball &&
+                         std::hypot(rows.front().pos.x - start.x, rows.front().pos.y - start.y,
+                                    rows.front().pos.z - start.z) < 3.0;
 
-    // Inspect physics.csv for displaced non-ball bodies
+    // Inspect physics.csv translation columns (cols[15..17] = m12, m13, m14) for displaced non-ball bodies
+    // and optional Plates recovery (displaced -> death -> rest pose -> respawn).
     std::map<std::string, btk::core::Vec3d> first_body_pos;
     std::set<std::string> moved_bodies;
+    std::map<std::string, int> first_displaced_frame;
+    std::map<std::string, int> rest_streak;
+    bool recovered_rest = !recovery;
     if (std::ifstream pf(out_dir / "physics.csv"); pf) {
         std::string line;
         std::getline(pf, line); // header
@@ -938,26 +977,53 @@ NativeMotionProbeReport probe_native_motion(
                 if (c == std::string::npos) break;
                 p = c + 1;
             }
-            if (cols.size() < 6) continue;
-            const std::string& bname = cols[2];
+            if (cols.size() < 18) continue;
+            std::string bname = cols[2];
+            if (bname.size() >= 2 && bname.front() == '"' && bname.back() == '"') {
+                bname = bname.substr(1, bname.size() - 2);
+            }
             if (bname.rfind("Ball_", 0) == 0) continue;
             try {
-                const btk::core::Vec3d pos{std::stod(cols[3]), std::stod(cols[4]), std::stod(cols[5])};
+                const int frame = std::stoi(cols[0]);
+                const btk::core::Vec3d pos{std::stod(cols[15]), std::stod(cols[16]), std::stod(cols[17])};
                 auto it = first_body_pos.find(bname);
                 if (it == first_body_pos.end()) {
                     first_body_pos.emplace(bname, pos);
-                } else if (btk::core::v_len(btk::core::v_sub(pos, it->second)) > 0.05) {
-                    moved_bodies.insert(bname);
+                } else {
+                    const double disp = btk::core::v_len(btk::core::v_sub(pos, it->second));
+                    if (disp > 0.05) {
+                        moved_bodies.insert(bname);
+                        first_displaced_frame.emplace(bname, frame);
+                        rest_streak[bname] = 0;
+                    } else if (recovery && first_displaced_frame.count(bname) > 0 && disp < 0.15) {
+                        if (++rest_streak[bname] >= 30) recovered_rest = true;
+                    }
                 }
             } catch (...) {
             }
         }
     }
+    bool recovery_ok = true;
+    if (recovery) {
+        const auto play = read_play_run(out_dir, frames, sector);
+        const bool had_death = !play.falls.empty();
+        bool respawned = false;
+        if (had_death) {
+            const int d0 = play.falls.front();
+            for (const auto& r : rows) {
+                if (r.frame > d0 + 10 && r.object_name == "Ball_" + pspec->ball) {
+                    respawned = true;
+                    break;
+                }
+            }
+        }
+        recovery_ok = had_death && respawned && recovered_rest;
+    }
     rep.displaced_bodies.assign(moved_bodies.begin(), moved_bodies.end());
     rep.original_unchanged = (btk::core::sha256_file(source) == rep.source_sha256);
     rep.level_copy_identical = (btk::core::sha256_file(level_copy) == rep.source_sha256);
     rep.status = (proc.exit_code == 0 && rep.original_unchanged && rep.level_copy_identical &&
-                  rep.spawn_observed && !rep.displaced_bodies.empty())
+                  rep.spawn_observed && !rep.displaced_bodies.empty() && recovery_ok)
                      ? "passed"
                      : "failed";
     btk::core::write_text_atomic(out_dir / "validation.json", rep.to_json(true) + "\n");
@@ -1145,6 +1211,16 @@ std::string PoolSearchVerifyReport::to_json(bool pretty) const {
         add_stats("after", run.after);
         yyjson_mut_obj_add_int(doc.get(), ro, "migrations_requested", run.migrations_requested);
         yyjson_mut_obj_add_uint(doc.get(), ro, "peak_process_bytes", run.peak_process_bytes);
+        yyjson_mut_val* cbar = yyjson_mut_arr(doc.get());
+        for (const auto& wave : run.completion_barriers) {
+            yyjson_mut_val* wa = yyjson_mut_arr(doc.get());
+            for (int cid : wave) yyjson_mut_arr_add_int(doc.get(), wa, cid);
+            yyjson_mut_arr_append(cbar, wa);
+        }
+        yyjson_mut_obj_add_val(doc.get(), ro, "completion_barriers", cbar);
+        yyjson_mut_val* rep_obj = yyjson_mut_obj_add_obj(doc.get(), ro, "replay");
+        yyjson_mut_obj_add_int(doc.get(), rep_obj, "frame", run.replay_frame);
+        yyjson_mut_obj_add_strcpy(doc.get(), rep_obj, "digest", run.replay_digest.c_str());
         const std::string wk = std::to_string(w);
         yyjson_mut_obj_add(wobj, yyjson_mut_strcpy(doc.get(), wk.c_str()), ro);
     }

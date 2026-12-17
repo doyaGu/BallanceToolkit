@@ -13,9 +13,11 @@ SceneSnapshot snapshot_scene(
     std::string source_label) {
     SceneSnapshot snap;
     snap.source = std::move(source_label);
+    std::map<std::string, int> occ;
     for (const auto& obj : scene) {
         ObjectSnapshot os;
-        os.name = obj.name;
+        const int k = occ[obj.name]++;
+        os.name = (k == 0) ? obj.name : (obj.name + "#" + std::to_string(k));
         os.visible = obj.visible;
         os.position = obj.at;
         os.groups.insert(obj.groups.begin(), obj.groups.end());
