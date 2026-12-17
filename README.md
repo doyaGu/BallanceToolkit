@@ -24,44 +24,42 @@ physics simulation.
 - **Procedural kit** ([kit library](libs/kit/)): floors, rails, railings, polygon
   platforms and architecture in the style of the original levels.
 - **Packing** (`pack`): writes a project to an `.nmo` atomically after the level checks pass.
-- **Scaffold and pipelines** (`new`, `init`, `pipeline`): starter projects and one
+- **Scaffold and pipelines** (`new`, `pipeline`): starter projects and one
   JSON pipeline that runs plan → build → pack → verify → preview → solve.
 
 ### Read the original game
 
-- **Extraction** (`elements`, `materials`, `resources`, `motion-catalog`):
+- **Extraction** (`extract elements`, `extract materials`, `extract resources`, `extract motions`):
   exports meshes, materials, resources and mechanism motion from the original levels.
 - **Game data** in [assets/specs/](assets/specs/) and [data/](data/) includes game rules,
   piece definitions, catalogs and measured physics (embedded into the `ballance` binary).
 
 ### Check and verify
 
-- **Static checks** (`check`): Virtools and Ballance structure rules for an
-  `.nmo` file.
+- **Static checks** (`check`, `check audit`, `check progression`, `check camera`, `check evidence`):
+  Virtools and Ballance integrity rules, floor/solid audits, progression reachability,
+  4-way camera occlusion and build evidence verification.
 - **Structural compare** (`compare`): compares two `.nmo` files object by
   object.
-- **Physics verification** (`verify`): plays the level in libnmo with IVP
-  physics and checks it against declarative gates. The gates cover traversal,
-  landings, clearance, death-zone timing, mechanism motion, multiple and decoy
-  routes, replayable scenarios, shortcuts and perturbation tolerance.
-- **Anti-cheese fuzzing** (`fuzz`): a fixed-seed fuzzer; each finding is
-  confirmed by replaying it in a fresh world.
-- **Camera and shadows** (`camera`, `shadow-check`): occlusion, continuity and
-  lookahead diagnostics, plus a shadow regression check.
+- **Physics verification** (`verify`, `verify shadow`, `verify fuzz`, `verify scenarios`,
+  `verify shortcuts`, `verify tolerance`, `verify motion`, `verify pool`, `verify client`):
+  plays the level in libnmo with IVP physics against declarative gates, differential shadow
+  checks, deterministic anti-cheese fuzzing, replayable scenarios, shortcut contracts,
+  perturbation grids, native mechanism probes and worker-width determinism checks.
 
 ### Preview, edit and play
 
-- **Previews** (`preview`, `view`): renders views from any
-  side, with camera-occlusion overlays and ball traces.
-- **Scene export** (`export-scene`): GLB with toggleable diagnostic layers.
-- **Level editor** (`editor`): `ballance editor ROUTE WORKSPACE` opens the local
-  editing and interactive play workflow.
+- **Previews and exports** (`view`, `view preview`, `view glb`, `view trace`):
+  orthographic contact sheets, review panoramas, glTF 2.0 (`.glb`) diagnostic exports
+  and offline HTML trace timelines.
+- **Level editor** (`editor`, `dev`): `ballance dev --try` watches and previews in 3D;
+  `ballance editor ROUTE WORKSPACE` opens the local interactive editing and play workflow.
 - **Play** (`play`, `try`): runs a level headless or in a window,
   from any sector, steered by you or by the autopilot.
 
 ### Solve levels and track TAS records
 
-`ballance seek` accepts an original level number (1–13), an `.nmo` file or a
+`ballance tas seek` accepts an original level number (1–13), an `.nmo` file or a
 project folder. The default mode optimizes frames. Use `--ball` to override
 the starting ball for unranked searches.
 
@@ -71,10 +69,10 @@ sector 1 with the original ball. Keep the same work directory to compare
 new runs with replayed records.
 
 ```sh
-ballance seek 1 --mode sr --work out/tas
-ballance seek 1 --mode hr --work out/tas
-ballance records --work out/tas
-ballance seek 1 --mode hr --work out/tas --route
+ballance tas seek 1 --mode sr --work out/tas
+ballance tas seek 1 --mode hr --work out/tas
+ballance tas records --work out/tas
+ballance tas seek 1 --mode hr --work out/tas --route
 ```
 
 Use `--route-in FILE` to rescore an existing route. Records are stored under
@@ -82,9 +80,9 @@ Use `--route-in FILE` to rescore an existing route. Records are stored under
 build with Energy and gameplay clock observations. HR uses pickup events
 to plan detours and bound the score still available in each sector.
 
-- `autopilot` writes steering points for `nmo behavior run --steer`.
-- `explore` searches terrain patches and gaps. `learn` trains a driving policy.
-- `verify-pool-search` checks search determinism across worker counts.
+- `ballance tas solve` runs the checkpoint-pooled auto-solver with independent replay.
+- `ballance tas refine` refines a route into pure arrow-key sequences via beam search.
+- `ballance verify pool` checks search determinism across worker counts.
 
 ## Layers
 
