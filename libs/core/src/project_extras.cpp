@@ -1699,6 +1699,7 @@ void apply_script_graphs_file(
             return;
         }
         if (yyjson_val* msg = yyjson_obj_get(spec, "message"); msg && yyjson_is_str(msg)) {
+            if (yyjson_get_len(msg) == 0) return;
             yyjson_mut_val* op = yyjson_mut_obj(pdoc.get());
             yyjson_mut_obj_add_str(pdoc.get(), op, "op", "set_parameter_value");
             add_ref_fields(pdoc.get(), op, "parameter", pref);
@@ -1721,6 +1722,7 @@ void apply_script_graphs_file(
             return;
         }
         if (yyjson_val* oa = yyjson_obj_get(spec, "object_array"); oa && yyjson_is_arr(oa)) {
+            if (yyjson_arr_size(oa) == 0) return;
             std::ostringstream oss;
             std::size_t i = 0, m = 0;
             yyjson_val* item = nullptr;
@@ -1760,6 +1762,7 @@ void apply_script_graphs_file(
                 yyjson_mut_obj_add_str(pdoc.get(), op, "value", yyjson_get_bool(val) ? "TRUE" : "FALSE");
             } else {
                 std::string s = json_scalar_value_string(val);
+                if (s.empty()) return;
                 yyjson_mut_obj_add_strcpy(pdoc.get(), op, "value", s.c_str());
             }
             append_op(op);
@@ -1778,7 +1781,24 @@ void apply_script_graphs_file(
             return;
         }
         const std::string kind(json_str(param, "kind").value_or(def_kind));
-        const std::string name(json_str(param, "name").value_or(""));
+        std::string name(json_str(param, "name").value_or(""));
+        if (name.empty()) {
+            if (auto sym = json_str(param, "sym"); sym && !sym->empty()) {
+                name = std::string(*sym);
+            } else if (kind == "local") {
+                name = "Local";
+            } else if (kind == "in") {
+                name = "In";
+            } else if (kind == "out") {
+                name = "Out";
+            } else if (kind == "shared") {
+                name = "Shared";
+            } else if (kind == "target") {
+                name = "Target";
+            } else {
+                name = "Parameter";
+            }
+        }
         yyjson_mut_val* op = yyjson_mut_obj(pdoc.get());
         yyjson_mut_obj_add_str(pdoc.get(), op, "op", "add_parameter");
         add_ref_fields(pdoc.get(), op, "owner", node_ref);
@@ -1957,6 +1977,13 @@ void apply_script_graphs_file(
         if (yyjson_val* inl = yyjson_obj_get(slot_spec, "inline_value"); inl && yyjson_is_obj(inl)) {
             std::string tg = normalize_guid(json_str(inl, "type_guid").value_or(json_str(slot_spec, "type_guid").value_or("")));
             std::string nm(json_str(inl, "name").value_or(json_str(slot_spec, "name").value_or("")));
+            if (nm.empty()) {
+                if (auto sym = json_str(inl, "sym"); sym && !sym->empty()) {
+                    nm = std::string(*sym);
+                } else {
+                    nm = "Local";
+                }
+            }
             yyjson_mut_val* ap = yyjson_mut_obj(pdoc.get());
             yyjson_mut_obj_add_str(pdoc.get(), ap, "op", "add_parameter");
             add_ref_fields(pdoc.get(), ap, "owner", gref);
@@ -2073,23 +2100,67 @@ void apply_script_graphs_file(
     }
 
     // Pass 2e: interface layouts
+    // libnmo's set_interface only sees preceding set_interface ops in the plan
+    // as `others` for cross-script label lookup. When multiple script trees
+    // (or disjoint child layouts) exist, re-emit earlier entries once all
+    // scripts have registered so every layout resolves cross-script object IDs.
+    std::vector<yyjson_val*> top_scripts;
+    {
+        std::size_t si = 0, sm = 0;
+        yyjson_val* sc = nullptr;
+        yyjson_arr_foreach(scripts, si, sm, sc) top_scripts.push_back(sc);
+    }
+    struct IfaceEntry {
+        yyjson_val* node;
+        yyjson_val* iface;
+        std::string_view layouts;
+        std::size_t tree_idx;
+    };
+    std::vector<IfaceEntry> iface_entries;
+    std::size_t current_tree = 0;
+    std::size_t next_script_check = 0;
     for (const auto& [node, _] : all_nodes) {
+        if (next_script_check < top_scripts.size() && node == top_scripts[next_script_check]) {
+            current_tree = next_script_check;
+            ++next_script_check;
+        }
         yyjson_val* iface = yyjson_obj_get(node, "interface");
         if (!iface || !yyjson_is_obj(iface)) continue;
         auto lhex = json_str(iface, "layouts_hex");
         if (!lhex || lhex->empty()) continue;
+        iface_entries.push_back(IfaceEntry{node, iface, *lhex, current_tree});
+    }
+    auto emit_iface = [&](const IfaceEntry& e) {
         yyjson_mut_val* si = yyjson_mut_obj(pdoc.get());
         yyjson_mut_obj_add_str(pdoc.get(), si, "op", "set_interface");
-        add_ref_fields(pdoc.get(), si, "node", sym_handles.at(std::string(json_str(node, "sym").value_or(""))));
-        yyjson_mut_obj_add_strn(pdoc.get(), si, "layouts", lhex->data(), lhex->size());
+        add_ref_fields(pdoc.get(), si, "node", sym_handles.at(std::string(json_str(e.node, "sym").value_or(""))));
+        yyjson_mut_obj_add_strn(pdoc.get(), si, "layouts", e.layouts.data(), e.layouts.size());
         yyjson_mut_val* lbls = yyjson_mut_arr(pdoc.get());
-        if (yyjson_val* la = yyjson_obj_get(iface, "labels"); la && yyjson_is_arr(la)) {
+        if (yyjson_val* la = yyjson_obj_get(e.iface, "labels"); la && yyjson_is_arr(la)) {
             std::size_t i = 0, m = 0;
             yyjson_val* lv = nullptr;
             yyjson_arr_foreach(la, i, m, lv) yyjson_mut_arr_add_int(pdoc.get(), lbls, yyjson_get_sint(lv));
         }
         yyjson_mut_obj_add_val(pdoc.get(), si, "labels", lbls);
         append_op(si);
+    };
+    for (const auto& e : iface_entries) emit_iface(e);
+    if (iface_entries.size() > 1) {
+        const std::size_t last_tree = iface_entries.back().tree_idx;
+        const bool first_tree_has_root =
+            iface_entries.front().tree_idx == last_tree &&
+            last_tree < top_scripts.size() &&
+            iface_entries.front().node == top_scripts[last_tree];
+        if (iface_entries.front().tree_idx < last_tree) {
+            for (const auto& e : iface_entries) {
+                if (e.tree_idx >= last_tree) break;
+                emit_iface(e);
+            }
+        } else if (!first_tree_has_root) {
+            for (std::size_t i = 0; i + 1 < iface_entries.size(); ++i) {
+                emit_iface(iface_entries[i]);
+            }
+        }
     }
 
     yyjson_mut_obj_add_val(pdoc.get(), proot, "operations", ops);

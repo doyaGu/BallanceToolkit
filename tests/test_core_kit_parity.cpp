@@ -419,6 +419,7 @@ TEST_CASE("core::project_extras emits physics_elevator, latch, bob/rotate/waypoi
                 "sym": "g0",
                 "kind": "graph",
                 "name": "CodecTest",
+                "interface": {"layouts_hex": "0000000000000000", "labels": [1, 2]},
                 "local_parameters": [
                     {"sym": "p_bool", "name": "B", "type_guid": "{1AD52A8E-5E741920}", "bool": true},
                     {"sym": "p_int", "name": "I", "type_guid": "{5A5716FD-44E276D7}", "int": -7},
@@ -430,8 +431,33 @@ TEST_CASE("core::project_extras emits physics_elevator, latch, bob/rotate/waypoi
                     {"sym": "p_str", "name": "S", "type_guid": "{6BD010E2-115617EA}", "string": "hi"},
                     {"sym": "p_hex", "name": "H", "type_guid": "{47884C3F-432C2C20}", "hex": "0000803f"},
                     {"sym": "p_gref", "name": "GR", "type_guid": "{7EA4176D-1B405D30}", "graph_ref": "g0"},
-                    {"sym": "p_obj", "name": "OB", "type_guid": "{5B8A05D5-31EA28D4}", "object": {"class": "CK3dObject", "name": "LiftPlat", "occurrence": 0}}
+                    {"sym": "p_obj", "name": "OB", "type_guid": "{5B8A05D5-31EA28D4}", "object": {"class": "CK3dObject", "name": "LiftPlat", "occurrence": 0}},
+                    {"sym": "p_oarr_empty", "name": "Loaded Objects", "type_guid": "{71DF7142-C437133A}", "object_array": []},
+                    {"sym": "p_unnamed", "name": "", "type_guid": "{5A5716FD-44E276D7}", "int": 2}
+                ],
+                "sub_behaviors": [
+                    {
+                        "sym": "bb0",
+                        "kind": "bb",
+                        "name": "DummyBB",
+                        "block_guid": "{15D472A5-3BEA409F}",
+                        "in_parameters": [
+                            {
+                                "sym": "bb_in0",
+                                "name": "",
+                                "type_guid": "{5A5716FD-44E276D7}",
+                                "inline_value": {"name": "", "type_guid": "{5A5716FD-44E276D7}", "int": 3}
+                            }
+                        ]
+                    }
                 ]
+            },
+            {
+                "sym": "g1",
+                "kind": "graph",
+                "name": "SecondScript",
+                "interface": {"layouts_hex": "0000000000000000", "labels": [3]},
+                "local_parameters": []
             }
         ]
     })");
@@ -578,26 +604,57 @@ TEST_CASE("core::project_extras emits physics_elevator, latch, bob/rotate/waypoi
     std::vector<std::string> byte_hexes;
     bool saw_graph_ref_obj = false;
     bool saw_direct_obj_id = false;
+    int add_param_count = 0;
+    bool saw_unnamed_fallback_sym = false;
+    bool saw_unnamed_fallback_in = false;
+    bool saw_unnamed_fallback_inline = false;
+    int set_iface_count = 0;
+    std::vector<int> set_iface_first_labels;
     yyjson_arr_foreach(gops, i, m, op) {
         auto op_type = json_str(op, "op").value_or("");
-        if (op_type == "set_parameter_bytes") {
+        if (op_type == "add_parameter") {
+            ++add_param_count;
+            auto pname = json_str(op, "name").value_or("");
+            CHECK(!pname.empty());
+            if (pname == "p_unnamed") saw_unnamed_fallback_sym = true;
+            if (pname == "bb_in0") saw_unnamed_fallback_in = true;
+            if (pname == "Local") saw_unnamed_fallback_inline = true;
+        } else if (op_type == "set_parameter_value") {
+            CHECK(!json_str(op, "value").value_or("").empty());
+        } else if (op_type == "set_parameter_bytes") {
             CHECK(json_bool(op, "resize").value_or(false) == true);
             byte_hexes.emplace_back(json_str(op, "hex").value_or(""));
         } else if (op_type == "set_parameter_object") {
             if (yyjson_obj_get(op, "object_operation")) saw_graph_ref_obj = true;
             if (json_int(op, "object_id").value_or(0) == 101) saw_direct_obj_id = true;
+        } else if (op_type == "set_interface") {
+            ++set_iface_count;
+            yyjson_val* la = yyjson_obj_get(op, "labels");
+            if (la && yyjson_is_arr(la) && yyjson_arr_size(la) > 0) {
+                set_iface_first_labels.push_back(static_cast<int>(yyjson_get_sint(yyjson_arr_get_first(la))));
+            }
         }
     }
-    REQUIRE(byte_hexes.size() == 9);
-    CHECK(byte_hexes[0] == "01000000"); // bool true
-    CHECK(byte_hexes[1] == "f9ffffff"); // int -7 little-endian
-    CHECK(byte_hexes[2] == "0000c03f"); // float 1.5f
-    CHECK(byte_hexes[3] == "0000803f00000040"); // vec2 [1.0, 2.0]
-    CHECK(byte_hexes[4].size() == 24);  // vec3
-    CHECK(byte_hexes[5].size() == 32);  // vec4
-    CHECK(byte_hexes[6].size() == 128); // matrix 16 floats
-    CHECK(byte_hexes[7] == "686900");   // "hi\0"
-    CHECK(byte_hexes[8] == "0000803f"); // raw hex
+    REQUIRE(byte_hexes.size() == 11);
+    CHECK(add_param_count == 15);
+    CHECK(set_iface_count == 3); // g0, g1, then g0 re-emitted after g1
+    REQUIRE(set_iface_first_labels.size() == 3);
+    CHECK(set_iface_first_labels == std::vector<int>{1, 3, 1});
+    CHECK(saw_unnamed_fallback_sym);
+    CHECK(saw_unnamed_fallback_in);
+    CHECK(saw_unnamed_fallback_inline);
+    // Pass 2a (inline_value on in_parameter) runs before Pass 2b (local_parameters)
+    CHECK(byte_hexes[0] == "03000000"); // inline int 3 (unnamed w/o sym -> "Local")
+    CHECK(byte_hexes[1] == "01000000"); // bool true
+    CHECK(byte_hexes[2] == "f9ffffff"); // int -7 little-endian
+    CHECK(byte_hexes[3] == "0000c03f"); // float 1.5f
+    CHECK(byte_hexes[4] == "0000803f00000040"); // vec2 [1.0, 2.0]
+    CHECK(byte_hexes[5].size() == 24);  // vec3
+    CHECK(byte_hexes[6].size() == 32);  // vec4
+    CHECK(byte_hexes[7].size() == 128); // matrix 16 floats
+    CHECK(byte_hexes[8] == "686900");   // "hi\0"
+    CHECK(byte_hexes[9] == "0000803f"); // raw hex
+    CHECK(byte_hexes[10] == "02000000"); // int 2 (unnamed w/ sym -> "p_unnamed")
     CHECK(saw_graph_ref_obj);
     CHECK(saw_direct_obj_id);
 
