@@ -1,28 +1,26 @@
 PREFIX ?= $(HOME)/.local
 BTK_BUILD_DIR ?= $(shell if test -w /Volumes/RamBuild; then echo /Volumes/RamBuild/ballance-toolkit-release; else echo /tmp/ballance-toolkit-release; fi)
+BTK_ASAN_DIR ?= $(shell if test -w /Volumes/RamBuild; then echo /Volumes/RamBuild/ballance-toolkit-debug-asan; else echo /tmp/ballance-toolkit-debug-asan; fi)
 CMAKE_ARGS ?=
 
-.PHONY: native install test-native
+.PHONY: build native install test test-native test-asan
 
-native:
-	cmake -S cpp -B "$(BTK_BUILD_DIR)" -DCMAKE_BUILD_TYPE=Release -DBTK_BUILD_PYTHON_BINDINGS=OFF $(CMAKE_ARGS)
+build:
+	cmake -S . -B "$(BTK_BUILD_DIR)" -DCMAKE_BUILD_TYPE=Release $(CMAKE_ARGS)
 	cmake --build "$(BTK_BUILD_DIR)" --target ballance --parallel
 
-install: native
+native: build
+
+install: build
 	cmake --install "$(BTK_BUILD_DIR)" --prefix "$(PREFIX)" --component cli
 
-test-native: native
+test: build
 	cmake --build "$(BTK_BUILD_DIR)" --parallel
 	ctest --test-dir "$(BTK_BUILD_DIR)" --output-on-failure
 
-.PHONY: check-style format test
+test-native: test
 
-check-style:
-	python3 -m ruff check .
-	python3 -m ruff format --check .
-
-format:
-	python3 -m ruff format .
-
-test:
-	python3 -m unittest discover -s tests -v
+test-asan:
+	cmake -S . -B "$(BTK_ASAN_DIR)" -DCMAKE_BUILD_TYPE=Debug -DBTK_BUILD_SHARED=ON -DBTK_ENABLE_ASAN=ON -DBTK_ENABLE_UBSAN=ON $(CMAKE_ARGS)
+	cmake --build "$(BTK_ASAN_DIR)" --parallel
+	ctest --test-dir "$(BTK_ASAN_DIR)" --output-on-failure

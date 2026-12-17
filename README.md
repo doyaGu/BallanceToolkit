@@ -4,9 +4,9 @@ Tools to build, check, play and solve custom **Ballance** levels, on top of
 [libnmo](https://github.com/doyaGu/libnmo). The custom maps in
 [BallanceMaps](https://github.com/doyaGu/BallanceMaps) are made with it.
 
-The default `ballance` command is the C++20 application in [cpp/](cpp/).
-It uses libnmo for level files and simulation. Python is optional for
-legacy extensions and the older standalone tools.
+BallanceToolkit compiles to a single portable C++20 binary (`ballance`) with
+embedded specs, catalogs and web assets. It uses libnmo for level files and
+physics simulation.
 
 ## What it does
 
@@ -17,22 +17,22 @@ legacy extensions and the older standalone tools.
   free-form rail and floor paths, holed platforms) into a level project. It
   also lays the death zones, splits shadow meshes and places the start and
   checkpoints.
-- **Room boards** ([rooms library](cpp/libs/rooms/)): rooms and links on a multi-level 3D grid,
+- **Room boards** ([rooms library](libs/rooms/)): rooms and links on a multi-level 3D grid,
   compiled to a route.
 - **Planner** (`plan`): turns a `level_graph.json` of nodes into an
   obstacle-avoiding route.
-- **Procedural kit** ([kit library](cpp/libs/kit/)): floors, rails, railings, polygon
+- **Procedural kit** ([kit library](libs/kit/)): floors, rails, railings, polygon
   platforms and architecture in the style of the original levels.
-- **Packing** (`pack`) writes a project to an `.nmo` atomically after the level checks pass.
-- **Scaffold and pipelines** (`init`, `pipeline`): a starter project, and one
-  JSON file that runs plan → build → pack → verify → preview → solve.
+- **Packing** (`pack`): writes a project to an `.nmo` atomically after the level checks pass.
+- **Scaffold and pipelines** (`new`, `init`, `pipeline`): starter projects and one
+  JSON pipeline that runs plan → build → pack → verify → preview → solve.
 
 ### Read the original game
 
-- **Extraction** (`elements`, `materials`, `resources`, `motion-catalog`)
+- **Extraction** (`elements`, `materials`, `resources`, `motion-catalog`):
   exports meshes, materials, resources and mechanism motion from the original levels.
-- **Game data** in [ballance/specs/](ballance/specs/) includes game rules,
-  piece definitions and measured physics.
+- **Game data** in [assets/specs/](assets/specs/) and [data/](data/) includes game rules,
+  piece definitions, catalogs and measured physics (embedded into the `ballance` binary).
 
 ### Check and verify
 
@@ -49,12 +49,14 @@ legacy extensions and the older standalone tools.
 - **Camera and shadows** (`camera`, `shadow-check`): occlusion, continuity and
   lookahead diagnostics, plus a shadow regression check.
 
-### Preview and play
+### Preview, edit and play
 
 - **Previews** (`preview`, `view`): renders views from any
   side, with camera-occlusion overlays and ball traces.
 - **Scene export** (`export-scene`): GLB with toggleable diagnostic layers.
-- **Play** (`play`): runs a level headless or in a window,
+- **Level editor** (`editor`): `ballance editor ROUTE WORKSPACE` opens the local
+  editing and interactive play workflow.
+- **Play** (`play`, `try`): runs a level headless or in a window,
   from any sector, steered by you or by the autopilot.
 
 ### Solve levels and track TAS records
@@ -84,61 +86,41 @@ to plan detours and bound the score still available in each sector.
 - `explore` searches terrain patches and gaps. `learn` trains a driving policy.
 - `verify-pool-search` checks search determinism across worker counts.
 
-### Level editor
-
-`ballance editor ROUTE WORKSPACE` opens the local editing and play workflow.
-See [editor/README.md](editor/README.md) for the browser editor.
-
 ## Layers
 
-The native libraries are in [cpp/libs/](cpp/libs/). The autoplay module
-lists its sources and dependencies in [Modules.cmake](cpp/libs/autoplay/Modules.cmake).
-The native include audit runs with the C++ tests.
-
-### Legacy Python package
-
-The following import rules apply to `ballance/` and its Python callers.
+The libraries live in [libs/](libs/) and follow a strict acyclic dependency order:
 
 ```
 core < game < (kit, runtime, extract) < (view, route) < (rooms, plan) < autoplay < verify
 ```
 
-| Package | Holds | May import |
+| Library | Holds | May include |
 | --- | --- | --- |
-| `core` | types, geometry, spec registries, OBJ and shadow math, the nmo CLI wrapper and native bridge, `libnmo` (the one place that finds libnmo), project packing | — |
-| `game` | the original game's facts | core |
+| `core` | types, geometry, embedded assets, OBJ and shadow math, process runner, `libnmo` locator/bridge/CLI wrapper, project packing | — |
+| `game` | the original game's facts and rules | core |
 | `kit` | procedural geometry | core |
 | `runtime` | the play harness, control sessions, run input | core, game |
-| `extract` | reading levels: extraction, the objects of a level (`scene`), level checks, checked release packing (`release`) | core, game |
+| `extract` | reading levels: extraction, scene loading, level checks, unpack, checked release packing | core, game |
 | `view` | rendering, overlays, sheets, GLB export | core, game, extract |
-| `route` | the route compiler and the exported-scenery check its build runs | core, game, kit, extract |
+| `route` | the route compiler, incremental builds, layered falls and scenery check | core, game, kit, extract |
 | `rooms` | room boards | core, game, kit, extract, route |
 | `plan` | the graph planner | core, game, kit, route |
-| `autoplay` | the solver, on scenes from `extract` | core, game, kit, runtime, extract |
-| `verify` | verification gates, fuzzing, the pool-backed solver checks | core, game, runtime, extract, route, autoplay |
+| `autoplay` | navigation, simulation pool, search, solver, refinement and policy learning | core, game, kit, runtime, extract |
+| `verify` | verification gates, fuzzing, specialized probes and pool checks | core, game, runtime, extract, route, autoplay |
 
-`cli.py`, `scripts/` and `editor/` sit on top and may use any of them.
-`tests/test_architecture_boundaries.py` enforces three rules:
+The CLI in [apps/ballance/](apps/ballance/) sits on top and may link any layer.
+Two CTest audits enforce these boundaries automatically:
 
-- The table above is exact: an import outside it fails, and so does an
-  allowance that no module uses.
-- There are no module cycles.
-- There are no forwarding modules and no aliases of imported names. Each name
-  has one home, and callers import it from there.
-
-Two more boundaries sit outside the package:
-
-- The Python package reaches libnmo only through `ballance/core/libnmo.py`. That
-  covers the nmo CLI, the shared library and the Virtools tables, and the
-  toolchain never looks for libnmo by a path relative to this repository.
-- Nothing in `ballance/` depends on `editor/`.
+- [cmake/RunLayerAudit.cmake](cmake/RunLayerAudit.cmake) (`btk_layer_audit`) enforces
+  the 11-layer include table above and ensures only `libs/core/` loads or directly
+  references `libnmo`.
+- [libs/autoplay/Modules.cmake](libs/autoplay/Modules.cmake) and
+  [cmake/RunAutoplayAudit.cmake](cmake/RunAutoplayAudit.cmake) (`btk_autoplay_audit`)
+  enforce internal module boundaries within `btk_autoplay`.
 
 ## Requirements
 
-- CMake 3.24 or newer and a C++20 compiler. The Makefile builds the native CLI.
-- For old `--extension` plugins, set `BTK_EXTENSION_PYTHON` to a Python 3.11+
-  interpreter with the legacy package installed in a separate environment.
-  The Python entry point is `ballance-legacy`.
+- CMake 3.24 or newer and a C++20 compiler.
 - A libnmo build. The `nmo` CLI is required. A shared build
   (`-DNMO_BUILD_SHARED=ON`) adds the in-process bridge and is much faster.
   Native play needs a build with IVP physics, and the search pool needs
@@ -154,7 +136,7 @@ export PATH="$HOME/.local/bin:$PATH"
 ballance config set nmo /path/to/libnmo-build/cli/nmo
 ballance config set game /path/to/Ballance
 ballance doctor --fix                             # checks everything, extracts the game meshes once
-ballance completion                               # how to turn on Tab completion (zsh, bash)
+ballance completion                               # how to turn on Tab completion (zsh, bash, fish, powershell)
 
 ballance new my-level                             # route.json + pipeline.json
 cd my-level
@@ -176,12 +158,11 @@ error names the sector and piece, and a misspelled kind names the one it
 probably meant.
 
 `ballance try` has the autopilot play a built level through without a
-window, about ten seconds for a seven-sector level, and prints the time to
-each checkpoint and to the balloon and where the ball fell, stood still or
-passed a reward by, each with the piece it was nearest (`--sector N` starts
-later, `--json` prints it whole; it exits 1 when the level was not
-finished). `ballance dev --try` does it after every build, and the live
-preview draws the ball's path and marks those places on the level.
+window and prints the time to each checkpoint and to the balloon and where
+the ball fell, stood still or passed a reward by (`--sector N` starts later,
+`--json` prints it whole; it exits 1 when the level was not finished).
+`ballance dev --try` does it after every build, and the live preview draws
+the ball's path and marks those places on the level.
 
 `ballance pieces` lists every piece a route can lay, `ballance pieces lift`
 describes one with its fields and an example, and
@@ -212,10 +193,8 @@ game never brings them in), marker counts that do not fit the sectors, and
 textures that name files the game lacks. `edit` applies its edits in order
 to a copy and names any problem the edits introduced.
 
-Run the native tools as `ballance` subcommands. `ballance --help` lists them, and
-`ballance <command> -h` explains one. Besides building, checking and solving,
-the toolkit includes `play`, `seek`, `analyze`, `view`, `elements` and
-`resources`. Legacy scripts under `scripts/` use the Python environment.
+Run all tools as `ballance` subcommands. `ballance --help` lists them, and
+`ballance <command> -h` explains one.
 
 [docs/map-making.md](docs/map-making.md) walks through making a first level.
 See [docs/ballance-level-builder.md](docs/ballance-level-builder.md) for
@@ -224,20 +203,13 @@ building a level.
 ## Tests
 
 ```sh
-make test-native
+make test
+make test-asan
 ```
 
-For native simulation tests, set `NMO_TEST_CLI` to the nmo executable and
-`BALLANCE` to the game directory. Set `NMO_TEST_PHYSICS=1` for IVP tests
-and `NMO_TEST_ENERGY=1` for the gameplay clock and reward checks.
-
-The legacy Python and editor suites have separate dependencies.
-
-```sh
-python3 -m unittest discover -s tests
-python3 -m unittest discover -s editor/tests
-npm --prefix editor test
-```
+For simulation and retail-level tests, set `NMO_TEST_CLI` to the `nmo` executable
+and `BALLANCE` to the game directory. Set `NMO_TEST_PHYSICS=1` for IVP physics
+checks and `NMO_TEST_ENERGY=1` for gameplay clock and reward checks.
 
 See [CONTRIBUTING.md](CONTRIBUTING.md) for the development setup.
 

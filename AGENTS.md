@@ -8,18 +8,26 @@
 - Keep authored maps, recorded solutions and map-only tests out of Git (`.local/`, `out/`,
   ignored `data/` files); see CONTRIBUTING.md.
 
+## Building
+
+- Build out-of-tree only (for example `/Volumes/RamBuild/ballance-toolkit-release` or
+  `/tmp/ballance-toolkit-release`); never build inside the repository working tree.
+- Use `-DBTK_BUILD_SHARED=ON` for Debug/ASan/UBSan test builds and static Release builds
+  for single-binary portable CLI installation.
+
 ## Layers
 
-- Keep the package layered as README "Layers" describes; the table in
-  `tests/test_architecture_boundaries.py` is the source of truth and must match the imports
-  exactly. Change both together.
-- Import every name from the module that defines it. Do not add forwarding modules,
-  compatibility re-exports or `_old_name = name` aliases; move the callers instead.
+- Keep the 11 libraries layered as README "Layers" describes; the table in
+  `cmake/RunLayerAudit.cmake` is the source of truth (`btk_layer_audit`), and
+  `libs/autoplay/Modules.cmake` (`btk_autoplay_audit`) governs `btk_autoplay` internal modules.
+  Change README and the audit tables together.
+- Include headers directly from the library that defines them. Do not add forwarding headers
+  or compatibility aliases; update callers instead.
 
 ## libnmo
 
-- Reach libnmo only through `ballance/core/libnmo.py` (CLI, shared library, Virtools tables).
-  Never locate libnmo by a path relative to this repository.
+- Reach libnmo only through `libs/core/` (`libnmo_locator.cpp`, `libnmo_bridge.cpp`, `nmo.cpp`).
+  Never locate libnmo by a path relative to this repository or load `libnmo` outside `btk_core`.
 - Build libnmo out of its own tree, in a fixed build directory per configuration.
 
 ## Commit messages
