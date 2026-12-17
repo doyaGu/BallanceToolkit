@@ -37,7 +37,7 @@ struct TempDirGuard {
 std::string wrap_single_sector(std::string_view pieces_json) {
     return std::string(R"({
         "schema_version": 1,
-        "name": "SyntheticPhase1",
+        "name": "SyntheticRoute",
         "start": {"x": 0, "y": 0, "z": 0, "heading": "+x"},
         "sectors": [ )") +
            std::string(pieces_json) + " ] }";
@@ -51,8 +51,8 @@ btk::core::Triangle make_tri(btk::core::Vec3d a, btk::core::Vec3d b, btk::core::
 
 } // namespace
 
-TEST_CASE("phase1 freeform tilted_profile, mouth heights/UVs, hole normals, stops, bank+profile, fold & continuity",
-          "[phase1][freeform]") {
+TEST_CASE("freeform tilted_profile, mouth heights/UVs, hole normals, stops, bank+profile, fold & continuity",
+          "[freeform]") {
     SECTION("tilted_profile and emit_platform_mouth use width*cross_slope and exact UVs") {
         // Cross slope = 0.2 across width = 10 -> half-width tilt offset = +/- 0.5 * 10 * 0.2 = +/- 1.0
         auto doc = btk::core::JsonDoc::parse(wrap_single_sector(R"([
@@ -260,8 +260,8 @@ TEST_CASE("phase1 freeform tilted_profile, mouth heights/UVs, hole normals, stop
     }
 }
 
-TEST_CASE("phase1 analysis mirror, branches, resource validation, layered shadows, elevators, and surface_cells",
-          "[phase1][analysis]") {
+TEST_CASE("analysis mirror, branches, resource validation, layered shadows, elevators, and surface_cells",
+          "[analysis]") {
     SECTION("mirror_piece_mut + expand_piece_list preserves mirrored branches and param substitution") {
         auto doc = btk::core::JsonDoc::parse(R"({
             "schema_version": 1,
@@ -400,7 +400,7 @@ TEST_CASE("phase1 analysis mirror, branches, resource validation, layered shadow
     }
 
     SECTION("import_props_and_gltf layered shadows keep non-upward faces visible in non-Shadow views") {
-        TempDirGuard tmp("btk_test_phase1_props");
+        TempDirGuard tmp("btk_test_props");
         auto doc = btk::core::JsonDoc::parse(R"({
             "schema_version": 1,
             "name": "LayeredPropTest",
@@ -468,7 +468,7 @@ TEST_CASE("phase1 analysis mirror, branches, resource validation, layered shadow
     }
 
     SECTION("compile_scripts_and_elevators populates ElevatorPlacement and dynamic platform with empty groups") {
-        TempDirGuard tmp("btk_test_phase1_elev");
+        TempDirGuard tmp("btk_test_elev");
         auto doc = btk::core::JsonDoc::parse(R"({
             "schema_version": 1,
             "name": "ElevTest",
@@ -500,7 +500,7 @@ TEST_CASE("phase1 analysis mirror, branches, resource validation, layered shadow
         CHECK(std::filesystem::is_regular_file(tmp.dir / ep.mesh_file));
         CHECK(!res.vertical_corridors.empty());
 
-        // Platform object in generated_objects should have empty groups (M1.3 adds Phys_Elevator_*)
+        // Platform object in generated_objects should have empty groups (layout builds Phys_Elevator_*)
         bool found_plat = false;
         bool found_guide = false;
         for (const auto& obj : res.generated_objects) {
@@ -564,8 +564,8 @@ TEST_CASE("phase1 analysis mirror, branches, resource validation, layered shadow
     }
 }
 
-TEST_CASE("phase1 falls surface_cells, balloon keepout subtraction, and support_layers collection",
-          "[phase1][falls]") {
+TEST_CASE("falls surface_cells, balloon keepout subtraction, and support_layers collection",
+          "[falls]") {
     SECTION("surface_cells rasterizes footprints and ignores decorative towers") {
         btk::route::FallSurfaceObject deck;
         deck.name = "MainDeck";
@@ -616,7 +616,7 @@ TEST_CASE("phase1 falls surface_cells, balloon keepout subtraction, and support_
     }
 
     SECTION("collect_support_layers collects sector floors, rails, pads, props, and elevators") {
-        TempDirGuard tmp("btk_test_phase1_support");
+        TempDirGuard tmp("btk_test_support");
         auto doc = btk::core::JsonDoc::parse(wrap_single_sector(R"([
             {"road": 20},
             {"rail": 20},
@@ -659,8 +659,8 @@ TEST_CASE("phase1 falls surface_cells, balloon keepout subtraction, and support_
     }
 }
 
-TEST_CASE("phase1 shadow_split rules, hazard detection, sloped/oversized splitting, and receiver collection",
-          "[phase1][shadow_split]") {
+TEST_CASE("shadow_split rules, hazard detection, sloped/oversized splitting, and receiver collection",
+          "[shadow_split]") {
     const auto& rules = btk::route::shadow_rules();
     CHECK(std::abs(rules.pad - 2.5) < 1e-6);
     CHECK(std::abs(rules.height_band - 8.0) < 1e-6);
@@ -703,7 +703,7 @@ TEST_CASE("phase1 shadow_split rules, hazard detection, sloped/oversized splitti
         (void)min_x; (void)max_x; (void)min_z; (void)max_z;
     }
 
-    TempDirGuard tmp("btk_test_phase1_recv");
+    TempDirGuard tmp("btk_test_recv");
     auto rdoc = btk::core::JsonDoc::parse(wrap_single_sector(R"([{"road": 20}])"));
     const auto layout = btk::route::layout_route(rdoc.root());
     btk::route::write_box_obj(tmp.dir / "start_pad.obj", {-2, 2, -1, 0, -2, 2});
@@ -712,7 +712,7 @@ TEST_CASE("phase1 shadow_split rules, hazard detection, sloped/oversized splitti
     CHECK(rset.all_receivers.size() >= 3); // sector grid + start_pad + extra box
 }
 
-TEST_CASE("phase1 pieces (lay_log, lay_spiral) and vertical parity", "[phase1][pieces][vertical]") {
+TEST_CASE("pieces (lay_log, lay_spiral) and vertical parity", "[pieces][vertical]") {
     SECTION("lay_log records end-25.0 and climb hold_frames=30 + lift_y waypoints with visit/unvisited branch isolation") {
         // 1. visit=true preserves climb lift_y, hold_frames=30, and log end-25.0 waypoints
         auto doc_visit = btk::core::JsonDoc::parse(wrap_single_sector(R"([

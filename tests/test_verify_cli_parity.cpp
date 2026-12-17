@@ -74,7 +74,7 @@ btk::extract::SceneObject make_quad_object(
 
 } // namespace
 
-TEST_CASE("verify::check_resources parity: provenance, SHA-256, native dynamics, and status rollup", "[phase2][verify][resources]") {
+TEST_CASE("verify::check_resources parity: provenance, SHA-256, native dynamics, and status rollup", "[verify][resources]") {
     const auto tmp = make_temp_dir("resources");
     DirGuard guard{tmp};
 
@@ -235,7 +235,7 @@ TEST_CASE("verify::check_resources parity: provenance, SHA-256, native dynamics,
     }
 }
 
-TEST_CASE("verify::format_steer_points_json & stage_native_dynamics preserve hints and dependencies", "[phase2][verify][play]") {
+TEST_CASE("verify::format_steer_points_json & stage_native_dynamics preserve hints and dependencies", "[verify][play]") {
     auto doc = btk::core::JsonDoc::parse(R"([
         [0, 0],
         [10.5, -20.25, 1.5, "precision"],
@@ -263,7 +263,7 @@ TEST_CASE("verify::format_steer_points_json & stage_native_dynamics preserve hin
     REQUIRE_THROWS(btk::verify::stage_native_dynamics(src, dst));
 }
 
-TEST_CASE("verify::fuzz_anti_cheese invariants (all 4 kinds) and cheese_witnesses JSON", "[phase2][verify][fuzz]") {
+TEST_CASE("verify::fuzz_anti_cheese invariants (all 4 kinds) and cheese_witnesses JSON", "[verify][fuzz]") {
     // 1. Derive invariants from synthetic gameplay_semantics.json & routes_witness.json
     auto sem = btk::core::JsonDoc::parse(R"({
         "rooms": [{
@@ -411,7 +411,7 @@ TEST_CASE("verify::fuzz_anti_cheese invariants (all 4 kinds) and cheese_witnesse
     CHECK(yyjson_arr_size(yyjson_obj_get(w0, "commands")) == 2);
 }
 
-TEST_CASE("verify::camera_occlusion JSON emits primary_occluder and blocked for timeline.html", "[phase2][verify][camera]") {
+TEST_CASE("verify::camera_occlusion JSON emits primary_occluder and blocked for timeline.html", "[verify][camera]") {
     const auto floor = make_quad_object("Floor_01", {"Phys_Floors"}, 0, 20, 0.0f, 0, 20);
     const auto roof = make_quad_object("Ceiling_Blocker", {"Phys_Floors"}, -40, 60, 10.0f, -40, 60);
     const auto cam4 = btk::verify::analyze_camera_occlusion_4way(
@@ -451,7 +451,7 @@ TEST_CASE("verify::camera_occlusion JSON emits primary_occluder and blocked for 
     CHECK(std::string_view(yyjson_get_str(yyjson_arr_get(yyjson_obj_get(pf0, "objects"), 0))) == "Ceiling_Blocker");
 }
 
-TEST_CASE("verify::verify_level emits all gates, dependencies, and status rollup on synthetic project", "[phase2][verify][gates]") {
+TEST_CASE("verify::verify_level emits all gates, dependencies, and status rollup on synthetic project", "[verify][gates]") {
     const auto tmp = make_temp_dir("verify_gates");
     DirGuard guard{tmp};
     const auto built = tmp / "built";
@@ -513,7 +513,7 @@ TEST_CASE("verify::verify_level emits all gates, dependencies, and status rollup
     CHECK(play_gate->status == "skipped");
 }
 
-TEST_CASE("runtime::supports_checkpoint_pool caches false and specialized guards empty executable", "[phase2][runtime][specialized]") {
+TEST_CASE("runtime::supports_checkpoint_pool caches false and specialized guards empty executable", "[runtime][specialized]") {
     const auto tmp = make_temp_dir("pool_cache");
     DirGuard guard{tmp};
 
@@ -542,7 +542,7 @@ TEST_CASE("runtime::supports_checkpoint_pool caches false and specialized guards
     CHECK_FALSE(pool_rep.error.empty());
 }
 
-TEST_CASE("CLI end-to-end: btk resources, check, verify, and help checks on synthetic project", "[phase2][cli]") {
+TEST_CASE("CLI end-to-end: btk resources, check, verify, and help checks on synthetic project", "[cli]") {
     const auto tmp = make_temp_dir("cli_e2e");
     DirGuard guard{tmp};
 

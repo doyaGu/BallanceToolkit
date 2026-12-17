@@ -96,7 +96,7 @@ void create_synthetic_elements_dir(const std::filesystem::path& ed) {
 
 } // namespace
 
-TEST_CASE("M1.3 manifest naming, railings, stoppers, fan housing, stand-ins, and FLAMES_TEXTURE", "[phase1][layout]") {
+TEST_CASE("route::layout manifest naming, railings, stoppers, fan housing, stand-ins, and FLAMES_TEXTURE", "[route][layout]") {
     TempDirGuard tmp("naming");
     const std::string route_json = R"({
         "name": "SyntheticNaming",
@@ -210,7 +210,7 @@ TEST_CASE("M1.3 manifest naming, railings, stoppers, fan housing, stand-ins, and
     CHECK(has_flames_1);
 }
 
-TEST_CASE("M1.3 lay_branches preserves last_ball and route_points, supports forward take and visit", "[phase1][layout]") {
+TEST_CASE("route::layout lay_branches preserves last_ball and route_points, supports forward take and visit", "[route][layout]") {
     SECTION("!visit && !take branch restores last_ball and omits branch route_points") {
         const std::string route = R"({
             "name": "BranchIsolation",
@@ -304,7 +304,7 @@ TEST_CASE("M1.3 lay_branches preserves last_ball and route_points, supports forw
     }
 }
 
-TEST_CASE("M1.3 placements object, mechanisms object, scenery fit/check, pruning, sharing, textures, normals, cache", "[phase1][layout]") {
+TEST_CASE("route::layout placements object, mechanisms object, scenery fit/check, pruning, sharing, textures, normals, cache", "[route][layout]") {
     TempDirGuard tmp("full");
     const auto ed = tmp.path / "elements";
     create_synthetic_elements_dir(ed);
@@ -454,7 +454,7 @@ TEST_CASE("M1.3 placements object, mechanisms object, scenery fit/check, pruning
     CHECK(yyjson_arr_size(yyjson_obj_get(rdoc2.root(), "rebuilt_sectors")) == 2);
 }
 
-TEST_CASE("M1.3 emits 4-column route_points.json with lift_y and hints", "[phase1][layout]") {
+TEST_CASE("route::layout emits 4-column route_points.json with lift_y and hints", "[route][layout]") {
     TempDirGuard tmp("rpts");
     const std::string route = R"({
         "name": "FourColPoints",

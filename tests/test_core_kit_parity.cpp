@@ -83,7 +83,7 @@ void write_text(const std::filesystem::path& p, const std::string& content) {
 
 } // namespace
 
-TEST_CASE("kit::sculpt validates required dimensions per primitive", "[phase1][kit][sculpt]") {
+TEST_CASE("kit::sculpt validates required dimensions per primitive", "[kit][sculpt]") {
     using namespace btk::kit;
 
     auto expect_invalid = [](const char* json_str, const char* expected_substr) {
@@ -128,9 +128,9 @@ TEST_CASE("kit::sculpt validates required dimensions per primitive", "[phase1][k
     CHECK(mesh.face_count() > 20);
 }
 
-TEST_CASE("core::obj drop_derivable_normals, face extraction, packing, and box ops", "[phase1][core][obj]") {
+TEST_CASE("core::obj drop_derivable_normals, face extraction, packing, and box ops", "[core][obj]") {
     using namespace btk::core;
-    const auto tmp = std::filesystem::temp_directory_path() / "btk_phase1_obj_test";
+    const auto tmp = std::filesystem::temp_directory_path() / "btk_obj_test";
     std::error_code ec;
     std::filesystem::remove_all(tmp, ec);
     std::filesystem::create_directories(tmp, ec);
@@ -210,9 +210,9 @@ TEST_CASE("core::obj drop_derivable_normals, face extraction, packing, and box o
     std::filesystem::remove_all(tmp, ec);
 }
 
-TEST_CASE("core::config validation, _applied attribution, write_config, game_cache_dir, BALLANCE_GAME_DIR", "[phase1][core][config]") {
+TEST_CASE("core::config validation, _applied attribution, write_config, game_cache_dir, BALLANCE_GAME_DIR", "[core][config]") {
     using namespace btk::core;
-    const auto tmp = std::filesystem::temp_directory_path() / "btk_phase1_config_parity";
+    const auto tmp = std::filesystem::temp_directory_path() / "btk_config_parity";
     std::error_code ec;
     std::filesystem::remove_all(tmp, ec);
     std::filesystem::create_directories(tmp / "proj", ec);
@@ -295,9 +295,9 @@ TEST_CASE("core::config validation, _applied attribution, write_config, game_cac
     std::filesystem::remove_all(tmp, ec);
 }
 
-TEST_CASE("core::project inspect_project detects stale embedded tool hashes", "[phase1][core][project]") {
+TEST_CASE("core::project inspect_project detects stale embedded tool hashes", "[core][project]") {
     using namespace btk::core;
-    const auto tmp = std::filesystem::temp_directory_path() / "btk_phase1_project_tools_test";
+    const auto tmp = std::filesystem::temp_directory_path() / "btk_project_tools_test";
     std::error_code ec;
     std::filesystem::remove_all(tmp, ec);
     std::filesystem::create_directories(tmp, ec);
@@ -338,9 +338,9 @@ TEST_CASE("core::project inspect_project detects stale embedded tool hashes", "[
 }
 
 #if !defined(_WIN32)
-TEST_CASE("core::project_extras emits physics_elevator, latch, bob/rotate/waypoints, and script_graphs codecs", "[phase1][core][extras]") {
+TEST_CASE("core::project_extras emits physics_elevator, latch, bob/rotate/waypoints, and script_graphs codecs", "[core][extras]") {
     using namespace btk::core;
-    const auto tmp = std::filesystem::temp_directory_path() / "btk_phase1_extras_test";
+    const auto tmp = std::filesystem::temp_directory_path() / "btk_extras_test";
     std::error_code ec;
     std::filesystem::remove_all(tmp, ec);
     std::filesystem::create_directories(tmp / "proj", ec);
@@ -605,9 +605,9 @@ TEST_CASE("core::project_extras emits physics_elevator, latch, bob/rotate/waypoi
 }
 #endif
 
-TEST_CASE("core::gltf wraps yaw_deg_vt into [-180, 180] and preserves node extras", "[phase1][core][gltf]") {
+TEST_CASE("core::gltf wraps yaw_deg_vt into [-180, 180] and preserves node extras", "[core][gltf]") {
     using namespace btk::core;
-    const auto tmp = std::filesystem::temp_directory_path() / "btk_phase1_gltf_test";
+    const auto tmp = std::filesystem::temp_directory_path() / "btk_gltf_test";
     std::error_code ec;
     std::filesystem::remove_all(tmp, ec);
     std::filesystem::create_directories(tmp, ec);
@@ -645,7 +645,7 @@ TEST_CASE("core::gltf wraps yaw_deg_vt into [-180, 180] and preserves node extra
     std::filesystem::remove_all(tmp, ec);
 }
 
-TEST_CASE("core::path Bezier S-curve subdivision, connector 0.3905/certify, StationSeries, and first-segment tangency", "[phase1][core][path]") {
+TEST_CASE("core::path Bezier S-curve subdivision, connector 0.3905/certify, StationSeries, and first-segment tangency", "[core][path]") {
     using namespace btk::core;
 
     // 1. S-curve cubic Bezier starting tangent to (1, 0) whose midpoint lies on the chord:
