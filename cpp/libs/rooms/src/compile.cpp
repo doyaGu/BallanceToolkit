@@ -770,7 +770,21 @@ CompileBoardResult compile_board(
         }
     }
     yyjson_mut_obj_add_val(mdoc.get(), root, "materials", mats_arr);
-    yyjson_mut_obj_add_val(mdoc.get(), root, "groups", yyjson_mut_arr(mdoc.get()));
+    yyjson_mut_val* groups_arr = yyjson_mut_arr(mdoc.get());
+    std::set<std::string> declared_groups;
+    auto declare_group = [&](const std::string& gname) {
+        if (declared_groups.insert(gname).second) {
+            yyjson_mut_val* go = yyjson_mut_obj(mdoc.get());
+            yyjson_mut_obj_add_strcpy(mdoc.get(), go, "name", gname.c_str());
+            yyjson_mut_arr_append(groups_arr, go);
+        }
+    };
+    for (const char* base_g : {"Phys_Floors", "Phys_FloorRails", "Phys_FloorStopper", "Shadow",
+                               "DepthTestCubes", "PS_Levelstart", "PC_Checkpoints",
+                               "PR_Resetpoints", "PE_Levelende", "Sound_RollID_01", "Sound_HitID_01"}) {
+        declare_group(base_g);
+    }
+    yyjson_mut_obj_add_val(mdoc.get(), root, "groups", groups_arr);
 
     yyjson_mut_val* objs = yyjson_mut_arr(mdoc.get());
     std::vector<btk::core::Vec3d> all_pts;
@@ -778,6 +792,7 @@ CompileBoardResult compile_board(
     auto add_obj = [&](const std::string& nm, const std::string& obj_file,
                        btk::core::Vec3d pos, const std::vector<std::string>& groups,
                        bool visible = true, double turn = 0.0) {
+        for (const auto& g : groups) declare_group(g);
         yyjson_mut_val* o = yyjson_mut_obj(mdoc.get());
         yyjson_mut_obj_add_strcpy(mdoc.get(), o, "name", nm.c_str());
         yyjson_mut_obj_add_str(mdoc.get(), o, "class", "CK3dObject");
@@ -817,12 +832,11 @@ CompileBoardResult compile_board(
         }
         for (const auto& chunk : mb.split()) {
             const int n = ++floor_idx_by_sec[sec];
-            char fbuf[64], obuf[64], sbuf[32];
+            char fbuf[64], obuf[64];
             std::snprintf(fbuf, sizeof(fbuf), "floor_s%02d_%02d.obj", sec, n);
             std::snprintf(obuf, sizeof(obuf), "A%02d_Floor_%02d", sec, n);
-            std::snprintf(sbuf, sizeof(sbuf), "Sector_%02d", sec);
             chunk.write_obj(out_dir / fbuf);
-            add_obj(obuf, fbuf, {0, 0, 0}, {"Phys_Floors", "Shadow", sbuf});
+            add_obj(obuf, fbuf, {0, 0, 0}, {"Phys_Floors", "Shadow", "Sound_RollID_01", "Sound_HitID_01"});
             ++res.floor_chunks;
         }
     }
@@ -833,12 +847,11 @@ CompileBoardResult compile_board(
         const int sec = key.first;
         for (const auto& chunk : mb.split()) {
             const int n = ++wall_idx_by_sec[sec];
-            char fbuf[64], obuf[64], sbuf[32];
+            char fbuf[64], obuf[64];
             std::snprintf(fbuf, sizeof(fbuf), "wall_s%02d_%02d.obj", sec, n);
             std::snprintf(obuf, sizeof(obuf), "A%02d_Wall_%02d", sec, n);
-            std::snprintf(sbuf, sizeof(sbuf), "Sector_%02d", sec);
             chunk.write_obj(out_dir / fbuf);
-            add_obj(obuf, fbuf, {0, 0, 0}, {"Phys_Floors", sbuf});
+            add_obj(obuf, fbuf, {0, 0, 0}, {"Phys_Floors", "Sound_RollID_01", "Sound_HitID_01"});
             ++res.wall_chunks;
         }
     }
@@ -857,15 +870,15 @@ CompileBoardResult compile_board(
         }
     }
 
-    // Start, checkpoints, goal balloon
+    // Start, checkpoints, goal balloon (markers belong ONLY to their marker groups, NOT Sector_NN)
     if (board.start_tile && board.tiles.contains(*board.start_tile)) {
         const auto& st = board.tiles.at(*board.start_tile);
         const auto [dx, dz] = dir_vec(board.start_dir);
         const double hd = turn_deg_of(dx, dz);
         add_obj("PS_FourFlames_01", "", {st.cx, st.cy - btk::route::kRoadAboveMarker, st.cz},
-                {"PS_Levelstart", "Sector_01"}, true, std::fmod(hd + 270.0, 360.0));
+                {"PS_Levelstart"}, true, std::fmod(hd + 270.0, 360.0));
         add_obj("PR_Resetpoint_01", "", {st.cx, st.cy - btk::route::kRoadAboveMarker + 3.65, st.cz},
-                {"PR_Resetpoints", "Sector_01"}, true, std::fmod(hd + 180.0, 360.0));
+                {"PR_Resetpoints"}, true, std::fmod(hd + 180.0, 360.0));
     }
     for (std::size_t i = 0; i < board.checkpoints.size(); ++i) {
         const auto& cp = board.checkpoints[i];
@@ -873,22 +886,19 @@ CompileBoardResult compile_board(
         const auto& ct = board.tiles.at(cp.tile_id);
         const auto [dx, dz] = dir_vec(cp.direction);
         const double hd = turn_deg_of(dx, dz);
-        char cp_nm[32], rp_nm[32], sec_nm[32];
+        char cp_nm[32], rp_nm[32];
         std::snprintf(cp_nm, sizeof(cp_nm), "PC_TwoFlames_%02zu", i + 1);
         std::snprintf(rp_nm, sizeof(rp_nm), "PR_Resetpoint_%02zu", i + 2);
-        std::snprintf(sec_nm, sizeof(sec_nm), "Sector_%02d", cp.sector_after);
-        add_obj(cp_nm, "", {ct.cx, ct.cy - btk::route::kRoadAboveMarker, ct.cz}, {"PC_Checkpoints", sec_nm}, true, hd);
-        add_obj(rp_nm, "", {ct.cx, ct.cy - btk::route::kRoadAboveMarker + 3.33, ct.cz}, {"PR_Resetpoints", sec_nm}, true, std::fmod(hd + 180.0, 360.0));
+        add_obj(cp_nm, "", {ct.cx, ct.cy - btk::route::kRoadAboveMarker, ct.cz}, {"PC_Checkpoints"}, true, hd);
+        add_obj(rp_nm, "", {ct.cx, ct.cy - btk::route::kRoadAboveMarker + 3.33, ct.cz}, {"PR_Resetpoints"}, true, std::fmod(hd + 180.0, 360.0));
     }
     if (board.goal_tile && board.tiles.contains(*board.goal_tile)) {
         const auto& gt = board.tiles.at(*board.goal_tile);
         const auto [dx, dz] = dir_vec(board.goal_dir);
         const double gx = gt.cx + dx * (gt.size * 0.5 + btk::route::kBalloonReach);
         const double gz = gt.cz + dz * (gt.size * 0.5 + btk::route::kBalloonReach);
-        char sec_nm[32];
-        std::snprintf(sec_nm, sizeof(sec_nm), "Sector_%02d", gt.sector);
         add_obj("PE_Balloon_01", "", {gx, gt.cy - btk::route::kBalloonBelowRoad, gz},
-                {"PE_Levelende", sec_nm}, true, turn_deg_of(dx, dz));
+                {"PE_Levelende"}, true, turn_deg_of(dx, dz));
     }
 
     std::map<std::string, int> counts;
@@ -930,7 +940,15 @@ CompileBoardResult compile_board(
         std::ofstream sf(res.semantics_path);
         sf << derive_board_semantics_json(board, true) << "\n";
         std::ofstream rsf(out_dir / "route_sectors.json");
-        rsf << "[{\"sector\":1,\"ball\":\"" << board.start_ball << "\"}]\n";
+        int max_sec = 1;
+        for (const auto& [_, tile] : board.tiles) max_sec = std::max(max_sec, tile.sector);
+        for (const auto& cp : board.checkpoints) max_sec = std::max(max_sec, cp.sector_after);
+        rsf << "[";
+        for (int s = 1; s <= max_sec; ++s) {
+            if (s > 1) rsf << ",";
+            rsf << "{\"sector\":" << s << ",\"ball\":\"" << board.start_ball << "\"}";
+        }
+        rsf << "]\n";
     }
     return res;
 }

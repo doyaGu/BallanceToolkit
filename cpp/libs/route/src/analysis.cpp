@@ -581,6 +581,25 @@ LayeredFallResult compute_layered_fall_boxes(
                 dec.slab_thickness = thickness;
                 dec.drop_to_slab = drop_to_slab;
 
+                // First subtract legal corridors over the full XZ overlap before demanding slab clearance.
+                std::vector<Box6> overlap_frags{Box6{ox0, ox1, L.y_surface, U.y_surface, oz0, oz1}};
+                for (const auto& cor : all_corridors) {
+                    std::vector<Box6> next;
+                    for (const auto& f : overlap_frags) {
+                        for (const auto& piece : subtract_box(f, cor)) {
+                            if ((piece[1] - piece[0]) > 1.0 && (piece[3] - piece[2]) > 0.25 && (piece[5] - piece[4]) > 1.0) {
+                                next.push_back(piece);
+                            }
+                        }
+                    }
+                    overlap_frags = std::move(next);
+                }
+                if (overlap_frags.empty()) {
+                    dec.decision = "legal_transition_only";
+                    res.decisions.push_back(std::move(dec));
+                    continue;
+                }
+
                 if (thickness <= 0.25) {
                     dec.decision = "rejected";
                     dec.reason = "insufficient vertical gap between decks for death slab";
@@ -1268,8 +1287,26 @@ std::string compile_connections_json(const RouteLayout& layout) {
     yyjson_mut_val* root = yyjson_mut_obj(jdoc.get());
     yyjson_mut_doc_set_root(jdoc.get(), root);
     yyjson_mut_obj_add_int(jdoc.get(), root, "schema_version", 1);
-    yyjson_mut_obj_add_val(jdoc.get(), root, "connections", yyjson_mut_arr(jdoc.get()));
-    yyjson_mut_obj_add_val(jdoc.get(), root, "open_connections", yyjson_mut_arr(jdoc.get()));
+    yyjson_mut_val* conns = yyjson_mut_arr(jdoc.get());
+    yyjson_mut_val* open_conns = yyjson_mut_arr(jdoc.get());
+    for (std::size_t i = 0; i < layout.checkpoints.size(); ++i) {
+        yyjson_mut_val* co = yyjson_mut_obj(jdoc.get());
+        yyjson_mut_obj_add_str(jdoc.get(), co, "kind", "checkpoint");
+        yyjson_mut_obj_add_int(jdoc.get(), co, "from_sector", static_cast<int>(i + 1));
+        yyjson_mut_obj_add_int(jdoc.get(), co, "to_sector", static_cast<int>(i + 2));
+        yyjson_mut_arr_append(conns, co);
+    }
+    for (const auto& [name, loc] : layout.named) {
+        for (const auto& [pname, port] : loc.ports) {
+            yyjson_mut_val* oc = yyjson_mut_obj(jdoc.get());
+            yyjson_mut_obj_add_strcpy(jdoc.get(), oc, "platform", name.c_str());
+            yyjson_mut_obj_add_strcpy(jdoc.get(), oc, "port", pname.c_str());
+            yyjson_mut_obj_add_int(jdoc.get(), oc, "sector", loc.sector);
+            yyjson_mut_arr_append(open_conns, oc);
+        }
+    }
+    yyjson_mut_obj_add_val(jdoc.get(), root, "connections", conns);
+    yyjson_mut_obj_add_val(jdoc.get(), root, "open_connections", open_conns);
     yyjson_mut_val* plats = yyjson_mut_arr(jdoc.get());
     for (const auto& [name, _] : layout.named) {
         yyjson_mut_arr_add_strcpy(jdoc.get(), plats, name.c_str());

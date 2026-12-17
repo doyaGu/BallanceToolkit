@@ -634,7 +634,28 @@ RouteLayout layout_route(yyjson_val* route_obj) {
             pose.width = tr.width;
             layout.entry_poses.emplace(pose.name,pose);
             const auto before = layout.modules.size();
+            const auto pts_before = layout.points3d.size();
+            const btk::core::Vec3d entry_pt{tr.x, tr.h, tr.z};
             lay_piece_dispatch(layout, sec_idx, sec, piece, tr, defs);
+            const btk::core::Vec3d exit_pt{tr.x, tr.h, tr.z};
+            bool is_vert_piece = false;
+            for (const char* vk : {"fan_shaft", "helix", "switchback", "drop_shaft", "drop"}) {
+                if (yyjson_obj_get(piece, vk)) { is_vert_piece = true; break; }
+            }
+            if (is_vert_piece) {
+                layout.has_vertical_pieces = true;
+                double x0 = std::min(entry_pt.x, exit_pt.x), x1 = std::max(entry_pt.x, exit_pt.x);
+                double y0 = std::min(entry_pt.y, exit_pt.y), y1 = std::max(entry_pt.y, exit_pt.y);
+                double z0 = std::min(entry_pt.z, exit_pt.z), z1 = std::max(entry_pt.z, exit_pt.z);
+                for (std::size_t k = pts_before; k < layout.points3d.size(); ++k) {
+                    const auto& pt = layout.points3d[k];
+                    x0 = std::min(x0, pt.x); x1 = std::max(x1, pt.x);
+                    y0 = std::min(y0, pt.y); y1 = std::max(y1, pt.y);
+                    z0 = std::min(z0, pt.z); z1 = std::max(z1, pt.z);
+                }
+                const double pad = 0.75 * std::sqrt(2.0 * std::max(1.0, y1 - y0) / 0.018) + 16.0;
+                layout.vertical_corridors.push_back(Box6{x0 - pad, x1 + pad, y0 - 8.0, y1 + 12.0, z0 - pad, z1 + pad});
+            }
             pose.position = {tr.x,tr.h,tr.z};
             pose.heading = tr.d;
             layout.exit_poses.emplace(pose.name,pose);
@@ -677,6 +698,59 @@ RouteLayout layout_route(yyjson_val* route_obj) {
         }
     }
 
+    // Top-level freeform placements (enforces heading contract matching test_architecture_boundaries.py)
+    if (yyjson_val* pl = yyjson_obj_get(route_obj, "placements"); pl && yyjson_is_arr(pl)) {
+        std::size_t pi = 0, pm = 0;
+        yyjson_val* item = nullptr;
+        yyjson_arr_foreach(pl, pi, pm, item) {
+            if (!yyjson_is_obj(item)) continue;
+            const std::string kind(btk::core::json_str(item, "kind").value_or(""));
+            if (kind.empty()) throw std::invalid_argument("placement requires 'kind'");
+            const int sec_num = static_cast<int>(btk::core::json_int(item, "sector").value_or(1));
+            if (sec_num < 1 || sec_num > static_cast<int>(layout.sectors.size())) {
+                throw std::invalid_argument("placement sector out of range: " + std::to_string(sec_num));
+            }
+            yyjson_val* posv = yyjson_obj_get(item, "position");
+            if (!posv) posv = yyjson_obj_get(item, "at");
+            if (!posv || !yyjson_is_arr(posv) || yyjson_arr_size(posv) < 3) {
+                throw std::invalid_argument("placement '" + kind + "' requires 3-element position");
+            }
+            const btk::core::Vec3d pos{
+                yyjson_get_num(yyjson_arr_get(posv, 0)),
+                yyjson_get_num(yyjson_arr_get(posv, 1)),
+                yyjson_get_num(yyjson_arr_get(posv, 2)),
+            };
+            double turn_deg = 0.0;
+            yyjson_val* hv = yyjson_obj_get(item, "heading");
+            if (kind == "beam" || kind == "rail" || kind == "road" || kind == "ramp") {
+                if (!hv || yyjson_is_null(hv)) {
+                    throw std::invalid_argument("freeform placement '" + kind + "' requires explicit 'heading'");
+                }
+            }
+            if (hv && yyjson_is_str(hv)) {
+                const std::string_view hs(yyjson_get_str(hv), yyjson_get_len(hv));
+                auto hd = btk::core::Heading2{1.0, 0.0};
+                if (hs == "+x") hd = {1.0, 0.0};
+                else if (hs == "-x") hd = {-1.0, 0.0};
+                else if (hs == "+z") hd = {0.0, 1.0};
+                else if (hs == "-z") hd = {0.0, -1.0};
+                else throw std::invalid_argument("unknown placement heading: " + std::string(hs));
+                turn_deg = btk::core::turn_of(hd);
+            } else if (hv && yyjson_is_num(hv)) {
+                turn_deg = yyjson_get_num(hv);
+            } else if (auto yv = btk::core::json_num(item, "yaw")) {
+                turn_deg = *yv;
+            } else if (auto tv = btk::core::json_num(item, "turn")) {
+                turn_deg = *tv;
+            }
+            if (kind.rfind("P_Modul_", 0) == 0) {
+                layout.modules.push_back(PlacedElement{kind, sec_num, pos, turn_deg});
+            } else if (kind.rfind("P_", 0) == 0) {
+                layout.elements.push_back(PlacedElement{kind, sec_num, pos, turn_deg});
+            }
+        }
+    }
+
     if (layout.sectors.size() < 2) {
         layout.warnings.push_back(
             "level has 0 checkpoints (only 1 sector); original Ballance needs at least one checkpoint for the ESC pause menu to work");
@@ -699,6 +773,24 @@ BuildRouteResult build_route_doc(
     const BuildRouteOptions& opts) {
     std::filesystem::create_directories(out_dir);
 
+    // Archive existing manifest/route snapshot into .history/ before overwriting
+    if (std::filesystem::is_regular_file(out_dir / "manifest.json")) {
+        std::error_code hec;
+        const auto ts = std::chrono::duration_cast<std::chrono::seconds>(
+                            std::chrono::system_clock::now().time_since_epoch())
+                            .count();
+        const auto hdir = out_dir / ".history" / ("build_" + std::to_string(ts));
+        if (!std::filesystem::exists(hdir, hec)) {
+            std::filesystem::create_directories(hdir, hec);
+            for (const char* snap : {"manifest.json", "route.json", "build_info.json"}) {
+                const auto src = out_dir / snap;
+                if (std::filesystem::is_regular_file(src, hec)) {
+                    std::filesystem::copy_file(src, hdir / snap, std::filesystem::copy_options::overwrite_existing, hec);
+                }
+            }
+        }
+    }
+
     // 1. Expand templates (`definitions` / `use` / `${param}` / `mirror`) before layout
     const std::string expanded_json = expand_route_templates(route_obj);
     auto expanded_doc = btk::core::JsonDoc::parse(expanded_json);
@@ -712,61 +804,160 @@ BuildRouteResult build_route_doc(
         layout.warnings.push_back(cw.message);
     }
 
+    // Load previous sector cache for --incremental builds
+    struct PrevSecCache {
+        std::string input_key;
+        std::vector<std::string> floor_files;
+        std::vector<std::string> block_files;
+        std::vector<std::string> stopper_files;
+        std::vector<std::string> rail_files;
+        std::vector<std::string> rib_files;
+        std::vector<std::string> railing_files;
+    };
+    std::map<int, PrevSecCache> prev_cache;
+    if (opts.incremental && std::filesystem::is_regular_file(out_dir / "sector_cache.json")) {
+        try {
+            std::ifstream cf(out_dir / "sector_cache.json", std::ios::binary);
+            std::ostringstream cbuf;
+            cbuf << cf.rdbuf();
+            auto pcdoc = btk::core::JsonDoc::parse(cbuf.str());
+            if (yyjson_val* pr = pcdoc.root(); pr && yyjson_is_obj(pr)) {
+                std::size_t ci = 0, cm = 0;
+                yyjson_val* ck = nullptr;
+                yyjson_val* cv = nullptr;
+                yyjson_obj_foreach(pr, ci, cm, ck, cv) {
+                    const int snum = std::stoi(std::string(yyjson_get_str(ck), yyjson_get_len(ck)));
+                    PrevSecCache entry;
+                    entry.input_key = std::string(btk::core::json_str(cv, "input_key").value_or(""));
+                    if (yyjson_val* files = yyjson_obj_get(cv, "files"); files && yyjson_is_obj(files)) {
+                        std::size_t fi = 0, fm = 0;
+                        yyjson_val* fk = nullptr;
+                        yyjson_val* fv = nullptr;
+                        yyjson_obj_foreach(files, fi, fm, fk, fv) {
+                            const std::string fn(yyjson_get_str(fk), yyjson_get_len(fk));
+                            if (fn.rfind("sector", 0) == 0) entry.floor_files.push_back(fn);
+                            else if (fn.rfind("blocks", 0) == 0) entry.block_files.push_back(fn);
+                            else if (fn.rfind("stoppers", 0) == 0) entry.stopper_files.push_back(fn);
+                            else if (fn.rfind("rails", 0) == 0) entry.rail_files.push_back(fn);
+                            else if (fn.rfind("ribs", 0) == 0) entry.rib_files.push_back(fn);
+                            else if (fn.rfind("railings", 0) == 0) entry.railing_files.push_back(fn);
+                        }
+                    }
+                    prev_cache.emplace(snum, std::move(entry));
+                }
+            }
+        } catch (...) {
+        }
+    }
+
     // 3. Sector mesh generation + incremental cache keys
     std::vector<SupportLayerInput> support_layers;
     btk::core::JsonMutDoc cache_doc;
     yyjson_mut_val* cache_root = yyjson_mut_obj(cache_doc.get());
     yyjson_mut_doc_set_root(cache_doc.get(), cache_root);
+    std::vector<int> reused_sectors;
     std::vector<int> rebuilt_sectors;
+    yyjson_val* raw_sectors = yyjson_obj_get(eff_route, "sectors");
 
     for (std::size_t i = 0; i < layout.sectors.size(); ++i) {
         const int sec_idx = static_cast<int>(i + 1);
-        rebuilt_sectors.push_back(sec_idx);
         auto& sec = layout.sectors[i];
 
-        std::vector<btk::core::MeshBuilder> floor_meshes;
-        for (const auto& grid : sec.grids) {
-            btk::core::MeshBuilder gm;
-            grid.build(gm);
-            if (gm.face_count() > 0) floor_meshes.push_back(std::move(gm));
-        }
-        if (sec.extras_mesh.face_count() > 0) floor_meshes.push_back(sec.extras_mesh);
-
-        std::vector<btk::core::MeshBuilder> shadow_safe;
-        SupportLayerInput floor_layer{"sector_" + std::to_string(sec_idx), sec_idx, false, {}};
-        for (auto& fm : floor_meshes) {
-            const auto tris = btk::core::read_obj_text(fm.to_obj_text());
-            floor_layer.triangles.insert(floor_layer.triangles.end(), tris.begin(), tris.end());
-            if (triangles_have_vertical_overlap(tris)) {
-                auto split = split_overlapping_triangles(tris);
-                for (auto& sm : split) shadow_safe.push_back(std::move(sm));
-            } else {
-                shadow_safe.push_back(std::move(fm));
+        std::string sec_input_key;
+        if (raw_sectors && yyjson_is_arr(raw_sectors) && i < yyjson_arr_size(raw_sectors)) {
+            char* raw = yyjson_val_write(yyjson_arr_get(raw_sectors, i), 0, nullptr);
+            if (raw) {
+                sec_input_key = btk::core::sha256_text(raw);
+                std::free(raw);
             }
         }
-        if (!floor_layer.triangles.empty()) support_layers.push_back(std::move(floor_layer));
 
-        sec.floor_files = write_chunked_meshes(shadow_safe, "sector", sec_idx, out_dir);
-        if (sec.blocks_mesh.face_count() > 0) {
-            sec.block_files = write_chunked_meshes({sec.blocks_mesh}, "blocks", sec_idx, out_dir);
+        bool can_reuse = false;
+        if (opts.incremental && !sec_input_key.empty()) {
+            if (auto pit = prev_cache.find(sec_idx);
+                pit != prev_cache.end() && pit->second.input_key == sec_input_key &&
+                !pit->second.floor_files.empty()) {
+                auto all_exist = [&](const std::vector<std::string>& fs) {
+                    for (const auto& f : fs) {
+                        if (!std::filesystem::is_regular_file(out_dir / f)) return false;
+                    }
+                    return true;
+                };
+                if (all_exist(pit->second.floor_files) && all_exist(pit->second.block_files) &&
+                    all_exist(pit->second.stopper_files) && all_exist(pit->second.rail_files) &&
+                    all_exist(pit->second.rib_files) && all_exist(pit->second.railing_files)) {
+                    can_reuse = true;
+                    sec.floor_files = pit->second.floor_files;
+                    sec.block_files = pit->second.block_files;
+                    sec.stopper_files = pit->second.stopper_files;
+                    sec.rail_files = pit->second.rail_files;
+                    sec.rib_files = pit->second.rib_files;
+                    sec.railing_files = pit->second.railing_files;
+                    SupportLayerInput fl{"sector_" + std::to_string(sec_idx), sec_idx, false, {}};
+                    for (const auto& f : sec.floor_files) {
+                        auto ts = btk::core::read_obj(out_dir / f);
+                        fl.triangles.insert(fl.triangles.end(), ts.begin(), ts.end());
+                    }
+                    if (!fl.triangles.empty()) support_layers.push_back(std::move(fl));
+                    if (!sec.rail_files.empty()) {
+                        SupportLayerInput rl{"rails_" + std::to_string(sec_idx), sec_idx, true, {}};
+                        for (const auto& f : sec.rail_files) {
+                            auto ts = btk::core::read_obj(out_dir / f);
+                            rl.triangles.insert(rl.triangles.end(), ts.begin(), ts.end());
+                        }
+                        if (!rl.triangles.empty()) support_layers.push_back(std::move(rl));
+                    }
+                    reused_sectors.push_back(sec_idx);
+                }
+            }
         }
-        if (sec.stopper_mesh.face_count() > 0) {
-            sec.stopper_files = write_chunked_meshes({sec.stopper_mesh}, "stoppers", sec_idx, out_dir);
-        }
-        if (!sec.rails.runs.empty()) {
-            const auto rm = sec.rails.build_mesh();
-            SupportLayerInput rail_layer{"rails_" + std::to_string(sec_idx), sec_idx, true,
-                                         btk::core::read_obj_text(rm.to_obj_text())};
-            if (!rail_layer.triangles.empty()) support_layers.push_back(std::move(rail_layer));
-            sec.rail_files = write_chunked_meshes({rm}, "rails", sec_idx, out_dir);
-        }
-        if (sec.decoration_mesh.face_count() > 0) {
-            sec.rib_files = write_chunked_meshes({sec.decoration_mesh}, "ribs", sec_idx, out_dir);
-        }
-        if (!sec.railings.empty()) {
-            btk::core::MeshBuilder rlm;
-            for (const auto& path : sec.railings) btk::kit::add_railing(rlm, path);
-            sec.railing_files = write_chunked_meshes({rlm}, "railings", sec_idx, out_dir);
+
+        if (!can_reuse) {
+            rebuilt_sectors.push_back(sec_idx);
+            std::vector<btk::core::MeshBuilder> floor_meshes;
+            for (const auto& grid : sec.grids) {
+                btk::core::MeshBuilder gm;
+                grid.build(gm);
+                if (gm.face_count() > 0) floor_meshes.push_back(std::move(gm));
+            }
+            if (sec.extras_mesh.face_count() > 0) floor_meshes.push_back(sec.extras_mesh);
+
+            std::vector<btk::core::MeshBuilder> shadow_safe;
+            SupportLayerInput floor_layer{"sector_" + std::to_string(sec_idx), sec_idx, false, {}};
+            for (auto& fm : floor_meshes) {
+                const auto tris = btk::core::read_obj_text(fm.to_obj_text());
+                floor_layer.triangles.insert(floor_layer.triangles.end(), tris.begin(), tris.end());
+                if (triangles_have_vertical_overlap(tris)) {
+                    auto split = split_overlapping_triangles(tris);
+                    for (auto& sm : split) shadow_safe.push_back(std::move(sm));
+                } else {
+                    shadow_safe.push_back(std::move(fm));
+                }
+            }
+            if (!floor_layer.triangles.empty()) support_layers.push_back(std::move(floor_layer));
+
+            sec.floor_files = write_chunked_meshes(shadow_safe, "sector", sec_idx, out_dir);
+            if (sec.blocks_mesh.face_count() > 0) {
+                sec.block_files = write_chunked_meshes({sec.blocks_mesh}, "blocks", sec_idx, out_dir);
+            }
+            if (sec.stopper_mesh.face_count() > 0) {
+                sec.stopper_files = write_chunked_meshes({sec.stopper_mesh}, "stoppers", sec_idx, out_dir);
+            }
+            if (!sec.rails.runs.empty()) {
+                const auto rm = sec.rails.build_mesh();
+                SupportLayerInput rail_layer{"rails_" + std::to_string(sec_idx), sec_idx, true,
+                                             btk::core::read_obj_text(rm.to_obj_text())};
+                if (!rail_layer.triangles.empty()) support_layers.push_back(std::move(rail_layer));
+                sec.rail_files = write_chunked_meshes({rm}, "rails", sec_idx, out_dir);
+            }
+            if (sec.decoration_mesh.face_count() > 0) {
+                sec.rib_files = write_chunked_meshes({sec.decoration_mesh}, "ribs", sec_idx, out_dir);
+            }
+            if (!sec.railings.empty()) {
+                btk::core::MeshBuilder rlm;
+                for (const auto& path : sec.railings) btk::kit::add_railing(rlm, path);
+                sec.railing_files = write_chunked_meshes({rlm}, "railings", sec_idx, out_dir);
+            }
         }
 
         // Record sector cache entry
@@ -789,14 +980,33 @@ BuildRouteResult build_route_doc(
         add_cached(sec.railing_files);
         const auto skey = btk::core::sha256_text(key_seed);
         yyjson_mut_obj_add_strcpy(cache_doc.get(), centry, "key", skey.c_str());
+        if (!sec_input_key.empty()) {
+            yyjson_mut_obj_add_strcpy(cache_doc.get(), centry, "input_key", sec_input_key.c_str());
+        }
         yyjson_mut_obj_add_val(cache_doc.get(), centry, "files", cfiles);
         const std::string sk = std::to_string(sec_idx);
         yyjson_mut_obj_add(cache_root, yyjson_mut_strcpy(cache_doc.get(), sk.c_str()), centry);
     }
 
-    // 4. Death zones (legacy or layered)
-    const auto fall_policy = parse_fall_policy(eff_route, false);
-    const auto fall_res = compute_layered_fall_boxes(support_layers, {}, fall_policy);
+    // 4. Death zones (legacy or layered) — detect vertical pieces & build legal corridors
+    const bool has_vertical_pieces = layout.has_vertical_pieces || !layout.housings.empty();
+    std::vector<Box6> legal_corridors = layout.vertical_corridors;
+    for (std::size_t pi = 1; pi < layout.points3d.size(); ++pi) {
+        const auto& a = layout.points3d[pi - 1];
+        const auto& b = layout.points3d[pi];
+        if (std::abs(a.y - b.y) >= 1.0) {
+            legal_corridors.push_back(Box6{
+                std::min(a.x, b.x) - 10.0,
+                std::max(a.x, b.x) + 10.0,
+                std::min(a.y, b.y) - 2.0,
+                std::max(a.y, b.y) + 8.0,
+                std::min(a.z, b.z) - 10.0,
+                std::max(a.z, b.z) + 10.0,
+            });
+        }
+    }
+    const auto fall_policy = parse_fall_policy(eff_route, has_vertical_pieces);
+    const auto fall_res = compute_layered_fall_boxes(support_layers, legal_corridors, fall_policy);
     std::vector<std::string> fall_files;
     for (std::size_t fi = 0; fi < fall_res.boxes.size(); ++fi) {
         char buf[64];
@@ -1064,6 +1274,14 @@ BuildRouteResult build_route_doc(
         auto file = mesh("Pillar");
         if (!file.empty()) add_obj(fmt_sec("Pillar", ++elem_counts["Pillar"]),file,pillar.position,{});
     }
+    for (const auto& housing : layout.housings) {
+        auto file = mesh("P_Modul_18_Gehaeuse");
+        if (file.empty()) file = mesh("FanHousing");
+        if (!file.empty()) {
+            add_obj(fmt_sec("FanHousing", ++elem_counts["FanHousing"]), file, housing.position,
+                    {"Phys_Floors", "Shadow"});
+        }
+    }
 
     for (const auto& go : props_res.objects) {
         add_obj(go.name, go.mesh_file, go.position, go.groups, go.visible, go.turn);
@@ -1147,12 +1365,23 @@ BuildRouteResult build_route_doc(
         btk::core::JsonMutDoc rdoc;
         yyjson_mut_val* rroot = yyjson_mut_obj(rdoc.get());
         yyjson_mut_doc_set_root(rdoc.get(), rroot);
-        yyjson_mut_obj_add_val(rdoc.get(), rroot, "reused_sectors", yyjson_mut_arr(rdoc.get()));
+        yyjson_mut_val* uarr = yyjson_mut_arr(rdoc.get());
+        for (int s : reused_sectors) yyjson_mut_arr_add_int(rdoc.get(), uarr, s);
+        yyjson_mut_obj_add_val(rdoc.get(), rroot, "reused_sectors", uarr);
         yyjson_mut_val* rarr = yyjson_mut_arr(rdoc.get());
         for (int s : rebuilt_sectors) yyjson_mut_arr_add_int(rdoc.get(), rarr, s);
         yyjson_mut_obj_add_val(rdoc.get(), rroot, "rebuilt_sectors", rarr);
-        yyjson_mut_obj_add_str(rdoc.get(), rroot, "reason", "full");
+        const char* reason = reused_sectors.empty() ? "full" : (rebuilt_sectors.empty() ? "cached" : "incremental");
+        yyjson_mut_obj_add_str(rdoc.get(), rroot, "reason", reason);
         write_checked(out_dir / "rebuild.json", rdoc.dump(true) + "\n");
+    }
+    if (yyjson_val* mechs = yyjson_obj_get(eff_route, "mechanisms"); mechs && yyjson_is_arr(mechs) && yyjson_arr_size(mechs) > 0) {
+        btk::core::JsonMutDoc ndoc;
+        yyjson_mut_val* nroot = yyjson_mut_obj(ndoc.get());
+        yyjson_mut_doc_set_root(ndoc.get(), nroot);
+        yyjson_mut_obj_add_int(ndoc.get(), nroot, "schema_version", 1);
+        yyjson_mut_obj_add_val(ndoc.get(), nroot, "mechanisms", yyjson_val_mut_copy(ndoc.get(), mechs));
+        write_checked(out_dir / "native_dynamics.json", ndoc.dump(true) + "\n");
     }
     if (!props_res.props_json.empty()) {
         write_checked(out_dir / "props.json", props_res.props_json + "\n");

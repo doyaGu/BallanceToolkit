@@ -45,10 +45,10 @@ struct LayeredFallPolicy {
     double quantum = 5.0;
     double margin = 60.0;
     double min_layer_gap = 6.0;
-    double upper_ball_clearance = 2.5;
-    double lower_ball_clearance = 6.5;
-    double max_horiz_speed = 0.75;
-    double gravity_per_frame2 = 0.018;
+    double upper_ball_clearance = 2.0;
+    double lower_ball_clearance = 2.0;
+    double max_horiz_speed = 0.72;
+    double gravity_per_frame2 = 0.0138889;
     int safety_frames = 2;
     int iterator_overhead_frames = 1;
     int extra_box_count = 0;

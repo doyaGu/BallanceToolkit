@@ -46,21 +46,66 @@ ReturnPlanResult plan_return(
         throw std::invalid_argument("return path source must be in a later sector than target");
     }
 
-    auto area_ports = [](const btk::route::NamedLocation& loc) {
-        const double hw = loc.width * 0.5;
+    // Collect occupied branch sides and rectangular area dimensions from route_obj.
+    std::map<std::string, std::set<std::string>> used_sides;
+    std::map<std::string, std::pair<double, double>> area_dims; // name -> (along, across)
+    yyjson_arr_foreach(yyjson_obj_get(route_obj, "sectors"), i, n, sector) {
+        yyjson_arr_foreach(sector, j, m, entry) {
+            if (!yyjson_is_obj(entry)) continue;
+            auto nm = btk::core::json_str(entry, "name");
+            if (!nm || nm->empty()) continue;
+            std::string name_s(*nm);
+            if (yyjson_val* av = yyjson_obj_get(entry, "area"); av && yyjson_is_arr(av) && yyjson_arr_size(av) >= 2) {
+                area_dims[name_s] = {yyjson_get_num(yyjson_arr_get(av, 0)), yyjson_get_num(yyjson_arr_get(av, 1))};
+            }
+            if (j + 1 < m) used_sides[name_s].insert("straight");
+            yyjson_arr_foreach(yyjson_obj_get(entry, "branches"), k, l, branch) {
+                if (auto sd = btk::core::json_str(branch, "side"); sd && !sd->empty()) {
+                    used_sides[name_s].insert(std::string(*sd));
+                }
+            }
+        }
+    }
+
+    auto area_ports = [&](const std::string& name, const btk::route::NamedLocation& loc) {
+        double half_along = loc.width * 0.5;
+        double half_across = loc.width * 0.5;
+        if (auto dit = area_dims.find(name); dit != area_dims.end()) {
+            half_along = dit->second.first * 0.5;
+            half_across = dit->second.second * 0.5;
+        }
         const auto d = loc.heading;
         const auto l = btk::core::left_of(d);
         const auto r = btk::core::right_of(d);
         const double y = loc.position.y + btk::kit::kFloorRise;
+        const auto occ_it = used_sides.find(name);
+        auto is_used = [&](const std::string& s) {
+            return occ_it != used_sides.end() && occ_it->second.count(s) > 0;
+        };
         std::vector<std::pair<std::string, PortPose>> out;
-        out.push_back({"straight", {loc.position.x + d.x * hw, y, loc.position.z + d.y * hw, d, 0.0, "floor", 5.0}});
-        out.push_back({"left", {loc.position.x + l.x * hw, y, loc.position.z + l.y * hw, l, 0.0, "floor", 5.0}});
-        out.push_back({"right", {loc.position.x + r.x * hw, y, loc.position.z + r.y * hw, r, 0.0, "floor", 5.0}});
+        auto push_if_free = [&](const std::string& s, const PortPose& pp, bool force_allowed) {
+            if (force_allowed || !is_used(s)) out.emplace_back(s, pp);
+        };
+        push_if_free("straight", {loc.position.x + d.x * half_along, y, loc.position.z + d.y * half_along, d, 0.0, "floor", 5.0},
+                     (name == source_name && side.has_value() && *side == "straight") ||
+                     (name == target_name && target_side.has_value() && *target_side == "straight"));
+        push_if_free("left", {loc.position.x + l.x * half_across, y, loc.position.z + l.y * half_across, l, 0.0, "floor", 5.0},
+                     (name == source_name && side.has_value() && *side == "left") ||
+                     (name == target_name && target_side.has_value() && *target_side == "left"));
+        push_if_free("right", {loc.position.x + r.x * half_across, y, loc.position.z + r.y * half_across, r, 0.0, "floor", 5.0},
+                     (name == source_name && side.has_value() && *side == "right") ||
+                     (name == target_name && target_side.has_value() && *target_side == "right"));
+        if (out.empty()) {
+            // Fall back to all sides if all ports were marked used
+            out.push_back({"left", {loc.position.x + l.x * half_across, y, loc.position.z + l.y * half_across, l, 0.0, "floor", 5.0}});
+            out.push_back({"right", {loc.position.x + r.x * half_across, y, loc.position.z + r.y * half_across, r, 0.0, "floor", 5.0}});
+            out.push_back({"straight", {loc.position.x + d.x * half_along, y, loc.position.z + d.y * half_along, d, 0.0, "floor", 5.0}});
+        }
         return out;
     };
 
-    const auto src_ports = area_ports(sit->second);
-    const auto dst_ports = area_ports(tit->second);
+    const auto src_ports = area_ports(source_name, sit->second);
+    const auto dst_ports = area_ports(target_name, tit->second);
 
     struct PairCand {
         std::string s_side;
@@ -80,13 +125,44 @@ ReturnPlanResult plan_return(
     }
     std::sort(pairs.begin(), pairs.end(), [](const PairCand& a, const PairCand& b) { return a.dist < b.dist; });
 
-    // Build obstacle volumes from checkpoints
+    // Build obstacle volumes from checkpoints, balloon, mechanisms/elements, and existing track segments
+    // (excluding immediate clearance spheres around source/target ports so entry/exit stay unblocked).
     std::vector<SpaceVolume> space;
-    for (std::size_t i = 0; i < layout.checkpoints.size(); ++i) {
-        const auto& p = layout.checkpoints[i].position;
+    for (std::size_t ci = 0; ci < layout.checkpoints.size(); ++ci) {
+        const auto& p = layout.checkpoints[ci].position;
         space.push_back(SpaceVolume{
-            "checkpoint/" + std::to_string(i + 1), "activation",
+            "checkpoint/" + std::to_string(ci + 1), "activation",
             {p.x - 7.0, p.x + 7.0, p.y - 7.0, p.y + 7.0, p.z - 7.0, p.z + 7.0}});
+    }
+    if (layout.balloon.has_value()) {
+        const auto& p = layout.balloon->position;
+        space.push_back(SpaceVolume{
+            "balloon", "solid",
+            {p.x - 9.0, p.x + 9.0, p.y - 5.0, p.y + 12.0, p.z - 9.0, p.z + 9.0}});
+    }
+    auto near_endpoint = [&](const btk::core::Vec3d& pt) {
+        const double ds = std::hypot(pt.x - sit->second.position.x, pt.z - sit->second.position.z);
+        const double dt = std::hypot(pt.x - tit->second.position.x, pt.z - tit->second.position.z);
+        return ds < 12.0 || dt < 12.0;
+    };
+    for (std::size_t ei = 0; ei < layout.modules.size(); ++ei) {
+        const auto& p = layout.modules[ei].position;
+        if (near_endpoint(p)) continue;
+        space.push_back(SpaceVolume{
+            "module/" + std::to_string(ei), "solid",
+            {p.x - 4.0, p.x + 4.0, p.y - 2.0, p.y + 6.0, p.z - 4.0, p.z + 4.0}});
+    }
+    for (std::size_t pi = 1; pi < layout.points3d.size(); ++pi) {
+        const auto& a = layout.points3d[pi - 1];
+        const auto& b = layout.points3d[pi];
+        const btk::core::Vec3d mid{(a.x + b.x) * 0.5, (a.y + b.y) * 0.5, (a.z + b.z) * 0.5};
+        if (near_endpoint(mid)) continue;
+        const double pad = 3.0;
+        space.push_back(SpaceVolume{
+            "track/" + std::to_string(pi), "solid",
+            {std::min(a.x, b.x) - pad, std::max(a.x, b.x) + pad,
+             std::min(a.y, b.y) - 2.0, std::max(a.y, b.y) + 4.5,
+             std::min(a.z, b.z) - pad, std::max(a.z, b.z) + pad}});
     }
 
     for (const auto& pc : pairs) {

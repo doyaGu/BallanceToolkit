@@ -197,6 +197,8 @@ struct RouteLayout {
     std::vector<PlacedModuleFloor> module_floors;
     std::vector<PillarPlacement> pillars;
     std::vector<HousingPlacement> housings;
+    std::vector<Box6> vertical_corridors;
+    bool has_vertical_pieces = false;
     std::map<std::string, SwitchNode> switches;
     std::map<std::string, NamedLocation> exit_poses;
     std::map<std::string, NamedLocation> entry_poses;

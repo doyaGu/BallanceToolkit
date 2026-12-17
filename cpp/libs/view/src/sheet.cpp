@@ -41,10 +41,15 @@ struct OrthoCam {
         const double pr = pitch * kPi / 180.0;
         const double cy = std::cos(yr), sy = std::sin(yr);
         const double cp = std::cos(pr), sp = std::sin(pr);
-        // Camera looking along (-sy*cp, -sp, cy*cp); screen right = (cy, 0, sy), screen up = (-sy*sp, cp, cy*sp)
-        right = {cy, 0.0, sy};
-        up = {-sy * sp, cp, cy * sp};
-        forward = {sy * cp, sp, -cy * cp};
+        // Exact match to ballance/view/render.py:109-115:
+        // yaw=0 looks along +Z, pitch>0 looks down; right=(cos y, 0, -sin y)
+        const btk::core::Vec3d look{sy * cp, -sp, cy * cp};
+        right = {cy, 0.0, -sy};
+        up = btk::core::v_cross(look, right);
+        if (up.y < 0.0 || (std::abs(up.y) < 1e-9 && (up.x * sy + up.z * cy) < 0.0)) {
+            up = {-up.x, -up.y, -up.z};
+        }
+        forward = {-look.x, -look.y, -look.z}; // toward viewer
 
         min_u = std::numeric_limits<double>::infinity();
         max_u = -std::numeric_limits<double>::infinity();
@@ -116,6 +121,7 @@ Rgba object_base_color(const btk::extract::SceneObject& obj) {
 Canvas render_ortho_panel(
     const std::vector<btk::extract::SceneObject>& scene,
     const OrthoCam& cam,
+    const std::array<double, 6>& bounds,
     const std::vector<OverlayItem>& overlays) {
     Canvas canvas(cam.width, cam.height, kPanelBg);
     canvas.enable_depth();
@@ -153,7 +159,13 @@ Canvas render_ortho_panel(
         }
     }
 
+    auto inside_bounds = [&](btk::core::Vec3d pt) noexcept {
+        return pt.x >= bounds[0] - 1e-3 && pt.x <= bounds[1] + 1e-3 &&
+               pt.y >= bounds[2] - 1e-3 && pt.y <= bounds[3] + 1e-3 &&
+               pt.z >= bounds[4] - 1e-3 && pt.z <= bounds[5] + 1e-3;
+    };
     draw_overlays(canvas, overlays, [&](btk::core::Vec3d pt) {
+        if (!inside_bounds(pt)) return std::array<double, 3>{-1e6, -1e6, -1.0};
         const auto p = cam.project(pt);
         return std::array<double, 3>{p[0], p[1], 1.0};
     });
@@ -357,7 +369,7 @@ MapViewResult render_map_view_sheet(
         std::vector<PanelEntry> drawn;
         for (const auto& pr : presets) {
             OrthoCam cam(pr.yaw, pr.pitch, framed.bounds(), opts.scale, opts.max_panel_dim);
-            Canvas img = render_ortho_panel(scene, cam, overlays);
+            Canvas img = render_ortho_panel(scene, cam, framed.bounds(), overlays);
             drawn.push_back(PanelEntry{pr.title + "  (" + cam.axes_label() + ")", std::move(img), presets.size() == 1});
             ++panel_count;
         }
@@ -377,12 +389,22 @@ MapViewResult render_map_view_sheet(
         std::string label;
         Rgba colour;
     };
+    auto legend_colour = [](std::string_view name) -> Rgba {
+        if (name.rfind("PS_", 0) == 0) return Rgba{90, 230, 120, 255};
+        if (name.rfind("PC_", 0) == 0) return Rgba{255, 200, 60, 255};
+        if (name.rfind("PE_", 0) == 0) return Rgba{255, 110, 210, 255};
+        if (name.rfind("P_Trafo_", 0) == 0) return Rgba{90, 180, 255, 255};
+        if (name.rfind("P_Ball_", 0) == 0) return Rgba{140, 220, 255, 255};
+        if (name.rfind("P_Box", 0) == 0) return Rgba{210, 150, 90, 255};
+        if (name.rfind("P_Extra_", 0) == 0) return Rgba{255, 230, 90, 255};
+        return Rgba{240, 140, 60, 255};
+    };
     std::vector<LegendRow> legend;
     for (const auto& [name, count] : present) {
         if (count <= 0) continue;
         legend.push_back({
             name + " x" + std::to_string(count),
-            Rgba{240, 170, 70, 255},
+            legend_colour(name),
         });
     }
 
