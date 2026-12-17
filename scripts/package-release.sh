@@ -158,7 +158,7 @@ case "$PLATFORM" in
             DUMPBIN="$(command -v dumpbin)"
         fi
         if [[ -n "$DUMPBIN" ]]; then
-            IMPORTS="$("$DUMPBIN" /nologo /dependents "$(native_path "$BIN_SRC")" | tr -d '\r')"
+            IMPORTS="$(MSYS_NO_PATHCONV=1 MSYS2_ARG_CONV_EXCL='*' "$DUMPBIN" -nologo -dependents "$(native_path "$BIN_SRC")" | tr -d '\r')"
             echo "Windows binary dependencies:"
             echo "$IMPORTS"
             if echo "$IMPORTS" | grep -qiE 'VCRUNTIME140|MSVCP140|ucrtbased|libwinpthread'; then
