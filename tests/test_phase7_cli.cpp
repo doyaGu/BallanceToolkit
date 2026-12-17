@@ -33,18 +33,56 @@ btk::core::ProcessResult run_cli(const std::vector<std::string>& args) {
 
 } // namespace
 
-TEST_CASE("Phase 7 CLI version, help, catalog, schema, assets, config, completion", "[phase7][cli]") {
+TEST_CASE("Phase 7 CLI version, grouped help, DX hints, meta, config, completion", "[phase7][cli]") {
     auto ver = run_cli({"--version"});
     REQUIRE(ver.exit_code == 0);
     REQUIRE(ver.stdout_text.find("ballance ") != std::string::npos);
 
     auto help = run_cli({"--help"});
     REQUIRE(help.exit_code == 0);
-    REQUIRE(help.stdout_text.find("solve") != std::string::npos);
-    REQUIRE(help.stdout_text.find("build") != std::string::npos);
-    REQUIRE(help.stdout_text.find("dev") != std::string::npos);
+    REQUIRE(help.stdout_text.find("Authoring & Building") != std::string::npos);
+    REQUIRE(help.stdout_text.find("Check & Verify") != std::string::npos);
+    REQUIRE(help.stdout_text.find("Autoplay & TAS") != std::string::npos);
+    REQUIRE(help.stdout_text.find("C++") == std::string::npos);
+    for (const char* cmd : {
+             "new", "build", "pack", "plan", "pipeline", "dev", "editor", "pieces",
+             "info", "compare", "edit", "textures", "unpack", "install", "play", "try", "view",
+             "check", "verify", "extract", "meta", "tas", "config", "doctor", "completion"}) {
+        REQUIRE(help.stdout_text.find(cmd) != std::string::npos);
+    }
 
-    auto cat = run_cli({"catalog", "--json"});
+    // DX: typo suggestions for commands, subcommands, and options
+    auto typo_cmd = run_cli({"biuld"});
+    REQUIRE(typo_cmd.exit_code == 2);
+    REQUIRE(typo_cmd.stderr_text.find("did you mean 'build'") != std::string::npos);
+
+    auto typo_sub = run_cli({"verify", "shorcuts"});
+    REQUIRE(typo_sub.exit_code == 2);
+    REQUIRE(typo_sub.stderr_text.find("did you mean 'shortcuts'") != std::string::npos);
+
+    auto typo_opt = run_cli({"edit", "missing.nmo", "--sectro", "Box=4"});
+    REQUIRE(typo_opt.exit_code == 2);
+    REQUIRE(typo_opt.stderr_text.find("did you mean '--sector'") != std::string::npos);
+
+    // DX: retired/relocated commands produce clear migration hints
+    auto old_init = run_cli({"init", "demo"});
+    REQUIRE(old_init.exit_code == 2);
+    REQUIRE(old_init.stderr_text.find("ballance new") != std::string::npos);
+
+    auto old_hist = run_cli({"history", "."});
+    REQUIRE(old_hist.exit_code == 2);
+    REQUIRE(old_hist.stderr_text.find("retired") != std::string::npos);
+
+    auto old_learn = run_cli({"learn", "1"});
+    REQUIRE(old_learn.exit_code == 2);
+    REQUIRE(old_learn.stderr_text.find("retired") != std::string::npos);
+
+    auto old_solve = run_cli({"solve", "1"});
+    REQUIRE(old_solve.exit_code == 2);
+    REQUIRE(old_solve.stderr_text.find("tas solve") != std::string::npos);
+
+    // Metadata subcommands
+    auto cat = run_cli({"meta", "catalog", "--json"});
     REQUIRE(cat.exit_code == 0);
     auto cat_doc = btk::core::JsonDoc::parse(cat.stdout_text);
     REQUIRE(yyjson_obj_get(cat_doc.root(), "pieces") != nullptr);
@@ -52,12 +90,12 @@ TEST_CASE("Phase 7 CLI version, help, catalog, schema, assets, config, completio
     REQUIRE(yyjson_obj_get(cat_doc.root(), "plan") != nullptr);
     REQUIRE(yyjson_obj_get(cat_doc.root(), "assets") != nullptr);
 
-    auto schema = run_cli({"schema", "--compact"});
+    auto schema = run_cli({"meta", "schema", "--compact"});
     REQUIRE(schema.exit_code == 0);
     auto sdoc = btk::core::JsonDoc::parse(schema.stdout_text);
     REQUIRE(yyjson_obj_get(sdoc.root(), "$schema") != nullptr);
 
-    auto assets = run_cli({"assets", "--json"});
+    auto assets = run_cli({"meta", "assets", "--json"});
     REQUIRE(assets.exit_code == 0);
     auto adoc = btk::core::JsonDoc::parse(assets.stdout_text);
     REQUIRE(yyjson_is_arr(adoc.root()));
@@ -67,6 +105,11 @@ TEST_CASE("Phase 7 CLI version, help, catalog, schema, assets, config, completio
     REQUIRE(cfg.exit_code == 0);
     auto cdoc = btk::core::JsonDoc::parse(cfg.stdout_text);
     REQUIRE(yyjson_obj_get(cdoc.root(), "user_config") != nullptr);
+
+    // Completions: guide + zsh, bash, fish, powershell
+    auto comp_guide = run_cli({"completion"});
+    REQUIRE(comp_guide.exit_code == 0);
+    REQUIRE(comp_guide.stdout_text.find("ballance completion zsh") != std::string::npos);
 
     auto zsh = run_cli({"completion", "zsh"});
     REQUIRE(zsh.exit_code == 0);
@@ -80,28 +123,19 @@ TEST_CASE("Phase 7 CLI version, help, catalog, schema, assets, config, completio
     REQUIRE(fish.exit_code == 0);
     REQUIRE(fish.stdout_text.find("complete -c ballance") != std::string::npos);
 
+    auto pwsh = run_cli({"completion", "powershell"});
+    REQUIRE(pwsh.exit_code == 0);
+    REQUIRE(pwsh.stdout_text.find("Register-ArgumentCompleter") != std::string::npos);
+
     auto bad = run_cli({"nonexistent-subcommand"});
     REQUIRE(bad.exit_code == 2);
-
-    // Ensure full parity command surface is registered and never self-labels as "C++"
-    REQUIRE(help.stdout_text.find("C++") == std::string::npos);
-    for (const char* cmd : {
-             "new", "unpack", "audit", "trace", "history", "connect", "pieces",
-             "textures", "edit", "install", "try", "client", "elements", "materials",
-             "resources", "motion-catalog", "play", "analyze", "check-evidence",
-             "verify-tolerance", "seek", "autopilot", "explore", "learn", "view",
-             "verify-scenarios", "verify-shortcuts", "verify-native-motion",
-             "verify-pool-search", "info", "check", "pack", "camera", "preview",
-             "compare", "export-scene"}) {
-        REQUIRE(help.stdout_text.find(cmd) != std::string::npos);
-    }
 }
 
-TEST_CASE("Phase 7 CLI init -> build -> progression -> plan -> dev --once", "[phase7][cli]") {
+TEST_CASE("Phase 7 CLI new -> build -> check progression -> plan -> dev --once -> info", "[phase7][cli]") {
     auto tmp = make_temp_dir("workflow");
     auto proj_dir = tmp / "my_level";
 
-    auto init_r = run_cli({"init", proj_dir.string(), "--name", "CliSmoke", "--json"});
+    auto init_r = run_cli({"new", proj_dir.string(), "--name", "CliSmoke", "--json"});
     REQUIRE(init_r.exit_code == 0);
     REQUIRE(std::filesystem::exists(proj_dir / "route.json"));
     REQUIRE(std::filesystem::exists(proj_dir / "pipeline.json"));
@@ -121,7 +155,7 @@ TEST_CASE("Phase 7 CLI init -> build -> progression -> plan -> dev --once", "[ph
     REQUIRE(btk::core::json_int(bdoc.root(), "sectors").value_or(0) == 2);
     REQUIRE(std::filesystem::exists(build_out / "manifest.json"));
 
-    // Progression check via CLI
+    // Progression check via `check progression`
     auto prog_file = tmp / "prog.json";
     {
         std::ofstream f(prog_file);
@@ -134,7 +168,7 @@ TEST_CASE("Phase 7 CLI init -> build -> progression -> plan -> dev --once", "[ph
             "edges": [{"id": "e1", "from": "s1", "to": "s2", "set": ["key"]}]
         })";
     }
-    auto prog_r = run_cli({"progression", prog_file.string(), "--sectors", "1", "--json"});
+    auto prog_r = run_cli({"check", "progression", prog_file.string(), "--sectors", "1", "--json"});
     REQUIRE(prog_r.exit_code == 0);
     auto pdoc = btk::core::JsonDoc::parse(prog_r.stdout_text);
     REQUIRE(btk::core::json_str(pdoc.root(), "status").value_or("") == "passed");
@@ -162,16 +196,17 @@ TEST_CASE("Phase 7 CLI init -> build -> progression -> plan -> dev --once", "[ph
     REQUIRE(dev_r.stdout_text.find("status=passed") != std::string::npos);
     REQUIRE(dev_r.stdout_text.find("scene_bin_bytes=0 ") == std::string::npos);
 
-    // Built project directory must load non-empty geometry + markers via CLI summary
-    auto sum_r = run_cli({"summary", build_out.string(), "--json"});
+    // Built project directory must load non-empty geometry + markers via unified `info --geometry`
+    auto sum_r = run_cli({"info", build_out.string(), "--geometry", "--json"});
     REQUIRE(sum_r.exit_code == 0);
     auto sdoc = btk::core::JsonDoc::parse(sum_r.stdout_text);
     REQUIRE(btk::core::json_int(sdoc.root(), "objects").value_or(0) >= 3);
     REQUIRE(btk::core::json_int(sdoc.root(), "triangles").value_or(0) > 0);
+    REQUIRE(yyjson_obj_get(sdoc.root(), "geometry") != nullptr);
 
-    // init with quotes in --name must produce valid escaped JSON
+    // new with quotes in --name must produce valid escaped JSON
     auto qdir = tmp / "quoted_level";
-    auto qinit = run_cli({"init", qdir.string(), "--name", "Level \"Alpha\" \\ 1", "--json"});
+    auto qinit = run_cli({"new", qdir.string(), "--name", "Level \"Alpha\" \\ 1", "--json"});
     REQUIRE(qinit.exit_code == 0);
     std::ifstream qrf(qdir / "route.json");
     std::string qtext((std::istreambuf_iterator<char>(qrf)), std::istreambuf_iterator<char>());
@@ -181,7 +216,7 @@ TEST_CASE("Phase 7 CLI init -> build -> progression -> plan -> dev --once", "[ph
     std::filesystem::remove_all(tmp);
 }
 
-TEST_CASE("Phase 7 CLI studio commands: new, pieces, trace, history, check-evidence, verify-tolerance, resources", "[phase7][cli]") {
+TEST_CASE("Phase 7 CLI studio commands: new, pieces, check, view, plan return, extract, verify", "[phase7][cli]") {
     auto tmp = make_temp_dir("studio");
 
     // 1. new --template route / graph / room
@@ -223,41 +258,46 @@ TEST_CASE("Phase 7 CLI studio commands: new, pieces, trace, history, check-evide
     REQUIRE(p_gal.exit_code == 0);
     REQUIRE(std::filesystem::exists(gallery_dir / "index.html"));
 
-    // 3. build -> check-evidence -> audit -> camera -> preview -> compare -> resources
+    // 3. build -> check evidence -> check audit -> check camera -> view preview -> compare -> extract resources
     auto built = tmp / "built";
     auto br = run_cli({"build", (r_dir / "route.json").string(), "-o", built.string(), "--name", "RouteDemo", "--json"});
     REQUIRE(br.exit_code == 0);
 
-    auto ev = run_cli({"check-evidence", built.string(), "--json"});
+    auto ev = run_cli({"check", "evidence", built.string(), "--json"});
     REQUIRE(ev.exit_code == 0);
     auto evdoc = btk::core::JsonDoc::parse(ev.stdout_text);
     REQUIRE(btk::core::json_str(evdoc.root(), "status").value_or("") == "passed");
 
-    auto aud = run_cli({"audit", built.string(), "--json"});
+    auto aud = run_cli({"check", "audit", built.string(), "--json"});
     REQUIRE(aud.exit_code == 0);
 
-    auto cam = run_cli({"camera", built.string(), "--json"});
+    auto cam = run_cli({"check", "camera", built.string(), "--json"});
     REQUIRE(cam.exit_code == 0);
     auto camdoc = btk::core::JsonDoc::parse(cam.stdout_text);
     REQUIRE(yyjson_obj_get(camdoc.root(), "samples_tested") != nullptr);
 
     auto prev_dir = tmp / "preview";
-    auto prev = run_cli({"preview", built.string(), "-o", prev_dir.string(), "--width", "320", "--height", "240", "--json"});
+    auto prev = run_cli({"view", "preview", built.string(), "-o", prev_dir.string(), "--width", "320", "--height", "240", "--json"});
     REQUIRE(prev.exit_code == 0);
     REQUIRE(std::filesystem::exists(prev_dir / "panorama.png"));
     REQUIRE(std::filesystem::exists(prev_dir / "overview.png"));
     REQUIRE(std::filesystem::exists(prev_dir / "preview_manifest.json"));
 
+    auto glb_path = tmp / "scene.glb";
+    auto glb = run_cli({"view", "glb", built.string(), "-o", glb_path.string(), "--json"});
+    REQUIRE(glb.exit_code == 0);
+    REQUIRE(std::filesystem::exists(glb_path));
+
     auto cmp = run_cli({"compare", built.string(), built.string()});
     REQUIRE(cmp.exit_code == 0);
     REQUIRE(cmp.stdout_text.find("MATCH") != std::string::npos);
 
-    auto res_cat = run_cli({"resources"});
+    auto res_cat = run_cli({"extract", "resources"});
     REQUIRE(res_cat.exit_code == 0);
-    auto res_dir = run_cli({"resources", built.string()});
+    auto res_dir = run_cli({"extract", "resources", built.string()});
     REQUIRE(res_dir.exit_code == 0);
 
-    // 4. trace + offline HTML timeline
+    // 4. view trace + offline HTML timeline
     auto trace_csv = tmp / "steer.csv";
     {
         std::ofstream f(trace_csv);
@@ -267,41 +307,19 @@ TEST_CASE("Phase 7 CLI studio commands: new, pieces, trace, history, check-evide
         }
     }
     auto html_out = tmp / "timeline.html";
-    auto tr = run_cli({"trace", trace_csv.string(), "--html", html_out.string(), "--json"});
+    auto tr = run_cli({"view", "trace", trace_csv.string(), "--html", html_out.string(), "--json"});
     REQUIRE(tr.exit_code == 0);
     REQUIRE(std::filesystem::exists(html_out));
     auto trdoc = btk::core::JsonDoc::parse(tr.stdout_text);
     REQUIRE(btk::core::json_int(trdoc.root(), "samples").value_or(0) == 60);
 
-    // Only verified snapshots are eligible for pruning.
-    auto history = built / ".history";
-    std::filesystem::create_directories(history / "other");
-    for (const char id : {'a', 'b', 'c'}) {
-        auto snapshot = history / std::string(32, id);
-        std::filesystem::create_directory(snapshot);
-        for (auto file : {"route.json", "build_info.json", "manifest.json"})
-            std::ofstream(snapshot / file) << "{}";
-    }
-    CHECK(run_cli({"history", built.string(), "--keep", "1", "--prune"}).exit_code == 2);
-    CHECK(run_cli({"history", built.string(), "--archive", (built / "bad.zip").string(),
-                   "--prune"}).exit_code != 0);
-    REQUIRE(std::filesystem::exists(history / std::string(32, 'a')));
-    auto hist = run_cli({"history", built.string(), "--keep", "1", "--json"});
-    INFO(hist.stderr_text);
-    REQUIRE(hist.exit_code == 0);
-    auto hdoc = btk::core::JsonDoc::parse(hist.stdout_text);
-    REQUIRE(btk::core::json_int(hdoc.root(), "files").value_or(0) == 6);
-    REQUIRE(btk::core::json_int(hdoc.root(), "pruned").value_or(-1) == 0);
-    REQUIRE(std::filesystem::exists(history / "other"));
-
-    // A grid without a real suite must never count as verification.
-    CHECK(run_cli({"verify-tolerance", "--json"}).exit_code == 2);
-    CHECK(run_cli({"verify-tolerance", "missing.nmo", "missing.json", "-o", tmp.string()}).exit_code != 0);
-    CHECK(run_cli({"edit", "missing.nmo", "--sectro", "Box=4"}).exit_code == 2);
-    CHECK(run_cli({"seek", "1", "--workers", "--json"}).exit_code == 2);
+    // 5. Validation errors on bad inputs / options
+    CHECK(run_cli({"verify", "tolerance", "--json"}).exit_code == 2);
+    CHECK(run_cli({"verify", "tolerance", "missing.nmo", "missing.json", "-o", tmp.string()}).exit_code != 0);
+    CHECK(run_cli({"tas", "seek", "1", "--workers", "--json"}).exit_code == 2);
     CHECK(run_cli({"new", r_dir.string(), "--force=false"}).exit_code == 2);
 
-    // 7. connect (return corridor planner)
+    // 6. plan return (return corridor planner)
     auto ret_route = tmp / "ret_route.json";
     {
         std::ofstream f(ret_route);
@@ -318,7 +336,7 @@ TEST_CASE("Phase 7 CLI studio commands: new, pieces, trace, history, check-evide
     }
     auto ret_out = tmp / "ret_connected.json";
     auto conn = run_cli({
-        "connect", ret_route.string(),
+        "plan", "return", ret_route.string(),
         "--from", "hub_b", "--to", "hub_a",
         "--id", "ret_1", "--side", "right", "--target-side", "right",
         "-o", ret_out.string(), "--json",

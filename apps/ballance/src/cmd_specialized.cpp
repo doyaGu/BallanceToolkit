@@ -1,17 +1,13 @@
-#include "btk/extract/release.hpp"
 #include "cli_common.hpp"
 #include "tas_records.hpp"
 
-#include "btk/autoplay/learn.hpp"
-#include "btk/autoplay/level.hpp"
-#include "btk/autoplay/plan.hpp"
 #include "btk/autoplay/pool.hpp"
 #include "btk/autoplay/refine.hpp"
 #include "btk/autoplay/rewards.hpp"
 #include "btk/autoplay/solve.hpp"
-#include "btk/autoplay/steer.hpp"
 #include "btk/core/json_util.hpp"
 #include "btk/core/libnmo_locator.hpp"
+#include "btk/extract/release.hpp"
 #include "btk/extract/scene.hpp"
 #include "btk/runtime/control.hpp"
 #include "btk/runtime/harness.hpp"
@@ -98,13 +94,14 @@ std::vector<std::string> read_route_ctl_body(
     return lines;
 }
 
+} // namespace
+
 int cmd_seek(const std::vector<std::string>& raw) {
     auto args = parse_args(
         raw,
         {"--full-rewards", "--pipeline", "--no-pipeline", "--diagonal", "--on", "--quick", "--speedrun", "--multiscale", "--no-diagonal", "--best", "--route", "--json", "--quiet"},
-        {{"-w", "--workers"}});
-    const auto game = resolve_game(args);
-    if (!game.has_value()) throw std::runtime_error("seek requires --game or $BALLANCE");
+        {{"-w", "--workers"}, {"-q", "--quiet"}});
+    const auto game = std::optional<std::filesystem::path>(require_game(args, "tas seek"));
     auto level = resolve_level(args.require_positional(0, "level"), game);
     auto nmo = resolve_nmo(args);
     using btk::autoplay::TasMode;
@@ -481,152 +478,6 @@ int cmd_seek(const std::vector<std::string>& raw) {
     return replay_ok ? 0 : 1;
 }
 
-int cmd_autopilot(const std::vector<std::string>& raw) {
-    auto args = parse_args(raw, {"--json"}, {{"-o", "--out"}});
-    const auto game = resolve_game(args);
-    const auto level = resolve_level(args.require_positional(0, "level"), game);
-    auto nmo = resolve_nmo(args);
-
-    auto scene = btk::extract::load_scene(level.path, nmo, true);
-    btk::core::JsonDoc plan_doc;
-    if (auto plan_opt = args.get("--plan"); plan_opt.has_value()) {
-        plan_doc = btk::core::JsonDoc::parse_file(std::filesystem::path(*plan_opt));
-    } else if (args.positionals.size() >= 2) {
-        plan_doc = btk::core::JsonDoc::parse_file(std::filesystem::path(args.positionals[1]));
-    } else {
-        plan_doc = btk::core::JsonDoc::parse(btk::autoplay::default_autopilot_plan_json(scene));
-    }
-
-    auto points = btk::autoplay::play_autopilot_plan(
-        scene, plan_doc.root(),
-        [&](const std::string& line) {
-            if (!args.has_flag("--json")) std::cerr << line << "\n";
-        });
-    const std::string text = btk::autoplay::format_steer_points(points) + "\n";
-
-    if (auto out_p = args.get("--out"); out_p.has_value()) {
-        write_text_file(*out_p, text);
-    } else if (args.has_flag("--json")) {
-        btk::core::JsonMutDoc doc;
-        yyjson_mut_val* root = yyjson_mut_obj(doc.get());
-        yyjson_mut_doc_set_root(doc.get(), root);
-        yyjson_mut_obj_add_uint(doc.get(), root, "points", points.size());
-        yyjson_mut_obj_add_strcpy(doc.get(), root, "steer", text.c_str());
-        std::cout << doc.dump(true) << "\n";
-    } else {
-        std::cout << text;
-    }
-    return 0;
-}
-
-int cmd_explore(const std::vector<std::string>& raw) {
-    auto args = parse_args(raw, {"--json"}, {{"-w", "--workers"}});
-    const auto game = resolve_game(args);
-    if (!game.has_value()) throw std::runtime_error("explore requires --game or $BALLANCE");
-    const auto level = resolve_level(args.require_positional(0, "level"), game);
-    auto nmo = resolve_nmo(args);
-    const auto work = resolve_work_dir(args, "explore");
-    std::filesystem::create_directories(work);
-    std::filesystem::path level_path = level.path;
-    std::string default_ball = level.official_level.has_value()
-                                   ? btk::runtime::retail_start_ball(*level.official_level)
-                                   : std::string("Wood");
-    if (std::filesystem::is_directory(level.path) && std::filesystem::is_regular_file(level.path / "manifest.json")) {
-        if (std::filesystem::is_regular_file(level.path / "route_sectors.json")) {
-            default_ball = btk::runtime::project_sector_ball(level.path, 1);
-        }
-        level_path = work / "packed_level.nmo";
-        btk::extract::ReleasePackOptions popts;
-        popts.check = false;
-        btk::extract::pack_release(level.path, level_path, nmo, popts);
-    }
-    const int workers = args.get_int("--workers", 12);
-    const std::string ball = args.get_or("--ball", default_ball);
-
-    std::optional<std::vector<int>> sectors;
-    if (auto s = args.get("--sectors"); s.has_value()) sectors = split_int_csv(*s);
-
-    const auto t0 = std::chrono::steady_clock::now();
-    btk::autoplay::LevelExplorer explorer(
-        nmo, *game, level_path, work, ball, workers,
-        [&](const std::string& line) {
-            if (!args.has_flag("--json")) std::cout << line << "\n" << std::flush;
-        });
-    auto results = explorer.play(sectors);
-    const double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-
-    std::vector<int> passed;
-    for (const auto& r : results) if (r.passed()) passed.push_back(r.sector);
-
-    if (args.has_flag("--json")) {
-        btk::core::JsonMutDoc doc;
-        yyjson_mut_val* root = yyjson_mut_obj(doc.get());
-        yyjson_mut_doc_set_root(doc.get(), root);
-        yyjson_mut_obj_add_uint(doc.get(), root, "passed_count", passed.size());
-        yyjson_mut_obj_add_uint(doc.get(), root, "total_sectors", results.size());
-        yyjson_mut_obj_add_real(doc.get(), root, "seconds", secs);
-        yyjson_mut_val* pa = yyjson_mut_arr(doc.get());
-        for (int s : passed) yyjson_mut_arr_add_int(doc.get(), pa, s);
-        yyjson_mut_obj_add_val(doc.get(), root, "passed_sectors", pa);
-        std::cout << doc.dump(true) << "\n";
-    } else {
-        std::cout << "level " << level.path.filename().string() << ": passed " << passed.size()
-                  << " of " << results.size() << " sectors, " << static_cast<int>(secs) << " s\n";
-    }
-    return passed.size() == results.size() ? 0 : 1;
-}
-
-int cmd_learn(const std::vector<std::string>& raw) {
-    auto args = parse_args(raw, {"--json"}, {{"-w", "--workers"}});
-    const auto game = resolve_game(args);
-    if (const auto dest = args.get("--convert-model")) {
-        const std::filesystem::path source = args.require_value("--model");
-        if (std::filesystem::exists(*dest)) throw std::invalid_argument("model output already exists");
-        btk::autoplay::PolicyNetwork net;
-        net.load(source);
-        net.save(*dest);
-        return 0;
-    }
-    if (!game.has_value()) throw std::runtime_error("learn requires --game or $BALLANCE");
-    const auto level = resolve_level(args.require_positional(0, "level"), game);
-
-    btk::autoplay::LearnConfig cfg;
-    cfg.nmo = resolve_nmo(args);
-    cfg.game = *game;
-    cfg.level_nmo = level.path;
-    cfg.route_ctl = std::filesystem::path(args.require_value("--route"));
-    cfg.work = resolve_work_dir(args, "learn");
-    cfg.start_ball = args.get_or(
-        "--ball",
-        level.official_level.has_value()
-            ? btk::runtime::retail_start_ball(*level.official_level)
-            : std::string("Wood"));
-    if (auto mp = args.get("--model"); mp.has_value()) cfg.model_path = std::filesystem::path(*mp);
-    cfg.minutes = args.get_double("--minutes", 60.0);
-    cfg.workers = args.get_int("--workers", 4);
-    cfg.games = args.get_int("--games", 4);
-    cfg.hidden = args.get_int("--hidden", 128);
-    cfg.bc_epochs = args.get_int("--bc-epochs", 5);
-    cfg.eval_episodes = args.get_int("--eval-episodes", 3);
-    cfg.max_lessons = args.get_int("--max-lessons", 0);
-    if (!args.has_flag("--json")) {
-        cfg.log = [](const std::string& line) { std::cout << line << "\n" << std::flush; };
-    }
-
-    auto summary = btk::autoplay::run_learn_session(cfg);
-    if (args.has_flag("--json")) {
-        std::cout << summary.to_json(true) << "\n";
-    } else {
-        std::cout << "lessons=" << summary.lessons
-                  << " best=" << (summary.best_frame.has_value() ? std::to_string(*summary.best_frame) : "none")
-                  << " autonomous_best="
-                  << (summary.best_autonomous_frame.has_value() ? std::to_string(*summary.best_autonomous_frame) : "none")
-                  << " route=" << summary.route_frame
-                  << " model=" << summary.model_out.string() << "\n";
-    }
-    return 0;
-}
-
 int cmd_view(const std::vector<std::string>& raw) {
     auto args = parse_args(raw, {"--json"}, {{"-o", "--out"}});
     const auto game = resolve_game(args);
@@ -848,81 +699,6 @@ int cmd_verify_pool_search(const std::vector<std::string>& raw) {
         if (!rep.error.empty()) std::cerr << "error: " << rep.error << "\n";
     }
     return rep.passed ? 0 : 1;
-}
-
-} // namespace
-
-void register_specialized_commands(std::vector<CommandSpec>& out) {
-    out.push_back(CommandSpec{
-        "records",
-        "Display replayed SR times and HR scores for all 13 retail levels",
-        "ballance records --work DIR [--json]",
-        {"--work", "--json"},
-        cmd_records,
-    });
-    out.push_back(CommandSpec{
-        "seek",
-        "Seek a route. --mode sr minimizes active time, hr maximizes score. Use --full-rewards with hr to require all pickups and refine a complete route. Records go to WORK/MODE/LEVEL.",
-        "ballance seek <level|1..13> --game DIR --work DIR [--mode sr|hr|frames] [--full-rewards] [--route-in FILE] [--ball Wood] [--tries 20000] [--first 1] [--last N] [--book PATH] [--on] [--quick] [--speedrun] [--again 1] [--seeds 3] [--refine N] [--beam N] [--multiscale] [--no-diagonal] [--sector-beam 3] [--best] [--route] [-w N] [--turn N] [--at-once N] [--nmo PATH] [--json]",
-        {"--mode", "--full-rewards", "--route-in", "--pipeline", "--no-pipeline", "--backend", "--diagonal", "--game", "--work", "--ball", "--tries", "--first", "--last", "--book", "--on", "--quick", "--speedrun", "--again", "--seeds", "--refine", "--beam", "--multiscale", "--no-diagonal", "--sector-beam", "--best", "--route", "-w", "--workers", "--turn", "--at-once", "--nmo", "--json", "--quiet"},
-        cmd_seek,
-    });
-    out.push_back(CommandSpec{
-        "autopilot",
-        "Compute --steer waypoints from a JSON plan or default checkpoint-to-balloon route",
-        "ballance autopilot <level|1..13> [plan.json] [--plan FILE] [-o route.txt] [--game DIR] [--nmo PATH] [--json]",
-        {"--plan", "-o", "--out", "--game", "--nmo", "--json"},
-        cmd_autopilot,
-    });
-    out.push_back(CommandSpec{
-        "explore",
-        "Explore a level sector-by-sector via terrain patches, gap links, and headless trials",
-        "ballance explore <level|1..13> --game DIR --work DIR [--sectors 1,3] [--workers 12] [--ball Wood] [--nmo PATH] [--json]",
-        {"--game", "--work", "--sectors", "-w", "--workers", "--ball", "--nmo", "--json"},
-        cmd_explore,
-    });
-    out.push_back(CommandSpec{
-        "learn",
-        "Train a camera-local Actor-Critic policy along route.ctl via behavior cloning and PPO",
-        "ballance learn --model player.pt --convert-model player.btknet\n  ballance learn <level|1..13> --game DIR --route WORK/route.ctl --work DIR [--minutes 60] [--workers 4] [--games 4] [--hidden 128] [--model PATH] [--bc-epochs 5] [--eval-episodes 3] [--max-lessons N] [--nmo PATH] [--json]",
-        {"--game", "--route", "--work", "--ball", "--minutes", "-w", "--workers", "--games", "--hidden", "--model", "--convert-model", "--bc-epochs", "--eval-episodes", "--max-lessons", "--nmo", "--json"},
-        cmd_learn,
-    });
-    out.push_back(CommandSpec{
-        "view",
-        "Render a multi-panel orthographic level contact sheet (top, front, side, iso, custom view) with overlays and legend",
-        "ballance view <source> -o view.png [--box X0,X1,Z0,Z1] [--around NAME[:R]] [--heights Y0,Y1] [--views top,front,side,iso] [--yaw 30] [--pitch 40] [--scale 8] [--route route_points.json] [--trace steer.csv] [--game DIR] [--nmo PATH] [--json]",
-        {"-o", "--out", "--box", "--around", "--reach", "--heights", "--views", "--yaw", "--pitch", "--scale", "--route", "--trace", "--game", "--nmo", "--json"},
-        cmd_view,
-    });
-    out.push_back(CommandSpec{
-        "verify-scenarios",
-        "Replay an authored local gameplay scenario suite against a built level project",
-        "ballance verify-scenarios <source_dir> <suite.json> -o <out_dir> [--scenario ID] --game DIR [--nmo PATH] [--json]",
-        {"-o", "--out", "--scenario", "--game", "--nmo", "--json"},
-        cmd_verify_scenarios,
-    });
-    out.push_back(CommandSpec{
-        "verify-shortcuts",
-        "Verify same-sector speedrun cuts and measure frame savings against the normal route",
-        "ballance verify-shortcuts <source_dir> <shortcuts.json> -o <out_dir> --game DIR [--nmo PATH] [--json]",
-        {"-o", "--out", "--game", "--nmo", "--json"},
-        cmd_verify_shortcuts,
-    });
-    out.push_back(CommandSpec{
-        "verify-native-motion",
-        "Probe the 7 native mechanisms (Pusher, Lift, Swing, Flaps, Plates, Seesaw, StoneBox) in byte-identical retail copies",
-        "ballance verify-native-motion -o <out_dir> [--resources Pusher,Lift,...] [--frames 1600] [--recovery] --game DIR [--nmo PATH] [--json]",
-        {"-o", "--out", "--resources", "--frames", "--recovery", "--game", "--nmo", "--json"},
-        cmd_verify_native_motion,
-    });
-    out.push_back(CommandSpec{
-        "verify-pool-search",
-        "Verify checkpoint-pool search determinism across worker widths (1, 4, 8) with completion-order reversals and replay",
-        "ballance verify-pool-search -o <report.json> [--level 1] [--sector 1] [--seed 1] [--tries 3000] [--cache 2] [--workers 1,4,8] [--turn N] --game DIR [--nmo PATH] [--json]",
-        {"-o", "--out", "--output", "--level", "--sector", "--seed", "--tries", "--cache", "--workers", "--turn", "--ball", "--game", "--nmo", "--json"},
-        cmd_verify_pool_search,
-    });
 }
 
 } // namespace btk::cli

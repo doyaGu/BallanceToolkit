@@ -4,8 +4,10 @@
 #include "bounded.hpp"
 #include "cli_common.hpp"
 
+#include "btk/autoplay/level_analysis.hpp"
 #include "btk/autoplay/pool.hpp"
 #include "btk/autoplay/refine.hpp"
+#include "btk/autoplay/regions.hpp"
 #include "btk/autoplay/solve.hpp"
 #include "btk/core/json_util.hpp"
 #include "btk/extract/check.hpp"
@@ -13,6 +15,7 @@
 #include "btk/extract/summary.hpp"
 #include "btk/verify/camera_occlusion.hpp"
 #include "btk/verify/compare.hpp"
+#include "btk/verify/geometry.hpp"
 #include "btk/verify/report.hpp"
 #include "btk/verify/shadow_render.hpp"
 #include "btk/view/diagnostic_export.hpp"
@@ -155,15 +158,14 @@ int benchmark_solver(const ParsedArgs& args, const btk::autoplay::SolverConfig& 
     return 0;
 }
 
+} // namespace
+
 int cmd_solve(const std::vector<std::string>& raw) {
     auto args = parse_args(
         raw,
         {"--benchmark", "--quick", "--json", "--quiet", "--on", "--no-race", "--no-shorten", "--no-sure", "--no-replay"},
         {{"-o", "--out"}, {"-w", "--workers"}, {"-q", "--quiet"}});
-    const auto game = resolve_game(args);
-    if (!game.has_value()) {
-        throw std::runtime_error("solve requires --game or $BALLANCE");
-    }
+    const auto game = std::optional<std::filesystem::path>(require_game(args, "tas solve"));
     if (args.positionals.size() + args.has_value("--level") != 1) throw std::invalid_argument("solve requires SOURCE or --level N");
     const auto level = resolve_level(args.has_value("--level") ? args.require_value("--level") : args.positionals.front(), game);
 
@@ -471,13 +473,31 @@ int cmd_refine(const std::vector<std::string>& raw) {
     return res.frame.has_value() ? 0 : 1;
 }
 
-int cmd_summary(const std::vector<std::string>& raw) {
-    auto args = parse_args(raw, {"--json"});
+int cmd_info(const std::vector<std::string>& raw) {
+    auto args = parse_args(raw, {"--json", "--geometry", "--regions", "--full"});
     const auto game = resolve_game(args);
     const auto level = resolve_level(args.require_positional(0, "level"), game);
     auto nmo = resolve_nmo(args);
-    auto scene = btk::extract::load_scene(level.path, nmo, true);
+    const bool is_dir = std::filesystem::is_directory(level.path);
+    const bool want_geom = args.has_flag("--geometry") || args.has_flag("--full") || is_dir;
+    const bool want_regions = args.has_flag("--regions") || args.has_flag("--full");
 
+    if (!want_geom && !want_regions) {
+        auto sum = btk::extract::summarize_level(level.path, nmo, game);
+        if (args.has_flag("--json")) {
+            std::cout << sum.to_json(true) << "\n";
+        } else {
+            for (const auto& line : sum.summary_lines(args.get("--ball"))) {
+                std::cout << line << "\n";
+            }
+        }
+        return 0;
+    }
+
+    std::optional<btk::extract::LevelSummary> sum;
+    if (!is_dir) sum = btk::extract::summarize_level(level.path, nmo, game);
+
+    std::vector<btk::extract::SceneObject> scene;
     std::size_t visible = 0;
     std::size_t triangles = 0;
     std::map<std::string, int> group_counts;
@@ -487,28 +507,38 @@ int cmd_summary(const std::vector<std::string>& raw) {
     double max_y = -std::numeric_limits<double>::infinity();
     double min_z = std::numeric_limits<double>::infinity();
     double max_z = -std::numeric_limits<double>::infinity();
+    std::optional<btk::verify::GeometryReport> geom;
 
-    for (const auto& obj : scene) {
-        if (obj.visible) ++visible;
-        triangles += obj.triangle_count();
-        for (const auto& g : obj.groups) group_counts[g]++;
-        const auto& p = obj.packed.positions;
-        for (std::size_t i = 0; i + 2 < p.size(); i += 3) {
-            min_x = std::min(min_x, static_cast<double>(p[i]));
-            max_x = std::max(max_x, static_cast<double>(p[i]));
-            min_y = std::min(min_y, static_cast<double>(p[i + 1]));
-            max_y = std::max(max_y, static_cast<double>(p[i + 1]));
-            min_z = std::min(min_z, static_cast<double>(p[i + 2]));
-            max_z = std::max(max_z, static_cast<double>(p[i + 2]));
+    if (want_geom) {
+        scene = btk::extract::load_scene(level.path, nmo, true);
+        for (const auto& obj : scene) {
+            if (obj.visible) ++visible;
+            triangles += obj.triangle_count();
+            for (const auto& g : obj.groups) group_counts[g]++;
+            const auto& p = obj.packed.positions;
+            for (std::size_t i = 0; i + 2 < p.size(); i += 3) {
+                min_x = std::min(min_x, static_cast<double>(p[i]));
+                max_x = std::max(max_x, static_cast<double>(p[i]));
+                min_y = std::min(min_y, static_cast<double>(p[i + 1]));
+                max_y = std::max(max_y, static_cast<double>(p[i + 1]));
+                min_z = std::min(min_z, static_cast<double>(p[i + 2]));
+                max_z = std::max(max_z, static_cast<double>(p[i + 2]));
+            }
         }
+        geom = btk::verify::check_geometry(scene, false);
     }
 
-    if (args.has_flag("--json")) {
-        btk::core::JsonMutDoc doc;
-        yyjson_mut_val* root = yyjson_mut_obj(doc.get());
-        yyjson_mut_doc_set_root(doc.get(), root);
-        auto lp = level.path.string();
-        yyjson_mut_obj_add_strcpy(doc.get(), root, "level", lp.c_str());
+    btk::core::JsonMutDoc doc;
+    yyjson_mut_val* root = yyjson_mut_obj(doc.get());
+    yyjson_mut_doc_set_root(doc.get(), root);
+    auto lp = level.path.string();
+    yyjson_mut_obj_add_strcpy(doc.get(), root, "level", lp.c_str());
+
+    if (sum.has_value()) {
+        auto sdoc = btk::core::JsonDoc::parse(sum->to_json(false));
+        yyjson_mut_obj_add_val(doc.get(), root, "summary", yyjson_val_mut_copy(doc.get(), sdoc.root()));
+    }
+    if (want_geom) {
         yyjson_mut_obj_add_uint(doc.get(), root, "objects", scene.size());
         yyjson_mut_obj_add_uint(doc.get(), root, "visible_objects", visible);
         yyjson_mut_obj_add_uint(doc.get(), root, "triangles", triangles);
@@ -531,33 +561,55 @@ int cmd_summary(const std::vector<std::string>& raw) {
             yyjson_mut_obj_add_val(doc.get(), b, "max", mx);
             yyjson_mut_obj_add_val(doc.get(), root, "bounds", b);
         }
-        std::cout << doc.dump(true) << "\n";
-    } else {
-        std::cout << level.path.filename().string()
-                  << ": " << scene.size() << " objects (" << visible << " visible), "
-                  << triangles << " triangles, " << group_counts.size() << " groups\n";
-        if (std::isfinite(min_x)) {
-            std::cout << "  bounds: [" << min_x << ", " << min_y << ", " << min_z << "] .. ["
-                      << max_x << ", " << max_y << ", " << max_z << "]\n";
+        auto gdoc = btk::core::JsonDoc::parse(geom->to_json(false));
+        yyjson_mut_obj_add_val(doc.get(), root, "geometry", yyjson_val_mut_copy(doc.get(), gdoc.root()));
+    }
+
+    int region_total = 0;
+    int sector_plans = 0;
+    if (want_regions && game.has_value() && std::filesystem::is_regular_file(level.path)) {
+        const auto work = std::filesystem::temp_directory_path() / "btk_info_regions_cache";
+        btk::autoplay::LevelAnalysis analysis(nmo, *game, level.path, work);
+        const auto& ways = *analysis.static_ways();
+        const auto regions = btk::autoplay::compute_rolling_regions(ways);
+        const auto plan = btk::autoplay::plan_level_balls(
+            ways, analysis.ground().marks, analysis.goals());
+        yyjson_mut_val* robj = yyjson_mut_obj_add_obj(doc.get(), root, "regions");
+        static constexpr const char* kBallNames[3] = {"Paper", "Stone", "Wood"};
+        for (int b = 0; b < 3; ++b) {
+            region_total += static_cast<int>(regions.regions[static_cast<std::size_t>(b)].size());
+            yyjson_mut_obj_add_uint(doc.get(), robj, kBallNames[b],
+                                    regions.regions[static_cast<std::size_t>(b)].size());
+        }
+        yyjson_mut_val* pobj = yyjson_mut_obj_add_obj(doc.get(), root, "ball_plan");
+        for (const auto& [sec, trans] : plan.transitions) {
+            ++sector_plans;
+            std::string sk = "sector_" + std::to_string(sec);
+            yyjson_mut_obj_add(pobj, yyjson_mut_strcpy(doc.get(), sk.c_str()),
+                               yyjson_mut_uint(doc.get(), trans.size()));
         }
     }
-    return 0;
-}
 
-int cmd_info(const std::vector<std::string>& raw) {
-    auto args = parse_args(raw, {"--json"});
-    const auto game = resolve_game(args);
-    const auto level = resolve_level(args.require_positional(0, "level"), game);
-    if (std::filesystem::is_directory(level.path)) {
-        return cmd_summary(raw);
-    }
-    auto nmo = resolve_nmo(args);
-    auto sum = btk::extract::summarize_level(level.path, nmo, game);
     if (args.has_flag("--json")) {
-        std::cout << sum.to_json(true) << "\n";
+        std::cout << doc.dump(true) << "\n";
     } else {
-        for (const auto& line : sum.summary_lines(args.get("--ball"))) {
-            std::cout << line << "\n";
+        if (sum.has_value()) {
+            for (const auto& line : sum->summary_lines(args.get("--ball"))) {
+                std::cout << line << "\n";
+            }
+        }
+        if (want_geom) {
+            std::cout << "Mesh: " << scene.size() << " objects (" << visible << " visible), "
+                      << triangles << " triangles, " << group_counts.size() << " groups\n";
+            if (std::isfinite(min_x)) {
+                std::cout << "Bounds: [" << min_x << ", " << min_y << ", " << min_z << "] .. ["
+                          << max_x << ", " << max_y << ", " << max_z << "]\n";
+            }
+            std::cout << "Geometry: " << geom->status << " (" << geom->findings.size() << " findings)\n";
+        }
+        if (region_total > 0) {
+            std::cout << "Regions: " << region_total << " across 3 balls, "
+                      << sector_plans << " planned sector transitions\n";
         }
     }
     return 0;
@@ -951,95 +1003,6 @@ int cmd_export_scene(const std::vector<std::string>& raw) {
                   << (dopts.trace_csv.has_value() ? "true" : "false") << ")\n";
     }
     return 0;
-}
-
-} // namespace
-
-void register_play_verify_commands(std::vector<CommandSpec>& out) {
-    out.push_back(CommandSpec{
-        "solve",
-        "Auto-solve a Ballance level with checkpoint-pooled parallel search and independent replay",
-        "ballance solve <level|--level N> [--benchmark --bench-workers 1,4 --step-frames 20] [--quick] [--route-out route.json] [--trace-csv trace.csv] [--backend pool] [--game DIR] [--nmo PATH] [-w 4] [--tries 20000] [--sector 1] [--last N] [--ball Wood] [--no-race] [--no-shorten] [--no-sure] [--no-replay] [-o sol.json] [--json] [--budget] [--max-frames]",
-        {"--budget", "--max-frames", "--benchmark", "--bench-workers", "--step-frames", "--route-out", "--trace-csv", "--level", "--quick", "--backend", "--game", "--nmo", "-w", "--workers", "--tries", "--sector", "--first", "--last", "--ball", "--on", "--no-race", "--no-shorten", "--no-sure", "--no-replay", "--again", "--seeds", "--sector-beam", "--work", "-o", "--out", "--json", "--quiet"},
-        cmd_solve,
-    });
-    out.push_back(CommandSpec{
-        "refine",
-        "Refine a solution into pure arrow-key step sequences via beam search",
-        "ballance refine <SOURCE|--level N> --route FILE [--passes N] [--route-out FILE] [--trace-csv FILE] [--game DIR] [--nmo PATH] [-w 4] [--beam 2] [--hold 8] [--multiscale] [--no-diagonal] [-o refined.json] [--json]",
-        {"--level", "--route", "--route-out", "--trace-csv", "--passes", "--backend", "--diagonal", "--game", "--nmo", "-w", "--workers", "--beam", "--hold", "--sector", "--ball", "--multiscale", "--no-diagonal", "--work", "-o", "--out", "--json", "--quiet"},
-        cmd_refine,
-    });
-    out.push_back(CommandSpec{
-        "summary",
-        "Inspect a level's object counts, triangle count, groups, and bounding box",
-        "ballance summary <level|1..13> [--game DIR] [--nmo PATH] [--json]",
-        {"--game", "--nmo", "--json"},
-        cmd_summary,
-    });
-    out.push_back(CommandSpec{
-        "info",
-        "Summarize level sectors, markers, elements, physics, textures, and structural issues",
-        "ballance info <level|1..13> [--ball Wood] [--game DIR] [--nmo PATH] [--json]",
-        {"--ball", "--game", "--nmo", "--json"},
-        cmd_info,
-    });
-    out.push_back(CommandSpec{
-        "compare",
-        "Compare two levels with human-friendly rename/move/reshape summaries or raw geometry diffs",
-        "ballance compare <expected> <actual> [--raw] [--game DIR] [--nmo PATH] [--tol 1e-4] [--json]",
-        {"--raw", "--game", "--nmo", "--tol", "--json"},
-        cmd_compare,
-    });
-    out.push_back(CommandSpec{
-        "shadow-check",
-        "Compare headless shadow rendering with a shadow-off control, or audit geometry with --gap",
-        "ballance shadow-check <level|1..13> [--game DIR] [--nmo PATH] [--gap 2.5] [--ball-height 4.0] [--json] [--compare-old] [--upper-y] [--frame] [--disable-shadows] [--diff-out]",
-        {"--compare-old", "--upper-y", "--frame", "--disable-shadows", "--diff-out", "--game", "--nmo", "--gap", "--ball-height", "--json"},
-        cmd_shadow_check,
-    });
-    out.push_back(CommandSpec{
-        "camera",
-        "Run 4-way overhead camera occlusion analysis or trace sightline checks with optional POV sheets",
-        "ballance camera <level|1..13> [--trace trace.csv] [--step 2.5] [--strict] [--pov-out DIR] [--margin 2.2] [--max-occluded 0.05] [--game DIR] [--nmo PATH] [--json]",
-        {"--pov-top", "--trace", "--step", "--strict", "--pov-out", "--margin", "--max-occluded", "--game", "--nmo", "--json"},
-        cmd_camera,
-    });
-    out.push_back(CommandSpec{
-        "verify",
-        "Run verification gates (scene load, geometry, shadow audit, 4-way camera, optional live solve + replay)",
-        "ballance verify <level|1..13> [--play FRAMES] [--sector N] [--strict] [-w 4] [--game DIR] [--nmo PATH] [-o report.json] [--json]",
-        {"--play", "--strict", "--sector", "-w", "--workers", "--game", "--nmo", "--work", "-o", "--out", "--json"},
-        cmd_verify,
-    });
-    out.push_back(CommandSpec{
-        "check",
-        "Run all 13 level integrity checks against a .nmo file",
-        "ballance check <level|1..13> [--strict] [--game DIR] [--nmo PATH] [--json]",
-        {"--strict", "--game", "--nmo", "--json"},
-        cmd_check,
-    });
-    out.push_back(CommandSpec{
-        "fuzz",
-        "Run deterministic SplitMix64 anti-cheese fuzzer over SimPool",
-        "ballance fuzz <level|1..13> [--seed 1] [--episodes 24] [--steps 6] [--step-frames 35] [-w 1] [--game DIR] [--nmo PATH] [--json]",
-        {"--episodes", "--step-frames", "--backend", "--seed", "--trials", "--steps", "--hold", "-w", "--workers", "--sector", "--ball", "--checkpoints", "--game", "--nmo", "--work", "--json"},
-        cmd_fuzz,
-    });
-    out.push_back(CommandSpec{
-        "preview",
-        "Render review previews (panorama, overview, optional 4-way isometric) and preview_manifest.json",
-        "ballance preview <level|1..13> -o <out_dir> [--scale S] [--max-width W] [--camera-overlay|--no-camera-overlay] [--pov-top K] [--headless-frames LIST] [--width 1280] [--height 720] [--yaw 35] [--pitch 38] [--iso-4way] [--no-overview] [--trace trace.csv] [--game DIR] [--nmo PATH] [--json]",
-        {"-o", "--out", "--scale", "--max-width", "--camera-overlay", "--no-camera-overlay", "--pov-top", "--headless-frames", "--width", "--height", "--yaw", "--pitch", "--iso-4way", "--no-overview", "--trace", "--game", "--nmo", "--json"},
-        cmd_preview,
-    });
-    out.push_back(CommandSpec{
-        "export-scene",
-        "Export a level and optional diagnostic overlays to binary glTF 2.0 (.glb)",
-        "ballance export-scene <level|1..13> -o <out.glb> [--layers death_zones,markers,shadow_chunks] [--no-layers] [--trace trace.csv] [--game DIR] [--nmo PATH] [--json]",
-        {"-o", "--out", "--layers", "--no-layers", "--trace", "--game", "--nmo", "--json"},
-        cmd_export_scene,
-    });
 }
 
 } // namespace btk::cli

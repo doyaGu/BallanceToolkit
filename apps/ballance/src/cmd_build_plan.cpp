@@ -44,6 +44,8 @@ void add_string_array(yyjson_mut_doc* doc, yyjson_mut_val* obj, const char* key,
     yyjson_mut_obj_add_val(doc, obj, key, arr);
 }
 
+} // namespace
+
 int cmd_schema(const std::vector<std::string>& raw) {
     auto args = parse_args(raw, {"--compact"}, {{"-o", "--out"}});
     bool pretty = !args.has_flag("--compact");
@@ -601,60 +603,6 @@ int cmd_pipeline(const std::vector<std::string>& raw) {
                   << " (" << out_dir.string() << ")\n";
     }
     return overall_ok && !review ? 0 : 1;
-}
-
-} // namespace
-
-void register_build_plan_commands(std::vector<CommandSpec>& out) {
-    out.push_back(CommandSpec{
-        "schema",
-        "Emit JSON Schema for route.json",
-        "ballance schema [-o route.schema.json] [--compact]",
-        {"-o", "--out", "--compact"},
-        cmd_schema,
-    });
-    out.push_back(CommandSpec{
-        "catalog",
-        "Inspect declarative piece, room, plan, calibration, and asset catalogs",
-        "ballance catalog [all|pieces|rooms|plan|calibration|gltf|camera|shadow_regression|assets] [--json]",
-        {"--json"},
-        cmd_catalog,
-    });
-    out.push_back(CommandSpec{
-        "plan",
-        "Compile level_graph.json into a routed route.json",
-        "ballance plan <level_graph.json> [-o route.json] [--max-expansions N] [--json]",
-        {"-o", "--out", "--max-expansions", "--json"},
-        cmd_plan,
-    });
-    out.push_back(CommandSpec{
-        "build",
-        "Build route.json into a packable Virtools project folder (manifest.json + OBJs)",
-        "ballance build <route.json> -o <out_dir> [--name NAME] [--elements DIR] [--incremental] [--pack out.nmo] [--compress 9] [--json]",
-        {"--game", "--no-optimize", "--strict", "-o", "--out", "--name", "--elements", "--incremental", "--pack", "--compress", "--nmo", "--json"},
-        cmd_build,
-    });
-    out.push_back(CommandSpec{
-        "pack",
-        "Pack a built level project directory into a validated release .nmo",
-        "ballance pack <project_dir> -o <out.nmo> [--compress 9] [--strict] [--no-check] [--no-optimize] [--nmo PATH] [--json]",
-        {"--block-code", "-o", "--out", "--compress", "--strict", "--no-check", "--no-optimize", "--nmo", "--json"},
-        cmd_pack,
-    });
-    out.push_back(CommandSpec{
-        "progression",
-        "Analyze puzzle progression graph for reachability and softlocks",
-        "ballance progression <spec_or_route.json> [--sectors N] [--limit 50000] [--json]",
-        {"--sectors", "--limit", "--json"},
-        cmd_progression,
-    });
-    out.push_back(CommandSpec{
-        "pipeline",
-        "Execute a declarative pipeline.json (plan -> build -> pack -> shadow -> verify -> preview)",
-        "ballance pipeline [pipeline.json|dir] [--nmo PATH] [--game DIR] [--json]",
-        {"--nmo", "--game", "--json"},
-        cmd_pipeline,
-    });
 }
 
 } // namespace btk::cli

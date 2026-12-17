@@ -1,12 +1,13 @@
 add_executable(ballance
     src/main.cpp
+    src/cli_common.cpp
+    src/cli_ux.cpp
+    src/cli_registry.cpp
     src/bounded.cpp
     src/cmd_shadow.cpp
     src/cmd_client.cpp
-    src/cmd_history.cpp
     src/cmd_gallery.cpp
     src/cmd_editor.cpp
-    src/cli_common.cpp
     src/cmd_build_plan.cpp
     src/cmd_play_verify.cpp
     src/cmd_specialized.cpp

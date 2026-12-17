@@ -205,6 +205,14 @@ std::optional<std::filesystem::path> resolve_game(const ParsedArgs& args) {
     return std::nullopt;
 }
 
+std::filesystem::path require_game(const ParsedArgs& args, std::string_view command_name) {
+    if (auto g = resolve_game(args); g.has_value()) return *g;
+    throw CliError(
+        std::string(command_name) + " requires the Ballance game directory",
+        "run 'ballance config set game /path/to/Ballance' or pass --game <DIR>",
+        2);
+}
+
 std::filesystem::path resolve_work_dir(const ParsedArgs& args, std::string_view tag) {
     if (auto v = args.get("--work"); v.has_value() && !v->empty()) {
         std::filesystem::path p(*v);
@@ -239,9 +247,10 @@ ResolvedLevel resolve_level(
         auto [ptr, ec] = std::from_chars(spec.data(), spec.data() + spec.size(), num);
         if (ec == std::errc{} && ptr == spec.data() + spec.size() && num >= 1 && num <= 13) {
             if (!game.has_value()) {
-                throw std::runtime_error(
-                    "official level number " + std::to_string(num) +
-                    " requires --game or $BALLANCE");
+                throw CliError(
+                    "official level number " + std::to_string(num) + " requires the Ballance game directory",
+                    "run 'ballance config set game /path/to/Ballance' or pass --game <DIR>",
+                    2);
             }
             std::ostringstream oss;
             oss << "Level_" << std::setw(2) << std::setfill('0') << num << ".NMO";

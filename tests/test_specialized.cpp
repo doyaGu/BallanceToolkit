@@ -238,7 +238,7 @@ TEST_CASE("TAS records keep modes separate and leave unplayed levels empty", "[s
     std::filesystem::create_directories(folder);
     std::ofstream(folder / "route.ctl") << "step 1 0\n";
     std::ofstream(folder / "best.json") << R"({"level":"2","mode":"hr","score":2345,"elapsed_ms":135.5,"replay_ok":true})";
-    const auto result = run_cli({"records", "--work", tmp.string(), "--json"});
+    const auto result = run_cli({"tas", "records", "--work", tmp.string(), "--json"});
     REQUIRE(result.exit_code == 0);
     const auto doc = btk::core::JsonDoc::parse(result.stdout_text);
     REQUIRE(yyjson_arr_size(doc.root()) == 13);
@@ -247,22 +247,35 @@ TEST_CASE("TAS records keep modes separate and leave unplayed levels empty", "[s
     CHECK(btk::core::json_int(yyjson_obj_get(row, "hr"), "score") == 2345);
     CHECK(yyjson_is_null(yyjson_obj_get(yyjson_arr_get(doc.root(), 12), "hr")));
     std::ofstream(folder / "best.json") << R"({"level":"2","mode":"sr","score":3000,"elapsed_ms":42})";
-    CHECK(run_cli({"records", "--work", tmp.string()}).exit_code != 0);
+    CHECK(run_cli({"tas", "records", "--work", tmp.string()}).exit_code != 0);
     std::filesystem::remove_all(tmp);
 }
 
-TEST_CASE("CLI specialized commands: distinct help pages and view/autopilot execution", "[specialized][cli]") {
-    for (const char* cmd : {"seek", "records", "autopilot", "explore", "learn", "view",
-                            "verify-scenarios", "verify-shortcuts",
-                            "verify-native-motion", "verify-pool-search"}) {
-        auto h = run_cli({"help", cmd});
+TEST_CASE("CLI specialized subcommands: distinct help pages and view sheet execution", "[specialized][cli]") {
+    const std::vector<std::vector<std::string>> help_targets = {
+        {"help", "tas", "seek"},
+        {"help", "tas", "solve"},
+        {"help", "tas", "refine"},
+        {"help", "tas", "records"},
+        {"help", "view"},
+        {"help", "view", "preview"},
+        {"help", "view", "glb"},
+        {"help", "view", "trace"},
+        {"help", "verify", "scenarios"},
+        {"help", "verify", "shortcuts"},
+        {"help", "verify", "motion"},
+        {"help", "verify", "pool"},
+    };
+    for (const auto& args : help_targets) {
+        auto h = run_cli(args);
         REQUIRE(h.exit_code == 0);
-        REQUIRE(h.stdout_text.find(std::string("ballance ") + cmd) != std::string::npos);
+        REQUIRE(h.stdout_text.find("Options") != std::string::npos);
+        REQUIRE(h.stdout_text.find(std::string("ballance ") + args[1]) != std::string::npos);
     }
 
     auto tmp = make_temp_dir("spec_cli");
     auto proj = tmp / "proj";
-    REQUIRE(run_cli({"init", proj.string(), "--name", "ViewTest"}).exit_code == 0);
+    REQUIRE(run_cli({"new", proj.string(), "--name", "ViewTest"}).exit_code == 0);
     auto built = tmp / "built";
     REQUIRE(run_cli({"build", (proj / "route.json").string(), "-o", built.string(), "--name", "ViewTest"}).exit_code == 0);
 
@@ -272,16 +285,6 @@ TEST_CASE("CLI specialized commands: distinct help pages and view/autopilot exec
     REQUIRE(std::filesystem::exists(png));
     auto vdoc = btk::core::JsonDoc::parse(vr.stdout_text);
     REQUIRE(btk::core::json_int(vdoc.root(), "panels").value_or(0) == 5);
-
-    auto plan_path = tmp / "plan.json";
-    {
-        std::ofstream pf(plan_path);
-        pf << R"({"start": [15.0, 0.0, 0.0], "legs": [{"to": [65.0, 0.0, 0.0]}]})";
-    }
-    auto ar = run_cli({"autopilot", built.string(), "--plan", plan_path.string(), "--json"});
-    REQUIRE(ar.exit_code == 0);
-    auto adoc = btk::core::JsonDoc::parse(ar.stdout_text);
-    REQUIRE(btk::core::json_int(adoc.root(), "points").value_or(0) >= 2);
 
     std::filesystem::remove_all(tmp);
 }

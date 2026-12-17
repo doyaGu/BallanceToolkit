@@ -85,6 +85,8 @@ std::vector<PieceMarker> collect_piece_markers(const std::filesystem::path& rout
     return out;
 }
 
+} // namespace
+
 int cmd_config(const std::vector<std::string>& raw) {
     auto args = parse_args(raw, {"--json", "--project"});
 
@@ -591,133 +593,6 @@ int cmd_dev(const std::vector<std::string>& raw) {
         if (!g_stop_dev.load() && !svr.listen_after_bind()) throw std::runtime_error("preview server stopped");
     }
     return 0;
-}
-
-std::string make_completion_script(
-    std::string_view shell,
-    const std::vector<CommandSpec>& commands) {
-    auto esc_single_posix = [](std::string_view s) {
-        std::string out;
-        out.reserve(s.size());
-        for (char c : s) {
-            if (c == '\'') out += "'\\''";
-            else out.push_back(c);
-        }
-        return out;
-    };
-    auto esc_single_fish = [](std::string_view s) {
-        std::string out;
-        out.reserve(s.size());
-        for (char c : s) {
-            if (c == '\'' || c == '\\') out.push_back('\\');
-            out.push_back(c);
-        }
-        return out;
-    };
-    std::ostringstream out;
-    if (shell == "zsh") {
-        out << "#compdef ballance\n"
-            << "_ballance() {\n"
-            << "  local -a commands\n"
-            << "  commands=(\n";
-        for (const auto& c : commands) {
-            out << "    '" << c.name << ":" << esc_single_posix(c.summary) << "'\n";
-        }
-        out << "  )\n"
-            << "  if (( CURRENT == 2 )); then\n"
-            << "    _describe 'command' commands\n"
-            << "    return\n"
-            << "  fi\n"
-            << "  case $words[2] in\n";
-        for (const auto& c : commands) {
-            out << "    " << c.name << ") _arguments";
-            for (const auto& opt : c.options) {
-                out << " '" << opt << "'";
-            }
-            out << " '*:file:_files' ;;\n";
-        }
-        out << "  esac\n"
-            << "}\n"
-            << "compdef _ballance ballance\n";
-        return out.str();
-    }
-    if (shell == "bash") {
-        out << "_ballance_complete() {\n"
-            << "  local cur prev cmd\n"
-            << "  cur=\"${COMP_WORDS[COMP_CWORD]}\"\n"
-            << "  if [[ ${COMP_CWORD} -eq 1 ]]; then\n"
-            << "    COMPREPLY=( $(compgen -W \"";
-        for (const auto& c : commands) out << c.name << " ";
-        out << "\" -- \"$cur\") )\n"
-            << "    return 0\n"
-            << "  fi\n"
-            << "  cmd=\"${COMP_WORDS[1]}\"\n"
-            << "  case \"$cmd\" in\n";
-        for (const auto& c : commands) {
-            out << "    " << c.name << ") COMPREPLY=( $(compgen -W \"";
-            for (const auto& opt : c.options) out << opt << " ";
-            out << "\" -- \"$cur\") ) ;;\n";
-        }
-        out << "  esac\n"
-            << "}\n"
-            << "complete -o default -F _ballance_complete ballance\n";
-        return out.str();
-    }
-    if (shell == "fish") {
-        for (const auto& c : commands) {
-            out << "complete -c ballance -n '__fish_use_subcommand' -a '" << c.name
-                << "' -d '" << esc_single_fish(c.summary) << "'\n";
-        }
-        return out.str();
-    }
-    throw std::runtime_error("unsupported shell (expected zsh, bash, or fish): " + std::string(shell));
-}
-
-} // namespace
-
-void register_tools_dev_commands(
-    std::vector<CommandSpec>& out,
-    const std::vector<CommandSpec>& all_commands) {
-    out.push_back(CommandSpec{
-        "config",
-        "Inspect or save ballance.toml / user config settings",
-        "ballance config [set <nmo|game|elements> <value> [--project]] [--json]",
-        {"--project", "--json"},
-        cmd_config,
-    });
-    out.push_back(CommandSpec{
-        "doctor",
-        "Diagnose nmo CLI, libnmo shared library, game directory, and embedded assets",
-        "ballance doctor [--nmo PATH] [--game DIR] [--json] [--elements] [--fix]",
-        {"--elements", "--fix", "--nmo", "--game", "--json"},
-        cmd_doctor,
-    });
-    out.push_back(CommandSpec{
-        "assets",
-        "List or dump embedded BallanceToolkit specs, catalogs, and web assets",
-        "ballance assets [--dump <logical_path>] [--json]",
-        {"--dump", "--json"},
-        cmd_assets,
-    });
-    out.push_back(CommandSpec{
-        "dev",
-        "Serve live 3D web preview (HTTP) and auto-rebuild on route.json changes",
-        "ballance dev [dir|route.json|level.nmo] [--host 127.0.0.1] [--port 8765] [--once] [--nmo PATH] [--game DIR] [--interval] [--no-serve] [--open] [--play] [--try]",
-        {"--interval", "--no-serve", "--open", "--play", "--try", "--host", "--port", "--once", "--nmo", "--game", "--work"},
-        cmd_dev,
-    });
-    out.push_back(CommandSpec{
-        "completion",
-        "Print shell completion script for zsh, bash, or fish",
-        "ballance completion <zsh|bash|fish>",
-        {},
-        [&all_commands](const std::vector<std::string>& raw) -> int {
-            auto args = parse_args(raw, {});
-            const std::string shell = args.positionals.empty() ? "zsh" : args.positionals[0];
-            std::cout << make_completion_script(shell, all_commands);
-            return 0;
-        },
-    });
 }
 
 } // namespace btk::cli
