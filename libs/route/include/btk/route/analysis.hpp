@@ -83,6 +83,10 @@ struct LayeredFallResult {
 };
 
 LayeredFallPolicy parse_fall_policy(yyjson_val* route_obj, bool has_vertical_pieces);
+LayeredFallPolicy parse_fall_policy(
+    yyjson_val* route_obj,
+    bool has_vertical_pieces,
+    const std::optional<MarkerPlacement>& balloon);
 
 LayeredFallResult compute_layered_fall_boxes(
     const std::vector<SupportLayerInput>& layers,
@@ -122,6 +126,8 @@ struct ScriptsCompileResult {
     std::string scripts_json;
     std::string keyframes_json;
     std::vector<GeneratedPropObject> generated_objects;
+    std::vector<ElevatorPlacement> elevators;
+    std::vector<Box6> vertical_corridors;
 };
 
 ScriptsCompileResult compile_scripts_and_elevators(
@@ -145,7 +151,16 @@ struct PropsImportResult {
     std::vector<GltfAnchor> anchors;
     std::string props_json;
     std::string gltf_anchors_json;
+    std::vector<SupportLayerInput> support_layers;
+    std::vector<Box6> shadow_receiver_boxes;
 };
+
+/// Collects walkable/solid support layers from sectors, start/checkpoint pads, module_floors, props, and elevators.
+std::vector<SupportLayerInput> collect_support_layers(
+    const RouteLayout& layout,
+    const std::filesystem::path& out_dir,
+    const std::optional<std::filesystem::path>& elements_dir = std::nullopt,
+    const std::vector<GeneratedPropObject>& extra_objects = {});
 
 PropsImportResult import_props_and_gltf(
     yyjson_val* route_obj,

@@ -1,5 +1,6 @@
 add_library(btk_route ${BTK_LIB_TYPE}
     src/analysis.cpp
+    src/attachments.cpp
     src/falls.cpp
     src/freeform.cpp
     src/layer.cpp
@@ -7,6 +8,7 @@ add_library(btk_route ${BTK_LIB_TYPE}
     src/pieces.cpp
     src/progression.cpp
     src/room_slice.cpp
+    src/scenery.cpp
     src/schema.cpp
     src/shadow_split.cpp
     src/specs.cpp

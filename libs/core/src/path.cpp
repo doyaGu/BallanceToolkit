@@ -19,11 +19,19 @@ std::array<double, 3> read_vec3_arr(yyjson_val* v, const char* what) {
     if (!v || !yyjson_is_arr(v) || yyjson_arr_size(v) != 3) {
         throw std::invalid_argument(std::string(what) + " must be a 3-number array");
     }
-    return {
-        yyjson_get_num(yyjson_arr_get(v, 0)),
-        yyjson_get_num(yyjson_arr_get(v, 1)),
-        yyjson_get_num(yyjson_arr_get(v, 2)),
-    };
+    std::array<double, 3> out{};
+    for (std::size_t i = 0; i < 3; ++i) {
+        yyjson_val* el = yyjson_arr_get(v, i);
+        if (!el || !yyjson_is_num(el)) {
+            throw std::invalid_argument(std::string(what) + " must be a 3-number array");
+        }
+        const double val = yyjson_get_num(el);
+        if (!std::isfinite(val)) {
+            throw std::invalid_argument(std::string(what) + " contains non-finite coordinate");
+        }
+        out[i] = val;
+    }
+    return out;
 }
 
 std::array<double, 3> bezier_eval(
@@ -88,28 +96,116 @@ double point_to_seg_dist3(
 }
 
 void collect_bezier_ts(
-    const std::array<double, 3>& p0,
-    const std::array<double, 3>& p1,
-    const std::array<double, 3>& p2,
-    const std::array<double, 3>& p3,
+    const std::array<double, 3>& a,
+    const std::array<double, 3>& c1,
+    const std::array<double, 3>& c2,
+    const std::array<double, 3>& d,
     double t0,
     double t1,
     double step,
     double tol,
     int depth,
     std::vector<double>& ts) {
-    const auto a = bezier_eval(p0, p1, p2, p3, t0);
-    const auto b = bezier_eval(p0, p1, p2, p3, t1);
-    const double tm = 0.5 * (t0 + t1);
-    const auto m = bezier_eval(p0, p1, p2, p3, tm);
-    const double chord = std::hypot(b[0] - a[0], b[1] - a[1], b[2] - a[2]);
-    const double dev = point_to_seg_dist3(m, a, b);
-    if (depth < 14 && (chord > step || dev > tol)) {
-        collect_bezier_ts(p0, p1, p2, p3, t0, tm, step, tol, depth + 1, ts);
-        collect_bezier_ts(p0, p1, p2, p3, tm, t1, step, tol, depth + 1, ts);
-    } else {
+    auto dist3 = [](const std::array<double, 3>& u, const std::array<double, 3>& v) noexcept {
+        return std::hypot(u[0] - v[0], u[1] - v[1], u[2] - v[2]);
+    };
+    const double polygon = dist3(a, c1) + dist3(c1, c2) + dist3(c2, d);
+    const double off1 = point_to_seg_dist3(c1, a, d);
+    const double off2 = point_to_seg_dist3(c2, a, d);
+    if (polygon <= step && std::max(off1, off2) <= tol) {
+        if (ts.size() >= kMaxSamples) {
+            throw std::invalid_argument("path exceeded maximum sample count (20000)");
+        }
         ts.push_back(t1);
+        return;
     }
+    if (depth >= 20) {
+        throw std::invalid_argument("Bezier cannot be sampled: degenerate controls or excessive scale");
+    }
+    auto mid3 = [](const std::array<double, 3>& u, const std::array<double, 3>& v) noexcept {
+        return std::array<double, 3>{0.5 * (u[0] + v[0]), 0.5 * (u[1] + v[1]), 0.5 * (u[2] + v[2])};
+    };
+    const auto ab = mid3(a, c1);
+    const auto bc = mid3(c1, c2);
+    const auto cd = mid3(c2, d);
+    const auto abc = mid3(ab, bc);
+    const auto bcd = mid3(bc, cd);
+    const auto mid = mid3(abc, bcd);
+    const double tm = 0.5 * (t0 + t1);
+    collect_bezier_ts(a, ab, abc, mid, t0, tm, step, tol, depth + 1, ts);
+    collect_bezier_ts(mid, bcd, cd, d, tm, t1, step, tol, depth + 1, ts);
+}
+
+bool certify_bezier(
+    const std::array<double, 3>& p0,
+    const std::array<double, 3>& p1,
+    const std::array<double, 3>& p2,
+    const std::array<double, 3>& p3,
+    double radius,
+    double grade,
+    int depth) {
+    const std::array<std::array<double, 3>, 3> vel = {{
+        {3.0 * (p1[0] - p0[0]), 3.0 * (p1[1] - p0[1]), 3.0 * (p1[2] - p0[2])},
+        {3.0 * (p2[0] - p1[0]), 3.0 * (p2[1] - p1[1]), 3.0 * (p2[2] - p1[2])},
+        {3.0 * (p3[0] - p2[0]), 3.0 * (p3[1] - p2[1]), 3.0 * (p3[2] - p2[2])},
+    }};
+    const std::array<std::array<double, 3>, 2> acc = {{
+        {2.0 * (vel[1][0] - vel[0][0]), 2.0 * (vel[1][1] - vel[0][1]), 2.0 * (vel[1][2] - vel[0][2])},
+        {2.0 * (vel[2][0] - vel[1][0]), 2.0 * (vel[2][1] - vel[1][1]), 2.0 * (vel[2][2] - vel[1][2])},
+    }};
+    const std::array<double, 3> mid = {
+        (vel[0][0] + 2.0 * vel[1][0] + vel[2][0]) * 0.25,
+        (vel[0][1] + 2.0 * vel[1][1] + vel[2][1]) * 0.25,
+        (vel[0][2] + 2.0 * vel[1][2] + vel[2][2]) * 0.25,
+    };
+    const double speed = std::hypot(mid[0], mid[1]);
+    if (speed < 1e-12) return false;
+    const std::array<double, 3> acm = {
+        0.5 * (acc[0][0] + acc[1][0]),
+        0.5 * (acc[0][1] + acc[1][1]),
+        0.5 * (acc[0][2] + acc[1][2]),
+    };
+    auto cross2 = [](const std::array<double, 3>& a, const std::array<double, 3>& b) noexcept {
+        return a[0] * b[1] - a[1] * b[0];
+    };
+    if (std::abs(mid[2]) > grade * speed + 1e-12 ||
+        std::abs(cross2(mid, acm)) * radius > speed * speed * speed + 1e-12) {
+        return false;
+    }
+    double lower_speed = std::numeric_limits<double>::infinity();
+    double max_vz = 0.0;
+    for (const auto& v : vel) {
+        const double proj = (v[0] * mid[0] + v[1] * mid[1]) / speed;
+        lower_speed = std::min(lower_speed, proj);
+        max_vz = std::max(max_vz, std::abs(v[2]));
+    }
+    double cross_ctrl[4] = {0.0, 0.0, 0.0, 0.0};
+    static constexpr double kComb2[3] = {1.0, 2.0, 1.0};
+    static constexpr double kComb3[4] = {1.0, 3.0, 3.0, 1.0};
+    for (int i = 0; i < 3; ++i) {
+        for (int j = 0; j < 2; ++j) {
+            cross_ctrl[i + j] += (kComb2[i] / kComb3[i + j]) * cross2(vel[i], acc[j]);
+        }
+    }
+    double max_cross = 0.0;
+    for (double c : cross_ctrl) max_cross = std::max(max_cross, std::abs(c));
+    if (lower_speed > 0.0 &&
+        max_vz <= grade * lower_speed + 1e-12 &&
+        max_cross * radius <= lower_speed * lower_speed * lower_speed + 1e-12) {
+        return true;
+    }
+    if (depth >= 14) return false;
+    auto mid3 = [](const std::array<double, 3>& a, const std::array<double, 3>& b) noexcept {
+        return std::array<double, 3>{0.5 * (a[0] + b[0]), 0.5 * (a[1] + b[1]), 0.5 * (a[2] + b[2])};
+    };
+    const auto ab = mid3(p0, p1);
+    const auto bc = mid3(p1, p2);
+    const auto cd = mid3(p2, p3);
+    const auto abc = mid3(ab, bc);
+    const auto bcd = mid3(bc, cd);
+    const auto middle = mid3(abc, bcd);
+    return certify_bezier(p0, ab, abc, middle, radius, grade, depth + 1) &&
+           certify_bezier(middle, bcd, cd, p3, radius, grade, depth + 1);
 }
 
 double smoothstep01(double u) noexcept {
@@ -283,28 +379,47 @@ void add_unique_sample(std::vector<PathSample>& out, const PathSample& s) {
 
 StationSeries StationSeries::parse(yyjson_val* v, double default_val) {
     if (!v || yyjson_is_null(v)) return constant(default_val);
-    if (yyjson_is_num(v)) return constant(yyjson_get_num(v));
+    if (yyjson_is_num(v)) {
+        const double dv = yyjson_get_num(v);
+        if (!std::isfinite(dv)) throw std::invalid_argument("station value must be finite");
+        return constant(dv);
+    }
     if (yyjson_is_arr(v)) {
+        const std::size_t n = yyjson_arr_size(v);
+        if (n < 2 || n > 2048) {
+            throw std::invalid_argument("station array must have 2 to 2048 [u, value] entries");
+        }
         StationSeries s;
+        s.knots.reserve(n);
         std::size_t i = 0, m = 0;
         yyjson_val* item = nullptr;
         yyjson_arr_foreach(v, i, m, item) {
-            if (!yyjson_is_arr(item) || yyjson_arr_size(item) < 2) {
+            if (!yyjson_is_arr(item) || yyjson_arr_size(item) != 2) {
                 throw std::invalid_argument("station entry must be [u, value]");
             }
-            const double u = yyjson_get_num(yyjson_arr_get(item, 0));
-            const double val = yyjson_get_num(yyjson_arr_get(item, 1));
+            yyjson_val* uv = yyjson_arr_get(item, 0);
+            yyjson_val* vv = yyjson_arr_get(item, 1);
+            if (!uv || !vv || !yyjson_is_num(uv) || !yyjson_is_num(vv)) {
+                throw std::invalid_argument("station entry must be [u, value] numbers");
+            }
+            const double u = yyjson_get_num(uv);
+            const double val = yyjson_get_num(vv);
+            if (!std::isfinite(u) || !std::isfinite(val)) {
+                throw std::invalid_argument("station entry must be finite");
+            }
             if (u < -1e-9 || u > 1.0 + 1e-9) {
                 throw std::invalid_argument("station u must be in [0, 1]");
             }
-            if (!s.knots.empty() && u < s.knots.back().first - 1e-9) {
-                throw std::invalid_argument("stations must be sorted by u");
+            if (!s.knots.empty() && u <= s.knots.back().first + 1e-9) {
+                throw std::invalid_argument("stations must strictly increase from 0 to 1");
             }
             s.knots.emplace_back(std::clamp(u, 0.0, 1.0), val);
         }
-        if (s.knots.empty()) return constant(default_val);
-        if (s.knots.front().first > 1e-9) s.knots.insert(s.knots.begin(), {0.0, s.knots.front().second});
-        if (s.knots.back().first < 1.0 - 1e-9) s.knots.emplace_back(1.0, s.knots.back().second);
+        if (std::abs(s.knots.front().first) > 1e-9 || std::abs(s.knots.back().first - 1.0) > 1e-9) {
+            throw std::invalid_argument("stations must start at u=0 and end at u=1");
+        }
+        s.knots.front().first = 0.0;
+        s.knots.back().first = 1.0;
         return s;
     }
     throw std::invalid_argument("station property must be a number or [[u, value], ...] array");
@@ -355,13 +470,12 @@ std::vector<PathSample> sample_path(
     std::vector<PathSample> raw;
     std::array<double, 3> cur{0.0, 0.0, 0.0};
     double cur_dx = 1.0, cur_dz = 0.0;
-    bool has_prev_dir = false;
 
     std::size_t si = 0, sm = 0;
     yyjson_val* seg = nullptr;
     yyjson_arr_foreach(segments, si, sm, seg) {
-        if (!yyjson_is_obj(seg)) {
-            throw std::invalid_argument("each path segment must be an object");
+        if (!yyjson_is_obj(seg) || yyjson_obj_size(seg) != 1) {
+            throw std::invalid_argument("each path segment must be a single-key object");
         }
         if (yyjson_val* line_v = yyjson_obj_get(seg, "line")) {
             const auto end = read_vec3_arr(line_v, "line");
@@ -374,7 +488,7 @@ std::vector<PathSample> sample_path(
             }
             const double dx = df / hlen;
             const double dz = dr / hlen;
-            if (has_prev_dir && (dx * cur_dx + dz * cur_dz) < 1.0 - 1e-5) {
+            if ((dx * cur_dx + dz * cur_dz) < 1.0 - 1e-5) {
                 throw std::invalid_argument("segments must meet tangentially");
             }
             const double slope = du / hlen;
@@ -389,7 +503,6 @@ std::vector<PathSample> sample_path(
             cur = end;
             cur_dx = dx;
             cur_dz = dz;
-            has_prev_dir = true;
             continue;
         }
 
@@ -406,7 +519,7 @@ std::vector<PathSample> sample_path(
             const double h0 = std::hypot(d0[0], d0[1]);
             if (h0 < 1e-6) throw std::invalid_argument("bezier start tangent is degenerate");
             const double sdx = d0[0] / h0, sdz = d0[1] / h0;
-            if (has_prev_dir && (sdx * cur_dx + sdz * cur_dz) < 1.0 - 1e-5) {
+            if ((sdx * cur_dx + sdz * cur_dz) < 1.0 - 1e-5) {
                 throw std::invalid_argument("bezier segment is not tangent to previous segment");
             }
             std::vector<double> ts{0.0};
@@ -415,9 +528,12 @@ std::vector<PathSample> sample_path(
                 const auto pt = bezier_eval(p0, p1, p2, p3, t);
                 const auto dv = bezier_deriv(p0, p1, p2, p3, t);
                 const double hv = std::hypot(dv[0], dv[1]);
-                const double dx = hv > 1e-9 ? dv[0] / hv : sdx;
-                const double dz = hv > 1e-9 ? dv[1] / hv : sdz;
-                const double slope = hv > 1e-9 ? dv[2] / hv : 0.0;
+                if (hv < 1e-8) {
+                    throw std::invalid_argument("a path cannot have a vertical or zero horizontal tangent");
+                }
+                const double dx = dv[0] / hv;
+                const double dz = dv[1] / hv;
+                const double slope = dv[2] / hv;
                 add_unique_sample(raw, PathSample{pt[0], pt[1], pt[2], dx, dz, 0.0, slope, 0.0});
             }
             const auto d1 = bezier_deriv(p0, p1, p2, p3, 1.0);
@@ -426,7 +542,6 @@ std::vector<PathSample> sample_path(
             cur = p3;
             cur_dx = d1[0] / h1;
             cur_dz = d1[1] / h1;
-            has_prev_dir = true;
             continue;
         }
 
@@ -477,7 +592,6 @@ std::vector<PathSample> sample_path(
             cur = {last.fwd, last.right, last.up};
             cur_dx = last.dx;
             cur_dz = last.dz;
-            has_prev_dir = true;
             continue;
         }
 
@@ -529,7 +643,6 @@ std::vector<PathSample> sample_path(
             cur = {last.fwd, last.right, last.up};
             cur_dx = last.dx;
             cur_dz = last.dz;
-            has_prev_dir = true;
             continue;
         }
 
@@ -605,32 +718,50 @@ SolvedBezier solve_connector_bezier(
     double min_radius,
     double max_grade,
     std::optional<std::pair<double, double>> explicit_handles) {
+    if (!std::isfinite(min_radius) || min_radius <= 0.0 ||
+        !std::isfinite(max_grade) || max_grade <= 0.0) {
+        throw std::invalid_argument("connector min_radius and max_grade must be positive");
+    }
+    if (!std::isfinite(start_slope) || !std::isfinite(end_slope)) {
+        throw std::invalid_argument("connector slopes must be finite");
+    }
+    if (std::max(std::abs(start_slope), std::abs(end_slope)) > max_grade + 1e-9) {
+        throw std::invalid_argument("connector endpoint slope exceeds maximum grade");
+    }
     const double elen = std::hypot(end_dir_local.first, end_dir_local.second);
-    if (elen < 1e-9) throw std::invalid_argument("connector end heading is zero");
+    if (!std::isfinite(elen) || elen < 1e-9) {
+        throw std::invalid_argument("connector end heading is zero");
+    }
     const double edx = end_dir_local.first / elen;
     const double edz = end_dir_local.second / elen;
 
-    const double dist = std::hypot(target_local[0], target_local[1], target_local[2]);
-    if (dist < 1e-3) throw std::invalid_argument("connector endpoint coincides with start");
+    const double span = std::hypot(target_local[0], target_local[1]);
+    if (!std::isfinite(span) || !std::isfinite(target_local[2]) || span < 1e-6) {
+        throw std::invalid_argument("connector endpoints need finite horizontal separation");
+    }
 
     std::vector<std::pair<double, double>> candidates;
     if (explicit_handles.has_value()) {
+        if (!std::isfinite(explicit_handles->first) || !std::isfinite(explicit_handles->second) ||
+            explicit_handles->first <= 0.0 || explicit_handles->second <= 0.0) {
+            throw std::invalid_argument("connector handles must be positive");
+        }
         candidates.push_back(*explicit_handles);
     } else {
-        for (double s : {1.0 / 3.0, 0.2, 0.5, 0.75, 1.0, 1.5}) candidates.emplace_back(s, s);
-        for (auto p : std::vector<std::pair<double, double>>{{0.2, 0.5}, {0.5, 0.2}, {0.5, 1.0}, {1.0, 0.5}}) {
-            candidates.push_back(p);
+        for (double s : {1.0 / 3.0, 0.3905, 0.25, 0.2, 0.5, 0.75, 1.0, 1.5}) {
+            candidates.emplace_back(span * s, span * s);
+        }
+        for (auto [a, b] : std::vector<std::pair<double, double>>{{0.2, 0.5}, {0.5, 0.2}, {0.5, 1.0}, {1.0, 0.5}}) {
+            candidates.emplace_back(span * a, span * b);
         }
     }
 
     const std::array<double, 3> p0{0.0, 0.0, 0.0};
     SolvedBezier best{};
-    bool found_valid = false;
-    double best_score = -1.0;
+    bool have_best = false;
+    double best_score = -std::numeric_limits<double>::infinity();
 
-    for (const auto [h0_scale, h1_scale] : candidates) {
-        const double l0 = dist * h0_scale;
-        const double l1 = dist * h1_scale;
+    for (const auto [l0, l1] : candidates) {
         const std::array<double, 3> p1{l0, 0.0, l0 * start_slope};
         const std::array<double, 3> p2{
             target_local[0] - l1 * edx,
@@ -639,17 +770,17 @@ SolvedBezier solve_connector_bezier(
         };
         const auto& p3 = target_local;
 
-        // Dense curvature + grade certification across 128 samples
+        // Compute sampled metrics for reporting
         double worst_r = std::numeric_limits<double>::infinity();
         double worst_g = 0.0;
-        bool ok = true;
+        bool sample_ok = true;
         constexpr int kSteps = 128;
         for (int i = 0; i <= kSteps; ++i) {
             const double t = static_cast<double>(i) / static_cast<double>(kSteps);
             const auto d1 = bezier_deriv(p0, p1, p2, p3, t);
             const auto d2 = bezier_deriv2(p0, p1, p2, p3, t);
             const double hspeed = std::hypot(d1[0], d1[1]);
-            if (hspeed < 1e-4) { ok = false; break; }
+            if (hspeed < 1e-4) { sample_ok = false; break; }
             const double grade = std::abs(d1[2]) / hspeed;
             worst_g = std::max(worst_g, grade);
             const double cross_h = std::abs(d1[0] * d2[1] - d1[1] * d2[0]);
@@ -658,12 +789,13 @@ SolvedBezier solve_connector_bezier(
                 worst_r = std::min(worst_r, 1.0 / kappa);
             }
         }
-        if (ok && worst_r >= min_radius - 1e-6 && worst_g <= max_grade + 1e-6) {
+
+        if (sample_ok && certify_bezier(p0, p1, p2, p3, min_radius, max_grade, 0)) {
             return SolvedBezier{p1, p2, p3, worst_r, worst_g};
         }
-        const double score = (ok ? 1.0 : 0.0) * worst_r - worst_g * 10.0;
-        if (!found_valid || score > best_score) {
-            found_valid = true;
+        const double score = (sample_ok ? 1.0 : 0.0) * worst_r - worst_g * 10.0;
+        if (!have_best || score > best_score) {
+            have_best = true;
             best_score = score;
             best = SolvedBezier{p1, p2, p3, worst_r, worst_g};
         }

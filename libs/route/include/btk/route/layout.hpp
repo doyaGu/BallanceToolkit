@@ -132,6 +132,151 @@ struct NamedLocation {
     std::map<std::string, Port> ports;
 };
 
+struct NamedNodeMeta {
+    std::optional<std::size_t> grid_idx;
+    std::size_t step = 0;
+    std::size_t first_point = 0;
+    std::vector<std::pair<std::pair<double, double>, btk::core::Heading2>> free_sides;
+};
+
+struct ElementRuntimeMeta {
+    std::string runtime_variant;
+    std::string entity_id;
+    std::string native_name;
+};
+
+struct RoutePointEntry {
+    double x = 0.0;
+    double y = 0.0;
+    double z = 0.0;
+    std::optional<double> lift_y;
+    std::optional<int> hold_frames;
+    std::optional<std::string> hint;
+    std::optional<std::string> hint_json;
+    std::optional<double> wait_seat;
+    std::optional<std::array<double, 2>> wait_target_xz;
+    std::optional<double> wait_reach;
+};
+
+struct ElevatorPlacement {
+    std::string id;
+    std::string script_name;
+    std::string platform_name;
+    std::string anchor;
+    std::string axis_start;
+    std::string axis_end;
+    btk::core::Vec3d rest_position{};
+    btk::core::Vec3d size{5.0, 1.0, 5.0};
+    double yaw = 0.0;
+    double rise = 10.0;
+    double top_surface_bottom_y = 0.0;
+    double top_surface_top_y = 10.0;
+    std::optional<int> sector;
+    Box6 corridor{};
+    std::string mesh_file;
+    std::vector<std::string> groups;
+};
+
+struct PlacementPose {
+    btk::core::Vec3d position{};
+    btk::core::Heading2 heading{-1.0, 0.0};
+};
+
+struct OpenConnection {
+    std::string from_entity;
+    std::string to_entity;
+    std::string reason;
+    double distance = 0.0;
+};
+
+struct DetachedMechanism {
+    std::string id;
+    std::string kind;
+    int sector = 1;
+    btk::core::Vec3d position{};
+    double yaw = 0.0;
+    bool include_housing = false;
+    std::string host;
+};
+
+struct SceneryPlacement {
+    std::string id;
+    std::string kind;
+    std::string role;
+    std::string parent;
+    int sector = 1;
+    btk::core::Vec3d position{};
+    double turn = 0.0;
+    std::string source = "auto";
+    bool omitted = false;
+};
+
+struct SceneryBinding {
+    std::string id;
+    std::string kind;
+    std::string role;
+    std::string parent;
+    std::string action;
+    std::string source;
+    btk::core::Vec3d from{};
+    btk::core::Vec3d to{};
+    double turn = 0.0;
+    bool braced = false;
+    std::string rule_json;
+};
+
+struct BranchRecord {
+    std::string id;
+    std::string role;
+    std::string end_mode;
+    int sector = 1;
+    std::size_t from_step = 0;
+    std::size_t from_piece_index = 0;
+    std::string to_node;
+    std::string to_port;
+    std::optional<int> to_sector;
+    bool visit = false;
+    bool take = false;
+    bool cross_sector = false;
+    std::optional<int> deck;
+    std::optional<double> rise;
+    btk::core::Vec3d entry_pos{};
+    btk::core::Heading2 entry_heading{-1.0, 0.0};
+    btk::core::Vec3d exit_pos{};
+    btk::core::Heading2 exit_heading{-1.0, 0.0};
+    std::string entry_ball = "Wood";
+    std::string exit_ball = "Wood";
+    std::vector<btk::core::Vec3d> waypoints_3d;
+    std::string metadata_json;
+};
+
+struct MarkerPlacement {
+    btk::core::Vec3d position{};
+    btk::core::Heading2 heading{-1.0, 0.0};
+};
+
+struct PartRecord {
+    std::size_t step = 0;
+    int sector = 1;
+    std::string what;
+    std::size_t index = 0;
+    std::size_t branch = 0;
+    std::optional<std::size_t> after;
+    std::optional<std::size_t> joins;
+    std::string entity_id;
+    std::string pointer;
+    std::optional<int> deck;
+    std::vector<std::size_t> grid_indices;
+    std::vector<PlacedModuleFloor> module_floors;
+    std::vector<PlacedElement> elements;
+    std::vector<PlacedElement> modules;
+    std::vector<PillarPlacement> pillars;
+    std::vector<MarkerPlacement> marks;
+    std::vector<std::string> mark_kinds;
+    std::optional<btk::core::Vec3d> end_pos;
+    std::optional<btk::core::Heading2> end_heading;
+};
+
 struct SectorData {
     std::vector<btk::kit::Floors> grids;
     btk::core::MeshBuilder extras_mesh;
@@ -147,16 +292,13 @@ struct SectorData {
     std::vector<std::string> rail_files;
     std::vector<std::string> rib_files;
     std::vector<std::string> railing_files;
+    std::map<std::string, std::vector<std::string>> stopper_chunk_owners;
+    std::vector<std::pair<std::vector<std::string>, btk::core::MeshBuilder>> tagged_stopper_meshes;
 
     btk::kit::Floors& add_grid(double ox, double oz) {
         grids.emplace_back(std::make_pair(ox, oz));
         return grids.back();
     }
-};
-
-struct MarkerPlacement {
-    btk::core::Vec3d position{};
-    btk::core::Heading2 heading{-1.0, 0.0};
 };
 
 struct SectorStartInfo {
@@ -182,6 +324,7 @@ struct TrackCursor {
     std::optional<double> slope;
     std::optional<std::size_t> element_grid_idx;
     double last_road_len = 0.0;
+    std::optional<std::size_t> step;
 };
 
 struct RouteLayout {
@@ -195,14 +338,20 @@ struct RouteLayout {
     std::vector<PlacedElement> modules;
     std::map<std::string, std::size_t> mechanism_ids;
     std::vector<PlacedModuleFloor> module_floors;
+    std::vector<PlacedModuleFloor> supports;
     std::vector<PillarPlacement> pillars;
     std::vector<HousingPlacement> housings;
+    std::vector<ElevatorPlacement> elevators;
     std::vector<Box6> vertical_corridors;
     bool has_vertical_pieces = false;
     std::map<std::string, SwitchNode> switches;
+    std::set<std::string> used_switches;
     std::map<std::string, NamedLocation> exit_poses;
     std::map<std::string, NamedLocation> entry_poses;
     std::map<std::string, NamedLocation> named;
+    std::map<std::string, NamedNodeMeta> node_meta;
+    std::map<std::size_t, ElementRuntimeMeta> element_meta;
+    std::map<std::size_t, ElementRuntimeMeta> module_meta;
     std::vector<MarkerPlacement> checkpoints;
     std::optional<MarkerPlacement> balloon;
     std::set<std::string> trafos;
@@ -210,7 +359,21 @@ struct RouteLayout {
     std::vector<SectorStartInfo> sector_starts;
     std::vector<std::array<double, 2>> points;
     std::vector<btk::core::Vec3d> points3d;
+    std::vector<RoutePointEntry> point_entries;
     std::vector<std::string> warnings;
+    std::vector<std::optional<std::string>> warning_pointers;
+    std::map<std::pair<int, int>, std::string> piece_pointers;
+    std::map<std::string, PlacementPose> placements;
+    std::vector<OpenConnection> open_connections;
+    std::vector<DetachedMechanism> detached_mechanisms;
+    std::vector<SceneryPlacement> scenery_items;
+    std::vector<SceneryBinding> scenery_bindings;
+    std::map<std::string, std::pair<std::string, std::string>> lamp_anchors;
+    std::map<std::pair<int, std::string>, std::string> native_stopper_names;
+    std::vector<BranchRecord> branch_records;
+    bool has_phase2a_routes = false;
+    std::vector<std::string> auto_passages_json;
+    std::vector<PartRecord> parts;
 
     std::array<double, 4> bounds_xz() const noexcept;
     double min_y() const noexcept;

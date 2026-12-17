@@ -62,7 +62,23 @@ constexpr std::array<std::string_view, 20> kSideFiles = {
     "data_arrays.json",
 };
 
-void write_canonical_json(yyjson_val* v, std::string& out) {
+constexpr std::array<const char*, 13> kToolAssets = {
+    "specs/game_rules.json",
+    "specs/gltf_rules.json",
+    "specs/mechanism_rules.json",
+    "specs/physics_calibration.json",
+    "specs/piece_catalog.json",
+    "specs/plan_archetypes.json",
+    "specs/room_catalog.json",
+    "specs/script_rules.json",
+    "data/base_ballance_bb_manifest.json",
+    "data/level_materials.json",
+    "data/mechanism_parameters.json",
+    "data/motion_catalog.json",
+    "data/resource_catalog.json",
+};
+
+void write_canonical_json(yyjson_val* v, std::string& out, std::string_view skip_obj_key = {}) {
     if (!v || yyjson_is_null(v)) {
         out += "null";
     } else if (yyjson_is_bool(v)) {
@@ -98,7 +114,9 @@ void write_canonical_json(yyjson_val* v, std::string& out) {
         yyjson_val* k = nullptr;
         yyjson_val* val = nullptr;
         yyjson_obj_foreach(v, idx, max, k, val) {
-            entries.emplace_back(std::string_view(yyjson_get_str(k), yyjson_get_len(k)), val);
+            std::string_view ks(yyjson_get_str(k), yyjson_get_len(k));
+            if (!skip_obj_key.empty() && ks == skip_obj_key) continue;
+            entries.emplace_back(ks, val);
         }
         std::sort(entries.begin(), entries.end(), [](const auto& a, const auto& b) {
             return a.first < b.first;
@@ -325,21 +343,7 @@ void record_project_build(
     for (const auto& w : warnings) yyjson_mut_arr_add_strcpy(doc.get(), warr, w.c_str());
     yyjson_mut_obj_add_val(doc.get(), root, "warnings", warr);
     auto* tools = yyjson_mut_obj_add_obj(doc.get(), root, "tools");
-    for (const auto* name : {
-             "specs/game_rules.json",
-             "specs/gltf_rules.json",
-             "specs/mechanism_rules.json",
-             "specs/physics_calibration.json",
-             "specs/piece_catalog.json",
-             "specs/plan_archetypes.json",
-             "specs/room_catalog.json",
-             "specs/script_rules.json",
-             "data/base_ballance_bb_manifest.json",
-             "data/level_materials.json",
-             "data/mechanism_parameters.json",
-             "data/motion_catalog.json",
-             "data/resource_catalog.json",
-         }) {
+    for (const auto* name : kToolAssets) {
         if (auto asset = load_asset_text(name))
             yyjson_mut_obj_add_strcpy(doc.get(), tools, name, sha256_text(*asset).c_str());
     }
@@ -415,6 +419,46 @@ ProjectInspection inspect_project(const std::filesystem::path& folder) {
     }
     for (const auto& name : names) {
         if (expected.find(name) == expected.end()) changed_set.insert(name);
+    }
+    if (sv == 2) {
+        std::map<std::string, std::string> actual_tools;
+        for (const auto* name : kToolAssets) {
+            if (auto asset = load_asset_text(name)) {
+                actual_tools.emplace(name, sha256_text(*asset));
+            }
+        }
+        std::map<std::string, std::string> recorded_tools;
+        if (yyjson_val* tobj = yyjson_obj_get(root, "tools"); tobj && yyjson_is_obj(tobj)) {
+            std::size_t ti = 0, tm = 0;
+            yyjson_val* tk = nullptr;
+            yyjson_val* tv = nullptr;
+            yyjson_obj_foreach(tobj, ti, tm, tk, tv) {
+                std::string kstr(yyjson_get_str(tk), yyjson_get_len(tk));
+                std::string vstr = yyjson_is_str(tv)
+                    ? std::string(yyjson_get_str(tv), yyjson_get_len(tv))
+                    : std::string{};
+                recorded_tools.emplace(std::move(kstr), std::move(vstr));
+            }
+        }
+        for (const auto& [name, rec_hash] : recorded_tools) {
+            auto it = actual_tools.find(name);
+            if (it == actual_tools.end() || it->second != rec_hash) {
+                changed_set.insert(name);
+            }
+        }
+        for (const auto& [name, act_hash] : actual_tools) {
+            auto it = recorded_tools.find(name);
+            if (it == recorded_tools.end() || it->second != act_hash) {
+                changed_set.insert(name);
+            }
+        }
+        if (!out.build_id.empty()) {
+            std::string canonical_no_bid;
+            write_canonical_json(root, canonical_no_bid, "build_id");
+            if (out.build_id != sha256_text(canonical_no_bid)) {
+                changed_set.insert(std::string(kBuildRecordFile));
+            }
+        }
     }
     out.missing.assign(missing_set.begin(), missing_set.end());
     out.changed.assign(changed_set.begin(), changed_set.end());

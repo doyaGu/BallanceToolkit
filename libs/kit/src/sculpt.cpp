@@ -9,6 +9,48 @@ namespace btk::kit {
 
 namespace {
 
+double check_finite(double v, const char* label) {
+    if (!std::isfinite(v)) {
+        throw std::invalid_argument(std::string(label) + " must be a finite number");
+    }
+    return v;
+}
+
+double req_num(yyjson_val* obj, const char* key, const char* label) {
+    yyjson_val* v = yyjson_obj_get(obj, key);
+    if (!v || !yyjson_is_num(v)) {
+        throw std::invalid_argument(std::string(label) + " must be a finite number");
+    }
+    return check_finite(yyjson_get_num(v), label);
+}
+
+double opt_num(yyjson_val* obj, const char* key, double fallback, const char* label) {
+    yyjson_val* v = yyjson_obj_get(obj, key);
+    if (!v || yyjson_is_null(v)) return fallback;
+    if (!yyjson_is_num(v)) {
+        throw std::invalid_argument(std::string(label) + " must be a finite number");
+    }
+    return check_finite(yyjson_get_num(v), label);
+}
+
+int opt_int(yyjson_val* obj, const char* key, int fallback, const char* label) {
+    yyjson_val* v = yyjson_obj_get(obj, key);
+    if (!v || yyjson_is_null(v)) return fallback;
+    if (!yyjson_is_int(v)) {
+        throw std::invalid_argument(std::string(label) + " must be an integer");
+    }
+    return static_cast<int>(yyjson_get_sint(v));
+}
+
+bool opt_bool(yyjson_val* obj, const char* key, bool fallback, const char* label) {
+    yyjson_val* v = yyjson_obj_get(obj, key);
+    if (!v || yyjson_is_null(v)) return fallback;
+    if (!yyjson_is_bool(v)) {
+        throw std::invalid_argument(std::string(label) + " must be a boolean");
+    }
+    return yyjson_get_bool(v);
+}
+
 btk::core::Vec3d norm_vec(
     btk::core::Vec3d a,
     btk::core::Vec3d fallback = {0.0, 1.0, 0.0}) noexcept {
@@ -31,9 +73,21 @@ btk::core::Vec3d json_vec3(yyjson_val* parent, const char* key, const char* labe
         if (!el || !yyjson_is_num(el)) {
             throw std::invalid_argument(std::string(label) + " must be a 3-number list");
         }
-        return yyjson_get_num(el);
+        return check_finite(yyjson_get_num(el), label);
     };
     return {get_d(0), get_d(1), get_d(2)};
+}
+
+std::pair<double, double> json_pair2(yyjson_val* v, const char* label) {
+    if (!v || !yyjson_is_arr(v) || yyjson_arr_size(v) != 2) {
+        throw std::invalid_argument(std::string(label) + " must be a 2-number list");
+    }
+    yyjson_val* e0 = yyjson_arr_get(v, 0);
+    yyjson_val* e1 = yyjson_arr_get(v, 1);
+    if (!e0 || !e1 || !yyjson_is_num(e0) || !yyjson_is_num(e1)) {
+        throw std::invalid_argument(std::string(label) + " must be a 2-number list");
+    }
+    return {check_finite(yyjson_get_num(e0), label), check_finite(yyjson_get_num(e1), label)};
 }
 
 } // namespace
@@ -130,7 +184,10 @@ void SculptMesh::add_box(
     btk::core::Vec3d center,
     btk::core::Vec3d half,
     double yaw_deg) {
-    if (half.x <= 0.0 || half.y <= 0.0 || half.z <= 0.0) {
+    if (!std::isfinite(half.x) || !std::isfinite(half.y) || !std::isfinite(half.z) ||
+        half.x <= 0.0 || half.y <= 0.0 || half.z <= 0.0 ||
+        !std::isfinite(center.x) || !std::isfinite(center.y) || !std::isfinite(center.z) ||
+        !std::isfinite(yaw_deg)) {
         throw std::invalid_argument("box half-extents must be positive");
     }
     auto xf = [&](double lx, double ly, double lz) {
@@ -176,7 +233,7 @@ void SculptMesh::add_cylinder(
     bool cap) {
     if (sides < 3) throw std::invalid_argument("cylinder sides must be at least 3");
     const double r1 = r1_opt.value_or(r0);
-    if (r0 < 0.0 || r1 < 0.0 || (r0 <= 1e-6 && r1 <= 1e-6)) {
+    if (!std::isfinite(r0) || !std::isfinite(r1) || r0 < 0.0 || r1 < 0.0 || (r0 <= 1e-6 && r1 <= 1e-6)) {
         throw std::invalid_argument("cylinder radii must be non-negative and not both zero");
     }
     const auto axis = btk::core::v_sub(end, start);
@@ -236,7 +293,10 @@ void SculptMesh::add_ring_prism(
     double phase_deg,
     std::pair<double, double> center) {
     if (segments < 3) throw std::invalid_argument("ring_prism segments must be at least 3");
-    if (r_in <= 0.0 || r_out <= r_in || y_top <= y_bottom) {
+    if (!std::isfinite(y_bottom) || !std::isfinite(y_top) || !std::isfinite(r_in) ||
+        !std::isfinite(r_out) || !std::isfinite(phase_deg) ||
+        !std::isfinite(center.first) || !std::isfinite(center.second) ||
+        r_in <= 0.0 || r_out <= r_in || y_top <= y_bottom) {
         throw std::invalid_argument("ring_prism requires 0 < r_in < r_out and y_bottom < y_top");
     }
     const double cx = center.first;
@@ -270,7 +330,8 @@ void SculptMesh::add_bipyramid(
     double radius,
     double half_height,
     int sides) {
-    if (sides < 3 || radius <= 0.0 || half_height <= 0.0) {
+    if (sides < 3 || !std::isfinite(radius) || !std::isfinite(half_height) ||
+        radius <= 0.0 || half_height <= 0.0) {
         throw std::invalid_argument("bipyramid requires sides >= 3 and positive radius/half_height");
     }
     const btk::core::Vec3d top{center.x, center.y + half_height, center.z};
@@ -397,7 +458,8 @@ void SculptMesh::add_arch(
     double yaw_deg,
     double chamfer,
     bool cap) {
-    if (span_radius <= 0.0 || height <= 0.0 || segments < 3) {
+    if (!std::isfinite(span_radius) || !std::isfinite(height) || !std::isfinite(yaw_deg) ||
+        !std::isfinite(chamfer) || span_radius <= 0.0 || height <= 0.0 || segments < 3) {
         throw std::invalid_argument("arch requires positive span_radius/height and segments >= 3");
     }
     std::vector<btk::core::Vec3d> spine;
@@ -420,7 +482,9 @@ void SculptMesh::add_tunnel_shell(
     double arch_height,
     double thickness,
     int segments) {
-    if (half_width <= 0.0 || thickness <= 0.0 || segments < 2) {
+    if (!std::isfinite(half_width) || !std::isfinite(wall_height) ||
+        !std::isfinite(arch_height) || !std::isfinite(thickness) ||
+        half_width <= 0.0 || thickness <= 0.0 || segments < 2) {
         throw std::invalid_argument("tunnel_shell requires positive half_width/thickness and segments >= 2");
     }
     if (wall_height < 0.0 || arch_height < 0.0 || (wall_height == 0.0 && arch_height == 0.0)) {
@@ -509,71 +573,68 @@ SculptMesh build_sculpt_from_spec(yyjson_val* parts_arr, double uv_scale) {
                 mat,
                 json_vec3(cfg, "center", "box.center"),
                 json_vec3(cfg, "half", "box.half"),
-                btk::core::json_num(cfg, "yaw").value_or(0.0));
+                opt_num(cfg, "yaw", 0.0, "box.yaw"));
         } else if (kind == "cylinder") {
             yyjson_val* rv = yyjson_obj_get(cfg, "radius");
             double r0 = 0.0;
             std::optional<double> r1;
-            if (rv && yyjson_is_arr(rv) && yyjson_arr_size(rv) >= 2) {
-                r0 = yyjson_get_num(yyjson_arr_get(rv, 0));
-                r1 = yyjson_get_num(yyjson_arr_get(rv, 1));
+            if (rv && yyjson_is_arr(rv) && yyjson_arr_size(rv) == 2) {
+                auto p = json_pair2(rv, "cylinder.radius");
+                r0 = p.first;
+                r1 = p.second;
             } else if (rv && yyjson_is_num(rv)) {
-                r0 = yyjson_get_num(rv);
+                r0 = check_finite(yyjson_get_num(rv), "cylinder.radius");
             } else {
-                throw std::invalid_argument("cylinder requires radius");
+                throw std::invalid_argument("cylinder.radius must be a finite number or 2-number list");
             }
             mesh.add_cylinder(
                 mat,
                 json_vec3(cfg, "from", "cylinder.from"),
                 json_vec3(cfg, "to", "cylinder.to"),
                 r0, r1,
-                static_cast<int>(btk::core::json_int(cfg, "sides").value_or(8)),
-                btk::core::json_bool(cfg, "cap").value_or(true));
+                opt_int(cfg, "sides", 8, "cylinder.sides"),
+                opt_bool(cfg, "cap", true, "cylinder.cap"));
         } else if (kind == "ring") {
             std::pair<double, double> center{0.0, 0.0};
-            if (yyjson_val* cv = yyjson_obj_get(cfg, "center"); cv) {
-                if (!yyjson_is_arr(cv) || yyjson_arr_size(cv) != 2) {
-                    throw std::invalid_argument("ring.center must be [x, z]");
-                }
-                center = {yyjson_get_num(yyjson_arr_get(cv, 0)), yyjson_get_num(yyjson_arr_get(cv, 1))};
+            if (yyjson_val* cv = yyjson_obj_get(cfg, "center"); cv && !yyjson_is_null(cv)) {
+                center = json_pair2(cv, "ring.center");
             }
             mesh.add_ring_prism(
                 mat,
-                btk::core::json_num(cfg, "y_bottom").value_or(0.0),
-                btk::core::json_num(cfg, "y_top").value_or(0.0),
-                btk::core::json_num(cfg, "r_in").value_or(0.0),
-                btk::core::json_num(cfg, "r_out").value_or(0.0),
-                static_cast<int>(btk::core::json_int(cfg, "segments").value_or(24)),
-                btk::core::json_num(cfg, "phase").value_or(0.0),
+                req_num(cfg, "y_bottom", "ring.y_bottom"),
+                req_num(cfg, "y_top", "ring.y_top"),
+                req_num(cfg, "r_in", "ring.r_in"),
+                req_num(cfg, "r_out", "ring.r_out"),
+                opt_int(cfg, "segments", 24, "ring.segments"),
+                opt_num(cfg, "phase", 0.0, "ring.phase"),
                 center);
         } else if (kind == "bipyramid") {
             mesh.add_bipyramid(
                 mat,
                 json_vec3(cfg, "center", "bipyramid.center"),
-                btk::core::json_num(cfg, "radius").value_or(0.0),
-                btk::core::json_num(cfg, "half_height").value_or(0.0),
-                static_cast<int>(btk::core::json_int(cfg, "sides").value_or(8)));
+                req_num(cfg, "radius", "bipyramid.radius"),
+                req_num(cfg, "half_height", "bipyramid.half_height"),
+                opt_int(cfg, "sides", 8, "bipyramid.sides"));
         } else if (kind == "arch") {
             std::pair<double, double> prof{1.0, 1.0};
-            if (yyjson_val* pv = yyjson_obj_get(cfg, "profile"); pv) {
-                if (!yyjson_is_arr(pv) || yyjson_arr_size(pv) != 2) {
-                    throw std::invalid_argument("arch.profile must be [rx, ry]");
-                }
-                prof = {yyjson_get_num(yyjson_arr_get(pv, 0)), yyjson_get_num(yyjson_arr_get(pv, 1))};
+            if (yyjson_val* pv = yyjson_obj_get(cfg, "profile"); pv && !yyjson_is_null(pv)) {
+                prof = json_pair2(pv, "arch.profile");
             }
             mesh.add_arch(
                 mat,
                 json_vec3(cfg, "center", "arch.center"),
-                btk::core::json_num(cfg, "span_radius").value_or(0.0),
-                btk::core::json_num(cfg, "height").value_or(0.0),
+                req_num(cfg, "span_radius", "arch.span_radius"),
+                req_num(cfg, "height", "arch.height"),
                 prof,
-                static_cast<int>(btk::core::json_int(cfg, "segments").value_or(18)),
-                btk::core::json_num(cfg, "yaw").value_or(0.0),
-                btk::core::json_num(cfg, "chamfer").value_or(0.35),
-                btk::core::json_bool(cfg, "cap").value_or(true));
+                opt_int(cfg, "segments", 18, "arch.segments"),
+                opt_num(cfg, "yaw", 0.0, "arch.yaw"),
+                opt_num(cfg, "chamfer", 0.35, "arch.chamfer"),
+                opt_bool(cfg, "cap", true, "arch.cap"));
         } else if (kind == "sweep") {
             yyjson_val* sv = yyjson_obj_get(cfg, "spine");
-            if (!sv || !yyjson_is_arr(sv)) throw std::invalid_argument("sweep requires spine array");
+            if (!sv || !yyjson_is_arr(sv) || yyjson_arr_size(sv) == 0) {
+                throw std::invalid_argument("sweep.spine must be a non-empty array");
+            }
             std::vector<btk::core::Vec3d> spine;
             std::size_t si, sm;
             yyjson_val* sp;
@@ -581,43 +642,48 @@ SculptMesh build_sculpt_from_spec(yyjson_val* parts_arr, double uv_scale) {
                 if (!yyjson_is_arr(sp) || yyjson_arr_size(sp) != 3) {
                     throw std::invalid_argument("sweep.spine[] must be a 3-number list");
                 }
+                yyjson_val* e0 = yyjson_arr_get(sp, 0);
+                yyjson_val* e1 = yyjson_arr_get(sp, 1);
+                yyjson_val* e2 = yyjson_arr_get(sp, 2);
+                if (!e0 || !e1 || !e2 || !yyjson_is_num(e0) || !yyjson_is_num(e1) || !yyjson_is_num(e2)) {
+                    throw std::invalid_argument("sweep.spine[] must be a 3-number list");
+                }
                 spine.push_back({
-                    yyjson_get_num(yyjson_arr_get(sp, 0)),
-                    yyjson_get_num(yyjson_arr_get(sp, 1)),
-                    yyjson_get_num(yyjson_arr_get(sp, 2)),
+                    check_finite(yyjson_get_num(e0), "sweep.spine[]"),
+                    check_finite(yyjson_get_num(e1), "sweep.spine[]"),
+                    check_finite(yyjson_get_num(e2), "sweep.spine[]"),
                 });
             }
             yyjson_val* pv = yyjson_obj_get(cfg, "profile");
-            if (!pv || !yyjson_is_arr(pv)) throw std::invalid_argument("sweep requires profile");
+            if (!pv || !yyjson_is_arr(pv) || yyjson_arr_size(pv) == 0) {
+                throw std::invalid_argument("sweep.profile must be a non-empty array");
+            }
             SculptProfile prof;
             if (yyjson_arr_size(pv) == 2 && yyjson_is_num(yyjson_arr_get(pv, 0)) && yyjson_is_num(yyjson_arr_get(pv, 1))) {
                 prof = beveled_rect(
-                    yyjson_get_num(yyjson_arr_get(pv, 0)),
-                    yyjson_get_num(yyjson_arr_get(pv, 1)),
-                    btk::core::json_num(cfg, "chamfer").value_or(0.35));
+                    check_finite(yyjson_get_num(yyjson_arr_get(pv, 0)), "sweep.profile"),
+                    check_finite(yyjson_get_num(yyjson_arr_get(pv, 1)), "sweep.profile"),
+                    opt_num(cfg, "chamfer", 0.35, "sweep.chamfer"));
             } else {
                 std::size_t pi, pm;
                 yyjson_val* pp;
                 yyjson_arr_foreach(pv, pi, pm, pp) {
-                    if (!yyjson_is_arr(pp) || yyjson_arr_size(pp) != 2) {
-                        throw std::invalid_argument("sweep.profile[] must be [u, v]");
-                    }
-                    prof.emplace_back(yyjson_get_num(yyjson_arr_get(pp, 0)), yyjson_get_num(yyjson_arr_get(pp, 1)));
+                    prof.push_back(json_pair2(pp, "sweep.profile[]"));
                 }
             }
             std::optional<btk::core::Vec3d> ref;
             if (yyjson_obj_get(cfg, "reference")) ref = json_vec3(cfg, "reference", "sweep.reference");
-            mesh.add_sweep(mat, spine, prof, btk::core::json_bool(cfg, "cap").value_or(true), ref);
+            mesh.add_sweep(mat, spine, prof, opt_bool(cfg, "cap", true, "sweep.cap"), ref);
         } else if (kind == "tunnel") {
             mesh.add_tunnel_shell(
                 mat,
                 json_vec3(cfg, "from", "tunnel.from"),
                 json_vec3(cfg, "to", "tunnel.to"),
-                btk::core::json_num(cfg, "half_width").value_or(0.0),
-                btk::core::json_num(cfg, "wall_height").value_or(4.0),
-                btk::core::json_num(cfg, "arch_height").value_or(6.0),
-                btk::core::json_num(cfg, "thickness").value_or(1.0),
-                static_cast<int>(btk::core::json_int(cfg, "segments").value_or(12)));
+                req_num(cfg, "half_width", "tunnel.half_width"),
+                opt_num(cfg, "wall_height", 4.0, "tunnel.wall_height"),
+                opt_num(cfg, "arch_height", 6.0, "tunnel.arch_height"),
+                opt_num(cfg, "thickness", 1.0, "tunnel.thickness"),
+                opt_int(cfg, "segments", 12, "tunnel.segments"));
         } else {
             throw std::invalid_argument("unknown prop part kind: " + std::string(kind));
         }

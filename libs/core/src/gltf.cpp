@@ -472,9 +472,13 @@ GltfAsset load_gltf_asset(const std::filesystem::path& path) {
         if (flen > 1e-12) fwd = {fwd.x / flen, fwd.y / flen, fwd.z / flen};
         out.forward_vt = flip_z(fwd);
         const double h2 = out.forward_vt.x * out.forward_vt.x + out.forward_vt.z * out.forward_vt.z;
-        out.yaw_deg_vt = (h2 > 1e-12)
-            ? std::fmod(std::atan2(-out.forward_vt.z, out.forward_vt.x) * (180.0 / kPi) + 360.0, 360.0)
-            : 0.0;
+        if (h2 > 1e-12) {
+            double yaw = std::remainder(std::atan2(-out.forward_vt.z, out.forward_vt.x) * (180.0 / kPi), 360.0);
+            if (yaw == 0.0) yaw = 0.0;
+            out.yaw_deg_vt = yaw;
+        } else {
+            out.yaw_deg_vt = 0.0;
+        }
 
         if (auto mesh_idx = json_int(nd, "mesh"); mesh_idx.has_value() && jmeshes) {
             yyjson_val* mesh = yyjson_arr_get(jmeshes, static_cast<std::size_t>(*mesh_idx));

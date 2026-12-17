@@ -58,6 +58,65 @@ btk::core::Heading2 parse_heading_str(std::string_view s);
 double element_lift(std::string_view kind);
 
 void record_point(RouteLayout& layout, double x, double y, double z);
+
+inline void sync_point_entries(RouteLayout& layout) {
+    while (layout.point_entries.size() < layout.points.size()) {
+        const std::size_t idx = layout.point_entries.size();
+        const auto& xz = layout.points[idx];
+        const double py = (idx < layout.points3d.size()) ? layout.points3d[idx].y : 0.0;
+        RoutePointEntry entry;
+        entry.x = xz[0];
+        entry.y = py;
+        entry.z = xz[1];
+        layout.point_entries.push_back(std::move(entry));
+    }
+}
+
+inline void record_point(RouteLayout& layout, const RoutePointEntry& entry) {
+    sync_point_entries(layout);
+    record_point(layout, entry.x, entry.y, entry.z);
+    if (layout.point_entries.size() < layout.points.size()) {
+        layout.point_entries.push_back(entry);
+    } else if (!layout.point_entries.empty()) {
+        layout.point_entries.back() = entry;
+    }
+}
+
+inline void record_point(
+    RouteLayout& layout,
+    double x,
+    double y,
+    double z,
+    std::optional<double> lift_y,
+    std::optional<std::string> hint = std::nullopt,
+    std::optional<std::string> hint_json = std::nullopt) {
+    RoutePointEntry entry;
+    entry.x = x;
+    entry.y = y;
+    entry.z = z;
+    entry.lift_y = lift_y;
+    entry.hint = std::move(hint);
+    entry.hint_json = std::move(hint_json);
+    record_point(layout, entry);
+}
+
+inline void record_point(
+    RouteLayout& layout,
+    double x,
+    double y,
+    double z,
+    std::optional<double> lift_y,
+    int hold_frames,
+    std::optional<std::string> hint = std::nullopt) {
+    RoutePointEntry entry;
+    entry.x = x;
+    entry.y = y;
+    entry.z = z;
+    entry.lift_y = lift_y;
+    entry.hold_frames = hold_frames;
+    entry.hint = std::move(hint);
+    record_point(layout, entry);
+}
 void open_grid_edge(btk::kit::Floors& grid, double x, double z, btk::core::Heading2 d, double width);
 void dock_grid_edge(btk::kit::Floors& grid, double x, double z, btk::core::Heading2 d);
 void flush_active_run(SectorData& sec, TrackCursor& tr);

@@ -5,12 +5,17 @@
 #include "btk/core/types.hpp"
 
 #include <algorithm>
+#include <array>
+#include <cctype>
 #include <cmath>
+#include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <map>
+#include <optional>
 #include <set>
 #include <sstream>
 #include <stdexcept>
@@ -59,15 +64,84 @@ std::string format_f4(double v) {
     return buf;
 }
 
+std::string format_num_clean(double v) {
+    std::ostringstream oss;
+    oss << v;
+    return oss.str();
+}
+
+std::string bytes_to_hex(const uint8_t* data, std::size_t len) {
+    static constexpr char kHex[] = "0123456789abcdef";
+    std::string out;
+    out.reserve(len * 2);
+    for (std::size_t i = 0; i < len; ++i) {
+        out.push_back(kHex[(data[i] >> 4) & 0xfu]);
+        out.push_back(kHex[data[i] & 0xfu]);
+    }
+    return out;
+}
+
+std::string pack_le_u32(uint32_t v) {
+    uint8_t b[4] = {
+        static_cast<uint8_t>(v & 0xffu),
+        static_cast<uint8_t>((v >> 8) & 0xffu),
+        static_cast<uint8_t>((v >> 16) & 0xffu),
+        static_cast<uint8_t>((v >> 24) & 0xffu),
+    };
+    return bytes_to_hex(b, 4);
+}
+
+std::string pack_le_i32(int32_t v) {
+    return pack_le_u32(static_cast<uint32_t>(v));
+}
+
+std::string pack_le_f32_one(double d, const char* field_name) {
+    if (!std::isfinite(d)) {
+        throw std::invalid_argument(std::string("parameter '") + field_name + "' must be finite");
+    }
+    const float f = static_cast<float>(d);
+    uint32_t bits = 0;
+    std::memcpy(&bits, &f, 4);
+    return pack_le_u32(bits);
+}
+
+std::string pack_le_f32_seq(yyjson_val* arr, std::size_t count, const char* field_name) {
+    if (!arr || !yyjson_is_arr(arr) || yyjson_arr_size(arr) != count) {
+        throw std::invalid_argument(
+            std::string("parameter '") + field_name + "' expects a list of " +
+            std::to_string(count) + " finite numbers");
+    }
+    std::string out;
+    out.reserve(count * 8);
+    for (std::size_t i = 0; i < count; ++i) {
+        yyjson_val* el = yyjson_arr_get(arr, i);
+        if (!el || !yyjson_is_num(el)) {
+            throw std::invalid_argument(
+                std::string("parameter '") + field_name + "' expects finite numbers");
+        }
+        out += pack_le_f32_one(yyjson_get_num(el), field_name);
+    }
+    return out;
+}
+
+std::string trim_ws(std::string_view sv) {
+    while (!sv.empty() && std::isspace(static_cast<unsigned char>(sv.front()))) sv.remove_prefix(1);
+    while (!sv.empty() && std::isspace(static_cast<unsigned char>(sv.back()))) sv.remove_suffix(1);
+    return std::string(sv);
+}
+
 Vec3d parse_vec3(yyjson_val* arr, const char* label) {
-    if (!arr || !yyjson_is_arr(arr) || yyjson_arr_size(arr) < 3) {
+    if (!arr || !yyjson_is_arr(arr) || yyjson_arr_size(arr) != 3) {
         throw std::invalid_argument(std::string(label) + " must be a 3-element vector");
     }
-    return {
-        yyjson_get_num(yyjson_arr_get(arr, 0)),
-        yyjson_get_num(yyjson_arr_get(arr, 1)),
-        yyjson_get_num(yyjson_arr_get(arr, 2)),
+    auto get_d = [&](std::size_t i) {
+        yyjson_val* el = yyjson_arr_get(arr, i);
+        if (!el || !yyjson_is_num(el)) {
+            throw std::invalid_argument(std::string(label) + " must be a 3-element vector");
+        }
+        return yyjson_get_num(el);
     };
+    return {get_d(0), get_d(1), get_d(2)};
 }
 
 std::string read_file_str(const std::filesystem::path& p) {
@@ -196,7 +270,68 @@ std::string lookup_bb_guid(yyjson_val* rules_root, const char* bb_name) {
     return normalize_guid(*g);
 }
 
+std::string lookup_op_guid(yyjson_val* rules_root, const char* op_name) {
+    yyjson_val* ops = yyjson_obj_get(rules_root, "parameter_operations");
+    auto g = json_str(ops, op_name);
+    if (!g.has_value()) throw std::runtime_error(std::string("Missing op GUID in script_rules: ") + op_name);
+    return normalize_guid(*g);
+}
+
+std::string lookup_type_guid(yyjson_val* rules_root, const char* type_name) {
+    yyjson_val* types = yyjson_obj_get(rules_root, "parameter_types");
+    auto g = json_str(types, type_name);
+    if (!g.has_value()) throw std::runtime_error(std::string("Missing type GUID in script_rules: ") + type_name);
+    return normalize_guid(*g);
+}
+
+std::string default_script_name(yyjson_val* spec) {
+    const std::string kind(json_str(spec, "kind").value_or(""));
+    if (auto sn = json_str(spec, "script_name"); sn.has_value() && !sn->empty()) {
+        return std::string(*sn);
+    }
+    if (kind == "physics_elevator") {
+        if (auto p = json_str(spec, "platform"); p && !p->empty()) return std::string(*p);
+        if (auto p = json_str(spec, "platform_name"); p && !p->empty()) return std::string(*p);
+        if (auto p = json_str(spec, "id"); p && !p->empty()) return std::string(*p);
+        return "Elevator";
+    }
+    const std::string target(json_str(spec, "target").value_or(""));
+    if (kind == "shuttle") return target + " Shuttle";
+    if (kind == "waypoints") return target + " Waypoints";
+    if (kind == "bob") return target + " Bob";
+    if (kind == "rotate") return target + " Rotate";
+    if (auto id = json_str(spec, "id"); id && !id->empty()) return std::string(*id);
+    return !target.empty() ? target : kind;
+}
+
+uint32_t resolve_script_target(
+    const std::map<std::string, uint32_t>& by_name,
+    const std::string& name,
+    const char* label = "target") {
+    auto it = by_name.find(name);
+    if (it == by_name.end()) {
+        throw std::runtime_error(std::string(label) + " object '" + name + "' not found in packed level");
+    }
+    return it->second;
+}
+
 std::vector<ScriptLeg> build_shuttle_legs(yyjson_val* spec) {
+    if (yyjson_val* legs = yyjson_obj_get(spec, "legs"); legs && yyjson_is_arr(legs) && yyjson_arr_size(legs) > 0) {
+        std::vector<ScriptLeg> out;
+        std::size_t i = 0, m = 0;
+        yyjson_val* item = nullptr;
+        yyjson_arr_foreach(legs, i, m, item) {
+            const double ms = json_num(item, "ms").value_or(0.0);
+            if (ms <= 0.0) throw std::invalid_argument("shuttle leg ms must be positive");
+            out.push_back({
+                parse_vec3(yyjson_obj_get(item, "start"), "leg.start"),
+                parse_vec3(yyjson_obj_get(item, "end"), "leg.end"),
+                ms,
+                json_num(item, "dwell_ms").value_or(0.0),
+            });
+        }
+        return out;
+    }
     const Vec3d a0 = parse_vec3(yyjson_obj_get(spec, "start"), "start");
     const Vec3d st = parse_vec3(yyjson_obj_get(spec, "station"), "station");
     const Vec3d b0 = parse_vec3(yyjson_obj_get(spec, "end"), "end");
@@ -205,6 +340,7 @@ std::vector<ScriptLeg> build_shuttle_legs(yyjson_val* spec) {
     const double st_dwell = json_num(spec, "station_dwell_ms").value_or(3200.0);
     const double end_dwell = json_num(spec, "end_dwell_ms").value_or(1600.0);
     if (cruise <= 0.0) throw std::invalid_argument("shuttle cruise_speed must be positive");
+    if (accel < 0.0) throw std::invalid_argument("shuttle accel_dist must be non-negative");
 
     std::vector<ScriptLeg> out;
     auto seg = [&](Vec3d a, Vec3d b, double dwell) {
@@ -232,15 +368,20 @@ std::vector<ScriptLeg> build_shuttle_legs(yyjson_val* spec) {
 }
 
 std::vector<ScriptLeg> build_bob_legs(yyjson_val* spec) {
-    const Vec3d center = parse_vec3(yyjson_obj_get(spec, "center"), "center");
+    yyjson_val* cv = yyjson_obj_get(spec, "center");
+    if (!cv) cv = yyjson_obj_get(spec, "origin");
+    const Vec3d center = parse_vec3(cv, "center");
     Vec3d axis{0.0, 1.0, 0.0};
     if (yyjson_val* av = yyjson_obj_get(spec, "axis")) axis = parse_vec3(av, "axis");
     const double alen = v_len(axis);
-    if (alen < 1e-9) throw std::invalid_argument("bob axis must be non-zero");
+    if (alen < 1e-6) throw std::invalid_argument("bob axis must be non-zero");
     axis = {axis.x / alen, axis.y / alen, axis.z / alen};
     const double amp = json_num(spec, "amplitude").value_or(1.5);
     const double period = json_num(spec, "period_ms").value_or(4000.0);
-    const int segs = std::max(2, static_cast<int>(json_int(spec, "segments").value_or(8)));
+    if (period <= 0.0) throw std::invalid_argument("bob period_ms must be positive");
+    int segs = std::max(4, static_cast<int>(json_int(spec, "segments").value_or(8)));
+    if (segs % 2 != 0) ++segs;
+    const int half = segs / 2;
     const double dwell = json_num(spec, "dwell_ms").value_or(0.0);
     constexpr double kTwoPi = 6.28318530717958647692;
     std::vector<ScriptLeg> out;
@@ -250,43 +391,238 @@ std::vector<ScriptLeg> build_bob_legs(yyjson_val* spec) {
         const double s1 = std::sin(kTwoPi * static_cast<double>(i + 1) / static_cast<double>(segs)) * amp;
         Vec3d p0{center.x + axis.x * s0, center.y + axis.y * s0, center.z + axis.z * s0};
         Vec3d p1{center.x + axis.x * s1, center.y + axis.y * s1, center.z + axis.z * s1};
-        out.push_back({p0, p1, step_ms, dwell});
+        const double leg_dwell =
+            (dwell > 0.0 && ((i + 1) == half / 2 || (i + 1) == half + half / 2)) ? dwell : 0.0;
+        out.push_back({p0, p1, step_ms, leg_dwell});
     }
     return out;
 }
 
 std::vector<ScriptLeg> build_waypoint_legs(yyjson_val* spec) {
     std::vector<ScriptLeg> out;
-    if (yyjson_val* legs = yyjson_obj_get(spec, "legs"); legs && yyjson_is_arr(legs)) {
+    if (yyjson_val* legs = yyjson_obj_get(spec, "legs"); legs && !yyjson_is_null(legs)) {
+        if (!yyjson_is_arr(legs) || yyjson_arr_size(legs) == 0) {
+            throw std::invalid_argument("waypoints legs must be a non-empty list");
+        }
         std::size_t i = 0, m = 0;
         yyjson_val* item = nullptr;
         yyjson_arr_foreach(legs, i, m, item) {
+            if (!yyjson_is_obj(item)) {
+                throw std::invalid_argument("waypoints leg must be an object");
+            }
+            const double ms = json_num(item, "ms").value_or(0.0);
+            if (ms <= 0.0) throw std::invalid_argument("waypoints leg ms must be positive");
             out.push_back({
                 parse_vec3(yyjson_obj_get(item, "start"), "leg.start"),
                 parse_vec3(yyjson_obj_get(item, "end"), "leg.end"),
-                json_num(item, "ms").value_or(1000.0),
+                ms,
                 json_num(item, "dwell_ms").value_or(0.0),
             });
         }
         return out;
     }
-    if (yyjson_val* pts = yyjson_obj_get(spec, "points"); pts && yyjson_is_arr(pts) && yyjson_arr_size(pts) >= 2) {
-        const double speed = json_num(spec, "speed").value_or(10.0);
-        const double dwell = json_num(spec, "dwell_ms").value_or(0.0);
-        const bool closed = json_bool(spec, "closed").value_or(true);
-        std::vector<Vec3d> vpts;
-        std::size_t i = 0, m = 0;
-        yyjson_val* pv = nullptr;
-        yyjson_arr_foreach(pts, i, m, pv) vpts.push_back(parse_vec3(pv, "points[]"));
-        const std::size_t count = closed ? vpts.size() : vpts.size() - 1;
-        for (std::size_t k = 0; k < count; ++k) {
-            const Vec3d a = vpts[k];
-            const Vec3d b = vpts[(k + 1) % vpts.size()];
-            const double d = v_len(v_sub(b, a));
-            out.push_back({a, b, std::max(100.0, (d / std::max(1e-3, speed)) * 1000.0), dwell});
+    yyjson_val* pts = yyjson_obj_get(spec, "points");
+    if (!pts || !yyjson_is_arr(pts) || yyjson_arr_size(pts) < 2) {
+        throw std::invalid_argument("waypoints requires either legs or at least 2 points");
+    }
+    const double speed = json_num(spec, "speed").value_or(15.0);
+    if (speed <= 0.0) throw std::invalid_argument("waypoints speed must be positive");
+    const std::optional<double> leg_ms_override = json_num(spec, "leg_ms");
+    if (leg_ms_override.has_value() && *leg_ms_override <= 0.0) {
+        throw std::invalid_argument("waypoints leg_ms must be positive");
+    }
+    const double dwell = json_num(spec, "dwell_ms").value_or(0.0);
+    const bool closed = json_bool(spec, "closed").value_or(true);
+    const bool ping_pong = json_bool(spec, "ping_pong").value_or(false);
+
+    std::vector<Vec3d> sequence;
+    std::size_t i = 0, m = 0;
+    yyjson_val* pv = nullptr;
+    yyjson_arr_foreach(pts, i, m, pv) sequence.push_back(parse_vec3(pv, "points[]"));
+
+    if (ping_pong && sequence.size() >= 2) {
+        for (std::size_t k = sequence.size() - 1; k-- > 0;) {
+            sequence.push_back(sequence[k]);
         }
+    } else if (closed && v_len(v_sub(sequence.back(), sequence.front())) > 1e-3) {
+        sequence.push_back(sequence.front());
+    }
+
+    for (std::size_t k = 0; k + 1 < sequence.size(); ++k) {
+        const Vec3d a = sequence[k];
+        const Vec3d b = sequence[k + 1];
+        const double d = v_len(v_sub(b, a));
+        if (d <= 1e-6) continue;
+        const double ms = leg_ms_override.has_value()
+            ? *leg_ms_override
+            : std::max(100.0, (d / speed) * 1000.0);
+        out.push_back({a, b, ms, dwell > 0.0 ? dwell : 0.0});
+    }
+    if (out.empty()) {
+        throw std::invalid_argument("waypoints points produced no non-zero movement legs");
     }
     return out;
+}
+
+struct LatchSensor {
+    std::string body;
+    std::string socket;
+    double radius = 0.0;
+};
+
+struct LatchMove {
+    std::string target;
+    Vec3d from{};
+    Vec3d to{};
+    std::string solid = "never";
+};
+
+struct LatchSchedule {
+    std::string id;
+    std::string script_name;
+    int sector = 1;
+    std::string mode = "all";
+    std::vector<LatchSensor> sensors;
+    std::vector<LatchMove> moves;
+    double duration_ms = 1000.0;
+};
+
+LatchSchedule parse_latch_schedule(yyjson_val* spec) {
+    static constexpr const char* kAllowed[] = {
+        "kind", "id", "script_name", "mode", "sensors", "moves", "duration_ms", "sector",
+    };
+    std::size_t ki = 0, km = 0;
+    yyjson_val* k = nullptr;
+    yyjson_val* v = nullptr;
+    yyjson_obj_foreach(spec, ki, km, k, v) {
+        std::string_view ks(yyjson_get_str(k), yyjson_get_len(k));
+        bool ok = false;
+        for (const char* a : kAllowed) {
+            if (ks == a) { ok = true; break; }
+        }
+        if (!ok) throw std::invalid_argument("latch unknown field: " + std::string(ks));
+    }
+    auto id_opt = json_str(spec, "id");
+    if (!id_opt || trim_ws(*id_opt).empty()) {
+        throw std::invalid_argument("latch needs a non-empty id");
+    }
+    LatchSchedule out;
+    out.id = std::string(*id_opt);
+    out.script_name = default_script_name(spec);
+    out.mode = std::string(json_str(spec, "mode").value_or("all"));
+    if (out.mode != "any" && out.mode != "all" && out.mode != "sequence" && out.mode != "collect") {
+        throw std::invalid_argument("latch mode must be any, all, sequence or collect");
+    }
+    const std::size_t limit = (out.mode == "collect") ? 5 : 32;
+    yyjson_val* sensors_v = yyjson_obj_get(spec, "sensors");
+    if (!sensors_v || !yyjson_is_arr(sensors_v) ||
+        yyjson_arr_size(sensors_v) < 1 || yyjson_arr_size(sensors_v) > limit) {
+        throw std::invalid_argument("latch " + out.mode + " requires 1.." + std::to_string(limit) + " sensors");
+    }
+    const int64_t sec = json_int(spec, "sector").value_or(1);
+    if (sec < 1) throw std::invalid_argument("Invalid latch sector");
+    out.sector = static_cast<int>(sec);
+
+    std::size_t si = 0, sm = 0;
+    yyjson_val* sv = nullptr;
+    yyjson_arr_foreach(sensors_v, si, sm, sv) {
+        if (!yyjson_is_obj(sv) || yyjson_obj_size(sv) != 3) {
+            throw std::invalid_argument("Each latch sensor requires body, socket and radius");
+        }
+        auto body = json_str(sv, "body");
+        auto socket = json_str(sv, "socket");
+        auto rad = json_num(sv, "radius");
+        if (!body || body->empty() || !socket || socket->empty() || !rad || !std::isfinite(*rad) ||
+            *body == *socket || *rad <= 0.0) {
+            throw std::invalid_argument("Sensor needs distinct entities and a positive radius");
+        }
+        out.sensors.push_back({std::string(*body), std::string(*socket), *rad});
+    }
+
+    yyjson_val* moves_v = yyjson_obj_get(spec, "moves");
+    if (!moves_v || !yyjson_is_arr(moves_v) || yyjson_arr_size(moves_v) == 0) {
+        throw std::invalid_argument("A latch needs at least one move");
+    }
+    std::set<std::string> seen;
+    std::size_t mi = 0, mm = 0;
+    yyjson_val* mv = nullptr;
+    yyjson_arr_foreach(moves_v, mi, mm, mv) {
+        if (!yyjson_is_obj(mv)) throw std::invalid_argument("latch move must be an object");
+        std::size_t mki = 0, mkm = 0;
+        yyjson_val* mk = nullptr;
+        yyjson_val* mval = nullptr;
+        yyjson_obj_foreach(mv, mki, mkm, mk, mval) {
+            std::string_view ks(yyjson_get_str(mk), yyjson_get_len(mk));
+            if (ks != "target" && ks != "from" && ks != "to" && ks != "solid") {
+                throw std::invalid_argument("Moves accept target, from, to, solid");
+            }
+        }
+        auto tgt = json_str(mv, "target");
+        if (!tgt || tgt->empty() || seen.count(std::string(*tgt)) > 0) {
+            throw std::invalid_argument("Latch targets must be unique non-empty names");
+        }
+        seen.insert(std::string(*tgt));
+        std::string solid(json_str(mv, "solid").value_or("never"));
+        if (solid != "never" && solid != "before" && solid != "after") {
+            throw std::invalid_argument("solid must be before, after or never");
+        }
+        out.moves.push_back({
+            std::string(*tgt),
+            parse_vec3(yyjson_obj_get(mv, "from"), "from"),
+            parse_vec3(yyjson_obj_get(mv, "to"), "to"),
+            std::move(solid),
+        });
+    }
+
+    out.duration_ms = json_num(spec, "duration_ms").value_or(1000.0);
+    if (!std::isfinite(out.duration_ms) || out.duration_ms <= 0.0) {
+        throw std::invalid_argument("duration_ms must be positive");
+    }
+    return out;
+}
+
+struct ElevatorParams {
+    double rise = 10.0;
+    double mass = 100.0;
+    double friction = 0.8;
+    double elasticity = 0.0;
+    double linear_damping = 8.0;
+    double rot_damping = 8.0;
+    double up_force = 60.0;
+    double bottom_dwell_ms = 2000.0;
+    double ascent_ms = 0.0;
+    double top_dwell_ms = 2500.0;
+    double up_hold_ms = 0.0;
+    double descent_ms = 0.0;
+    double initial_delay_ms = 0.0;
+};
+
+ElevatorParams compute_elevator_params(yyjson_val* spec, yyjson_val* defaults) {
+    ElevatorParams p;
+    p.rise = json_num(spec, "rise").value_or(0.0);
+    if (!std::isfinite(p.rise) || p.rise <= 0.0) {
+        throw std::invalid_argument("physics_elevator rise must be positive");
+    }
+    const double def_mass = json_num(defaults, "platform_mass").value_or(100.0);
+    p.mass = json_num(spec, "mass").value_or(def_mass);
+    if (!std::isfinite(p.mass) || p.mass <= 0.0) {
+        throw std::invalid_argument("physics_elevator mass must be positive");
+    }
+    const double def_up_force = json_num(defaults, "up_force").value_or(60.0);
+    p.up_force = json_num(spec, "up_force").value_or(def_up_force * (p.mass / def_mass));
+    p.friction = json_num(spec, "friction").value_or(json_num(defaults, "platform_friction").value_or(0.8));
+    p.elasticity = json_num(spec, "elasticity").value_or(json_num(defaults, "platform_elasticity").value_or(0.0));
+    p.linear_damping = json_num(spec, "linear_damping").value_or(json_num(defaults, "linear_damping").value_or(8.0));
+    p.rot_damping = json_num(spec, "rot_damping").value_or(json_num(defaults, "rot_damping").value_or(8.0));
+    p.bottom_dwell_ms = json_num(spec, "bottom_dwell_ms").value_or(json_num(defaults, "bottom_dwell_ms").value_or(2000.0));
+    p.top_dwell_ms = json_num(spec, "top_dwell_ms").value_or(json_num(defaults, "top_dwell_ms").value_or(2500.0));
+    const double nom_asc = json_num(defaults, "nominal_ascent_speed").value_or(4.4);
+    const double nom_dsc = json_num(defaults, "nominal_descent_speed").value_or(4.8);
+    p.ascent_ms = json_num(spec, "ascent_ms").value_or(std::max(600.0, (p.rise / nom_asc) * 1000.0 + 400.0));
+    p.descent_ms = json_num(spec, "descent_ms").value_or(std::max(600.0, (p.rise / nom_dsc) * 1000.0 + 400.0));
+    p.up_hold_ms = p.ascent_ms + p.top_dwell_ms;
+    p.initial_delay_ms = json_num(spec, "initial_delay_ms").value_or(json_num(defaults, "initial_delay_ms").value_or(0.0));
+    return p;
 }
 
 void attach_scripts_file(
@@ -305,6 +641,33 @@ void attach_scripts_file(
     if (!rules_text) throw std::runtime_error("Embedded specs/script_rules.json unavailable");
     auto rules_doc = JsonDoc::parse(*rules_text);
 
+    std::set<std::string> seen_script_names;
+    std::set<std::string> mesh_targets;
+    {
+        std::size_t si = 0, sm = 0;
+        yyjson_val* entry = nullptr;
+        yyjson_arr_foreach(entries, si, sm, entry) {
+            if (!yyjson_is_obj(entry)) continue;
+            const std::string sname = default_script_name(entry);
+            if (!seen_script_names.insert(sname).second) {
+                throw std::invalid_argument("duplicate script_name '" + sname + "' in scripts.json");
+            }
+            const std::string kind(json_str(entry, "kind").value_or(""));
+            if (kind == "latch") {
+                const auto sched = parse_latch_schedule(entry);
+                for (const auto& mv : sched.moves) {
+                    if (mv.solid == "before" || mv.solid == "after") {
+                        mesh_targets.insert(mv.target);
+                    }
+                }
+            } else if (kind == "physics_elevator") {
+                if (auto p = json_str(entry, "platform"); p && !p->empty()) mesh_targets.insert(std::string(*p));
+                else if (auto p2 = json_str(entry, "platform_name"); p2 && !p2->empty()) mesh_targets.insert(std::string(*p2));
+                if (auto a = json_str(entry, "anchor"); a && !a->empty()) mesh_targets.insert(std::string(*a));
+            }
+        }
+    }
+
     const std::string dispatcher(json_str(scripts_root, "dispatcher_name").value_or("Script_Dispatcher"));
     const auto step0 = stage_dir / "scripts_step0.nmo";
     const auto step1 = stage_dir / "scripts_step1.nmo";
@@ -320,6 +683,32 @@ void attach_scripts_file(
         if (o.class_name == "CK3dObject" && !o.name.empty()) by_name[o.name] = o.id;
     }
     if (dispatcher_id == 0) throw std::runtime_error("Failed to create script dispatcher " + dispatcher);
+
+    std::map<std::string, uint32_t> meshes_by_obj;
+    if (!mesh_targets.empty()) {
+        for (const auto& doc : nmo.objects(step2, "CK3dObject")) {
+            yyjson_val* root = doc.root();
+            const auto name_opt = json_str(root, "name");
+            if (!name_opt || name_opt->empty()) continue;
+            if (yyjson_val* fields = yyjson_obj_get(root, "fields"); fields && yyjson_is_arr(fields)) {
+                std::size_t fi = 0, fm = 0;
+                yyjson_val* fv = nullptr;
+                yyjson_arr_foreach(fields, fi, fm, fv) {
+                    if (json_str(fv, "name").value_or("") == "current_mesh") {
+                        if (yyjson_val* val = yyjson_obj_get(fv, "value")) {
+                            const auto mid = static_cast<uint32_t>(
+                                yyjson_is_int(val) ? yyjson_get_sint(val)
+                                : yyjson_is_uint(val) ? static_cast<int64_t>(yyjson_get_uint(val))
+                                : yyjson_is_str(val) ? std::stoll(yyjson_get_str(val))
+                                : 0);
+                            if (mid != 0) meshes_by_obj[std::string(*name_opt)] = mid;
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+    }
 
     JsonMutDoc pdoc;
     yyjson_mut_val* proot = yyjson_mut_obj(pdoc.get());
@@ -343,14 +732,14 @@ void attach_scripts_file(
         yyjson_mut_obj_add_strcpy(pdoc.get(), op, "name", name.c_str());
         return HandleRef{push_op(op), "node", 0};
     };
-    auto set_script_activity = [&](const HandleRef& beh) {
+    auto set_script_activity = [&](const HandleRef& beh, int activity_flags = kStartActivateReset) {
         yyjson_mut_val* op = yyjson_mut_obj(pdoc.get());
         yyjson_mut_obj_add_str(pdoc.get(), op, "op", "set_attributes");
         add_ref_fields(pdoc.get(), op, "target", beh);
         yyjson_mut_obj_add_str(pdoc.get(), op, "kind", "behavior");
         yyjson_mut_obj_add_int(pdoc.get(), op, "flags", kScriptTopmostFlags);
         yyjson_mut_obj_add_bool(pdoc.get(), op, "has_activity", true);
-        yyjson_mut_obj_add_int(pdoc.get(), op, "activity_flags", kStartActivateReset);
+        yyjson_mut_obj_add_int(pdoc.get(), op, "activity_flags", activity_flags);
         push_op(op);
     };
     auto add_io = [&](const HandleRef& beh, const char* kind, const char* name, bool active) -> HandleRef {
@@ -370,11 +759,16 @@ void attach_scripts_file(
         }
         return io;
     };
-    auto set_val = [&](const HandleRef& param, const std::string& val) {
+    auto set_val = [&](const HandleRef& param, const std::string& val, bool is_message = false) {
         yyjson_mut_val* op = yyjson_mut_obj(pdoc.get());
         yyjson_mut_obj_add_str(pdoc.get(), op, "op", "set_parameter_value");
         add_ref_fields(pdoc.get(), op, "parameter", param);
         yyjson_mut_obj_add_strcpy(pdoc.get(), op, "value", val.c_str());
+        if (is_message) {
+            yyjson_mut_val* me = yyjson_mut_obj_add_obj(pdoc.get(), op, "manager_entry");
+            yyjson_mut_obj_add_str(pdoc.get(), me, "policy", "create_missing");
+            yyjson_mut_obj_add_str(pdoc.get(), me, "schema", "message");
+        }
         push_op(op);
     };
     auto set_bool_val = [&](const HandleRef& param, bool v) {
@@ -384,6 +778,8 @@ void attach_scripts_file(
         yyjson_mut_obj_add_str(pdoc.get(), op, "value", v ? "TRUE" : "FALSE");
         push_op(op);
     };
+    const std::string g_send_msg = lookup_bb_guid(rules_doc.root(), "Send Message");
+    const std::string g_wait_msg = lookup_bb_guid(rules_doc.root(), "Wait Message");
     auto add_node = [&](const HandleRef& parent, const std::string& guid, const std::string& name,
                         const std::vector<std::pair<std::string, std::string>>& vals = {}) -> int {
         yyjson_mut_val* op = yyjson_mut_obj(pdoc.get());
@@ -391,6 +787,11 @@ void attach_scripts_file(
         add_ref_fields(pdoc.get(), op, "behavior", parent);
         yyjson_mut_obj_add_strcpy(pdoc.get(), op, "guid", guid.c_str());
         yyjson_mut_obj_add_strcpy(pdoc.get(), op, "name", name.c_str());
+        if (guid == g_send_msg || guid == g_wait_msg) {
+            yyjson_mut_val* me = yyjson_mut_obj_add_obj(pdoc.get(), op, "manager_entry");
+            yyjson_mut_obj_add_str(pdoc.get(), me, "policy", "create_missing");
+            yyjson_mut_obj_add_str(pdoc.get(), me, "schema", "message");
+        }
         const int idx = push_op(op);
         for (const auto& [pin, v] : vals) {
             set_val(HandleRef{idx, "input_param:" + pin, 0}, v);
@@ -413,27 +814,512 @@ void attach_scripts_file(
         if (delay > 0) yyjson_mut_obj_add_int(pdoc.get(), op, "activation_delay", delay);
         push_op(op);
     };
+    auto add_local = [&](const HandleRef& parent, const std::string& type_guid, const std::string& name,
+                         const std::optional<std::string>& val_opt = std::nullopt) -> HandleRef {
+        yyjson_mut_val* op = yyjson_mut_obj(pdoc.get());
+        yyjson_mut_obj_add_str(pdoc.get(), op, "op", "add_parameter");
+        add_ref_fields(pdoc.get(), op, "owner", parent);
+        yyjson_mut_obj_add_str(pdoc.get(), op, "kind", "local");
+        yyjson_mut_obj_add_strcpy(pdoc.get(), op, "type_guid", type_guid.c_str());
+        yyjson_mut_obj_add_strcpy(pdoc.get(), op, "name", name.c_str());
+        HandleRef ref{push_op(op), "parameter", 0};
+        if (val_opt.has_value()) set_val(ref, *val_opt);
+        return ref;
+    };
+    auto add_op = [&](const HandleRef& parent, const std::string& op_guid, const std::string& result_type,
+                      const std::string& name, const HandleRef& in1,
+                      const std::optional<HandleRef>& in2 = std::nullopt) -> HandleRef {
+        HandleRef res = add_local(parent, result_type, name);
+        yyjson_mut_val* op = yyjson_mut_obj(pdoc.get());
+        yyjson_mut_obj_add_str(pdoc.get(), op, "op", "add_operation");
+        add_ref_fields(pdoc.get(), op, "parent", parent);
+        yyjson_mut_obj_add_strcpy(pdoc.get(), op, "operation_guid", op_guid.c_str());
+        add_ref_fields(pdoc.get(), op, "in1", in1);
+        if (in2.has_value()) add_ref_fields(pdoc.get(), op, "in2", *in2);
+        add_ref_fields(pdoc.get(), op, "out", res);
+        return HandleRef{push_op(op), "out", 0};
+    };
+    const std::string t_string = lookup_type_guid(rules_doc.root(), "String");
+    const std::string t_int = lookup_type_guid(rules_doc.root(), "Integer");
+    const std::string t_float = lookup_type_guid(rules_doc.root(), "Float");
+    const std::string t_bool = lookup_type_guid(rules_doc.root(), "Boolean");
+    const std::string t_script = lookup_type_guid(rules_doc.root(), "Script");
+    const std::string t_beobj = lookup_type_guid(rules_doc.root(), "BeObject");
+    const std::string t_array = lookup_type_guid(rules_doc.root(), "Array");
+    const std::string t_entity = lookup_type_guid(rules_doc.root(), "3D Entity");
+    const std::string op_get_by_name = lookup_op_guid(rules_doc.root(), "Get Object By Name");
+    const std::string op_equal = lookup_op_guid(rules_doc.root(), "Equal");
+    const std::string op_convert = lookup_op_guid(rules_doc.root(), "Convert");
+    auto by_name_op = [&](const HandleRef& parent, const std::string& name, const std::string& target_type) -> HandleRef {
+        HandleRef text = add_local(parent, t_string, name + " Name", name);
+        return add_op(parent, op_get_by_name, target_type, name, text);
+    };
 
     const std::string g_lin_prog = lookup_bb_guid(rules_doc.root(), "Linear Progression");
     const std::string g_interp_vec = lookup_bb_guid(rules_doc.root(), "Interpolator Vector");
     const std::string g_set_pos = lookup_bb_guid(rules_doc.root(), "Set Position");
+    const std::string g_set_ori = lookup_bb_guid(rules_doc.root(), "Set Orientation");
     const std::string g_delayer = lookup_bb_guid(rules_doc.root(), "Delayer");
     const std::string g_rotate = lookup_bb_guid(rules_doc.root(), "Rotate");
+    const std::string g_physicalize = lookup_bb_guid(rules_doc.root(), "Physicalize");
+    const std::string g_slider = lookup_bb_guid(rules_doc.root(), "Set Physics Slider");
+    const std::string g_force = lookup_bb_guid(rules_doc.root(), "SetPhysicsForce");
+    const std::string g_wake = lookup_bb_guid(rules_doc.root(), "Physics WakeUp");
+    const std::string g_act_script = lookup_bb_guid(rules_doc.root(), "Activate Script");
+    const std::string g_deact_script = lookup_bb_guid(rules_doc.root(), "Deactivate Script");
+    const std::string g_get_cell = lookup_bb_guid(rules_doc.root(), "Get Cell");
+    const std::string g_bin_switch = lookup_bb_guid(rules_doc.root(), "Binary Switch");
+    const std::string g_param_switch = lookup_bb_guid(rules_doc.root(), "Switch On Parameter");
+    const std::string g_identity = lookup_bb_guid(rules_doc.root(), "Identity");
+    const std::string g_proximity = lookup_bb_guid(rules_doc.root(), "Proximity");
 
     std::size_t ei = 0, em = 0;
     yyjson_val* spec = nullptr;
     yyjson_arr_foreach(entries, ei, em, spec) {
         if (!yyjson_is_obj(spec)) continue;
         const std::string kind(json_str(spec, "kind").value_or(""));
-        const std::string target_name(
-            json_str(spec, "target")
-                .value_or(json_str(spec, "platform_name").value_or(json_str(spec, "platform").value_or(""))));
-        auto tit = by_name.find(target_name);
-        if (tit == by_name.end()) {
-            throw std::runtime_error("script target object '" + target_name + "' not found in packed level");
+        const std::string sname = default_script_name(spec);
+
+        if (kind == "physics_elevator") {
+            yyjson_val* defaults = yyjson_obj_get(rules_doc.root(), "physics_elevator_defaults");
+            yyjson_val* lifecycle = yyjson_obj_get(defaults, "lifecycle");
+            const std::string plat_name(
+                json_str(spec, "platform").value_or(json_str(spec, "platform_name").value_or("")));
+            const std::string anc_name(json_str(spec, "anchor").value_or(""));
+            const std::string ax0_name(json_str(spec, "axis_start").value_or(""));
+            const std::string ax1_name(json_str(spec, "axis_end").value_or(""));
+            const uint32_t plat_id = resolve_script_target(by_name, plat_name, "platform");
+            const uint32_t anc_id = resolve_script_target(by_name, anc_name, "anchor");
+            const uint32_t ax0_id = resolve_script_target(by_name, ax0_name, "axis_start");
+            const uint32_t ax1_id = resolve_script_target(by_name, ax1_name, "axis_end");
+            auto pm_it = meshes_by_obj.find(plat_name);
+            auto am_it = meshes_by_obj.find(anc_name);
+            if (pm_it == meshes_by_obj.end() || am_it == meshes_by_obj.end()) {
+                throw std::invalid_argument(
+                    "physics_elevator '" + plat_name + "' and '" + anc_name +
+                    "' must have valid CKMesh references");
+            }
+            const uint32_t plat_mesh_id = pm_it->second;
+            const uint32_t anc_mesh_id = am_it->second;
+
+            const ElevatorParams params = compute_elevator_params(spec, defaults);
+            yyjson_val* rp_val = yyjson_obj_get(spec, "rest_position");
+            if (!rp_val) rp_val = yyjson_obj_get(spec, "position");
+            const Vec3d rest_pos = parse_vec3(rp_val, "rest_position");
+            const double yaw_rad = json_num(spec, "yaw").value_or(0.0) * 3.14159265358979323846 / 180.0;
+            const Vec3d rest_dir{std::sin(yaw_rad), 0.0, std::cos(yaw_rad)};
+            const Vec3d rest_up{0.0, 1.0, 0.0};
+
+            std::optional<int> sector;
+            if (yyjson_val* sv = yyjson_obj_get(spec, "sector"); sv && !yyjson_is_null(sv)) {
+                if (!yyjson_is_int(sv)) throw std::invalid_argument("physics_elevator sector must be integer or null");
+                const int64_t s = yyjson_get_sint(sv);
+                if (s < 0) throw std::invalid_argument("physics_elevator sector must be >= 0 or null");
+                if (s > 0) sector = static_cast<int>(s);
+            }
+
+            const std::string cycle_name = sname + " Cycle";
+            const std::string ctrl_name = sname + " Controller";
+            const std::string msg_up = "Elev_Up_" + std::to_string(ei);
+            const std::string msg_dn = "Elev_Down_" + std::to_string(ei);
+
+            // Script 1: Pure timing Cycle (NOT auto-active)
+            HandleRef cycle = add_graph(dispatcher_id, cycle_name);
+            set_script_activity(cycle, 0);
+            HandleRef c_prev = add_io(cycle, "input", "Start", true);
+            if (params.initial_delay_ms > 0.0) {
+                int d_init = add_node(cycle, g_delayer, "Initial Delay",
+                                      {{"Time to Wait", format_f1(params.initial_delay_ms)}});
+                link(cycle, c_prev, HandleRef{d_init, "input:In", 0});
+                c_prev = HandleRef{d_init, "output:Out", 0};
+            }
+            int d_bot = add_node(cycle, g_delayer, "Bottom Dwell",
+                                 {{"Time to Wait", format_f1(std::max(100.0, params.bottom_dwell_ms))}});
+            int send_up = add_node(cycle, g_send_msg, "Cmd Up",
+                                   {{"Dest", "object:" + std::to_string(dispatcher_id)}});
+            set_val(HandleRef{send_up, "input_param:Message", 0}, msg_up, true);
+            set_val(HandleRef{send_up, "target", 0}, "object:" + std::to_string(dispatcher_id));
+
+            int d_up_top = add_node(cycle, g_delayer, "Ascend And Top Dwell",
+                                    {{"Time to Wait", format_f1(params.up_hold_ms)}});
+            int send_dn = add_node(cycle, g_send_msg, "Cmd Down",
+                                   {{"Dest", "object:" + std::to_string(dispatcher_id)}});
+            set_val(HandleRef{send_dn, "input_param:Message", 0}, msg_dn, true);
+            set_val(HandleRef{send_dn, "target", 0}, "object:" + std::to_string(dispatcher_id));
+
+            int d_dn = add_node(cycle, g_delayer, "Descend",
+                                {{"Time to Wait", format_f1(params.descent_ms)}});
+
+            link(cycle, c_prev, HandleRef{d_bot, "input:In", 0});
+            link(cycle, HandleRef{d_bot, "output:Out", 0}, HandleRef{send_up, "input:In", 0});
+            link(cycle, HandleRef{send_up, "output:Out", 0}, HandleRef{d_up_top, "input:In", 0});
+            link(cycle, HandleRef{d_up_top, "output:Out", 0}, HandleRef{send_dn, "input:In", 0});
+            link(cycle, HandleRef{send_dn, "output:Out", 0}, HandleRef{d_dn, "input:In", 0});
+            link(cycle, HandleRef{d_dn, "output:Out", 0}, HandleRef{d_bot, "input:In", 0}, 1);
+
+            // Script 2: Auto-active Controller
+            HandleRef ctrl = add_graph(dispatcher_id, ctrl_name);
+            set_script_activity(ctrl, kStartActivateReset);
+            HandleRef entry = add_io(ctrl, "input", "Start", true);
+
+            const std::string gp_name(json_str(lifecycle, "gameplay_group").value_or("All_Gameplay"));
+            HandleRef all_gp = by_name_op(ctrl, gp_name, t_beobj);
+            HandleRef cycle_ref = by_name_op(ctrl, cycle_name, t_script);
+
+            int phys_anc = add_node(ctrl, g_physicalize, "Phys Anchor", {
+                {"Fixed ?", "TRUE"},
+                {"Friction", "0.5"},
+                {"Elasticity", "0.0"},
+                {"Mass", "1.0"},
+                {"Start Frozen", "FALSE"},
+                {"Enable Collision", "FALSE"},
+                {"Automatic Calculate Mass Center", "TRUE"},
+                {"Linear Speed Dampening", "0.1"},
+                {"Rot Speed Dampening", "0.1"},
+                {"Collision Surface", anc_name + "_Surf"},
+                {"Convex", "object:" + std::to_string(anc_mesh_id)},
+            });
+            set_val(HandleRef{phys_anc, "target", 0}, "object:" + std::to_string(anc_id));
+
+            int phys_plat = add_node(ctrl, g_physicalize, "Phys Platform", {
+                {"Fixed ?", "FALSE"},
+                {"Friction", format_f4(params.friction)},
+                {"Elasticity", format_f4(params.elasticity)},
+                {"Mass", format_f4(params.mass)},
+                {"Start Frozen", "FALSE"},
+                {"Enable Collision", "TRUE"},
+                {"Automatic Calculate Mass Center", "TRUE"},
+                {"Linear Speed Dampening", format_f4(params.linear_damping)},
+                {"Rot Speed Dampening", format_f4(params.rot_damping)},
+                {"Collision Surface", plat_name + "_Surf"},
+                {"Convex", "object:" + std::to_string(plat_mesh_id)},
+            });
+            set_val(HandleRef{phys_plat, "target", 0}, "object:" + std::to_string(plat_id));
+
+            int slider = add_node(ctrl, g_slider, "Elev Slider", {
+                {"Object2", "object:" + std::to_string(anc_id)},
+                {"Axis first Point", "object:" + std::to_string(ax0_id)},
+                {"Axis second Point", "object:" + std::to_string(ax1_id)},
+                {"Limitations (meter)", "TRUE"},
+                {"Lower Limit", format_f4(-params.rise)},
+                {"Upper Limit", "0.0"},
+            });
+            set_val(HandleRef{slider, "target", 0}, "object:" + std::to_string(plat_id));
+
+            int up_force = add_node(ctrl, g_force, "Elev Up Force", {
+                {"Position", "0,0,0"},
+                {"Pos Referential", "object:" + std::to_string(plat_id)},
+                {"Direction", "0,1,0"},
+                {"Force Value", format_f4(params.up_force)},
+            });
+            set_val(HandleRef{up_force, "target", 0}, "object:" + std::to_string(plat_id));
+
+            int wake = add_node(ctrl, g_wake, "Wake Platform");
+            set_val(HandleRef{wake, "target", 0}, "object:" + std::to_string(plat_id));
+
+            int stop_cycle = add_node(ctrl, g_deact_script, "Stop Cycle");
+            wire(cycle_ref, HandleRef{stop_cycle, "input_param:Script", 0});
+
+            int start_cycle = add_node(ctrl, g_act_script, "Start Cycle", {{"Reset ?", "TRUE"}});
+            wire(cycle_ref, HandleRef{start_cycle, "input_param:Script", 0});
+
+            int reset_pos = add_node(ctrl, g_set_pos, "Reset Pos", {{"Position", format_vec3(rest_pos)}});
+            set_val(HandleRef{reset_pos, "target", 0}, "object:" + std::to_string(plat_id));
+
+            int reset_ori = add_node(ctrl, g_set_ori, "Reset Ori",
+                                     {{"Dir", format_vec3(rest_dir)}, {"Up", format_vec3(rest_up)}});
+            set_val(HandleRef{reset_ori, "target", 0}, "object:" + std::to_string(plat_id));
+
+            HandleRef mode_var = add_local(ctrl, t_float, "Sync Mode", std::string("0.0"));
+            int set_sync = add_node(ctrl, g_identity, "Set Mode Sync", {{"pIn 0", "1.0"}});
+            wire(HandleRef{set_sync, "output_param:pOut 0", 0}, mode_var);
+            int set_park = add_node(ctrl, g_identity, "Set Mode Park", {{"pIn 0", "0.0"}});
+            wire(HandleRef{set_park, "output_param:pOut 0", 0}, mode_var);
+
+            int mode_sw = add_node(ctrl, g_param_switch, "Check Sync Mode", {{"Pin 1", "1.0"}});
+            wire(mode_var, HandleRef{mode_sw, "input_param:Test", 0});
+
+            const std::string boot_msg(json_str(lifecycle, "boot_message").value_or("Counter active"));
+            const std::string death_msg(json_str(lifecycle, "death_message").value_or("Ball Off"));
+            const std::string cp_msg(json_str(lifecycle, "sector_change_message").value_or("Checkpoint reached"));
+
+            int w_boot = add_node(ctrl, g_wait_msg, "Wait Boot Or Respawn");
+            set_val(HandleRef{w_boot, "input_param:Message", 0}, boot_msg, true);
+            wire(all_gp, HandleRef{w_boot, "target", 0});
+
+            int w_death = add_node(ctrl, g_wait_msg, "Wait Ball Off");
+            set_val(HandleRef{w_death, "input_param:Message", 0}, death_msg, true);
+            wire(all_gp, HandleRef{w_death, "target", 0});
+
+            int w_cp = add_node(ctrl, g_wait_msg, "Wait Checkpoint");
+            set_val(HandleRef{w_cp, "input_param:Message", 0}, cp_msg, true);
+            wire(all_gp, HandleRef{w_cp, "target", 0});
+
+            std::vector<int> stop_waiters;
+            if (yyjson_val* stops = yyjson_obj_get(lifecycle, "stop_messages"); stops && yyjson_is_arr(stops)) {
+                std::size_t sti = 0, stm = 0;
+                yyjson_val* stv = nullptr;
+                yyjson_arr_foreach(stops, sti, stm, stv) {
+                    if (!yyjson_is_str(stv)) continue;
+                    const std::string smsg(yyjson_get_str(stv), yyjson_get_len(stv));
+                    int w_stop = add_node(ctrl, g_wait_msg, "Wait " + smsg);
+                    set_val(HandleRef{w_stop, "input_param:Message", 0}, smsg, true);
+                    wire(all_gp, HandleRef{w_stop, "target", 0});
+                    stop_waiters.push_back(w_stop);
+                }
+            }
+
+            int w_up = add_node(ctrl, g_wait_msg, "Wait Up");
+            set_val(HandleRef{w_up, "input_param:Message", 0}, msg_up, true);
+            set_val(HandleRef{w_up, "target", 0}, "object:" + std::to_string(dispatcher_id));
+
+            int w_dn = add_node(ctrl, g_wait_msg, "Wait Down");
+            set_val(HandleRef{w_dn, "input_param:Message", 0}, msg_dn, true);
+            set_val(HandleRef{w_dn, "target", 0}, "object:" + std::to_string(dispatcher_id));
+
+            link(ctrl, entry, HandleRef{w_boot, "input:In", 0});
+            link(ctrl, entry, HandleRef{w_death, "input:In", 0});
+            link(ctrl, entry, HandleRef{w_cp, "input:In", 0});
+            for (int w_stop : stop_waiters) {
+                link(ctrl, entry, HandleRef{w_stop, "input:In", 0});
+            }
+
+            link(ctrl, HandleRef{w_up, "output:Out", 0}, HandleRef{up_force, "input:Create", 0});
+            link(ctrl, HandleRef{w_up, "output:Out", 0}, HandleRef{w_up, "input:In", 0}, 1);
+            link(ctrl, HandleRef{up_force, "output:Out1", 0}, HandleRef{wake, "input:In", 0});
+
+            link(ctrl, HandleRef{w_dn, "output:Out", 0}, HandleRef{up_force, "input:Shutdown", 0});
+            link(ctrl, HandleRef{w_dn, "output:Out", 0}, HandleRef{wake, "input:In", 0});
+            link(ctrl, HandleRef{w_dn, "output:Out", 0}, HandleRef{w_dn, "input:In", 0}, 1);
+
+            link(ctrl, HandleRef{w_boot, "output:Out", 0}, HandleRef{set_sync, "input:In", 0});
+            link(ctrl, HandleRef{w_cp, "output:Out", 0}, HandleRef{set_sync, "input:In", 0}, 1);
+            link(ctrl, HandleRef{w_cp, "output:Out", 0}, HandleRef{w_cp, "input:In", 0}, 1);
+            link(ctrl, HandleRef{w_death, "output:Out", 0}, HandleRef{set_park, "input:In", 0});
+            link(ctrl, HandleRef{w_death, "output:Out", 0}, HandleRef{w_boot, "input:In", 0}, 2);
+            link(ctrl, HandleRef{w_death, "output:Out", 0}, HandleRef{w_death, "input:In", 0}, 1);
+            for (int w_stop : stop_waiters) {
+                link(ctrl, HandleRef{w_stop, "output:Out", 0}, HandleRef{set_park, "input:In", 0});
+            }
+
+            link(ctrl, HandleRef{set_sync, "output:Out", 0}, HandleRef{stop_cycle, "input:In", 0});
+            link(ctrl, HandleRef{set_park, "output:Out", 0}, HandleRef{stop_cycle, "input:In", 0});
+            link(ctrl, HandleRef{stop_cycle, "output:Out", 0}, HandleRef{w_up, "input:Stop", 0});
+            link(ctrl, HandleRef{stop_cycle, "output:Out", 0}, HandleRef{w_dn, "input:Stop", 0});
+            link(ctrl, HandleRef{stop_cycle, "output:Out", 0}, HandleRef{up_force, "input:Shutdown", 0});
+            link(ctrl, HandleRef{stop_cycle, "output:Out", 0}, HandleRef{slider, "input:Shutdown", 0});
+            link(ctrl, HandleRef{slider, "output:Out2", 0}, HandleRef{phys_plat, "input:Unphysicalize", 0});
+            link(ctrl, HandleRef{phys_plat, "output:Out2", 0}, HandleRef{phys_anc, "input:Unphysicalize", 0});
+            link(ctrl, HandleRef{phys_anc, "output:Out2", 0}, HandleRef{reset_pos, "input:In", 0});
+            link(ctrl, HandleRef{reset_pos, "output:Out", 0}, HandleRef{reset_ori, "input:In", 0});
+            link(ctrl, HandleRef{reset_ori, "output:Out", 0}, HandleRef{mode_sw, "input:In", 0});
+
+            HandleRef start_trigger{mode_sw, "output:Out 1", 0};
+            if (sector.has_value()) {
+                const std::string sec_arr(json_str(lifecycle, "sector_array").value_or("IngameParameter"));
+                const int64_t sec_row = json_int(lifecycle, "sector_row").value_or(0);
+                const int64_t sec_col = json_int(lifecycle, "sector_column").value_or(1);
+                HandleRef ingame_arr = by_name_op(ctrl, sec_arr, t_array);
+                int get_sec = add_node(ctrl, g_get_cell, "Read Active Sector", {
+                    {"Row Index", std::to_string(sec_row)},
+                    {"Column Index", std::to_string(sec_col)},
+                });
+                wire(ingame_arr, HandleRef{get_sec, "target", 0});
+                HandleRef sec_const = add_local(ctrl, t_int, "Target Sector", std::to_string(*sector));
+                HandleRef is_sec = add_op(
+                    ctrl, op_equal, t_bool, "Is Sector " + std::to_string(*sector),
+                    HandleRef{get_sec, "output_param:Cell Value", 0}, sec_const);
+                int sec_sw = add_node(ctrl, g_bin_switch, "Sector Match");
+                wire(is_sec, HandleRef{sec_sw, "input_param:Condition", 0});
+                link(ctrl, HandleRef{mode_sw, "output:Out 1", 0}, HandleRef{get_sec, "input:In", 0});
+                link(ctrl, HandleRef{get_sec, "output:Found", 0}, HandleRef{sec_sw, "input:In", 0});
+                start_trigger = HandleRef{sec_sw, "output:True", 0};
+            }
+
+            link(ctrl, start_trigger, HandleRef{phys_anc, "input:Physicalize", 0});
+            link(ctrl, HandleRef{phys_anc, "output:Out1", 0}, HandleRef{phys_plat, "input:Physicalize", 0});
+            link(ctrl, HandleRef{phys_plat, "output:Out1", 0}, HandleRef{slider, "input:Create", 0});
+            link(ctrl, HandleRef{slider, "output:Out1", 0}, HandleRef{start_cycle, "input:In", 0});
+            link(ctrl, HandleRef{slider, "output:Out1", 0}, HandleRef{w_up, "input:In", 0}, 1);
+            link(ctrl, HandleRef{slider, "output:Out1", 0}, HandleRef{w_dn, "input:In", 0}, 1);
+            continue;
         }
-        const uint32_t target_id = tit->second;
-        const std::string sname(json_str(spec, "script_name").value_or(target_name + " " + kind));
+
+        if (kind == "latch") {
+            const LatchSchedule sched = parse_latch_schedule(spec);
+            HandleRef graph = add_graph(dispatcher_id, sched.script_name);
+            set_script_activity(graph, kStartActivateReset);
+            HandleRef start = add_io(graph, "input", "Start", true);
+
+            auto obj_ref = [&](const std::string& name) -> std::string {
+                return "object:" + std::to_string(resolve_script_target(by_name, name, "latch"));
+            };
+            auto emit_event = [&](const std::string& label) -> int {
+                const std::string msg_name = sched.id + "_" + label;
+                int send = add_node(graph, g_send_msg, msg_name,
+                                    {{"Dest", "object:" + std::to_string(dispatcher_id)}});
+                set_val(HandleRef{send, "target", 0}, "object:" + std::to_string(dispatcher_id));
+                set_val(HandleRef{send, "input_param:Message", 0}, msg_name, true);
+                return send;
+            };
+            auto emit_collider = [&](const std::string& name) -> int {
+                auto mit = meshes_by_obj.find(name);
+                if (mit == meshes_by_obj.end()) {
+                    throw std::invalid_argument("collider mesh '" + name + "' not found in packed level");
+                }
+                int bb = add_node(graph, g_physicalize, "Lock " + name, {
+                    {"Fixed ?", "TRUE"},
+                    {"Friction", "0.8"},
+                    {"Elasticity", "0.0"},
+                    {"Mass", "150"},
+                    {"Start Frozen", "FALSE"},
+                    {"Enable Collision", "TRUE"},
+                    {"Automatic Calculate Mass Center", "TRUE"},
+                    {"Linear Speed Dampening", "0.1"},
+                    {"Rot Speed Dampening", "0.1"},
+                    {"Collision Surface", name + "_Surface"},
+                    {"Convex", "object:" + std::to_string(mit->second)},
+                });
+                set_val(HandleRef{bb, "target", 0}, obj_ref(name));
+                return bb;
+            };
+
+            int engaged = emit_event("Engaged");
+            HandleRef final_out{engaged, "output:Out", 0};
+            for (const auto& mv : sched.moves) {
+                if (mv.solid == "before") {
+                    int gate = emit_collider(mv.target);
+                    link(graph, start, HandleRef{gate, "input:Physicalize", 0});
+                    start = HandleRef{gate, "output:Out1", 0};
+                    link(graph, final_out, HandleRef{gate, "input:Unphysicalize", 0});
+                    final_out = HandleRef{gate, "output:Out2", 0};
+                }
+            }
+
+            int cell = add_node(graph, g_get_cell, "Read sector", {{"Row Index", "0"}, {"Column Index", "1"}});
+            wire(by_name_op(graph, "IngameParameter", t_array), HandleRef{cell, "target", 0});
+            int sw = add_node(graph, g_bin_switch, "Sector active");
+            HandleRef active = add_op(
+                graph, op_equal, t_bool, "Current",
+                HandleRef{cell, "output_param:Cell Value", 0},
+                add_local(graph, t_int, "Sector", std::to_string(sched.sector)));
+            wire(active, HandleRef{sw, "input_param:Condition", 0});
+            link(graph, start, HandleRef{cell, "input:In", 0}, 75);
+            link(graph, HandleRef{cell, "output:Found", 0}, HandleRef{sw, "input:In", 0});
+            link(graph, HandleRef{sw, "output:False", 0}, HandleRef{cell, "input:In", 0}, 10);
+
+            const std::size_t n_sens = sched.sensors.size();
+            const uint32_t full = (1u << n_sens) - 1u;
+            std::vector<uint32_t> masks;
+            if (sched.mode == "collect") {
+                for (uint32_t m = 0; m < full; ++m) masks.push_back(m);
+            } else {
+                for (std::size_t i = 0; i < n_sens; ++i) masks.push_back((1u << i) - 1u);
+            }
+
+            std::map<std::pair<uint32_t, std::size_t>, int> tests;
+            for (uint32_t mask : masks) {
+                std::vector<std::size_t> remaining;
+                for (std::size_t i = 0; i < n_sens; ++i) {
+                    if ((mask & (1u << i)) == 0) remaining.push_back(i);
+                }
+                const std::size_t limit_cnt = (sched.mode == "collect") ? remaining.size() : std::min<std::size_t>(1, remaining.size());
+                for (std::size_t ri = 0; ri < limit_cnt; ++ri) {
+                    const std::size_t i = remaining[ri];
+                    const auto& sensor = sched.sensors[i];
+                    int check = add_node(graph, g_proximity,
+                        "Sense " + std::to_string(mask) + ":" + std::to_string(i), {
+                            {"Object B", obj_ref(sensor.socket)},
+                            {"Distance", format_num_clean(sensor.radius)},
+                            {"Barycenter", "FALSE"},
+                        });
+                    if (sensor.body == "Ball_Wood" || sensor.body == "Ball_Paper" || sensor.body == "Ball_Stone") {
+                        HandleRef player = add_op(
+                            graph, op_convert, t_entity, "Player",
+                            add_local(graph, t_string, "Ball", sensor.body));
+                        wire(player, HandleRef{check, "input_param:Object A", 0});
+                    } else {
+                        set_val(HandleRef{check, "input_param:Object A", 0}, obj_ref(sensor.body));
+                    }
+                    tests[{mask, i}] = check;
+                }
+            }
+
+            auto first_in_mask = [&](uint32_t mask) -> int {
+                for (std::size_t i = 0; i < n_sens; ++i) {
+                    auto it = tests.find({mask, i});
+                    if (it != tests.end()) return it->second;
+                }
+                throw std::runtime_error("latch state machine missing sensor node");
+            };
+
+            link(graph, HandleRef{sw, "output:True", 0}, HandleRef{first_in_mask(0), "input:In", 0});
+            for (const auto& [key, check] : tests) {
+                const uint32_t mask = key.first;
+                const std::size_t i = key.second;
+                const uint32_t advanced = mask | (1u << i);
+                const int hit = (sched.mode == "any" || advanced == full) ? engaged : first_in_mask(advanced);
+                int miss = check;
+                if (sched.mode == "all") {
+                    miss = first_in_mask(0);
+                } else if (sched.mode == "any") {
+                    miss = (advanced != full) ? first_in_mask(advanced) : first_in_mask(0);
+                } else if (sched.mode == "collect") {
+                    int next_j = -1;
+                    for (std::size_t j = i + 1; j < n_sens; ++j) {
+                        auto it = tests.find({mask, j});
+                        if (it != tests.end()) { next_j = it->second; break; }
+                    }
+                    miss = (next_j >= 0) ? next_j : first_in_mask(mask);
+                }
+                for (const char* pin : {"Out Range", "Exit Range"}) {
+                    link(graph, HandleRef{check, std::string("output:") + pin, 0}, HandleRef{miss, "input:In", 0}, 1);
+                }
+                for (const char* pin : {"In Range", "Enter Range"}) {
+                    link(graph, HandleRef{check, std::string("output:") + pin, 0}, HandleRef{hit, "input:In", 0});
+                }
+            }
+
+            int timer = add_node(graph, g_lin_prog, "Move",
+                                 {{"Time", format_num_clean(sched.duration_ms)}, {"A", "0.0"}, {"B", "1.0"}});
+            set_bool_val(HandleRef{timer, "local_param:Time Based", 0}, true);
+            link(graph, final_out, HandleRef{timer, "input:In", 0});
+            HandleRef tick{timer, "output:Loop Out", 0};
+            final_out = HandleRef{timer, "output:Out", 0};
+
+            for (const auto& mv : sched.moves) {
+                const std::string end_str = format_vec3(mv.to);
+                int tween = add_node(graph, g_interp_vec, "Travel " + mv.target,
+                                     {{"A", format_vec3(mv.from)}, {"B", end_str}});
+                wire(HandleRef{timer, "output_param:Progression", 0}, HandleRef{tween, "input_param:Value", 0});
+                link(graph, tick, HandleRef{tween, "input:In", 0});
+                int pos = add_node(graph, g_set_pos, "Translate " + mv.target);
+                wire(HandleRef{tween, "output_param:C", 0}, HandleRef{pos, "input_param:Position", 0});
+                set_val(HandleRef{pos, "target", 0}, obj_ref(mv.target));
+                link(graph, HandleRef{tween, "output:Out", 0}, HandleRef{pos, "input:In", 0});
+                tick = HandleRef{pos, "output:Out", 0};
+
+                int seat = add_node(graph, g_set_pos, "Dock " + mv.target, {{"Position", end_str}});
+                set_val(HandleRef{seat, "target", 0}, obj_ref(mv.target));
+                link(graph, final_out, HandleRef{seat, "input:In", 0});
+                final_out = HandleRef{seat, "output:Out", 0};
+            }
+            link(graph, tick, HandleRef{timer, "input:Loop In", 0}, 1);
+
+            for (const auto& mv : sched.moves) {
+                if (mv.solid == "after") {
+                    int deck = emit_collider(mv.target);
+                    link(graph, final_out, HandleRef{deck, "input:Physicalize", 0});
+                    final_out = HandleRef{deck, "output:Out1", 0};
+                }
+            }
+            int locked = emit_event("Locked");
+            link(graph, final_out, HandleRef{locked, "input:In", 0});
+            continue;
+        }
+
+        const std::string target_name(json_str(spec, "target").value_or(""));
+        const uint32_t target_id = resolve_script_target(by_name, target_name, "target");
         const double init_delay = json_num(spec, "initial_delay_ms").value_or(0.0);
         const bool loop = json_bool(spec, "loop").value_or(true);
 
@@ -441,10 +1327,24 @@ void attach_scripts_file(
             Vec3d axis{0.0, 1.0, 0.0};
             if (yyjson_val* av = yyjson_obj_get(spec, "axis")) axis = parse_vec3(av, "axis");
             const double alen = v_len(axis);
-            if (alen < 1e-9) throw std::invalid_argument("rotate axis must be non-zero");
+            if (alen < 1e-6) throw std::invalid_argument("rotate axis must be non-zero");
             axis = {axis.x / alen, axis.y / alen, axis.z / alen};
-            const double angle_deg = json_num(spec, "angle_deg").value_or(360.0);
-            const double period_ms = json_num(spec, "period_ms").value_or(6000.0);
+            double angle_deg = 360.0;
+            double period_ms = 6000.0;
+            if (yyjson_val* dps_v = yyjson_obj_get(spec, "deg_per_sec"); dps_v && !yyjson_is_null(dps_v)) {
+                const double dps = yyjson_get_num(dps_v);
+                if (!std::isfinite(dps) || std::abs(dps) <= 1e-6) {
+                    throw std::invalid_argument("rotate deg_per_sec must be non-zero");
+                }
+                angle_deg = (dps > 0.0) ? 360.0 : -360.0;
+                period_ms = (360.0 / std::abs(dps)) * 1000.0;
+            } else {
+                angle_deg = json_num(spec, "angle_deg").value_or(360.0);
+                period_ms = json_num(spec, "period_ms").value_or(6000.0);
+            }
+            if (!std::isfinite(period_ms) || period_ms <= 0.0) {
+                throw std::invalid_argument("rotate period_ms must be positive");
+            }
             const double angle_rad = angle_deg * 3.14159265358979323846 / 180.0;
 
             HandleRef script = add_graph(dispatcher_id, sname);
@@ -481,19 +1381,8 @@ void attach_scripts_file(
             legs = build_bob_legs(spec);
         } else if (kind == "waypoints") {
             legs = build_waypoint_legs(spec);
-        } else if (kind == "physics_elevator") {
-            Vec3d p0{};
-            if (yyjson_val* pv = yyjson_obj_get(spec, "position")) p0 = parse_vec3(pv, "position");
-            const double rise = json_num(spec, "rise").value_or(10.0);
-            const double speed = json_num(spec, "speed").value_or(4.0);
-            const double travel_ms = std::max(500.0, (rise / std::max(0.5, speed)) * 1000.0);
-            const double bot_dwell = json_num(spec, "bottom_dwell_ms").value_or(2000.0);
-            const double top_dwell = json_num(spec, "top_dwell_ms").value_or(2500.0);
-            Vec3d p1{p0.x, p0.y + rise, p0.z};
-            legs.push_back({p0, p1, travel_ms, top_dwell});
-            legs.push_back({p1, p0, travel_ms, bot_dwell});
         } else {
-            continue;
+            throw std::invalid_argument("unknown script kind: " + kind);
         }
         if (legs.empty()) continue;
 
@@ -730,27 +1619,83 @@ void apply_script_graphs_file(
     };
     std::vector<CreatedOp> created_ops;
 
+    auto emit_bytes_op = [&](const HandleRef& pref, const std::string& raw_hex) {
+        yyjson_mut_val* op = yyjson_mut_obj(pdoc.get());
+        yyjson_mut_obj_add_str(pdoc.get(), op, "op", "set_parameter_bytes");
+        add_ref_fields(pdoc.get(), op, "parameter", pref);
+        yyjson_mut_obj_add_strcpy(pdoc.get(), op, "hex", raw_hex.c_str());
+        yyjson_mut_obj_add_bool(pdoc.get(), op, "resize", true);
+        append_op(op);
+    };
+
     auto emit_param_val = [&](const HandleRef& pref, yyjson_val* spec) {
         if (!spec || !yyjson_is_obj(spec)) return;
+        if (yyjson_val* bv = yyjson_obj_get(spec, "bool")) {
+            const bool flag = yyjson_is_bool(bv) ? yyjson_get_bool(bv)
+                            : yyjson_is_int(bv) ? (yyjson_get_sint(bv) != 0)
+                            : yyjson_is_uint(bv) ? (yyjson_get_uint(bv) != 0)
+                            : false;
+            emit_bytes_op(pref, pack_le_u32(flag ? 1u : 0u));
+            return;
+        }
+        if (yyjson_val* iv = yyjson_obj_get(spec, "int")) {
+            if (!yyjson_is_int(iv) && !yyjson_is_uint(iv)) {
+                throw std::invalid_argument("parameter 'int' expects an integer");
+            }
+            const int64_t ival = yyjson_is_int(iv) ? yyjson_get_sint(iv)
+                                                   : static_cast<int64_t>(yyjson_get_uint(iv));
+            emit_bytes_op(pref, pack_le_i32(static_cast<int32_t>(ival)));
+            return;
+        }
+        if (yyjson_val* fv = yyjson_obj_get(spec, "float")) {
+            if (!yyjson_is_num(fv)) throw std::invalid_argument("parameter 'float' expects a number");
+            emit_bytes_op(pref, pack_le_f32_one(yyjson_get_num(fv), "float"));
+            return;
+        }
+        for (const auto& [fk, fcnt] : std::array<std::pair<const char*, std::size_t>, 4>{
+                 {{"vec2", 2}, {"vec3", 3}, {"vec4", 4}, {"matrix", 16}}}) {
+            if (yyjson_val* seq = yyjson_obj_get(spec, fk)) {
+                emit_bytes_op(pref, pack_le_f32_seq(seq, fcnt, fk));
+                return;
+            }
+        }
+        if (yyjson_val* sv = yyjson_obj_get(spec, "string")) {
+            std::string s = yyjson_is_str(sv)
+                ? std::string(yyjson_get_str(sv), yyjson_get_len(sv))
+                : json_scalar_value_string(sv);
+            s.push_back('\0');
+            emit_bytes_op(pref, bytes_to_hex(reinterpret_cast<const uint8_t*>(s.data()), s.size()));
+            return;
+        }
+        if (yyjson_val* hv = yyjson_obj_get(spec, "hex")) {
+            if (yyjson_is_str(hv)) {
+                std::string raw_hex = trim_ws({yyjson_get_str(hv), yyjson_get_len(hv)});
+                if (!raw_hex.empty()) emit_bytes_op(pref, raw_hex);
+            }
+            return;
+        }
         if (yyjson_val* g = yyjson_obj_get(spec, "graph_ref"); g && yyjson_is_str(g)) {
             const std::string key(yyjson_get_str(g), yyjson_get_len(g));
             auto it = sym_handles.find(key);
             if (it == sym_handles.end()) throw std::runtime_error("unknown graph_ref: " + key);
             yyjson_mut_val* op = yyjson_mut_obj(pdoc.get());
-            yyjson_mut_obj_add_str(pdoc.get(), op, "op", "set_parameter_value");
+            yyjson_mut_obj_add_str(pdoc.get(), op, "op", "set_parameter_object");
             add_ref_fields(pdoc.get(), op, "parameter", pref);
             add_ref_fields(pdoc.get(), op, "object", it->second);
             append_op(op);
             return;
         }
         if (yyjson_val* obj_v = yyjson_obj_get(spec, "object")) {
-            const uint32_t oid = yyjson_is_null(obj_v) ? 0u : anchors.resolve(obj_v);
-            yyjson_mut_val* op = yyjson_mut_obj(pdoc.get());
-            yyjson_mut_obj_add_str(pdoc.get(), op, "op", "set_parameter_value");
-            add_ref_fields(pdoc.get(), op, "parameter", pref);
-            std::string v = "object:" + std::to_string(oid);
-            yyjson_mut_obj_add_strcpy(pdoc.get(), op, "value", v.c_str());
-            append_op(op);
+            if (!yyjson_is_null(obj_v)) {
+                const uint32_t oid = anchors.resolve(obj_v);
+                if (oid != 0) {
+                    yyjson_mut_val* op = yyjson_mut_obj(pdoc.get());
+                    yyjson_mut_obj_add_str(pdoc.get(), op, "op", "set_parameter_object");
+                    add_ref_fields(pdoc.get(), op, "parameter", pref);
+                    yyjson_mut_obj_add_uint(pdoc.get(), op, "object_id", oid);
+                    append_op(op);
+                }
+            }
             return;
         }
         if (yyjson_val* msg = yyjson_obj_get(spec, "message"); msg && yyjson_is_str(msg)) {
@@ -780,6 +1725,10 @@ void apply_script_graphs_file(
             std::size_t i = 0, m = 0;
             yyjson_val* item = nullptr;
             yyjson_arr_foreach(oa, i, m, item) {
+                if (yyjson_is_obj(item) && yyjson_obj_get(item, "graph_ref")) {
+                    throw std::invalid_argument(
+                        "object_array element with internal graph_ref cannot be encoded as a static numeric object ID");
+                }
                 if (i > 0) oss << ",";
                 oss << (yyjson_is_null(item) ? 0u : anchors.resolve(item));
             }
@@ -800,12 +1749,7 @@ void apply_script_graphs_file(
             return;
         }
         if (auto bh = json_str(spec, "buffer_hex"); bh && !bh->empty()) {
-            yyjson_mut_val* op = yyjson_mut_obj(pdoc.get());
-            yyjson_mut_obj_add_str(pdoc.get(), op, "op", "set_parameter_value");
-            add_ref_fields(pdoc.get(), op, "parameter", pref);
-            std::string v = "hex:" + std::string(*bh);
-            yyjson_mut_obj_add_strcpy(pdoc.get(), op, "value", v.c_str());
-            append_op(op);
+            emit_bytes_op(pref, trim_ws(*bh));
             return;
         }
         if (yyjson_val* val = yyjson_obj_get(spec, "value")) {

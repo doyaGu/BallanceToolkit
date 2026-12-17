@@ -1,9 +1,15 @@
 #include "btk/route/falls.hpp"
 
+#include "btk/core/embedded_assets.hpp"
+#include "btk/core/gltf.hpp"
+#include "btk/core/json_util.hpp"
+
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
 #include <limits>
 #include <map>
+#include <regex>
 #include <set>
 #include <stdexcept>
 #include <tuple>
@@ -11,6 +17,68 @@
 namespace btk::route {
 
 namespace {
+
+bool is_decorative_tower_name(std::string_view name) {
+    static const std::regex kDecorativeRe(R"((?:^|_)(?:Tower|Floor_Columns_Top)(?:_?\d+)?$)");
+    return std::regex_search(name.begin(), name.end(), kDecorativeRe);
+}
+
+void rasterize_triangle_cells(
+    const btk::core::Triangle& tri,
+    double tile_size,
+    std::map<std::pair<int, int>, double>& lows) {
+    constexpr double kBallPad = 4.0;
+    const double x0 = std::min({tri.points[0].x, tri.points[1].x, tri.points[2].x}) - kBallPad;
+    const double x1 = std::max({tri.points[0].x, tri.points[1].x, tri.points[2].x}) + kBallPad;
+    const double z0 = std::min({tri.points[0].z, tri.points[1].z, tri.points[2].z}) - kBallPad;
+    const double z1 = std::max({tri.points[0].z, tri.points[1].z, tri.points[2].z}) + kBallPad;
+    const double low = std::min({tri.points[0].y, tri.points[1].y, tri.points[2].y});
+
+    const int ix0 = static_cast<int>(std::floor(x0 / tile_size));
+    const int ix1 = static_cast<int>(std::floor(x1 / tile_size));
+    const int iz0 = static_cast<int>(std::floor(z0 / tile_size));
+    const int iz1 = static_cast<int>(std::floor(z1 / tile_size));
+    const int64_t nx = static_cast<int64_t>(ix1) - ix0 + 1;
+    const int64_t nz = static_cast<int64_t>(iz1) - iz0 + 1;
+    if (nx <= 0 || nz <= 0 || nx > 200000 || nz > 200000 || nx * nz > 200000) {
+        throw std::invalid_argument("death-zone footprint exceeds 200000 cells");
+    }
+    for (int i = ix0; i <= ix1; ++i) {
+        for (int j = iz0; j <= iz1; ++j) {
+            const std::pair<int, int> key{i, j};
+            auto it = lows.find(key);
+            if (it == lows.end()) {
+                if (lows.size() >= 200000) {
+                    throw std::invalid_argument("death-zone footprint exceeds 200000 cells");
+                }
+                lows.emplace(key, low);
+            } else if (low < it->second) {
+                it->second = low;
+            }
+        }
+    }
+}
+
+std::array<double, 6> balloon_departure_bounds() {
+    std::array<double, 6> bounds{-22.0, 150.0, -5.0, 22.0, -20.0, 20.0};
+    if (auto txt = btk::core::load_asset_text("data/resource_catalog.json"); txt.has_value()) {
+        try {
+            auto doc = btk::core::JsonDoc::parse(*txt);
+            yyjson_val* res = yyjson_obj_get(doc.root(), "resources");
+            yyjson_val* bal = res ? yyjson_obj_get(res, "Balloon") : nullptr;
+            yyjson_val* rt = bal ? yyjson_obj_get(bal, "runtime") : nullptr;
+            yyjson_val* dep = rt ? yyjson_obj_get(rt, "departure") : nullptr;
+            yyjson_val* bv = dep ? yyjson_obj_get(dep, "bounds") : nullptr;
+            if (bv && yyjson_is_arr(bv) && yyjson_arr_size(bv) >= 6) {
+                for (std::size_t i = 0; i < 6; ++i) {
+                    bounds[i] = yyjson_get_num(yyjson_arr_get(bv, i));
+                }
+            }
+        } catch (...) {
+        }
+    }
+    return bounds;
+}
 
 std::vector<Box6> merge_tiles(
     const std::map<std::pair<int, int>, double>& tops,
@@ -176,6 +244,138 @@ std::vector<Box6> compute_fall_boxes(
     }
     boxes.push_back({x0 - margin, x1 + margin, low - depth, low, z0 - margin, z1 + margin});
     return boxes;
+}
+
+std::vector<btk::core::Triangle> transform_triangles(
+    const std::vector<btk::core::Triangle>& tris,
+    btk::core::Vec3d position,
+    double turn_deg) {
+    if (std::abs(turn_deg) <= 1e-12 &&
+        position.x == 0.0 && position.y == 0.0 && position.z == 0.0) {
+        return tris;
+    }
+    std::vector<btk::core::Triangle> out;
+    out.reserve(tris.size());
+    for (const auto& t : tris) {
+        btk::core::Triangle wt = t;
+        for (std::size_t i = 0; i < 3; ++i) {
+            wt.points[i] = btk::core::transform_point_vt(t.points[i], 1.0, turn_deg, position);
+            if (wt.normals.has_value()) {
+                (*wt.normals)[i] = btk::core::transform_dir_vt((*t.normals)[i], turn_deg);
+            }
+        }
+        out.push_back(std::move(wt));
+    }
+    return out;
+}
+
+std::vector<btk::core::Vec3d> surface_cells(
+    const std::vector<btk::core::Triangle>& tris,
+    double tile_size) {
+    if (tile_size <= 0.0) {
+        throw std::invalid_argument("surface_cells tile_size must be > 0");
+    }
+    std::map<std::pair<int, int>, double> lows;
+    for (const auto& tri : tris) {
+        rasterize_triangle_cells(tri, tile_size, lows);
+    }
+    std::vector<btk::core::Vec3d> cells;
+    cells.reserve(lows.size());
+    for (const auto& [ij, y] : lows) {
+        cells.push_back({(ij.first + 0.5) * tile_size, y, (ij.second + 0.5) * tile_size});
+    }
+    return cells;
+}
+
+std::vector<btk::core::Vec3d> surface_cells(
+    const std::vector<FallSurfaceObject>& objects,
+    double tile_size) {
+    if (tile_size <= 0.0) {
+        throw std::invalid_argument("surface_cells tile_size must be > 0");
+    }
+    std::map<std::pair<int, int>, double> lows;
+    for (const auto& obj : objects) {
+        bool is_phys = false;
+        for (const auto& g : obj.groups) {
+            if (g == "Phys_Floors" || g == "Phys_FloorRails" || g == "Phys_FloorStopper") {
+                is_phys = true;
+                break;
+            }
+        }
+        if (!is_phys) continue;
+        if (!obj.name.empty() && is_decorative_tower_name(obj.name)) continue;
+        for (const auto& tri : obj.triangles) {
+            rasterize_triangle_cells(tri, tile_size, lows);
+        }
+    }
+    std::vector<btk::core::Vec3d> cells;
+    cells.reserve(lows.size());
+    for (const auto& [ij, y] : lows) {
+        cells.push_back({(ij.first + 0.5) * tile_size, y, (ij.second + 0.5) * tile_size});
+    }
+    return cells;
+}
+
+std::vector<Box6> compute_fall_boxes_from_triangles(
+    const std::vector<btk::core::Triangle>& tris,
+    double tile_size,
+    double clearance,
+    double depth,
+    double quantum,
+    double margin) {
+    auto cells = surface_cells(tris, tile_size);
+    if (!cells.empty()) {
+        return compute_fall_boxes(cells, tile_size, clearance, depth, quantum, margin);
+    }
+    std::vector<btk::core::Vec3d> raw_pts;
+    raw_pts.reserve(tris.size() * 3);
+    for (const auto& t : tris) {
+        for (const auto& p : t.points) raw_pts.push_back(p);
+    }
+    return compute_fall_boxes(raw_pts, tile_size, clearance, depth, quantum, margin);
+}
+
+std::vector<Box6> ball_keepout_boxes(
+    btk::core::Vec3d balloon_pos,
+    btk::core::Heading2 balloon_heading) {
+    const auto bounds = balloon_departure_bounds();
+    const double back = bounds[0];
+    const double forward = bounds[1];
+    const double low = bounds[2];
+    const double high = bounds[3];
+    const double left = bounds[4];
+    const double right = bounds[5];
+
+    const double along_min = std::max(back, -12.0);
+    const double along_max = forward;
+    const double side_min = std::max(left, -12.0);
+    const double side_max = std::min(right, 12.0);
+    const bool cardinal = std::abs(balloon_heading.x) < 1e-6 || std::abs(balloon_heading.y) < 1e-6;
+    const double step = cardinal ? (along_max - along_min) : 25.0;
+
+    std::vector<Box6> result;
+    double a = along_min;
+    while (a < along_max - 1e-6) {
+        const double b = std::min(a + step, along_max);
+        double x0 = std::numeric_limits<double>::infinity();
+        double x1 = -std::numeric_limits<double>::infinity();
+        double z0 = std::numeric_limits<double>::infinity();
+        double z1 = -std::numeric_limits<double>::infinity();
+        for (double along : {a, b}) {
+            for (double side : {side_min, side_max}) {
+                // Virtools LH Y-up: right(d) = (d.y, -d.x)
+                const double wx = balloon_pos.x + balloon_heading.x * along + balloon_heading.y * side;
+                const double wz = balloon_pos.z + balloon_heading.y * along - balloon_heading.x * side;
+                x0 = std::min(x0, wx);
+                x1 = std::max(x1, wx);
+                z0 = std::min(z0, wz);
+                z1 = std::max(z1, wz);
+            }
+        }
+        result.push_back({x0, x1, balloon_pos.y + low, balloon_pos.y + high, z0, z1});
+        a = b;
+    }
+    return result;
 }
 
 void write_box_obj(const std::filesystem::path& path, const Box6& b) {

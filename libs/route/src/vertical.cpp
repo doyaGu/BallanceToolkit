@@ -1,11 +1,26 @@
 #include "layout_internal.hpp"
 
 #include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <stdexcept>
 #include <string>
 
 namespace btk::route::detail {
+
+namespace {
+
+double validate_grid_dim(double val, const char* name, double minimum = btk::kit::kFloorCell) {
+    if (val < minimum - 1e-6) {
+        throw std::invalid_argument(std::string(name) + " must be >= " + std::to_string(minimum));
+    }
+    if (std::abs(val / btk::kit::kFloorCell - std::round(val / btk::kit::kFloorCell)) > 1e-6) {
+        throw std::invalid_argument(std::string(name) + " must be a multiple of 2.5");
+    }
+    return val;
+}
+
+} // namespace
 
 std::optional<RampSpec> lay_vertical(
     RouteLayout& layout,
@@ -15,6 +30,7 @@ std::optional<RampSpec> lay_vertical(
     yyjson_val* piece,
     TrackCursor& tr,
     yyjson_val* defs) {
+    layout.has_vertical_pieces = true;
     if (kind == "helix") {
         yyjson_val* hv = yyjson_obj_get(piece, "helix");
         if (!hv || !yyjson_is_obj(hv)) {
@@ -34,7 +50,13 @@ std::optional<RampSpec> lay_vertical(
         const double pitch = pitch_v.has_value() ? *pitch_v : (*rise_v / turns);
         const double total_rise = rise_v.has_value() ? *rise_v : (*pitch_v * turns);
         const std::string dir(btk::core::json_str(hv, "direction").value_or("right"));
+        if (dir != "left" && dir != "right") {
+            throw std::invalid_argument("helix.direction must be 'left' or 'right'");
+        }
         const std::string surface(btk::core::json_str(hv, "surface").value_or("floor"));
+        if (surface != "floor" && surface != "rail") {
+            throw std::invalid_argument("helix.surface must be 'floor' or 'rail'");
+        }
         const double width = btk::core::json_num(hv, "width").value_or(btk::kit::kFloorNarrow);
         const std::string section(btk::core::json_str(hv, "section").value_or("v"));
         const double depth = btk::core::json_num(hv, "depth").value_or(btk::kit::kFloorWall);
@@ -59,6 +81,8 @@ std::optional<RampSpec> lay_vertical(
             }
         }
 
+        const double start_x = tr.x, start_z = tr.z, start_h = tr.h;
+        const auto start_d = tr.d;
         const double angle = turns * 360.0 * (dir == "right" ? 1.0 : -1.0);
         btk::core::JsonMutDoc jdoc;
         yyjson_mut_val* spec = yyjson_mut_obj(jdoc.get());
@@ -87,6 +111,16 @@ std::optional<RampSpec> lay_vertical(
             auto pdoc = btk::core::JsonDoc::parse(jdoc.dump(false));
             lay_rail_path_spec(layout, sec_idx, sec, pdoc.root(), yyjson_obj_get(piece, "elements"), tr);
         }
+        const double sign = (dir == "right") ? 1.0 : -1.0;
+        const auto rv = btk::core::right_of(start_d);
+        const double cx = start_x + sign * radius * rv.x;
+        const double cz = start_z + sign * radius * rv.y;
+        const double pad = radius + (surface == "floor" ? width * 0.5 : gauge * 0.5) + kBallRadius;
+        layout.vertical_corridors.push_back(Box6{
+            cx - pad, cx + pad,
+            std::min(start_h, tr.h) - 1.0,
+            std::max(start_h, tr.h) + btk::kit::kFloorRise + 2.0 * kBallRadius + 2.0,
+            cz - pad, cz + pad});
         return std::nullopt;
     }
 
@@ -117,9 +151,8 @@ std::optional<RampSpec> lay_vertical(
         } else {
             throw std::invalid_argument("fan_shaft value must be a rise number or object");
         }
-        if (along < 10.0 - 1e-6 || across < 10.0 - 1e-6) {
-            throw std::invalid_argument("fan_shaft area must be at least [10, 10]");
-        }
+        validate_grid_dim(along, "fan_shaft.area[0]", 10.0);
+        validate_grid_dim(across, "fan_shaft.area[1]", 10.0);
         if (exit_rise < 0.0 || exit_rise > kFanReach + 1e-6) {
             throw std::invalid_argument("fan_shaft rise must be in [0, 16]");
         }
@@ -174,25 +207,87 @@ std::optional<RampSpec> lay_vertical(
         sides["left"] = {at_local(mid.first, mid.second, btk::core::left_of(d0), across * 0.5), btk::core::left_of(d0)};
         sides["right"] = {at_local(mid.first, mid.second, btk::core::right_of(d0), across * 0.5), btk::core::right_of(d0)};
 
+        const std::string exit_side(btk::core::json_str(piece, "exit").value_or("straight"));
+        auto sit = sides.find(exit_side);
+        if (sit == sides.end()) throw std::invalid_argument("unknown fan_shaft exit: " + exit_side);
+
+        std::map<std::string, std::vector<double>> side_heights;
+        side_heights[exit_side].push_back(exit_rise);
+        double max_rise = exit_rise;
+        const double min_outlet_sep = btk::kit::kFloorWall + kClashHeadroom; // 9.5u
+
+        yyjson_val* branches = yyjson_obj_get(piece, "branches");
+        if (branches && yyjson_is_arr(branches)) {
+            std::size_t bi = 0, bm = 0;
+            yyjson_val* br = nullptr;
+            yyjson_arr_foreach(branches, bi, bm, br) {
+                if (!yyjson_is_obj(br)) continue;
+                const std::string bside(btk::core::json_str(br, "side").value_or(""));
+                if (!sides.contains(bside)) {
+                    throw std::invalid_argument("fan_shaft branch side must be straight, left or right");
+                }
+                const auto br_rise_v = btk::core::json_num(br, "rise");
+                if (!br_rise_v.has_value() && (exit_rise > 0.0 || bside == exit_side)) {
+                    throw std::invalid_argument("fan_shaft branch must specify explicit 'rise' in [0, 16]");
+                }
+                const double br_rise = br_rise_v.value_or(0.0);
+                if (br_rise < 0.0 || br_rise > kFanReach + 1e-6) {
+                    throw std::invalid_argument("fan_shaft branch rise must be in [0, 16]");
+                }
+                for (double existing_h : side_heights[bside]) {
+                    if (std::abs(br_rise - existing_h) < min_outlet_sep - 1e-6) {
+                        throw std::invalid_argument(
+                            "fan_shaft same-side outlets closer than required 9.5u vertical clearance");
+                    }
+                }
+                side_heights[bside].push_back(br_rise);
+                max_rise = std::max(max_rise, br_rise);
+                if (br_rise > 0.0) {
+                    if (auto req_ball = btk::core::json_str(br, "ball_kind"); req_ball.has_value()) {
+                        std::string lower;
+                        for (char c : *req_ball) lower.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(c))));
+                        if (lower != "paper") {
+                            throw std::invalid_argument("fan_shaft upward branch requires Paper ball");
+                        }
+                    }
+                }
+            }
+        }
+        if (max_rise <= 1e-6) {
+            throw std::invalid_argument("fan_shaft requires at least one outlet (main or branch) with rise > 0");
+        }
+        if (exit_rise > 0.0 && layout.last_ball != "Paper") {
+            layout.warnings.push_back(
+                "only a paper ball rides a fan_shaft's wind; the ball reaches it as " + layout.last_ball);
+        }
+
         if (auto nm = btk::core::json_str(piece, "name"); nm.has_value() && !nm->empty()) {
             layout.named[std::string(*nm)] = NamedLocation{
                 std::string(*nm), sec_idx, {mid.first, h0, mid.second}, d0, across, {}};
         }
 
-        if (yyjson_val* branches = yyjson_obj_get(piece, "branches"); branches && yyjson_is_arr(branches)) {
+        if (branches && yyjson_is_arr(branches)) {
             lay_branches(layout, sec_idx, sec, branches, sides, h0, defs);
         }
 
-        const std::string exit_side(btk::core::json_str(piece, "exit").value_or("straight"));
-        auto sit = sides.find(exit_side);
-        if (sit == sides.end()) throw std::invalid_argument("unknown fan_shaft exit: " + exit_side);
+        layout.vertical_corridors.push_back(Box6{
+            std::min(r[0], r[2]) - kBallRadius,
+            std::max(r[0], r[2]) + kBallRadius,
+            h0 - 1.0,
+            h0 + max_rise + btk::kit::kFloorRise + 2.0 * kBallRadius + 2.0,
+            std::min(r[1], r[3]) - kBallRadius,
+            std::max(r[1], r[3]) + kBallRadius});
+
         tr.x = sit->second.first.first;
         tr.z = sit->second.first.second;
         tr.d = sit->second.second;
         if (exit_rise > 0.0) {
+            record_point(layout, fx, h0, fz, h0 + exit_rise + btk::kit::kFloorRise + 1.0);
             tr.h = h0 + exit_rise;
             sec.add_grid(tr.x, tr.z);
             tr.grid_idx = sec.grids.size() - 1;
+        } else {
+            record_point(layout, mid.first, h0, mid.second);
         }
         tr.width = btk::kit::kFloorNarrow;
         tr.floor = FloorKind::Area;
@@ -206,23 +301,44 @@ std::optional<RampSpec> lay_vertical(
             throw std::invalid_argument("switchback value must be an object");
         }
         const int legs = static_cast<int>(btk::core::json_int(sv, "legs").value_or(2));
-        const double leg_len = btk::core::json_num(sv, "leg_length").value_or(25.0);
+        const double leg_len = validate_grid_dim(
+            btk::core::json_num(sv, "leg_length").value_or(25.0), "switchback.leg_length", 10.0);
         const double leg_rise = btk::core::json_num(sv, "leg_rise").value_or(0.0);
         const std::string turn(btk::core::json_str(sv, "turn").value_or("right"));
-        const double gap = btk::core::json_num(sv, "gap").value_or(5.0);
+        if (turn != "left" && turn != "right") {
+            throw std::invalid_argument("switchback.turn must be 'left' or 'right'");
+        }
+        const double gap = validate_grid_dim(
+            btk::core::json_num(sv, "gap").value_or(5.0), "switchback.gap", 0.0);
         const std::string width_s(btk::core::json_str(sv, "width").value_or("narrow"));
+        if (width_s != "narrow" && width_s != "wide") {
+            throw std::invalid_argument("switchback.width must be 'narrow' or 'wide'");
+        }
         const bool railings = btk::core::json_bool(sv, "railings").value_or(false);
         const bool validate = btk::core::json_bool(sv, "validate_clearance").value_or(true);
 
         if (legs < 2 || legs > 8) throw std::invalid_argument("switchback legs must be in 2..8");
-        if (leg_len < 10.0 - 1e-6) throw std::invalid_argument("switchback leg_length must be >= 10");
         if (std::abs(leg_rise) < 1e-6) throw std::invalid_argument("switchback leg_rise must be non-zero");
         if (legs >= 3 && validate && 2.0 * std::abs(leg_rise) < (btk::kit::kFloorWall + btk::kit::kFloorRise + kClashHeadroom) - 1e-6) {
             throw std::invalid_argument("switchback 3+ legs require 2*|leg_rise| >= 10.2");
         }
         const double w = (width_s == "wide") ? kFloorWide : btk::kit::kFloorNarrow;
+        if (std::abs(tr.width - w) > 1e-6) {
+            throw std::invalid_argument("switchback width must match incoming track width");
+        }
         const bool narrow = (std::abs(w - btk::kit::kFloorNarrow) < 1e-6);
         const double h0 = tr.h;
+        double min_x = tr.x, max_x = tr.x;
+        double min_z = tr.z, max_z = tr.z;
+        double min_y = tr.h, max_y = tr.h;
+        auto track_pt = [&]() {
+            min_x = std::min(min_x, tr.x);
+            max_x = std::max(max_x, tr.x);
+            min_z = std::min(min_z, tr.z);
+            max_z = std::max(max_z, tr.z);
+            min_y = std::min(min_y, tr.h);
+            max_y = std::max(max_y, tr.h);
+        };
 
         auto make_road_piece = [&](double len, double drop_val) {
             btk::core::JsonMutDoc j;
@@ -251,18 +367,27 @@ std::optional<RampSpec> lay_vertical(
             }
             auto rd = make_road_piece(leg_len, -leg_rise);
             lay_road(layout, sec_idx, sec, rd.root(), tr);
+            track_pt();
             if (k + 1 < legs) {
                 auto t1 = make_turn_piece();
                 lay_turn(layout, sec_idx, sec, t1.root(), tr);
+                track_pt();
                 if (gap > 1e-6) {
                     auto gp = make_road_piece(gap, 0.0);
                     lay_road(layout, sec_idx, sec, gp.root(), tr);
+                    track_pt();
                 }
                 auto t2 = make_turn_piece();
                 lay_turn(layout, sec_idx, sec, t2.root(), tr);
+                track_pt();
                 open_grid_edge(sec.grids[tr.grid_idx], tr.x, tr.z, tr.d, w);
             }
         }
+        const double pad = w * 0.5 + kBallRadius;
+        layout.vertical_corridors.push_back(Box6{
+            min_x - pad, max_x + pad,
+            min_y - 1.0, max_y + btk::kit::kFloorRise + 2.0 * kBallRadius + 2.0,
+            min_z - pad, max_z + pad});
         return RampSpec{h0, tr.h, leg_len};
     }
 
@@ -275,23 +400,35 @@ std::optional<RampSpec> lay_vertical(
             throw std::invalid_argument("drop_shaft value must be an object");
         }
         const double drop = btk::core::json_num(dv, "drop").value_or(0.0);
-        const double lip = btk::core::json_num(dv, "lip").value_or(5.0);
+        const double lip = validate_grid_dim(
+            btk::core::json_num(dv, "lip").value_or(
+                btk::core::json_num(dv, "lip_length").value_or(5.0)),
+            "drop_shaft.lip", 2.5);
         const double gap = btk::core::json_num(dv, "gap").value_or(0.0);
+        if (gap < -1e-6) throw std::invalid_argument("drop_shaft gap must be >= 0");
         double land_a = 15.0, land_c = 15.0;
         if (yyjson_val* lv = yyjson_obj_get(dv, "landing"); lv && yyjson_is_arr(lv) && yyjson_arr_size(lv) >= 2) {
             land_a = yyjson_get_num(yyjson_arr_get(lv, 0));
             land_c = yyjson_get_num(yyjson_arr_get(lv, 1));
         }
+        validate_grid_dim(land_a, "drop_shaft.landing[0]", 10.0);
+        validate_grid_dim(land_c, "drop_shaft.landing[1]", 10.0);
+        const double landing_radius = btk::core::json_num(dv, "landing_radius").value_or(4.5);
+        if (landing_radius < 1.0 - 1e-6 || landing_radius > std::min(land_a, land_c) * 0.5 + 1e-6) {
+            throw std::invalid_argument("drop_shaft.landing_radius must fit inside landing area");
+        }
         const std::string shaft_walls(btk::core::json_str(dv, "shaft_walls").value_or("none"));
+        if (shaft_walls != "none" && shaft_walls != "sides") {
+            throw std::invalid_argument("drop_shaft.shaft_walls must be 'none' or 'sides'");
+        }
         if (drop < 3.0 - 1e-6 || drop > 60.0 + 1e-6) {
             throw std::invalid_argument("drop_shaft drop must be in [3, 60]");
         }
-        if (lip < 2.5 - 1e-6) throw std::invalid_argument("drop_shaft lip must be >= 2.5");
-        if (land_a < 10.0 - 1e-6 || land_c < 10.0 - 1e-6) {
-            throw std::invalid_argument("drop_shaft landing must be >= [10, 10]");
-        }
 
-        const bool narrow = (std::abs(tr.width - btk::kit::kFloorNarrow) < 1e-6);
+        const double entry_h = tr.h;
+        const auto entry_d = tr.d;
+        const double entry_w = tr.width;
+        const bool narrow = (std::abs(entry_w - btk::kit::kFloorNarrow) < 1e-6);
         {
             btk::core::JsonMutDoc j;
             yyjson_mut_val* o = yyjson_mut_obj(j.get());
@@ -302,15 +439,19 @@ std::optional<RampSpec> lay_vertical(
             auto lip_doc = btk::core::JsonDoc::parse(j.dump(false));
             lay_road(layout, sec_idx, sec, lip_doc.root(), tr);
         }
-        open_grid_edge(sec.grids[tr.grid_idx], tr.x, tr.z, tr.d, tr.width);
+        const double lip_x = tr.x, lip_z = tr.z;
+        open_grid_edge(sec.grids[tr.grid_idx], tr.x, tr.z, tr.d, entry_w);
 
         // Jump across gap & drop
         const auto [lx, lz] = at_local(tr.x, tr.z, tr.d, gap);
-        const double lh = tr.h - drop;
+        const double lh = entry_h - drop;
         tr.x = lx; tr.z = lz; tr.h = lh;
         sec.add_grid(lx, lz);
         tr.grid_idx = sec.grids.size() - 1;
         tr.floor = FloorKind::Area;
+
+        const auto [dtx, dtz] = at_local(lx, lz, entry_d, land_a * 0.65);
+        record_point(layout, dtx, lh, dtz);
 
         btk::core::JsonMutDoc ja;
         yyjson_mut_val* ao = yyjson_mut_obj(ja.get());
@@ -329,7 +470,18 @@ std::optional<RampSpec> lay_vertical(
             yyjson_mut_obj_add_val(ja.get(), ao, "branches", yyjson_val_mut_copy(ja.get(), br));
         }
         auto adoc = btk::core::JsonDoc::parse(ja.dump(false));
-        return lay_area(layout, sec_idx, sec, adoc.root(), tr, defs);
+        auto res_spec = lay_area(layout, sec_idx, sec, adoc.root(), tr, defs);
+
+        const auto [land_cx, land_cz] = at_local(lx, lz, entry_d, land_a * 0.5);
+        const double pad = std::max(entry_w * 0.5, landing_radius) + 4.0;
+        layout.vertical_corridors.push_back(Box6{
+            std::min(lip_x, land_cx) - pad,
+            std::max(lip_x, land_cx) + pad,
+            lh - 1.0,
+            entry_h + btk::kit::kFloorRise + 2.0 * kBallRadius + 1.5,
+            std::min(lip_z, land_cz) - pad,
+            std::max(lip_z, land_cz) + pad});
+        return res_spec;
     }
 
     throw std::invalid_argument("unknown vertical piece kind: " + std::string(kind));

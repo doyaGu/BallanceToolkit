@@ -1,6 +1,9 @@
 add_executable(btk_tests
     test_phase0_foundation.cpp
     test_phase1_core_game.cpp
+    test_phase1_core_kit.cpp
+    test_phase1_route_geom.cpp
+    test_phase1_layout.cpp
     test_phase2_runtime_extract.cpp
     test_phase3_autoplay_core.cpp
     test_phase4_autoplay_solver.cpp

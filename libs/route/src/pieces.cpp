@@ -1001,19 +1001,31 @@ std::optional<RampSpec> lay_log(
     double total_len = raw_len;
     auto end = at_local(start.first, start.second, d1, raw_len);
     if (climb) {
+        if (layout.last_ball != "Paper") {
+            layout.warnings.push_back(
+                "only a paper ball rides the climbing logs' fans; the ball reaches them as " + layout.last_ball);
+        }
         const auto c0 = end;
         const double top0 = top;
         layout.module_floors.push_back(PlacedModuleFloor{
             "LogClimb", sec_idx, {c0.first, top0, c0.second}, btk::core::turn_of(btk::core::left_of(d1))});
-        for (auto [along, up] : std::vector<std::pair<double, double>>{
-                 {77.66, -0.845}, {127.70, 10.261}, {177.69, 20.265}, {272.30, 19.219}}) {
-            const auto [fx, fz] = at_local(c0.first, c0.second, d1, along);
-            layout.elements.push_back(PlacedElement{"P_Modul_18", sec_idx, {fx, top0 + up, fz}, 0.0});
+        struct ClimbFan { double along; double up; double above; };
+        for (const auto& cf : std::vector<ClimbFan>{
+                 {77.66, -0.845, 11.0}, {127.70, 10.261, 21.0}, {177.69, 20.265, 31.0}}) {
+            const auto [fx, fz] = at_local(c0.first, c0.second, d1, cf.along);
+            layout.elements.push_back(PlacedElement{"P_Modul_18", sec_idx, {fx, top0 + cf.up, fz}, 0.0});
+            record_point(layout, fx, top0, fz, top0 + cf.above + 2.0);
         }
         const auto [tx, tz] = at_local(c0.first, c0.second, d1, 158.6);
         layout.elements.push_back(PlacedElement{"P_Trafo_Wood", sec_idx, {tx, top0 + 31.057, tz}, btk::core::turn_of(d1)});
         layout.last_ball = "Wood";
         layout.trafos.insert("Wood");
+        record_point(layout, tx, top0, tz);
+
+        const auto [hx, hz] = at_local(c0.first, c0.second, d1, 272.30);
+        layout.elements.push_back(PlacedElement{"P_Modul_18", sec_idx, {hx, top0 + 19.219, hz}, 0.0});
+        record_point(layout, hx, top0, hz, std::nullopt, 30);
+
         end = at_local(end.first, end.second, d1, 333.3);
         top += 20.0;
         total_len += 333.3;
@@ -1021,7 +1033,8 @@ std::optional<RampSpec> lay_log(
 
     tr.x = end.first; tr.z = end.second; tr.d = d1; tr.h = top;
     tr.floor = FloorKind::Log;
-    record_point(layout, tr.x, tr.h, tr.z);
+    const auto [px, pz] = at_local(end.first, end.second, d1, -25.0);
+    record_point(layout, px, top, pz);
     return RampSpec{top, top, total_len};
 }
 
@@ -1192,13 +1205,18 @@ std::optional<RampSpec> lay_jump(
 
 std::optional<RampSpec> lay_spiral(
     RouteLayout& layout, int sec_idx, SectorData& sec, yyjson_val*, TrackCursor& tr) {
-    if (tr.floor != FloorKind::Wide && std::abs(tr.width - kFloorWide) > 1e-6) {
-        throw std::invalid_argument("spiral requires wide road");
+    if (tr.floor != FloorKind::Wide) {
+        throw std::invalid_argument("the wood spiral leaves a wide road");
     }
     const auto d0 = tr.d;
     const double x0 = tr.x, z0 = tr.z, h0 = tr.h;
     open_grid_edge(sec.grids[tr.grid_idx], x0, z0, d0, kFloorWide);
     layout.module_floors.push_back(PlacedModuleFloor{"Spiral", sec_idx, {x0, h0, z0}, btk::core::turn_of(d0)});
+    for (const auto [along, right] : std::vector<std::pair<double, double>>{
+             {5.0, 0.0}, {5.0, 58.94}, {45.58, 58.94}, {45.58, 24.47}, {17.23, 24.47}, {17.23, 83.41}}) {
+        const auto [spx, spz] = at_local(x0, z0, d0, along, right);
+        record_point(layout, spx, h0, spz);
+    }
 
     const auto [nx, nz] = at_local(x0, z0, d0, 52.82, 83.41);
     tr.x = nx; tr.z = nz; tr.h = h0 + 80.05;

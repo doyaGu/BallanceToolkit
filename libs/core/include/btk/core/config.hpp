@@ -26,14 +26,26 @@ std::optional<std::filesystem::path> project_config_path(
 
 /// Reads known settings ("nmo", "game", "elements") from one TOML config file,
 /// resolving relative paths against the config file's parent directory.
+/// Rejects unknown keys and empty or non-string values.
 std::map<std::string, std::string> read_config_file(const std::filesystem::path& path);
+
+/// Writes known non-empty settings as `key = "value"` TOML lines to `path`.
+void write_config(
+    const std::filesystem::path& path,
+    const std::map<std::string, std::string>& values);
+
+/// Returns a cache folder for one game installation (`cache_dir() / what / sha1(game)[:12]`).
+std::filesystem::path game_cache_dir(
+    const std::filesystem::path& game,
+    std::string_view what = "elements");
 
 /// Resolves all settings using precedence:
 /// environment > nearest btk.toml > user config.toml.
+/// File-sourced settings applied by `apply_config()` retain `"user"` / `"project"` attribution.
 std::map<std::string, ConfigEntry> resolved_config(
     const std::optional<std::filesystem::path>& start = std::nullopt);
 
-/// Applies file-based settings into environment variables when not already set.
+/// Applies file-based settings into environment variables when not already set by environment.
 void apply_config(const std::optional<std::filesystem::path>& start = std::nullopt);
 
 } // namespace btk::core

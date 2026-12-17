@@ -19,6 +19,8 @@
 #include "btk/route/specs.hpp"
 
 #include <filesystem>
+#include <set>
+#include <string>
 
 TEST_CASE("route::PieceCatalog, route_schema, progression, falls, and end-to-end build_route_doc", "[phase5][route]") {
     const auto& cat = btk::route::PieceCatalog::instance();
@@ -531,13 +533,14 @@ TEST_CASE("route authoring regressions: formula paths, resource expansion, octag
     CHECK(res.sector_count == 2);
     CHECK(std::filesystem::exists(out_dir / "manifest.json"));
 
-    // Verify manifest.json includes preset materials from level_materials.json AND custom materials
+    // Verify manifest.json includes used preset materials (pruning unused FLOOR_MATERIALS) AND custom materials
     const auto mdoc = btk::core::JsonDoc::parse_file(out_dir / "manifest.json");
     yyjson_val* mats = yyjson_obj_get(mdoc.root(), "materials");
     REQUIRE(mats != nullptr);
     REQUIRE(yyjson_is_arr(mats));
-    CHECK(yyjson_arr_size(mats) >= 20);
-    bool has_custom = false;
+    CHECK(yyjson_arr_size(mats) >= 5);
+    CHECK(yyjson_arr_size(mats) < 20);
+    std::set<std::string> mat_names;
     bool has_wood_trafo = false;
     bool has_stone_trafo = false;
     bool has_extra_point = false;
@@ -545,7 +548,9 @@ TEST_CASE("route authoring regressions: formula paths, resource expansion, octag
         std::size_t i = 0, m = 0;
         yyjson_val* mv = nullptr;
         yyjson_arr_foreach(mats, i, m, mv) {
-            if (btk::core::json_str(mv, "name") == "Custom_Gold") has_custom = true;
+            if (auto nm = btk::core::json_str(mv, "name")) {
+                mat_names.emplace(*nm);
+            }
         }
     }
     yyjson_val* objs = yyjson_obj_get(yyjson_arr_get(yyjson_obj_get(mdoc.root(), "scenes"), 0), "objects");
@@ -560,7 +565,14 @@ TEST_CASE("route authoring regressions: formula paths, resource expansion, octag
             if (nm.starts_with("P_Extra_Point")) has_extra_point = true;
         }
     }
-    CHECK(has_custom);
+    CHECK(mat_names.contains("Custom_Gold"));
+    CHECK(mat_names.contains("Floor_Top_Profile"));
+    CHECK(mat_names.contains("Floor_Top_ProfileFlat"));
+    CHECK(mat_names.contains("Floor_Side"));
+    CHECK(mat_names.contains("Rail"));
+    CHECK_FALSE(mat_names.contains("Floor_Top_Boderless"));
+    CHECK_FALSE(mat_names.contains("Floor_Top_Border"));
+    CHECK_FALSE(mat_names.contains("Floor_Top_Flat"));
     CHECK(has_wood_trafo);
     CHECK(has_stone_trafo);
     CHECK(has_extra_point);

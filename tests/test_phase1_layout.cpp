@@ -1,0 +1,493 @@
+#include <catch2/catch_test_macros.hpp>
+
+#include "btk/core/obj.hpp"
+#include "btk/core/types.hpp"
+#include "btk/route/layout.hpp"
+
+#include <atomic>
+#include <filesystem>
+#include <fstream>
+#include <map>
+#include <set>
+#include <sstream>
+#include <string>
+#include <vector>
+
+namespace {
+
+struct TempDirGuard {
+    std::filesystem::path path;
+    explicit TempDirGuard(const std::string& tag) {
+        static std::atomic<int> seq{0};
+        path = std::filesystem::temp_directory_path() /
+               ("btk_test_m13_" + tag + "_" + std::to_string(++seq));
+        std::filesystem::remove_all(path);
+        std::filesystem::create_directories(path);
+    }
+    ~TempDirGuard() {
+        std::error_code ec;
+        std::filesystem::remove_all(path, ec);
+    }
+};
+
+std::string read_text(const std::filesystem::path& p) {
+    std::ifstream f(p, std::ios::binary);
+    std::ostringstream ss;
+    ss << f.rdbuf();
+    return ss.str();
+}
+
+void write_text(const std::filesystem::path& p, const std::string& body) {
+    std::filesystem::create_directories(p.parent_path());
+    std::ofstream f(p, std::ios::binary | std::ios::trunc);
+    f << body;
+}
+
+void write_native_box_with_mat(
+    const std::filesystem::path& p,
+    btk::core::Box b,
+    const std::string& mat) {
+    btk::core::MeshBuilder mb;
+    auto add_quad = [&](btk::core::Vec3d n,
+                        btk::core::Vec3d a,
+                        btk::core::Vec3d c0,
+                        btk::core::Vec3d c1,
+                        btk::core::Vec3d c2) {
+        mb.add_triangle(mat, n, {a, {0, 0}, n}, {c0, {1, 0}, n}, {c1, {1, 1}, n});
+        mb.add_triangle(mat, n, {a, {0, 0}, n}, {c1, {1, 1}, n}, {c2, {0, 1}, n});
+    };
+    add_quad({0, 1, 0}, {b[0], b[3], b[4]}, {b[0], b[3], b[5]}, {b[1], b[3], b[5]}, {b[1], b[3], b[4]});
+    add_quad({0, -1, 0}, {b[0], b[2], b[4]}, {b[1], b[2], b[4]}, {b[1], b[2], b[5]}, {b[0], b[2], b[5]});
+    add_quad({1, 0, 0}, {b[1], b[2], b[4]}, {b[1], b[3], b[4]}, {b[1], b[3], b[5]}, {b[1], b[2], b[5]});
+    add_quad({-1, 0, 0}, {b[0], b[2], b[4]}, {b[0], b[2], b[5]}, {b[0], b[3], b[5]}, {b[0], b[3], b[4]});
+    add_quad({0, 0, 1}, {b[0], b[2], b[5]}, {b[1], b[2], b[5]}, {b[1], b[3], b[5]}, {b[0], b[3], b[5]});
+    add_quad({0, 0, -1}, {b[0], b[2], b[4]}, {b[0], b[3], b[4]}, {b[1], b[3], b[4]}, {b[1], b[2], b[4]});
+    mb.write_obj(p);
+}
+
+void create_synthetic_elements_dir(const std::filesystem::path& ed) {
+    std::filesystem::create_directories(ed);
+    write_text(ed / "resource_index.json", "{\"schema_version\":1,\"resources\":{}}\n");
+    write_native_box_with_mat(ed / "Floor_Start.obj", {-7.5, 7.5, -5.0, 0.7, -7.5, 7.5}, "Floor_Top_Checkpoint");
+    write_native_box_with_mat(ed / "Floor_Checkpoint.obj", {-5.0, 5.0, -5.0, 0.7, -5.0, 5.0}, "Floor_Top_Checkpoint");
+    write_native_box_with_mat(ed / "Floor_Modul_18.obj", {-2.5, 2.5, -5.0, 0.0, -2.5, 2.5}, "Modul18_Top");
+    write_native_box_with_mat(ed / "Tower.obj", {-2.5, 2.5, 0.0, 10.0, -2.5, 2.5}, "Tower_Floor_Side");
+    write_native_box_with_mat(ed / "Pillar.obj", {-1.5, 1.5, -10.0, 0.0, -1.5, 1.5}, "Colums_beige");
+    write_native_box_with_mat(ed / "Stick.obj", {-1.0, 1.0, -6.0, 6.0, -1.0, 1.0}, "Stick_Stripes");
+    write_native_box_with_mat(ed / "PR_Resetpoint.obj", {-0.5, 0.5, 0.0, 1.0, -0.5, 0.5}, "Laterne_Metal");
+    write_native_box_with_mat(ed / "PS_FourFlames.obj", {-0.5, 0.5, 0.0, 1.0, -0.5, 0.5}, "Laterne_Metal");
+    write_native_box_with_mat(ed / "PC_TwoFlames.obj", {-0.5, 0.5, 0.0, 1.0, -0.5, 0.5}, "Laterne_Metal");
+    write_native_box_with_mat(ed / "PE_Balloon.obj", {-2.0, 2.0, 0.0, 8.0, -2.0, 2.0}, "Rail");
+    write_native_box_with_mat(ed / "P_Extra_Point.obj", {-0.5, 0.5, -0.5, 0.5, -0.5, 0.5}, "Rail");
+    write_native_box_with_mat(ed / "P_Modul_17.obj", {-2.5, 2.5, 0.0, 2.0, -2.5, 2.5}, "Rail");
+    write_native_box_with_mat(ed / "P_Modul_18.obj", {-2.0, 2.0, 0.0, 2.0, -2.0, 2.0}, "Modul18_Top");
+    write_native_box_with_mat(ed / "P_Modul_37.obj", {-2.5, 2.5, -2.0, 2.0, -2.5, 2.5}, "Rail");
+    write_native_box_with_mat(ed / "P_Ball_Stone.obj", {-2.0, 2.0, -2.0, 2.0, -2.0, 2.0}, "Rail");
+    write_native_box_with_mat(ed / "SkyLayer.obj", {-50.0, 50.0, -0.1, 0.1, -50.0, 50.0}, "SkyLayer");
+    // FanTower parts (including FanTower_Pillar support)
+    write_native_box_with_mat(ed / "Floor_FanTower.obj", {-3.5, 3.5, 0.0, 12.0, -3.5, 3.5}, "Floor_Top_Flat");
+    write_native_box_with_mat(ed / "Rail_FanTower.obj", {-1.0, 1.0, 0.0, 12.0, -3.0, -2.5}, "Rail");
+    write_native_box_with_mat(ed / "Railing_FanTower.obj", {-5.0, 5.0, 7.5, 9.5, -13.5, -13.0}, "Rail");
+    write_native_box_with_mat(ed / "Clamps_FanTower.obj", {-1.0, 1.0, 6.0, 6.5, -9.0, -8.0}, "Rail");
+    write_native_box_with_mat(ed / "FanTower_Cap.obj", {-3.5, 3.5, 21.0, 25.0, -3.5, 3.5}, "TowerRoof");
+    write_native_box_with_mat(ed / "FanTower_Pillar.obj", {-3.3, -0.6, -20.0, -1.6, 1.1, 3.8}, "Colums_beige");
+    write_native_box_with_mat(ed / "FanTower_Hidden.obj", {-3.5, 3.5, 29.0, 29.1, -3.5, 3.5}, "Floor_Side");
+}
+
+} // namespace
+
+TEST_CASE("M1.3 manifest naming, railings, stoppers, fan housing, stand-ins, and FLAMES_TEXTURE", "[phase1][layout]") {
+    TempDirGuard tmp("naming");
+    const std::string route_json = R"({
+        "name": "SyntheticNaming",
+        "start": {"x": 0, "y": 0, "z": 0, "heading": "+x"},
+        "sectors": [
+            [
+                {"road": 20, "railings": "both"},
+                {"area": [15, 15], "blocks": [[7.5, 0, 5]], "elements": [{"kind": "P_Modul_18", "at": [7.5, 0]}]},
+                {"rail_path": {"segments": [{"line": [25, 0, 0]}], "ribs": {"spacing": 10, "depth": 2}}}
+            ],
+            [
+                {"room": {
+                    "tile_size": 7.5,
+                    "entry_tile": "t0",
+                    "exit_tile": "t1",
+                    "exit_dir": "+x",
+                    "tiles": [
+                        {"id": "t0", "gx": 0, "gz": 0},
+                        {"id": "t1", "gx": 1, "gz": 0, "stopper_sides": ["+z"]}
+                    ],
+                    "links": [{"u": "t0", "v": "t1", "dir": "+x"}]
+                }},
+                {"module": "P_Modul_17", "side": "right"},
+                {"rail": 15},
+                {"tower": true}
+            ]
+        ]
+    })";
+    auto doc = btk::core::JsonDoc::parse(route_json);
+    const auto out_dir = tmp.path / "out_standin";
+    btk::route::BuildRouteOptions opts;
+    const auto res = btk::route::build_route_doc(doc.root(), out_dir, opts);
+    REQUIRE(res.exit_code == 0);
+
+    // Stand-in placeholder meshes must exist when --elements is omitted
+    CHECK(std::filesystem::is_regular_file(out_dir / "start_pad.obj"));
+    CHECK(std::filesystem::is_regular_file(out_dir / "checkpoint_pad.obj"));
+    CHECK(std::filesystem::is_regular_file(out_dir / "fan_pad.obj"));
+    CHECK(std::filesystem::is_regular_file(out_dir / "marker.obj"));
+
+    auto mdoc = btk::core::JsonDoc::parse(read_text(out_dir / "manifest.json"));
+    yyjson_val* objects = yyjson_obj_get(yyjson_arr_get(yyjson_obj_get(mdoc.root(), "scenes"), 0), "objects");
+    REQUIRE(objects != nullptr);
+
+    std::map<std::string, yyjson_val*> by_name;
+    std::size_t i = 0, m = 0;
+    yyjson_val* ov = nullptr;
+    yyjson_arr_foreach(objects, i, m, ov) {
+        if (auto nm = btk::core::json_str(ov, "name")) by_name[std::string(*nm)] = ov;
+    }
+
+    // Exact sector-prefixed naming
+    CHECK(by_name.contains("Support_Ribs_01"));
+    CHECK(by_name.contains("A01_Floor_02"));
+    CHECK(by_name.contains("A01_Block_01"));
+    CHECK(by_name.contains("A01_Rail_01"));
+    CHECK(by_name.contains("A01_Railing_01"));
+    CHECK(by_name.contains("A02_Floor_02"));
+    CHECK(by_name.contains("A02_Stopper_01"));
+    CHECK(by_name.contains("Quader01"));
+    CHECK(by_name.contains("A01_Floor_Modul_18_01"));
+    CHECK_FALSE(by_name.contains("A01_Floor_Modul_18_01_Under"));
+    CHECK(by_name.contains("A02_FanTower_Pillar_01"));
+
+    // Railing must be in Phys_FloorRails + Sound_HitID_03, NEVER Phys_FloorStopper
+    auto has_group = [](yyjson_val* o, const char* target) {
+        yyjson_val* ga = yyjson_obj_get(o, "groups");
+        std::size_t gi = 0, gm = 0;
+        yyjson_val* gv = nullptr;
+        yyjson_arr_foreach(ga, gi, gm, gv) {
+            if (yyjson_is_str(gv) && std::string_view(yyjson_get_str(gv), yyjson_get_len(gv)) == target) return true;
+        }
+        return false;
+    };
+    CHECK(has_group(by_name["A01_Railing_01"], "Phys_FloorRails"));
+    CHECK(has_group(by_name["A01_Railing_01"], "Sound_HitID_03"));
+    CHECK_FALSE(has_group(by_name["A01_Railing_01"], "Phys_FloorStopper"));
+
+    // Stopper must have visible: false and Phys_FloorStopper
+    CHECK(has_group(by_name["A02_Stopper_01"], "Phys_FloorStopper"));
+    CHECK(btk::core::json_bool(by_name["A02_Stopper_01"], "visible") == false);
+
+    // Every marker/element/fan/module_floor must have a mesh key even without --elements
+    CHECK(yyjson_obj_get(by_name["PS_FourFlames_01"], "mesh") != nullptr);
+    CHECK(yyjson_obj_get(by_name["PE_Balloon_01"], "mesh") != nullptr);
+    CHECK(yyjson_obj_get(by_name["A01_Floor_Modul_18_01"], "mesh") != nullptr);
+
+    // FLAMES_TEXTURE (Particle_Flames) omitted when checkpoints exist
+    yyjson_val* mats = yyjson_obj_get(mdoc.root(), "materials");
+    bool has_flames = false;
+    yyjson_arr_foreach(mats, i, m, ov) {
+        if (btk::core::json_str(ov, "name") == "Particle_Flames") has_flames = true;
+    }
+    CHECK_FALSE(has_flames);
+
+    // Verify 1-sector route DOES emit Particle_Flames
+    const std::string one_sec = R"({
+        "name": "OneSector",
+        "start": {"x": 0, "y": 0, "z": 0, "heading": "+x"},
+        "sectors": [[{"road": 20}]]
+    })";
+    auto doc1 = btk::core::JsonDoc::parse(one_sec);
+    const auto out1 = tmp.path / "out_one";
+    btk::route::build_route_doc(doc1.root(), out1, opts);
+    auto mdoc1 = btk::core::JsonDoc::parse(read_text(out1 / "manifest.json"));
+    yyjson_val* mats1 = yyjson_obj_get(mdoc1.root(), "materials");
+    bool has_flames_1 = false;
+    yyjson_arr_foreach(mats1, i, m, ov) {
+        if (btk::core::json_str(ov, "name") == "Particle_Flames") has_flames_1 = true;
+    }
+    CHECK(has_flames_1);
+}
+
+TEST_CASE("M1.3 lay_branches preserves last_ball and route_points, supports forward take and visit", "[phase1][layout]") {
+    SECTION("!visit && !take branch restores last_ball and omits branch route_points") {
+        const std::string route = R"({
+            "name": "BranchIsolation",
+            "start": {"x": 0, "y": 0, "z": 0, "heading": "+x"},
+            "sectors": [[
+                {
+                    "area": [15, 15],
+                    "branches": [{
+                        "side": "left",
+                        "route": [
+                            {"road": 10},
+                            {"trafo": "stone"}
+                        ]
+                    }]
+                },
+                {"road": 15}
+            ]]
+        })";
+        auto doc = btk::core::JsonDoc::parse(route);
+        const auto layout = btk::route::layout_route(doc.root());
+        CHECK(layout.last_ball == "Wood");
+        CHECK(layout.branch_records.size() == 1);
+        CHECK(layout.branch_records[0].entry_ball == "Wood");
+        CHECK(layout.branch_records[0].exit_ball == "Stone");
+        // No negative-z branch waypoint should remain in layout.points
+        for (const auto& pt : layout.points) {
+            CHECK(pt[1] > -5.0);
+        }
+    }
+
+    SECTION("forward take branch splices route_points and propagates last_ball") {
+        const std::string route = R"({
+            "name": "ForwardTake",
+            "start": {"x": 0, "y": 0, "z": 0, "heading": "+x"},
+            "sectors": [[
+                {
+                    "area": [15, 15],
+                    "branches": [{
+                        "side": "right",
+                        "take": true,
+                        "to": "Merge",
+                        "route": [
+                            {"road": 10},
+                            {"trafo": "paper"},
+                            {"turn": "left"},
+                            {"road": 15},
+                            {"turn": "left"},
+                            {"road": 10}
+                        ]
+                    }]
+                },
+                {"road": 15},
+                {"area": [15, 15], "name": "Merge"},
+                {"trafo": "wood"},
+                {"road": 10}
+            ]]
+        })";
+        auto doc = btk::core::JsonDoc::parse(route);
+        const auto layout = btk::route::layout_route(doc.root());
+        bool saw_right_detour = false;
+        for (const auto& pt : layout.points) {
+            if (pt[1] < -15.0) saw_right_detour = true;
+        }
+        CHECK(saw_right_detour);
+        CHECK(layout.last_ball == "Wood");
+    }
+
+    SECTION("forward switch push branch waits for P_Modul_37") {
+        const std::string route = R"({
+            "name": "ForwardSwitch",
+            "start": {"x": 0, "y": 0, "z": 0, "heading": "+x"},
+            "sectors": [[
+                {
+                    "area": [15, 15],
+                    "branches": [{
+                        "side": "straight",
+                        "push": true,
+                        "to": "SW",
+                        "route": [{"rail": 20, "drop": 5.0}]
+                    }]
+                },
+                {"turn": "right"},
+                {"road": 15},
+                {"module": "P_Modul_37", "side": "right", "name": "SW"}
+            ]]
+        })";
+        auto doc = btk::core::JsonDoc::parse(route);
+        const auto layout = btk::route::layout_route(doc.root());
+        CHECK(layout.switches.contains("SW"));
+        CHECK(layout.last_ball == "Wood");
+    }
+}
+
+TEST_CASE("M1.3 placements object, mechanisms object, scenery fit/check, pruning, sharing, textures, normals, cache", "[phase1][layout]") {
+    TempDirGuard tmp("full");
+    const auto ed = tmp.path / "elements";
+    create_synthetic_elements_dir(ed);
+    const auto rdir = tmp.path / "route_src";
+    std::filesystem::create_directories(rdir);
+    write_text(rdir / "custom_tex.png", "FAKEPNGDATA");
+
+    const std::string route_json = R"({
+        "name": "SyntheticFull",
+        "start": {"x": 0, "y": 0, "z": 0, "heading": "+x"},
+        "materials": [
+            {"name": "Floor_Top_Custom", "texture": "custom_tex.png", "texture_format": "argb8888", "texture_save": "embedded"}
+        ],
+        "placements": {
+            "route/id/first_road": {"position": [22.5, -0.7, 0.0], "heading": [1.0, 0.0]}
+        },
+        "mechanisms": {
+            "instances": {
+                "route/id/swinger/mechanism/P_Modul_17/0": {"offset": [0.0, 0.0, 0.0], "yaw": 0.0, "sector": 1, "physics": {"speed": 1.5}}
+            },
+            "detached": [
+                {"id": "det_point", "kind": "P_Extra_Point", "sector": 1, "position": [30.0, 2.5, 0.0], "yaw": 45.0}
+            ]
+        },
+        "scenery": {
+            "omit_supports": ["FanTower_Pillar"]
+        },
+        "sectors": [
+            [
+                {"id": "first_road", "road": 25},
+                {"area": [15, 15], "elements": [{"kind": "P_Extra_Point", "at": [7.5, 0]}, {"kind": "P_Extra_Point", "at": [10.0, 0]}]},
+                {"id": "swinger", "module": "P_Modul_17", "side": "right"},
+                {"rail": 15},
+                {"tower": true}
+            ],
+            [
+                {"floor_path": {"segments": [{"line": [30, 0, 0]}], "width": 5.0, "bank": 0.0, "depth": 5.0}, "material": "Floor_Top_Custom"}
+            ]
+        ]
+    })";
+    auto doc = btk::core::JsonDoc::parse(route_json);
+    const auto out_dir = tmp.path / "build1";
+    btk::route::BuildRouteOptions opts;
+    opts.elements_dir = ed;
+    opts.route_dir = rdir;
+    const auto res = btk::route::build_route_doc(doc.root(), out_dir, opts);
+    CHECK(res.exit_code == 0);
+
+    // Custom texture copied from route_dir -> out_dir
+    CHECK(std::filesystem::is_regular_file(out_dir / "custom_tex.png"));
+
+    // native_dynamics.json emitted for physics override
+    CHECK(std::filesystem::is_regular_file(out_dir / "native_dynamics.json"));
+
+    auto mdoc = btk::core::JsonDoc::parse(read_text(out_dir / "manifest.json"));
+    yyjson_val* objects = yyjson_obj_get(yyjson_arr_get(yyjson_obj_get(mdoc.root(), "scenes"), 0), "objects");
+    std::vector<yyjson_val*> obj_vec;
+    std::map<std::string, yyjson_val*> by_name;
+    std::size_t i = 0, m = 0;
+    yyjson_val* ov = nullptr;
+    yyjson_arr_foreach(objects, i, m, ov) {
+        obj_vec.push_back(ov);
+        if (auto nm = btk::core::json_str(ov, "name")) by_name[std::string(*nm)] = ov;
+    }
+
+    // Scenery emitted with native Pillar + omit_supports omitted FanTower_Pillar
+    CHECK(by_name.contains("Tower_01"));
+    CHECK(by_name.contains("Floor_Columns_01"));
+    CHECK(by_name.contains("Stick_01"));
+    CHECK_FALSE(by_name.contains("A01_FanTower_Pillar_01"));
+
+    // Mesh sharing: identical non-Shadow meshes share via {"of": ...}, Shadow never shares
+    CHECK(by_name.contains("P_Extra_Point_01"));
+    CHECK(by_name.contains("P_Extra_Point_02"));
+    CHECK(by_name.contains("P_Extra_Point_03")); // detached
+    CHECK(yyjson_obj_get(yyjson_obj_get(by_name["P_Extra_Point_01"], "mesh"), "obj") != nullptr);
+    CHECK(btk::core::json_str(yyjson_obj_get(by_name["P_Extra_Point_02"], "mesh"), "of") == "P_Extra_Point_01");
+    for (auto* o : obj_vec) {
+        bool is_shadow = false;
+        yyjson_val* ga = yyjson_obj_get(o, "groups");
+        std::size_t gi = 0, gm = 0;
+        yyjson_val* gv = nullptr;
+        yyjson_arr_foreach(ga, gi, gm, gv) {
+            if (yyjson_is_str(gv) && std::string_view(yyjson_get_str(gv), yyjson_get_len(gv)) == "Shadow") is_shadow = true;
+        }
+        if (is_shadow) {
+            CHECK(yyjson_obj_get(yyjson_obj_get(o, "mesh"), "of") == nullptr);
+        }
+    }
+
+    // Unused FLOOR_MATERIALS pruned; custom + used materials kept
+    yyjson_val* mats = yyjson_obj_get(mdoc.root(), "materials");
+    std::set<std::string> mat_names;
+    yyjson_arr_foreach(mats, i, m, ov) {
+        if (auto mn = btk::core::json_str(ov, "name")) mat_names.insert(std::string(*mn));
+    }
+    CHECK(mat_names.contains("Floor_Top_Custom"));
+    CHECK_FALSE(mat_names.contains("Floor_Top_Border"));
+
+    // drop_derivable_normals stripped vn from generated sector1.obj while preserving native Floor_Start.obj
+    const std::string s1_text = read_text(out_dir / "sector1.obj");
+    CHECK(s1_text.find("\nvn ") == std::string::npos);
+
+    // Incremental cache invalidation: same input reuses both sectors; changing sector 1 invalidates sector 2
+    opts.incremental = true;
+    btk::route::build_route_doc(doc.root(), out_dir, opts);
+    auto rdoc1 = btk::core::JsonDoc::parse(read_text(out_dir / "rebuild.json"));
+    CHECK(yyjson_arr_size(yyjson_obj_get(rdoc1.root(), "reused_sectors")) == 2);
+
+    const std::string modified_route = R"({
+        "name": "SyntheticFull",
+        "start": {"x": 0, "y": 0, "z": 0, "heading": "+x"},
+        "materials": [
+            {"name": "Floor_Top_Custom", "texture": "custom_tex.png", "texture_format": "argb8888", "texture_save": "embedded"}
+        ],
+        "placements": {
+            "route/id/first_road": {"position": [22.5, -0.7, 0.0], "heading": [1.0, 0.0]}
+        },
+        "mechanisms": {
+            "instances": {
+                "route/id/swinger/mechanism/P_Modul_17/0": {"offset": [0.0, 0.0, 0.0], "yaw": 0.0, "sector": 1, "physics": {"speed": 1.5}}
+            },
+            "detached": [
+                {"id": "det_point", "kind": "P_Extra_Point", "sector": 1, "position": [30.0, 2.5, 0.0], "yaw": 45.0}
+            ]
+        },
+        "scenery": {
+            "omit_supports": ["FanTower_Pillar"]
+        },
+        "sectors": [
+            [
+                {"id": "first_road", "road": 30},
+                {"area": [15, 15], "elements": [{"kind": "P_Extra_Point", "at": [7.5, 0]}, {"kind": "P_Extra_Point", "at": [10.0, 0]}]},
+                {"id": "swinger", "module": "P_Modul_17", "side": "right"},
+                {"rail": 15},
+                {"tower": true}
+            ],
+            [
+                {"floor_path": {"segments": [{"line": [30, 0, 0]}], "width": 5.0, "bank": 0.0, "depth": 5.0}, "material": "Floor_Top_Custom"}
+            ]
+        ]
+    })";
+    auto mdoc_mod = btk::core::JsonDoc::parse(modified_route);
+    btk::route::build_route_doc(mdoc_mod.root(), out_dir, opts);
+    auto rdoc2 = btk::core::JsonDoc::parse(read_text(out_dir / "rebuild.json"));
+    CHECK(yyjson_arr_size(yyjson_obj_get(rdoc2.root(), "reused_sectors")) == 0);
+    CHECK(yyjson_arr_size(yyjson_obj_get(rdoc2.root(), "rebuilt_sectors")) == 2);
+}
+
+TEST_CASE("M1.3 emits 4-column route_points.json with lift_y and hints", "[phase1][layout]") {
+    TempDirGuard tmp("rpts");
+    const std::string route = R"({
+        "name": "FourColPoints",
+        "start": {"x": 0, "y": 0, "z": 0, "heading": "+x"},
+        "sectors": [[
+            {"rail": 10},
+            {"beam": 10},
+            {"beam_path": {"segments": [{"line": [25, 0, 0]}]}},
+            {"rail": 10},
+            {"road": 10},
+            {"fan_shaft": {"rise": 10, "exit": "straight"}}
+        ]]
+    })";
+    auto doc = btk::core::JsonDoc::parse(route);
+    const auto out_dir = tmp.path / "out";
+    btk::route::build_route_doc(doc.root(), out_dir, {});
+    auto pdoc = btk::core::JsonDoc::parse(read_text(out_dir / "route_points.json"));
+    REQUIRE(yyjson_is_arr(pdoc.root()));
+    bool found_hint = false;
+    bool found_lift = false;
+    std::size_t i = 0, m = 0;
+    yyjson_val* pv = nullptr;
+    yyjson_arr_foreach(pdoc.root(), i, m, pv) {
+        if (yyjson_is_arr(pv) && yyjson_arr_size(pv) >= 3 && yyjson_is_num(yyjson_arr_get(pv, 2))) {
+            found_lift = true;
+        }
+        if (yyjson_is_arr(pv) && yyjson_arr_size(pv) == 4) {
+            if (yyjson_is_str(yyjson_arr_get(pv, 3)) &&
+                std::string_view(yyjson_get_str(yyjson_arr_get(pv, 3))) == "precision") {
+                found_hint = true;
+            }
+        }
+    }
+    CHECK(found_hint);
+    CHECK(found_lift);
+}

@@ -7,7 +7,9 @@
 
 #include <algorithm>
 #include <cmath>
+#include <limits>
 #include <map>
+#include <numbers>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -15,6 +17,46 @@
 namespace btk::route::detail {
 
 namespace {
+
+constexpr double kFreeformEps = 1e-4;
+constexpr double kPi = std::numbers::pi;
+
+bool profiles_match(
+    const btk::kit::SectionProfile& a,
+    const btk::kit::SectionProfile& b) {
+    auto eval = [](const btk::kit::SectionProfile& p, double s) {
+        if (s <= p.front().first) return p.front().second;
+        if (s >= p.back().first) return p.back().second;
+        for (std::size_t i = 0; i + 1 < p.size(); ++i) {
+            if (s <= p[i + 1].first + 1e-9) {
+                const double t = (s - p[i].first) / std::max(1e-9, p[i + 1].first - p[i].first);
+                return p[i].second + (p[i + 1].second - p[i].second) * t;
+            }
+        }
+        return p.back().second;
+    };
+    for (const auto& [u, _] : a) {
+        if (std::abs(eval(a, u) - eval(b, u)) > kFreeformEps) return false;
+    }
+    for (const auto& [u, _] : b) {
+        if (std::abs(eval(a, u) - eval(b, u)) > kFreeformEps) return false;
+    }
+    return true;
+}
+
+double eval_profile_at(const btk::kit::SectionProfile& p, double fraction) noexcept {
+    if (p.empty()) return 0.0;
+    if (fraction <= p.front().first) return p.front().second;
+    if (fraction >= p.back().first) return p.back().second;
+    for (std::size_t i = 0; i + 1 < p.size(); ++i) {
+        if (fraction <= p[i + 1].first + 1e-12) {
+            const double span = p[i + 1].first - p[i].first;
+            if (std::abs(span) <= 1e-12) return p[i].second;
+            return p[i].second + (p[i + 1].second - p[i].second) * (fraction - p[i].first) / span;
+        }
+    }
+    return p.back().second;
+}
 
 btk::kit::SectionProfile parse_section_val(yyjson_val* v, const btk::kit::SectionProfile& fallback) {
     if (!v || yyjson_is_null(v)) return fallback;
@@ -85,7 +127,7 @@ btk::kit::SectionProfile tilted_profile(
     btk::kit::SectionProfile out;
     out.reserve(base.size());
     for (const auto& [u, y] : base) {
-        out.emplace_back(u, y + u * (width * 0.5) * cross_slope);
+        out.emplace_back(u, y + u * width * cross_slope);
     }
     return out;
 }
@@ -104,9 +146,17 @@ void place_freeform_elements(
     int sec_idx,
     yyjson_val* elems,
     const std::vector<btk::core::PathSample>& samples,
-    double x0, double z0, double h0,
-    btk::core::Heading2 d0) {
+    const std::vector<btk::kit::Ring>& rings,
+    const btk::core::StationSeries& widths_or_gauges,
+    const btk::core::StationSeries& radii,
+    const btk::core::StationSeries& banks,
+    const btk::kit::SectionProfile& start_prof,
+    const btk::kit::SectionProfile& end_prof,
+    bool is_rail,
+    bool is_beam) {
     if (!elems || !yyjson_is_arr(elems)) return;
+    if (samples.size() < 2 || rings.size() != samples.size()) return;
+    const double total = samples.back().distance;
     std::size_t i = 0, m = 0;
     yyjson_val* ev = nullptr;
     yyjson_arr_foreach(elems, i, m, ev) {
@@ -125,29 +175,133 @@ void place_freeform_elements(
             along = yyjson_get_num(yyjson_arr_get(atv, 0));
             aside = yyjson_get_num(yyjson_arr_get(atv, 1));
         }
-        // Locate sample by distance
-        const double total = samples.back().distance;
-        const double target = std::clamp(along, 0.0, total);
-        btk::core::PathSample s = samples.back();
-        for (std::size_t k = 0; k + 1 < samples.size(); ++k) {
-            if (target <= samples[k + 1].distance + 1e-9) {
-                const double span = std::max(1e-9, samples[k + 1].distance - samples[k].distance);
-                const double t = std::clamp((target - samples[k].distance) / span, 0.0, 1.0);
-                s.fwd = samples[k].fwd + (samples[k + 1].fwd - samples[k].fwd) * t;
-                s.right = samples[k].right + (samples[k + 1].right - samples[k].right) * t;
-                s.up = samples[k].up + (samples[k + 1].up - samples[k].up) * t;
-                s.dx = samples[k].dx;
-                s.dz = samples[k].dz;
-                break;
-            }
+        if (along < -1e-9 || along > total + 1e-9) {
+            throw std::invalid_argument("element distance must lie on its path");
         }
-        const auto [px, pz] = at_local(x0, z0, d0, s.fwd, s.right);
-        const auto wd = dir_world(d0, s.dx, s.dz);
-        const auto [ex, ez] = at_local(px, pz, wd, 0.0, aside);
+        const double clamped_along = std::clamp(along, 0.0, total);
+        std::size_t k = 1;
+        while (k + 1 < samples.size() && samples[k].distance < clamped_along - 1e-9) {
+            ++k;
+        }
+        const double span = std::max(1e-9, samples[k].distance - samples[k - 1].distance);
+        const double f = std::clamp((clamped_along - samples[k - 1].distance) / span, 0.0, 1.0);
+        const auto& ra = rings[k - 1];
+        const auto& rb = rings[k];
+        double dx = ra.dx + (rb.dx - ra.dx) * f;
+        double dz = ra.dz + (rb.dz - ra.dz) * f;
+        const double norm = std::hypot(dx, dz);
+        if (norm > 1e-12) {
+            dx /= norm;
+            dz /= norm;
+        } else {
+            dx = ra.dx;
+            dz = ra.dz;
+        }
+        const double t = (total > 1e-12) ? (clamped_along / total) : 0.0;
+        const double width = is_beam ? (2.0 * radii.at(t)) : widths_or_gauges.at(t);
+        if (std::abs(aside) > width * 0.5 + 1e-6) {
+            throw std::invalid_argument("element offset is outside its path");
+        }
+        double profile_height = 0.0;
+        if (!is_rail && width > 1e-9) {
+            const auto prof = blend_profiles(start_prof, end_prof, t);
+            profile_height = eval_profile_at(prof, aside / width);
+        }
+        const double bank_rad = banks.at(t) * (kPi / 180.0);
+        const double cos_b = std::cos(bank_rad);
+        const double sin_b = std::sin(bank_rad);
+        const double offset = aside * cos_b - profile_height * sin_b;
+        const double ex = ra.x + (rb.x - ra.x) * f + dz * offset;
+        const double ey = ra.y + (rb.y - ra.y) * f + aside * sin_b + profile_height * cos_b -
+                          (is_rail ? btk::kit::kRailAboveV : 0.0);
+        const double ez = ra.z + (rb.z - ra.z) * f - dx * offset;
         const double lift = element_lift(kind);
+        const double yaw = btk::core::turn_of({dx, dz});
         for (int p = 0; p < pile; ++p) {
             layout.elements.push_back(PlacedElement{
-                kind, sec_idx, {ex, h0 + s.up + lift + up + p * kBoxPile, ez}, btk::core::turn_of(wd)});
+                kind, sec_idx, {ex, ey + lift + up + p * kBoxPile, ez}, yaw});
+        }
+    }
+}
+
+void validate_freeform_port_continuity(
+    const TrackCursor& tr,
+    std::string_view target_kind,
+    double entry_slope,
+    double entry_bank,
+    double entry_width,
+    double entry_depth,
+    const btk::kit::SectionProfile& entry_profile,
+    double entry_gauge,
+    double entry_radius,
+    bool allow_wide = false) {
+    if (tr.railed > 0.0 ||
+        tr.floor == FloorKind::Fall || tr.floor == FloorKind::Node ||
+        tr.floor == FloorKind::Log || tr.floor == FloorKind::Trough) {
+        throw std::invalid_argument("a free piece connects to a road or another path");
+    }
+    if (tr.active_beam) {
+        throw std::invalid_argument("connect a beam to a free path through a standard rail");
+    }
+    if (tr.free_port.has_value()) {
+        const auto& bp = *tr.free_port;
+        if (std::hypot(bp.position.x - tr.x, bp.position.y - tr.h, bp.position.z - tr.z) > kFreeformEps) {
+            throw std::invalid_argument("freeform port position gap");
+        }
+        if (std::hypot(bp.heading.x - tr.d.x, bp.heading.y - tr.d.y) > kFreeformEps) {
+            throw std::invalid_argument("freeform port heading mismatch");
+        }
+        if (bp.smooth && std::abs(bp.slope - entry_slope) > kFreeformEps) {
+            throw std::invalid_argument("freeform endpoint slope mismatch with next piece");
+        }
+        if (bp.section.kind != target_kind) {
+            if (bp.section.kind == "floor" && !bp.section.is_standard_floor()) {
+                throw std::invalid_argument("rail/floor transition requires a standard floor port");
+            }
+            if (bp.section.kind == "rail" && !bp.section.is_standard_rail()) {
+                throw std::invalid_argument("rail/floor transition requires a standard rail port");
+            }
+            if (target_kind == "floor") {
+                if (std::abs(entry_bank) > kFreeformEps ||
+                    std::abs(entry_width - btk::kit::kFloorNarrow) > kFreeformEps ||
+                    std::abs(entry_depth - btk::kit::kFloorWall) > kFreeformEps ||
+                    !profiles_match(entry_profile, btk::kit::v_section())) {
+                    throw std::invalid_argument("rail->floor transition requires standard floor entry");
+                }
+            } else {
+                if (std::abs(entry_bank) > kFreeformEps ||
+                    std::abs(entry_gauge - btk::kit::kRailGauge) > kFreeformEps ||
+                    std::abs(entry_radius - btk::kit::kRailTube) > kFreeformEps) {
+                    throw std::invalid_argument("floor->rail transition requires standard rail entry");
+                }
+            }
+        } else if (target_kind == "floor") {
+            if (std::abs(bp.section.bank - entry_bank) > kFreeformEps ||
+                std::abs(bp.section.width - entry_width) > kFreeformEps ||
+                std::abs(bp.section.depth - entry_depth) > kFreeformEps ||
+                !profiles_match(bp.section.profile, entry_profile)) {
+                throw std::invalid_argument("mismatched floor port section/width/bank/depth");
+            }
+        } else {
+            if (std::abs(bp.section.bank - entry_bank) > kFreeformEps ||
+                std::abs(bp.section.gauge - entry_gauge) > kFreeformEps ||
+                std::abs(bp.section.radius - entry_radius) > kFreeformEps) {
+                throw std::invalid_argument("mismatched rail port bank/gauge/radius");
+            }
+        }
+    } else if (!tr.active_run.has_value()) {
+        const bool valid_floor =
+            (tr.floor == FloorKind::Road || tr.floor == FloorKind::Turn ||
+             tr.floor == FloorKind::Area || tr.floor == FloorKind::Module ||
+             tr.floor == FloorKind::Trafo || (allow_wide && tr.floor == FloorKind::Wide));
+        const bool valid_width = allow_wide
+            ? (std::abs(tr.width - entry_width) <= kFreeformEps)
+            : (std::abs(tr.width - btk::kit::kFloorNarrow) <= kFreeformEps);
+        if (!valid_floor || !valid_width) {
+            throw std::invalid_argument(
+                allow_wide
+                    ? "floor_polygon entry width/surface must match incoming track"
+                    : "a free piece leaves a narrow road or a matching free port");
         }
     }
 }
@@ -166,6 +320,8 @@ bool open_freeform_entry(
             }
             flush_active_run(sec, tr);
             cap_entry = true;
+        } else if (tr.free_port.has_value() && tr.free_port->section.kind == "rail") {
+            cap_entry = true;
         }
     } else if (target_kind == "rail") {
         if (!tr.free_port.has_value() && !tr.active_run.has_value()) {
@@ -175,16 +331,105 @@ bool open_freeform_entry(
     return cap_entry;
 }
 
-std::vector<double> parse_stops(yyjson_val* spec) {
-    std::vector<double> out;
-    if (yyjson_val* sv = yyjson_obj_get(spec, "stops"); sv && yyjson_is_arr(sv)) {
-        std::size_t i = 0, m = 0;
-        yyjson_val* v = nullptr;
-        yyjson_arr_foreach(sv, i, m, v) {
-            if (yyjson_is_num(v)) out.push_back(yyjson_get_num(v));
+std::map<double, int> parse_stops(yyjson_val* spec) {
+    std::map<double, int> out;
+    yyjson_val* sv = yyjson_obj_get(spec, "stops");
+    if (!sv || yyjson_is_null(sv)) return out;
+    if (!yyjson_is_arr(sv)) {
+        throw std::invalid_argument("path stops must be an array of [distance_fraction, frames]");
+    }
+    std::size_t i = 0, m = 0;
+    yyjson_val* v = nullptr;
+    yyjson_arr_foreach(sv, i, m, v) {
+        if (!yyjson_is_arr(v) || yyjson_arr_size(v) != 2) {
+            throw std::invalid_argument("path stops need [distance fraction, frames]");
         }
+        yyjson_val* fv = yyjson_arr_get(v, 0);
+        yyjson_val* frv = yyjson_arr_get(v, 1);
+        if (!yyjson_is_num(fv) || yyjson_is_bool(fv)) {
+            throw std::invalid_argument("stop fraction must be a finite number in (0, 1]");
+        }
+        const double fraction = yyjson_get_num(fv);
+        if (!std::isfinite(fraction) || fraction <= 0.0 || fraction > 1.0) {
+            throw std::invalid_argument("stop fraction must be in (0, 1]");
+        }
+        if (!yyjson_is_int(frv) || yyjson_is_bool(frv)) {
+            throw std::invalid_argument("stop frames must be an integer in 1..10000");
+        }
+        const int64_t frames = yyjson_get_sint(frv);
+        if (frames < 1 || frames > 10000) {
+            throw std::invalid_argument("stop frames must be an integer in 1..10000");
+        }
+        for (const auto& [existing_f, _] : out) {
+            if (std::abs(existing_f - fraction) <= 1e-12) {
+                throw std::invalid_argument("duplicate path stop fraction");
+            }
+        }
+        out.emplace(fraction, static_cast<int>(frames));
     }
     return out;
+}
+
+void record_path_waypoints(
+    RouteLayout& layout,
+    const std::vector<btk::core::PathSample>& samples,
+    const std::vector<btk::kit::Ring>& rings,
+    double h0,
+    const std::map<double, int>& stops,
+    bool is_beam) {
+    if (samples.size() < 2 || rings.size() != samples.size()) return;
+    const double total = samples.back().distance;
+    const double cos10 = std::cos(10.0 * kPi / 180.0);
+    std::size_t prev_idx = 0;
+    for (std::size_t i = 1; i < samples.size(); ++i) {
+        const auto& sample = samples[i];
+        const auto& ring = rings[i];
+        const auto& previous = samples[prev_idx];
+        const double dot = previous.dx * sample.dx + previous.dz * sample.dz;
+        const double u = (total > 1e-12) ? (sample.distance / total) : sample.u;
+        int hold = 0;
+        for (const auto& [t, frames] : stops) {
+            if (std::abs(u - t) < 1e-10) {
+                hold = frames;
+                break;
+            }
+        }
+        if (hold > 0 ||
+            (sample.distance - previous.distance) >= 3.0 ||
+            dot < cos10 ||
+            (i + 1 == samples.size())) {
+            const double wy = h0 + sample.up;
+            if (hold > 0) {
+                record_point(layout, ring.x, wy, ring.z, std::nullopt, hold);
+            } else if (is_beam) {
+                record_point(layout, ring.x, wy, ring.z, std::nullopt, std::string("precision"));
+            } else {
+                record_point(layout, ring.x, wy, ring.z);
+            }
+            prev_idx = i;
+        }
+    }
+}
+
+void check_rail_bend_fold(const std::vector<btk::kit::Ring>& rings) {
+    for (std::size_t i = 0; i + 1 < rings.size(); ++i) {
+        const auto& a = rings[i];
+        const auto& b = rings[i + 1];
+        const double dx = b.x - a.x;
+        const double dz = b.z - a.z;
+        if (dx * dx + dz * dz <= 1e-12) continue;
+        const auto a_right = a.axes().first;
+        const auto b_right = b.axes().first;
+        for (double sign : {-1.0, 1.0}) {
+            const double ax = a.x + sign * a_right.x * (a.gauge * 0.5 + a.radius);
+            const double az = a.z + sign * a_right.z * (a.gauge * 0.5 + a.radius);
+            const double bx = b.x + sign * b_right.x * (b.gauge * 0.5 + b.radius);
+            const double bz = b.z + sign * b_right.z * (b.gauge * 0.5 + b.radius);
+            if ((bx - ax) * dx + (bz - az) * dz <= 1e-9) {
+                throw std::invalid_argument("rail folds inside a bend; reduce gauge or increase the turn radius");
+            }
+        }
+    }
 }
 
 void emit_platform_mouth(
@@ -196,29 +441,46 @@ void emit_platform_mouth(
     double along_slope,
     double cross_slope,
     bool is_entry,
-    double uv_start) {
-    // 2 x 2.5-unit segments transitioning V_SECTION <-> FLAT_SECTION
+    double distance) {
+    const bool leaving = !is_entry;
     const auto v_prof = tilted_profile(btk::kit::v_section(), width, cross_slope);
     const auto f_prof = tilted_profile(btk::kit::flat_section(), width, cross_slope);
     const double seg_len = 2.5;
-    const double dy_step = seg_len * along_slope;
-    const double dv = seg_len * std::hypot(1.0, along_slope) / btk::kit::kFloorRepeat;
+    const double run = seg_len * std::hypot(1.0, along_slope);
 
-    auto make_ring = [&](double step_i) {
-        const auto [rx, rz] = at_local(outer_pt.x, outer_pt.z, d_into_platform, step_i * seg_len);
-        return btk::kit::Ring{
-            rx, outer_pt.y + step_i * dy_step, rz,
-            d_into_platform.x, d_into_platform.y, 0.0, btk::kit::kRailGauge, btk::kit::kRailTube};
-    };
-    const auto r0 = make_ring(0.0);
-    const auto r1 = make_ring(1.0);
-    const auto r2 = make_ring(2.0);
-    if (is_entry) {
-        btk::kit::add_sweep(mesh, r0, r1, width, width, v_prof, v_prof, uv_start, uv_start + dv, depth);
-        btk::kit::add_sweep(mesh, r1, r2, width, width, v_prof, f_prof, uv_start + dv, uv_start + 2.0 * dv, depth);
+    const auto mid_pt = at_local(outer_pt.x, outer_pt.z, d_into_platform, 2.5);
+    const auto end_pt = at_local(outer_pt.x, outer_pt.z, d_into_platform, 5.0);
+
+    const btk::kit::Ring a{
+        outer_pt.x, outer_pt.y + (leaving ? btk::kit::kFloorRise : 0.0), outer_pt.z,
+        d_into_platform.x, d_into_platform.y, 0.0, btk::kit::kRailGauge, btk::kit::kRailTube};
+    const btk::kit::Ring b{
+        mid_pt.first, outer_pt.y + 2.5 * along_slope, mid_pt.second,
+        d_into_platform.x, d_into_platform.y, 0.0, btk::kit::kRailGauge, btk::kit::kRailTube};
+    const btk::kit::Ring c{
+        end_pt.first, outer_pt.y + 5.0 * along_slope + (leaving ? 0.0 : btk::kit::kFloorRise), end_pt.second,
+        d_into_platform.x, d_into_platform.y, 0.0, btk::kit::kRailGauge, btk::kit::kRailTube};
+
+    double va0 = 0.0, vb0 = 1.0, va1 = 0.0, vb1 = run / 5.0;
+    if (!leaving) {
+        va0 = distance / 5.0;
+        vb0 = (distance + run) / 5.0;
+        va1 = 0.0;
+        vb1 = 1.0;
+    }
+    if (std::abs(cross_slope) > 1e-9) {
+        va0 = distance / 5.0;
+        vb0 = (distance + run) / 5.0;
+        va1 = (distance + run) / 5.0;
+        vb1 = (distance + 2.0 * run) / 5.0;
+    }
+
+    if (leaving) {
+        btk::kit::add_sweep(mesh, a, b, width, width, f_prof, v_prof, va0, vb0, depth);
+        btk::kit::add_sweep(mesh, b, c, width, width, v_prof, v_prof, va1, vb1, depth);
     } else {
-        btk::kit::add_sweep(mesh, r0, r1, width, width, f_prof, v_prof, uv_start, uv_start + dv, depth);
-        btk::kit::add_sweep(mesh, r1, r2, width, width, v_prof, v_prof, uv_start + dv, uv_start + 2.0 * dv, depth);
+        btk::kit::add_sweep(mesh, a, b, width, width, v_prof, v_prof, va0, vb0, depth);
+        btk::kit::add_sweep(mesh, b, c, width, width, v_prof, f_prof, va1, vb1, depth);
     }
 }
 
@@ -234,7 +496,6 @@ void lay_floor_path_spec(
     if (!spec || !yyjson_is_obj(spec)) {
         throw std::invalid_argument("floor_path spec must be an object");
     }
-    const bool cap_entry = open_freeform_entry(sec, tr, "floor");
     const double step = btk::core::json_num(spec, "step").value_or(2.0);
     const double tol = btk::core::json_num(spec, "tolerance").value_or(0.025);
 
@@ -249,12 +510,21 @@ void lay_floor_path_spec(
     const auto start_prof = parse_section_val(yyjson_obj_get(spec, "section"), default_prof);
     const auto end_prof = parse_section_val(yyjson_obj_get(spec, "end_section"), start_prof);
 
-    std::vector<double> stations = parse_stops(spec);
+    const auto stops = parse_stops(spec);
+    std::vector<double> stations;
+    stations.reserve(stops.size() + 8);
+    for (const auto& [u, _] : stops) stations.push_back(u);
     for (double u : widths.station_us()) stations.push_back(u);
     for (double u : depths.station_us()) stations.push_back(u);
     for (double u : banks.station_us()) stations.push_back(u);
 
     const auto samples = btk::core::sample_path(yyjson_obj_get(spec, "segments"), step, tol, stations);
+    validate_freeform_port_continuity(
+        tr, "floor", samples.front().slope,
+        banks.start(), widths.start(), depths.start(), start_prof,
+        btk::kit::kRailGauge, btk::kit::kRailTube);
+
+    const bool cap_entry = open_freeform_entry(sec, tr, "floor");
     const double x0 = tr.x, z0 = tr.z, h0 = tr.h;
     const auto d0 = tr.d;
     const double uv_start = tr.free_port.has_value() ? tr.free_port->distance : 0.0;
@@ -283,6 +553,20 @@ void lay_floor_path_spec(
         }
         const auto pa = blend_profiles(start_prof, end_prof, ua);
         const auto pb = blend_profiles(start_prof, end_prof, ub);
+        const double dx = rings[i + 1].x - rings[i].x;
+        const double dz = rings[i + 1].z - rings[i].z;
+        if (dx * dx + dz * dz > 1e-12) {
+            const auto aa = btk::kit::section_points(rings[i], wa, pa);
+            const auto bb = btk::kit::section_points(rings[i + 1], wb, pb);
+            if (aa.size() == bb.size()) {
+                for (std::size_t pi = 0; pi < aa.size(); ++pi) {
+                    if ((bb[pi].x - aa[pi].x) * dx + (bb[pi].z - aa[pi].z) * dz <= 1e-9) {
+                        throw std::invalid_argument(
+                            "floor folds inside a bend; reduce width or increase the turn radius");
+                    }
+                }
+            }
+        }
         btk::kit::add_sweep(
             sec.extras_mesh, rings[i], rings[i + 1],
             wa, wb, pa, pb,
@@ -291,7 +575,11 @@ void lay_floor_path_spec(
             da, cap_entry && (i == 0), false, db);
     }
 
-    place_freeform_elements(layout, sec_idx, elems, samples, x0, z0, h0, d0);
+    const auto const_zero = btk::core::StationSeries::constant(0.0);
+    place_freeform_elements(
+        layout, sec_idx, elems, samples, rings, widths, const_zero, banks,
+        start_prof, end_prof, false, false);
+    record_path_waypoints(layout, samples, rings, h0, stops, false);
 
     const auto& last_r = rings.back();
     const auto& last_s = samples.back();
@@ -314,7 +602,6 @@ void lay_floor_path_spec(
     exit_p.distance = uv_start + last_s.distance;
     exit_p.slope = last_s.slope;
     tr.free_port = exit_p;
-    record_point(layout, tr.x, tr.h, tr.z);
 }
 
 void lay_rail_path_spec(
@@ -327,19 +614,33 @@ void lay_rail_path_spec(
     if (!spec || !yyjson_is_obj(spec)) {
         throw std::invalid_argument("rail_path spec must be an object");
     }
-    open_freeform_entry(sec, tr, "rail");
     const double step = btk::core::json_num(spec, "step").value_or(2.0);
     const double tol = btk::core::json_num(spec, "tolerance").value_or(0.025);
-    const auto gauges = btk::core::StationSeries::parse(yyjson_obj_get(spec, "gauge"), btk::kit::kRailGauge);
-    const auto radii = btk::core::StationSeries::parse(yyjson_obj_get(spec, "radius"), btk::kit::kRailTube);
-    const auto banks = btk::core::StationSeries::parse(yyjson_obj_get(spec, "bank"), 0.0);
+    const double default_g = (tr.free_port && tr.free_port->section.kind == "rail")
+        ? tr.free_port->section.gauge : btk::kit::kRailGauge;
+    const double default_r = (tr.free_port && tr.free_port->section.kind == "rail")
+        ? tr.free_port->section.radius : btk::kit::kRailTube;
+    const double default_b = (tr.free_port && tr.free_port->section.kind == "rail")
+        ? tr.free_port->section.bank : 0.0;
+    const auto gauges = btk::core::StationSeries::parse(yyjson_obj_get(spec, "gauge"), default_g);
+    const auto radii = btk::core::StationSeries::parse(yyjson_obj_get(spec, "radius"), default_r);
+    const auto banks = btk::core::StationSeries::parse(yyjson_obj_get(spec, "bank"), default_b);
 
-    std::vector<double> stations = parse_stops(spec);
+    const auto stops = parse_stops(spec);
+    std::vector<double> stations;
+    stations.reserve(stops.size() + 8);
+    for (const auto& [u, _] : stops) stations.push_back(u);
     for (double u : gauges.station_us()) stations.push_back(u);
     for (double u : radii.station_us()) stations.push_back(u);
     for (double u : banks.station_us()) stations.push_back(u);
 
     const auto samples = btk::core::sample_path(yyjson_obj_get(spec, "segments"), step, tol, stations);
+    validate_freeform_port_continuity(
+        tr, "rail", samples.front().slope,
+        banks.start(), btk::kit::kFloorNarrow, btk::kit::kFloorWall, btk::kit::v_section(),
+        gauges.start(), radii.start());
+
+    open_freeform_entry(sec, tr, "rail");
     const double x0 = tr.x, z0 = tr.z, h0 = tr.h;
     const auto d0 = tr.d;
 
@@ -357,6 +658,7 @@ void lay_rail_path_spec(
             wx, h0 + btk::kit::kRailAboveV + s.up, wz,
             wd.x, wd.y, banks.at(s.u), g, rad});
     }
+    check_rail_bend_fold(rings);
 
     if (!tr.active_run.has_value()) {
         tr.active_run = rings;
@@ -369,10 +671,16 @@ void lay_rail_path_spec(
         const double spacing = btk::core::json_num(ribs, "spacing").value_or(24.0);
         const double depth = btk::core::json_num(ribs, "depth").value_or(3.0);
         const bool keel = btk::core::json_bool(ribs, "keel").value_or(false);
+        if (spacing < 8.0 - 1e-6 || spacing > 100.0 + 1e-6 || depth < 1.0 - 1e-6 || depth > 8.0 + 1e-6) {
+            throw std::invalid_argument("rib spacing must be in 8..100 and depth in 1..8");
+        }
         btk::kit::add_rail_ribs(sec.decoration_mesh, rings, spacing, depth, keel);
     }
 
-    place_freeform_elements(layout, sec_idx, elems, samples, x0, z0, h0, d0);
+    place_freeform_elements(
+        layout, sec_idx, elems, samples, rings, gauges, radii, banks,
+        btk::kit::v_section(), btk::kit::v_section(), true, false);
+    record_path_waypoints(layout, samples, rings, h0, stops, false);
 
     const auto& last_r = rings.back();
     const auto& last_s = samples.back();
@@ -393,7 +701,6 @@ void lay_rail_path_spec(
     exit_p.distance = 0.0;
     exit_p.slope = last_s.slope;
     tr.free_port = exit_p;
-    record_point(layout, tr.x, tr.h, tr.z);
 }
 
 void lay_beam_path_spec(
@@ -401,6 +708,7 @@ void lay_beam_path_spec(
     int sec_idx,
     SectorData& sec,
     yyjson_val* spec,
+    yyjson_val* elems,
     TrackCursor& tr) {
     if (!spec || !yyjson_is_obj(spec)) {
         throw std::invalid_argument("beam_path spec must be an object");
@@ -430,28 +738,43 @@ void lay_beam_path_spec(
         tr.active_beam = true;
     }
 
-    std::vector<double> stations = parse_stops(spec);
+    const auto stops = parse_stops(spec);
+    std::vector<double> stations;
+    stations.reserve(stops.size() + 8);
+    for (const auto& [u, _] : stops) stations.push_back(u);
     for (double u : radii.station_us()) stations.push_back(u);
     for (double u : banks.station_us()) stations.push_back(u);
     const auto samples = btk::core::sample_path(yyjson_obj_get(spec, "segments"), step, tol, stations);
 
     const double x0 = tr.x, z0 = tr.z, h0 = tr.h;
     const auto d0 = snap_cardinal(tr.d);
-    for (std::size_t i = 1; i < samples.size(); ++i) {
+    std::vector<btk::kit::Ring> rings;
+    rings.reserve(samples.size());
+    for (std::size_t i = 0; i < samples.size(); ++i) {
         const auto& s = samples[i];
         const auto [wx, wz] = at_local(x0, z0, d0, s.fwd, s.right);
         const auto wd = dir_world(d0, s.dx, s.dz);
-        tr.active_run->push_back(btk::kit::Ring{
+        rings.push_back(btk::kit::Ring{
             wx, h0 + btk::kit::kRailAboveV + s.up, wz,
             wd.x, wd.y, banks.at(s.u), 0.0, radii.at(s.u)});
     }
+    check_rail_bend_fold(rings);
+    for (std::size_t i = 1; i < rings.size(); ++i) {
+        tr.active_run->push_back(rings[i]);
+    }
+
+    const auto const_zero = btk::core::StationSeries::constant(0.0);
+    place_freeform_elements(
+        layout, sec_idx, elems, samples, rings, const_zero, radii, banks,
+        btk::kit::v_section(), btk::kit::v_section(), true, true);
+    record_path_waypoints(layout, samples, rings, h0, stops, true);
+
     const auto& last_s = samples.back();
     const auto [nx, nz] = at_local(x0, z0, d0, last_s.fwd, last_s.right);
     tr.x = nx; tr.z = nz; tr.h = h0 + last_s.up;
     tr.d = snap_cardinal(dir_world(d0, last_s.dx, last_s.dz));
     tr.floor = FloorKind::Beam;
     tr.free_port.reset();
-    record_point(layout, tr.x, tr.h, tr.z);
 }
 
 void lay_connector_spec(
@@ -616,9 +939,23 @@ void lay_connector_spec(
         yyjson_mut_arr_append(segs2, seg2);
         yyjson_mut_obj_add_val(j2.get(), f2, "segments", segs2);
         if (to_v && yyjson_is_obj(to_v)) {
-            if (auto w = btk::core::json_num(to_v, "width"); w.has_value()) yyjson_mut_obj_add_real(j2.get(), f2, "width", *w);
-            if (auto dp = btk::core::json_num(to_v, "depth"); dp.has_value()) yyjson_mut_obj_add_real(j2.get(), f2, "depth", *dp);
-            if (auto bk = btk::core::json_num(to_v, "bank"); bk.has_value()) yyjson_mut_obj_add_real(j2.get(), f2, "bank", *bk);
+            auto add_tr2 = [&](const char* key, double from_v) {
+                if (auto tv = btk::core::json_num(to_v, key); tv.has_value()) {
+                    yyjson_mut_val* arr = yyjson_mut_arr(j2.get());
+                    yyjson_mut_val* k0 = yyjson_mut_arr(j2.get());
+                    yyjson_mut_arr_add_real(j2.get(), k0, 0.0);
+                    yyjson_mut_arr_add_real(j2.get(), k0, from_v);
+                    yyjson_mut_val* k1 = yyjson_mut_arr(j2.get());
+                    yyjson_mut_arr_add_real(j2.get(), k1, 1.0);
+                    yyjson_mut_arr_add_real(j2.get(), k1, *tv);
+                    yyjson_mut_arr_append(arr, k0);
+                    yyjson_mut_arr_append(arr, k1);
+                    yyjson_mut_obj_add_val(j2.get(), f2, key, arr);
+                }
+            };
+            add_tr2("width", btk::kit::kFloorNarrow);
+            add_tr2("depth", btk::kit::kFloorWall);
+            add_tr2("bank", 0.0);
             if (yyjson_val* sv = yyjson_obj_get(to_v, "section"); sv) {
                 yyjson_mut_obj_add_val(j2.get(), f2, "end_section", yyjson_val_mut_copy(j2.get(), sv));
             }
@@ -700,6 +1037,14 @@ void lay_floor_polygon_spec(
         throw std::invalid_argument("floor_polygon slope magnitude must be <= 4");
     }
 
+    double outline_signed_area = 0.0;
+    for (std::size_t oi = 0; oi < outline.size(); ++oi) {
+        const auto a = outline[oi];
+        const auto b = outline[(oi + 1) % outline.size()];
+        outline_signed_area += a.x * b.y - b.x * a.y;
+    }
+    const double outline_sign = (outline_signed_area > 0.0) ? 1.0 : -1.0;
+
     struct EdgePort {
         std::size_t edge = 0;
         double at = 0.5;
@@ -721,8 +1066,7 @@ void lay_floor_polygon_spec(
         const double elen = std::hypot(ex, ey);
         if (elen < ep.width - 1e-6) throw std::invalid_argument("floor_polygon edge shorter than port width");
         ep.mid = {a.x + ex * ep.at, a.y + ey * ep.at};
-        // outline is CCW in (fwd, right), so outward normal is (+ey/elen, -ex/elen)
-        ep.out = {ey / elen, -ex / elen};
+        ep.out = {outline_sign * ey / elen, -outline_sign * ex / elen};
         const double half_t = (ep.width * 0.5) / elen;
         ep.t0 = std::clamp(ep.at - half_t, 0.0, 1.0);
         ep.t1 = std::clamp(ep.at + half_t, 0.0, 1.0);
@@ -731,6 +1075,18 @@ void lay_floor_polygon_spec(
 
     const auto entry_p = parse_port(yyjson_obj_get(spec, "entry"));
     const auto exit_p = parse_port(yyjson_obj_get(spec, "exit"));
+    if (entry_p.edge == exit_p.edge) {
+        throw std::invalid_argument("floor_polygon entry and exit must use different edges");
+    }
+    if (std::hypot(entry_p.mid.x, entry_p.mid.y) > 1e-4 ||
+        std::hypot(entry_p.out.x + 1.0, entry_p.out.y) > 1e-4) {
+        throw std::invalid_argument("floor_polygon entry must be centred at [0,0], facing backward");
+    }
+    validate_freeform_port_continuity(
+        tr, "floor", grad_f,
+        0.0, entry_p.width, depth, tilted_profile(btk::kit::v_section(), entry_p.width, grad_r),
+        btk::kit::kRailGauge, btk::kit::kRailTube, /*allow_wide=*/true);
+
     std::map<std::string, EdgePort> named_ports;
     std::map<std::size_t, std::pair<double, double>> openings;
     openings[entry_p.edge] = {entry_p.t0, entry_p.t1};
@@ -741,6 +1097,9 @@ void lay_floor_polygon_spec(
         yyjson_val* v = nullptr;
         yyjson_obj_foreach(pv, i, m, k, v) {
             auto ep = parse_port(v);
+            if (openings.contains(ep.edge)) {
+                throw std::invalid_argument("floor_polygon ports currently require distinct outline edges");
+            }
             openings[ep.edge] = {ep.t0, ep.t1};
             named_ports[yyjson_get_str(k)] = ep;
         }
@@ -759,7 +1118,7 @@ void lay_floor_polygon_spec(
     // Entry mouth sweep
     emit_platform_mouth(
         sec.extras_mesh, {x0, h0, z0}, d0, entry_p.width, depth,
-        grad_f, grad_r, true, tr.free_port ? tr.free_port->distance / btk::kit::kFloorRepeat : 0.0);
+        grad_f, grad_r, true, tr.free_port ? tr.free_port->distance : 0.0);
 
     // Top surface & border patches
     const auto [inner_outline, outer_patches] = btk::kit::bordered_outline(outline, border, openings);
@@ -802,7 +1161,7 @@ void lay_floor_polygon_spec(
         const auto b = outline[(ei + 1) % outline.size()];
         const double ex = b.x - a.x, ey = b.y - a.y;
         const double elen = std::hypot(ex, ey);
-        const auto out_d = dir_world(d0, ey / elen, -ex / elen);
+        const auto out_d = dir_world(d0, outline_sign * ey / elen, -outline_sign * ex / elen);
         const btk::core::Vec3d out_w{out_d.x, 0.0, out_d.y};
         auto oit = openings.find(ei);
         if (oit == openings.end()) {
@@ -819,14 +1178,21 @@ void lay_floor_polygon_spec(
             }
         }
     }
-    // Hole walls
+    // Hole walls (always point INTO the hole interior regardless of CW/CCW hole winding)
     for (const auto& hole : holes) {
+        double hole_signed_area = 0.0;
+        for (std::size_t hi = 0; hi < hole.size(); ++hi) {
+            const auto a = hole[hi];
+            const auto b = hole[(hi + 1) % hole.size()];
+            hole_signed_area += a.x * b.y - b.x * a.y;
+        }
+        const double winding = (hole_signed_area > 0.0) ? 1.0 : -1.0;
         for (std::size_t hi = 0; hi < hole.size(); ++hi) {
             const auto a = hole[hi];
             const auto b = hole[(hi + 1) % hole.size()];
             const double ex = b.x - a.x, ey = b.y - a.y;
             const double elen = std::hypot(ex, ey);
-            const auto out_d = dir_world(d0, ey / elen, -ex / elen);
+            const auto out_d = dir_world(d0, -winding * (ey / elen), winding * (ex / elen));
             btk::kit::add_platform_wall(sec.extras_mesh, world_pt(a), world_pt(b), {out_d.x, 0.0, out_d.y}, depth);
         }
     }
@@ -966,7 +1332,7 @@ void lay_freeform(
     } else if (kind == "rail_path") {
         lay_rail_path_spec(layout, sec_idx, sec, yyjson_obj_get(piece, "rail_path"), elems, tr);
     } else if (kind == "beam_path") {
-        lay_beam_path_spec(layout, sec_idx, sec, yyjson_obj_get(piece, "beam_path"), tr);
+        lay_beam_path_spec(layout, sec_idx, sec, yyjson_obj_get(piece, "beam_path"), elems, tr);
     } else if (kind == "connector") {
         lay_connector_spec(layout, sec_idx, sec, yyjson_obj_get(piece, "connector"), elems, tr);
     } else if (kind == "floor_polygon") {
