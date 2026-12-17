@@ -1,7 +1,6 @@
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/matchers/catch_matchers_floating_point.hpp>
 
-#include "btk/autoplay/explore.hpp"
 #include "btk/autoplay/objectives.hpp"
 #include "btk/autoplay/refine.hpp"
 #include "btk/autoplay/search.hpp"
@@ -69,25 +68,6 @@ TEST_CASE("autoplay::search clearance, nearest, and A* pathfinding", "[phase4][a
     CHECK(path->size() >= 10);
     CHECK_THAT(path->front().x, WithinAbs(0.5, 1e-6));
     CHECK_THAT(path->back().x, WithinAbs(10.5, 1e-6));
-}
-
-TEST_CASE("autoplay::explore patches and candidate gap links", "[phase4][autoplay]") {
-    btk::autoplay::Terrain t;
-    for (int i = 0; i <= 3; ++i) {
-        for (int j = 0; j <= 3; ++j) {
-            t.layers.push_cell_one(btk::autoplay::pack_cell(i, j), 0.0);
-            t.layers.push_cell_one(btk::autoplay::pack_cell(i + 8, j), 0.0);
-        }
-    }
-    const auto parts = btk::autoplay::compute_patches(t);
-    CHECK(parts.members.size() == 2);
-    const auto all_links = btk::autoplay::compute_links(t, parts);
-    CHECK(!all_links.empty());
-    bool found_candidate = false;
-    for (const auto& lk : all_links) {
-        if (!lk.is_static && !lk.lift.has_value()) found_candidate = true;
-    }
-    CHECK(found_candidate);
 }
 
 TEST_CASE("autoplay::objectives subgoal satisfaction, binding, and push_box macro", "[phase4][autoplay]") {

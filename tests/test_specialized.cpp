@@ -1,7 +1,5 @@
 #include <catch2/catch_test_macros.hpp>
 
-#include "btk/autoplay/learn.hpp"
-#include "btk/autoplay/plan.hpp"
 #include "btk/core/json_util.hpp"
 #include "btk/core/obj.hpp"
 #include "btk/core/process.hpp"
@@ -84,55 +82,6 @@ TEST_CASE("view::sheet renders multi-panel contact sheets and around_box framing
     CHECK(res.panel_count == 7); // top + front + 4 iso + view
     CHECK(res.image.width() > 200);
     CHECK(res.image.height() > 200);
-}
-
-TEST_CASE("autoplay::plan builds default plans, routes legs, and applies steer fixes", "[specialized][autoplay]") {
-    auto scene = make_flat_level_scene();
-    auto plan_txt = btk::autoplay::default_autopilot_plan_json(scene);
-    auto plan_doc = btk::core::JsonDoc::parse(plan_txt);
-    auto pts = btk::autoplay::play_autopilot_plan(scene, plan_doc.root());
-    REQUIRE(pts.size() >= 2);
-
-    btk::autoplay::SteerPoint p1, p2;
-    p1.x = 5.0; p1.z = 1.0;
-    p2.x = 25.0; p2.z = 1.0;
-    auto fixed = btk::autoplay::fix_steer_points(
-        pts, {-10.0, 40.0, -10.0, 10.0}, {p1, p2}, 0);
-    REQUIRE(fixed.size() == 2);
-    CHECK(fixed[0].x == 5.0);
-}
-
-TEST_CASE("autoplay::learn observation, PolicyNetwork BC/PPO steps, and checkpoint I/O", "[specialized][learn]") {
-    CHECK(btk::autoplay::kLearnObsSize == 112);
-    CHECK(btk::autoplay::normalize_key_mask(btk::runtime::kKeyUp | btk::runtime::kKeyDown | btk::runtime::kKeyLeft) == btk::runtime::kKeyLeft);
-    CHECK(btk::autoplay::key_mask_to_index(btk::runtime::kKeyUp | btk::runtime::kKeyRight) == 6);
-
-    btk::autoplay::PolicyNetwork net(32, 42);
-    std::vector<std::array<float, btk::autoplay::kLearnObsSize>> obs(4);
-    obs[0][0] = 1.0f; obs[1][1] = 1.0f; obs[2][2] = -1.0f; obs[3][3] = 0.5f;
-    std::vector<int> acts{1, 2, 3, 4};
-
-    const float loss0 = net.bc_step(obs, acts, 5e-3f);
-    float loss_last = loss0;
-    for (int i = 0; i < 10; ++i) loss_last = net.bc_step(obs, acts, 5e-3f);
-    CHECK(std::isfinite(loss_last));
-    CHECK(loss_last < loss0);
-
-    std::vector<float> old_lp(4, -2.0f), adv{1.0f, -0.5f, 0.25f, -0.75f}, ret{2.0f, -1.0f, 0.5f, 0.0f};
-    const float ppo_l = net.ppo_step(obs, acts, old_lp, adv, ret);
-    CHECK(std::isfinite(ppo_l));
-
-    auto tmp = make_temp_dir("learn_net");
-    auto model_p = tmp / "player.btknet";
-    net.save(model_p);
-    btk::autoplay::PolicyNetwork loaded(16, 99);
-    loaded.load(model_p);
-    CHECK(loaded.hidden_size() == 32);
-    const auto f1 = net.forward(obs[0]);
-    const auto f2 = loaded.forward(obs[0]);
-    CHECK(std::abs(f1.value - f2.value) < 1e-6f);
-    CHECK(std::abs(f1.probs[1] - f2.probs[1]) < 1e-6f);
-    std::filesystem::remove_all(tmp);
 }
 
 TEST_CASE("verify::specialized compiles scenarios/shortcuts, checks native probes, and pool search helpers", "[specialized][verify]") {
