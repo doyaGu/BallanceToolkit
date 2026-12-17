@@ -201,6 +201,11 @@ TEST_CASE("Phase 7 CLI new -> build -> check progression -> plan -> dev --once -
     std::string qtext((std::istreambuf_iterator<char>(qrf)), std::istreambuf_iterator<char>());
     auto qdoc = btk::core::JsonDoc::parse(qtext);
     REQUIRE(btk::core::json_str(qdoc.root(), "name").value_or("") == "Level \"Alpha\" \\ 1");
+    auto qpdoc = btk::core::JsonDoc::parse_file(qdir / "pipeline.json");
+    auto* qpack = yyjson_obj_get(qpdoc.root(), "pack");
+    auto qout = btk::core::json_str(qpack, "out").value_or("");
+    REQUIRE(qout.ends_with(".nmo"));
+    REQUIRE(qout.find_first_of("\"\\/") == std::string_view::npos);
 
     std::filesystem::remove_all(tmp);
 }

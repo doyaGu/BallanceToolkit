@@ -118,6 +118,35 @@ std::string starter_route(bool room) {
     return doc.dump(false);
 }
 
+std::string safe_pack_stem(std::string_view name, std::string_view fallback) {
+    std::string stem;
+    stem.reserve(name.size());
+    bool last_sep = false;
+    for (unsigned char ch : name) {
+        const bool bad = ch < 0x20 || ch == '<' || ch == '>' || ch == ':' ||
+            ch == '"' || ch == '/' || ch == '\\' || ch == '|' || ch == '?' || ch == '*';
+        if (bad) {
+            if (!stem.empty() && !last_sep) {
+                stem.push_back('_');
+                last_sep = true;
+            }
+        } else {
+            stem.push_back(static_cast<char>(ch));
+            last_sep = false;
+        }
+    }
+    while (!stem.empty() && (stem.back() == ' ' || stem.back() == '.' || stem.back() == '_')) {
+        stem.pop_back();
+    }
+    while (!stem.empty() && (stem.front() == ' ' || stem.front() == '.' || stem.front() == '_')) {
+        stem.erase(stem.begin());
+    }
+    if (stem.empty() || stem == "." || stem == "..") {
+        return fallback.empty() ? std::string("level") : std::string(fallback);
+    }
+    return stem;
+}
+
 } // namespace
 
 int cmd_new(const std::vector<std::string>& raw) {
@@ -136,7 +165,7 @@ int cmd_new(const std::vector<std::string>& raw) {
     const bool force = args.has_flag("--force");
 
     if (tmpl != "route" && tmpl != "graph" && tmpl != "room") throw std::invalid_argument("unknown project template");
-    if (name.empty() || std::filesystem::path(name).filename() != name) throw std::invalid_argument("invalid project name");
+    if (name.empty() || name == "." || name == "..") throw std::invalid_argument("invalid project name");
     if (!force && (std::filesystem::exists(dir / "pipeline.json") ||
                    std::filesystem::exists(dir / (tmpl == "graph" ? "level_graph.json" : "route.json"))))
         throw std::invalid_argument("project already exists, use --force to overwrite");
@@ -167,7 +196,8 @@ int cmd_new(const std::vector<std::string>& raw) {
     auto project = named(R"({"out":"build","pack":{},"verify":{"strict":false},"camera":{"step":2.5,"pov_top":2},"preview":{"out":"preview","iso_4way":false}})");
     auto* spec_root = yyjson_mut_doc_get_root(project.get());
     yyjson_mut_obj_add_strcpy(project.get(), spec_root, graph ? "graph" : "route", source);
-    yyjson_mut_obj_add_strcpy(project.get(), yyjson_mut_obj_get(spec_root, "pack"), "out", (name + ".nmo").c_str());
+    const std::string pack_stem = safe_pack_stem(name, default_name);
+    yyjson_mut_obj_add_strcpy(project.get(), yyjson_mut_obj_get(spec_root, "pack"), "out", (pack_stem + ".nmo").c_str());
     if (auto elements = args.get("--elements"))
         yyjson_mut_obj_add_strcpy(project.get(), spec_root, "elements", elements->c_str());
     write_safe(dir / source, named(spec).dump(true) + "\n");

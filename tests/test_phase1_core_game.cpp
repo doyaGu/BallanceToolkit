@@ -94,8 +94,8 @@ TEST_CASE("Config file resolution resolves relative paths against btk.toml", "[p
     auto found = btk::core::project_config_path(tmp / "sub" / "nested");
     REQUIRE(found.has_value());
     auto vals = btk::core::read_config_file(*found);
-    CHECK(vals["nmo"].ends_with("tools/nmo"));
-    CHECK(vals["game"].ends_with("game_dir"));
+    CHECK(std::filesystem::path(vals["nmo"]).generic_string().ends_with("tools/nmo"));
+    CHECK(std::filesystem::path(vals["game"]).generic_string().ends_with("game_dir"));
 
     std::filesystem::remove_all(tmp, ec);
 }
