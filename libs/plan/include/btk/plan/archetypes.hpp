@@ -50,6 +50,7 @@ public:
     std::vector<std::string> edge_kinds() const;
     const std::vector<std::string>& edge_roles() const noexcept { return edge_roles_; }
     std::vector<std::string> branch_archetype_names() const;
+    std::string branch_defaults_json(std::string_view archetype) const;
     const RouterProfile& router_profile() const noexcept { return router_profile_; }
 
     const NodeKindSpec& require_node_kind(std::string_view kind) const;
@@ -60,6 +61,7 @@ private:
     std::vector<std::string> edge_roles_;
     std::map<std::string, EdgeKindSpec> edge_kinds_;
     std::set<std::string> branch_archetypes_;
+    std::map<std::string, std::string> branch_defaults_json_;
     RouterProfile router_profile_;
 };
 

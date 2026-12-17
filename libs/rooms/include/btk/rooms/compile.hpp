@@ -113,6 +113,7 @@ struct BoardSpec {
     std::vector<std::string> extra_points;
     std::vector<std::string> extra_lives;
     std::vector<CheckpointSpec> checkpoints;
+    bool waive_checkpoint = false;
 
     /// Adds a tile to the board.
     TileNode& add_tile(TileNode tile);
@@ -153,6 +154,7 @@ struct CompileBoardResult {
 /// OBJs, `gameplay_semantics.json`, `route_sectors.json`) with overlap & shadow-isolation verification.
 CompileBoardResult compile_board(
     const BoardSpec& board,
-    const std::filesystem::path& out_dir);
+    const std::filesystem::path& out_dir,
+    std::optional<std::filesystem::path> elements_dir = std::nullopt);
 
 } // namespace btk::rooms

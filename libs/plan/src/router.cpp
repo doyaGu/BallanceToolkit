@@ -55,12 +55,21 @@ btk::route::Box6 segment_box(btk::core::Vec3d a, btk::core::Vec3d b, double widt
 bool collides_any(
     const btk::route::Box6& box,
     const std::vector<SpaceVolume>& space,
-    const std::set<std::string>& ignore_owners) noexcept {
+    const std::set<std::string>& ignore_owners,
+    std::map<std::string, int>* blocking_counts = nullptr) noexcept {
+    bool hit = false;
     for (const auto& v : space) {
         if (ignore_owners.contains(v.owner)) continue;
-        if (boxes_overlap(box, v.box)) return true;
+        if (boxes_overlap(box, v.box)) {
+            hit = true;
+            if (blocking_counts) {
+                ++(*blocking_counts)[v.owner];
+            } else {
+                return true;
+            }
+        }
     }
-    return false;
+    return hit;
 }
 
 bool ray_hits_box(btk::core::Vec3d orig, btk::core::Vec3d dir, const btk::route::Box6& box, double t_min, double t_max) noexcept {
@@ -343,12 +352,18 @@ std::optional<RoutedCorridor> route_corridor_3d(
     return out;
 }
 
-FreeCorridor route_free_segment(
+FreeCorridor route_free_segment_impl(
     const CorridorRequest& req,
     const std::vector<SpaceVolume>& space,
-    int max_expansions) {
+    int max_expansions,
+    std::map<std::string, int>* blocking_counts_out) {
     const auto lim = surface_limits(req.ball_kind, req.surface);
     const double max_grade_sym = std::min(lim.max_climb, lim.max_descend);
+    auto eff_max_grade = [&](double s0, double s1) noexcept {
+        if (s0 >= -1e-9 && s1 >= -1e-9) return lim.max_climb;
+        if (s0 <= 1e-9 && s1 <= 1e-9) return lim.max_descend;
+        return max_grade_sym;
+    };
     if (req.start.slope > lim.max_climb + 1e-6 || req.start.slope < -lim.max_descend - 1e-6 ||
         req.goal.slope > lim.max_climb + 1e-6 || req.goal.slope < -lim.max_descend - 1e-6) {
         throw PlanFailure("invalid_constraint", "start or goal slope exceeds surface limits for " + req.edge_id);
@@ -418,22 +433,28 @@ FreeCorridor route_free_segment(
     const double S = std::max(1.0, req.grid_step);
     const double V = std::max(0.5, req.vert_step);
     const double R = std::ceil(std::max(lim.min_radius, S) / S) * S;
+    std::map<std::string, int> blocking_counts;
+
+    auto polyline_collides = [&](const std::vector<btk::core::Vec3d>& pts) -> bool {
+        bool hit = false;
+        for (std::size_t i = 0; i + 1 < pts.size(); ++i) {
+            if (collides_any(segment_box(pts[i], pts[i + 1], req.start.width, req.clearance_margin),
+                             space, req.ignore_owners, &blocking_counts)) {
+                hit = true;
+            }
+        }
+        return hit;
+    };
 
     // Fast direct cubic Bezier shortcut
     if (std::hypot(goal_loc[0], goal_loc[1]) <= std::max(45.0, 4.0 * R)) {
         try {
             const auto bez = btk::core::solve_connector_bezier(
-                goal_loc, goal_dir_loc, req.start.slope, req.goal.slope, lim.min_radius, max_grade_sym);
+                goal_loc, goal_dir_loc, req.start.slope, req.goal.slope,
+                lim.min_radius, eff_max_grade(req.start.slope, req.goal.slope));
             LocalSeg seg{"bezier", bez.p1, bez.p2, bez.end, 0, 0, 0};
             auto cand = build_corridor({seg}, 1, 0);
-            bool ok = true;
-            for (std::size_t i = 0; i + 1 < cand.world_points.size(); ++i) {
-                if (collides_any(segment_box(cand.world_points[i], cand.world_points[i + 1], req.start.width, req.clearance_margin),
-                                 space, req.ignore_owners)) {
-                    ok = false; break;
-                }
-            }
-            if (ok) {
+            if (!polyline_collides(cand.world_points)) {
                 const auto [hits, blind] = sight_active
                     ? eval_sightlines(cand.world_points, req.start.width, req.sightline_targets, base_masks)
                     : std::pair<int, bool>{0, false};
@@ -446,7 +467,7 @@ FreeCorridor route_free_segment(
         }
     }
 
-    // Full A* over local (f, r, u, h_idx)
+    // Full A* over local (f, r, u, h_idx, slope)
     static constexpr double kLocDirs[4][2] = {{1, 0}, {0, 1}, {-1, 0}, {0, -1}};
     const double detour_pad = std::max(60.0, 4.0 * R);
     const double f_min = std::min(0.0, goal_loc[0]) - detour_pad;
@@ -467,8 +488,18 @@ FreeCorridor route_free_segment(
     if (arc_dv >= 0.25 && arc_dv / arc_len <= lim.max_climb + 1e-6) arc_dus.push_back(arc_dv);
     if (arc_dv >= 0.25 && arc_dv / arc_len <= lim.max_descend + 1e-6) arc_dus.push_back(-arc_dv);
 
-    const double state_v = std::max(0.5, straight_dv >= 0.25 ? straight_dv : V);
-    using StateKey = std::tuple<int, int, int, int>;
+    const double state_v = std::max(0.5, std::min(V, straight_dv >= 0.25 ? straight_dv : V));
+    using StateKey = std::tuple<int, int, int, int, int>; // ix, iu, ir, h_idx (-1 for goal), slope_q
+
+    auto make_key = [&](const std::array<double, 3>& pt, int h_idx, double slope) -> StateKey {
+        return {
+            static_cast<int>(std::llround(pt[0] / S)),
+            static_cast<int>(std::llround(pt[2] / state_v)),
+            static_cast<int>(std::llround(pt[1] / S)),
+            h_idx,
+            static_cast<int>(std::llround(slope * 20.0)),
+        };
+    };
 
     struct Node {
         double f_cost = 0.0;
@@ -476,6 +507,7 @@ FreeCorridor route_free_segment(
         StateKey key{};
         std::array<double, 3> pt{0, 0, 0};
         int h_idx = 0;
+        double slope = 0.0;
         int hits = 0;
         std::vector<LocalSeg> segs;
         bool operator>(const Node& o) const noexcept { return f_cost > o.f_cost; }
@@ -485,27 +517,82 @@ FreeCorridor route_free_segment(
         return std::hypot(goal_loc[0] - p[0], goal_loc[1] - p[1]) + 2.0 * std::abs(goal_loc[2] - p[2]);
     };
 
+    struct InitEntry {
+        std::array<double, 3> pt{};
+        int h_idx = 0;
+        double slope = 0.0;
+        std::vector<LocalSeg> segs;
+        double g_cost = 0.0;
+    };
+    std::vector<InitEntry> init_entries;
+    if (std::abs(req.start.slope) > 1e-6) {
+        struct LaunchCand {
+            std::array<double, 3> end_pt;
+            int end_h_idx;
+            double cost_est;
+        };
+        const std::array<LaunchCand, 4> launch_candidates{{
+            {{S, 0.0, 0.5 * req.start.slope * S}, 0, S},
+            {{2.0 * S, 0.0, 0.5 * req.start.slope * (2.0 * S)}, 0, 2.0 * S},
+            {{R, R, 0.5 * req.start.slope * (0.5 * kPi * R)}, 1, 0.5 * kPi * R},
+            {{R, -R, 0.5 * req.start.slope * (0.5 * kPi * R)}, 3, 0.5 * kPi * R},
+        }};
+        for (const auto& lc : launch_candidates) {
+            try {
+                const auto bez = btk::core::solve_connector_bezier(
+                    lc.end_pt,
+                    {kLocDirs[lc.end_h_idx][0], kLocDirs[lc.end_h_idx][1]},
+                    req.start.slope, 0.0,
+                    lim.min_radius, eff_max_grade(req.start.slope, 0.0));
+                LocalSeg seg{"bezier", bez.p1, bez.p2, bez.end, 0, 0, 0};
+                auto cand = build_corridor({seg}, 0, 0);
+                if (!polyline_collides(cand.world_points)) {
+                    init_entries.push_back({lc.end_pt, lc.end_h_idx, 0.0, {seg}, lc.cost_est});
+                }
+            } catch (...) {
+            }
+        }
+        if (init_entries.empty()) {
+            if (blocking_counts_out) *blocking_counts_out = blocking_counts;
+            throw PlanFailure(
+                "invalid_constraint",
+                req.edge_id + ": cannot launch obstacle-free from start_slope=" + std::to_string(req.start.slope));
+        }
+    } else {
+        init_entries.push_back({{0.0, 0.0, 0.0}, 0, req.start.slope, {}, 0.0});
+    }
+
     std::priority_queue<Node, std::vector<Node>, std::greater<Node>> pq;
     std::map<StateKey, double> best_g;
-    StateKey k0{0, 0, 0, 0};
-    best_g[k0] = 0.0;
-    pq.push(Node{heur({0, 0, 0}), 0.0, k0, {0, 0, 0}, 0, 0, {}});
+    for (const auto& ie : init_entries) {
+        const StateKey sk0 = make_key(ie.pt, ie.h_idx, ie.slope);
+        if (auto it = best_g.find(sk0); it == best_g.end() || ie.g_cost < it->second - 1e-6) {
+            best_g[sk0] = ie.g_cost;
+            pq.push(Node{ie.g_cost + heur(ie.pt), ie.g_cost, sk0, ie.pt, ie.h_idx, ie.slope, 0, ie.segs});
+        }
+    }
 
     int expansions = 0;
     const double close_win = std::max(35.0, 3.0 * R);
+    const StateKey goal_sk{0, 0, 0, -1, 0};
 
     while (!pq.empty() && expansions < max_expansions) {
         Node cur = pq.top();
         pq.pop();
         if (auto it = best_g.find(cur.key); it != best_g.end() && cur.g_cost > it->second + 1e-6) continue;
+        if (cur.key == goal_sk) {
+            return build_corridor(cur.segs, expansions, cur.hits);
+        }
         ++expansions;
 
         const double horiz = std::hypot(goal_loc[0] - cur.pt[0], goal_loc[1] - cur.pt[1]);
         const double hdx = kLocDirs[cur.h_idx][0], hdr = kLocDirs[cur.h_idx][1];
+        const double cur_slope = cur.segs.empty() ? req.start.slope : cur.slope;
 
         // Exact goal check
-        if (horiz < 1e-3 && std::abs(goal_loc[2] - cur.pt[2]) < 1e-3 &&
-            (hdx * goal_dir_loc.first + hdr * goal_dir_loc.second) > 1.0 - 1e-4 && !cur.segs.empty()) {
+        if (horiz < 1e-4 && std::abs(goal_loc[2] - cur.pt[2]) < 1e-4 &&
+            (hdx * goal_dir_loc.first + hdr * goal_dir_loc.second) > 1.0 - 1e-5 &&
+            std::abs(cur_slope - req.goal.slope) < 1e-5 && !cur.segs.empty()) {
             return build_corridor(cur.segs, expansions, cur.hits);
         }
 
@@ -519,18 +606,20 @@ FreeCorridor route_free_segment(
             try {
                 // A collinear finish is one straight road. Sampling a degenerate
                 // Bezier here would split the road and change steering points.
-                const auto prev_y = cur.segs.size() < 2 ? 0.0 : cur.segs[cur.segs.size()-2].end[2];
-                const bool level = cur.segs.empty() ? std::abs(req.start.slope) < 1e-5
-                                                    : std::abs(cur.pt[2] - prev_y) < 1e-5;
                 LocalSeg cl;
-                if (end_f > 1.0 - 1e-5 && rel_f > 1.0 && std::abs(rel_r) < 1e-4 && level &&
-                    std::abs(req.goal.slope) < 1e-5 && rel_u / rel_f <= lim.max_climb + 1e-6 &&
+                bool is_straight_close = false;
+                if (end_f > 1.0 - 1e-5 && rel_f > 1.0 && std::abs(rel_r) < 1e-4 &&
+                    std::abs(cur_slope) < 1e-5 && std::abs(req.goal.slope) < 1e-5 &&
+                    rel_u / rel_f <= lim.max_climb + 1e-6 &&
                     rel_u / rel_f >= -lim.max_descend - 1e-6) {
                     cl.kind = "line";
                     cl.end = goal_loc;
+                    is_straight_close = true;
                 } else {
                     const auto bez = btk::core::solve_connector_bezier(
-                        {rel_f, rel_r, rel_u}, {end_f, end_r}, 0.0, req.goal.slope, lim.min_radius, max_grade_sym);
+                        {rel_f, rel_r, rel_u}, {end_f, end_r},
+                        cur_slope, req.goal.slope,
+                        lim.min_radius, eff_max_grade(cur_slope, req.goal.slope));
                     auto to_piece_local = [&](const std::array<double, 3>& p) -> std::array<double, 3> {
                         return {
                             cur.pt[0] + p[0] * hdx - p[1] * hdr,
@@ -543,50 +632,53 @@ FreeCorridor route_free_segment(
                 auto segs = cur.segs;
                 segs.push_back(cl);
                 auto cand = build_corridor(segs, expansions, cur.hits);
-                bool ok = true;
-                for (std::size_t i = 0; i + 1 < cand.world_points.size(); ++i) {
-                    if (collides_any(segment_box(cand.world_points[i], cand.world_points[i + 1], req.start.width, req.clearance_margin),
-                                     space, req.ignore_owners)) {
-                        ok = false; break;
-                    }
-                }
-                if (ok) {
+                if (!polyline_collides(cand.world_points)) {
                     const auto [hits, blind] = sight_active
                         ? eval_sightlines(cand.world_points, req.start.width, req.sightline_targets, base_masks)
                         : std::pair<int, bool>{0, false};
                     if (!(req.forbid_blind_spots && blind)) {
-                        cand.sightline_hits = hits;
-                        return cand;
+                        if (!sight_active || hits == 0) {
+                            cand.sightline_hits = hits;
+                            return cand;
+                        }
+                        const double step_dist = is_straight_close
+                            ? std::hypot(rel_f, rel_u)
+                            : std::hypot(horiz, std::abs(rel_u));
+                        const double goal_g = cur.g_cost + step_dist + hits * req.sightline_penalty;
+                        if (auto git = best_g.find(goal_sk); git == best_g.end() || goal_g < git->second - 1e-6) {
+                            best_g[goal_sk] = goal_g;
+                            pq.push(Node{goal_g, goal_g, goal_sk, goal_loc, cur.h_idx, req.goal.slope, hits, std::move(segs)});
+                        }
                     }
                 }
             } catch (...) {
             }
         }
 
-        // Straight steps
+        // Straight steps (allow vertical hops on flat levels within [u_min, u_max])
         for (double du : straight_dus) {
-            if (std::abs(du) > 1e-6 && std::abs(goal_loc[2] - cur.pt[2]) < 1e-4) continue;
             const std::array<double, 3> nxt{cur.pt[0] + hdx * S, cur.pt[1] + hdr * S, cur.pt[2] + du};
             if (nxt[0] < f_min || nxt[0] > f_max || nxt[1] < r_min || nxt[1] > r_max || nxt[2] < u_min || nxt[2] > u_max) continue;
             const auto wa = local_to_world(cur.pt[0], cur.pt[1], cur.pt[2]);
             const auto wb = local_to_world(nxt[0], nxt[1], nxt[2]);
-            if (collides_any(segment_box(wa, wb, req.start.width, req.clearance_margin), space, req.ignore_owners)) continue;
+            if (collides_any(segment_box(wa, wb, req.start.width, req.clearance_margin),
+                             space, req.ignore_owners, &blocking_counts)) {
+                continue;
+            }
             const auto [sh, blind] = sight_active
                 ? eval_sightlines({wa, wb}, req.start.width, req.sightline_targets, base_masks)
                 : std::pair<int, bool>{0, false};
             if (req.forbid_blind_spots && blind) continue;
 
-            const double ng = cur.g_cost + std::hypot(S, du) + (std::abs(du) > 1e-6 ? 0.25 : 0.0) + sh * req.sightline_penalty;
-            const StateKey nk{
-                static_cast<int>(std::llround(nxt[0] / S)),
-                static_cast<int>(std::llround(nxt[2] / state_v)),
-                static_cast<int>(std::llround(nxt[1] / S)),
-                cur.h_idx};
+            const double nxt_slope = std::abs(du) < 1e-6 ? 0.0 : (du / S);
+            const double vert_away_pen = (std::abs(nxt[2] - goal_loc[2]) > std::abs(cur.pt[2] - goal_loc[2]) + 1e-6) ? 4.0 : 0.0;
+            const double ng = cur.g_cost + std::hypot(S, du) + (std::abs(du) > 1e-6 ? 0.25 : 0.0) + vert_away_pen + sh * req.sightline_penalty;
+            const StateKey nk = make_key(nxt, cur.h_idx, nxt_slope);
             if (auto it = best_g.find(nk); it == best_g.end() || ng < it->second - 1e-6) {
                 best_g[nk] = ng;
                 auto nsegs = cur.segs;
                 nsegs.push_back(LocalSeg{"line", {}, {}, nxt, 0, 0, 0});
-                pq.push(Node{ng + heur(nxt), ng, nk, nxt, cur.h_idx, cur.hits + sh, std::move(nsegs)});
+                pq.push(Node{ng + heur(nxt), ng, nk, nxt, cur.h_idx, nxt_slope, cur.hits + sh, std::move(nsegs)});
             }
         }
 
@@ -595,7 +687,6 @@ FreeCorridor route_free_segment(
             const int nh = (cur.h_idx + ts + 4) % 4;
             const double ndx = kLocDirs[nh][0], ndr = kLocDirs[nh][1];
             for (double du : arc_dus) {
-                if (std::abs(du) > 1e-6 && std::abs(goal_loc[2] - cur.pt[2]) < 1e-4) continue;
                 const std::array<double, 3> nxt{
                     cur.pt[0] + hdx * R + ndx * R,
                     cur.pt[1] + hdr * R + ndr * R,
@@ -615,7 +706,7 @@ FreeCorridor route_free_segment(
                     const double ar = cr - ndr * R * std::cos(th) + hdr * R * std::sin(th);
                     arc_pts.push_back(local_to_world(af, ar, cur.pt[2] + du * frac));
                     if (k > 0 && collides_any(segment_box(arc_pts[k - 1], arc_pts[k], req.start.width, req.clearance_margin),
-                                              space, req.ignore_owners)) {
+                                              space, req.ignore_owners, &blocking_counts)) {
                         ok = false; break;
                     }
                 }
@@ -625,26 +716,32 @@ FreeCorridor route_free_segment(
                     : std::pair<int, bool>{0, false};
                 if (req.forbid_blind_spots && blind) continue;
 
-                const double ng = cur.g_cost + std::hypot(arc_len, du) + 1.5 + sh * req.sightline_penalty;
-                const StateKey nk{
-                    static_cast<int>(std::llround(nxt[0] / S)),
-                    static_cast<int>(std::llround(nxt[2] / state_v)),
-                    static_cast<int>(std::llround(nxt[1] / S)),
-                    nh};
+                const double nxt_slope = std::abs(du) < 1e-6 ? 0.0 : (du / arc_len);
+                const double vert_away_pen = (std::abs(nxt[2] - goal_loc[2]) > std::abs(cur.pt[2] - goal_loc[2]) + 1e-6) ? 4.0 : 0.0;
+                const double ng = cur.g_cost + std::hypot(arc_len, du) + 1.5 + vert_away_pen + sh * req.sightline_penalty;
+                const StateKey nk = make_key(nxt, nh, nxt_slope);
                 if (auto it = best_g.find(nk); it == best_g.end() || ng < it->second - 1e-6) {
                     best_g[nk] = ng;
                     auto nsegs = cur.segs;
                     nsegs.push_back(LocalSeg{"arc", {}, {}, nxt, R, 90.0 * ts, du});
-                    pq.push(Node{ng + heur(nxt), ng, nk, nxt, nh, cur.hits + sh, std::move(nsegs)});
+                    pq.push(Node{ng + heur(nxt), ng, nk, nxt, nh, nxt_slope, cur.hits + sh, std::move(nsegs)});
                 }
             }
         }
     }
 
+    if (blocking_counts_out) *blocking_counts_out = blocking_counts;
     if (expansions >= max_expansions) {
         throw PlanFailure("budget_exhausted", "corridor router exhausted expansion budget (" + std::to_string(max_expansions) + ") for " + req.edge_id);
     }
     throw PlanFailure("invalid_constraint", "no feasible 3D corridor found for " + req.edge_id);
+}
+
+FreeCorridor route_free_segment(
+    const CorridorRequest& req,
+    const std::vector<SpaceVolume>& space,
+    int max_expansions) {
+    return route_free_segment_impl(req, space, max_expansions, nullptr);
 }
 
 std::pair<std::vector<FreeCorridor>, std::vector<RerouteEntry>> plan_corridor_set(
@@ -657,17 +754,23 @@ std::pair<std::vector<FreeCorridor>, std::vector<RerouteEntry>> plan_corridor_se
         return a.edge_id < b.edge_id;
     });
 
-    auto try_sequence = [&](const std::vector<CorridorRequest>& seq, std::size_t& fail_idx, std::string& fail_cls, std::string& fail_msg) -> std::optional<std::vector<FreeCorridor>> {
+    auto try_sequence = [&](
+        const std::vector<CorridorRequest>& seq,
+        std::size_t& fail_idx,
+        std::string& fail_cls,
+        std::string& fail_msg,
+        std::map<std::string, int>& fail_bcounts) -> std::optional<std::vector<FreeCorridor>> {
         std::vector<SpaceVolume> space = obstacles;
         std::vector<FreeCorridor> routed;
         std::vector<btk::core::Vec3d> accum_targets;
         for (std::size_t i = 0; i < seq.size(); ++i) {
             CorridorRequest r = seq[i];
-            if (r.sightline_targets.empty() && !accum_targets.empty()) {
-                r.sightline_targets = accum_targets;
+            if ((r.sightline_penalty > 0.0 || r.forbid_blind_spots) && !accum_targets.empty()) {
+                r.sightline_targets.insert(r.sightline_targets.end(), accum_targets.begin(), accum_targets.end());
             }
+            std::map<std::string, int> bcounts;
             try {
-                auto fc = route_free_segment(r, space, max_expansions);
+                auto fc = route_free_segment_impl(r, space, max_expansions, &bcounts);
                 for (const auto& v : fc.volumes) space.push_back(v);
                 for (std::size_t k = 0; k < fc.world_points.size(); k += 2) {
                     accum_targets.push_back(fc.world_points[k]);
@@ -677,6 +780,7 @@ std::pair<std::vector<FreeCorridor>, std::vector<RerouteEntry>> plan_corridor_se
                 fail_idx = i;
                 fail_cls = ex.error_class();
                 fail_msg = ex.what();
+                fail_bcounts = std::move(bcounts);
                 return std::nullopt;
             }
         }
@@ -685,33 +789,146 @@ std::pair<std::vector<FreeCorridor>, std::vector<RerouteEntry>> plan_corridor_se
 
     std::size_t fail_idx = 0;
     std::string fail_cls, fail_msg;
-    if (auto ok = try_sequence(ordered, fail_idx, fail_cls, fail_msg); ok.has_value()) {
+    std::map<std::string, int> fail_bcounts;
+    if (auto ok = try_sequence(ordered, fail_idx, fail_cls, fail_msg, fail_bcounts); ok.has_value()) {
         return {std::move(*ok), {}};
     }
 
-    // Re-run failed request solo against static obstacles
-    const auto& failed = ordered[fail_idx];
-    (void)route_free_segment(failed, obstacles, max_expansions); // propagates solo PlanFailure if infeasible
+    // Re-run failed request solo against static obstacles (propagates solo PlanFailure if infeasible)
+    const auto& initial_failed = ordered[fail_idx];
+    (void)route_free_segment(initial_failed, obstacles, max_expansions);
 
     if (fail_idx == 0) {
         throw PlanFailure(fail_cls, fail_msg);
     }
 
-    // 1-step deterministic local undo: promote failed edge before immediate predecessor
-    const std::string yielded_id = ordered[fail_idx - 1].edge_id;
-    auto swapped = ordered;
-    std::swap(swapped[fail_idx - 1], swapped[fail_idx]);
-    std::size_t fail2 = 0;
-    std::string cls2, msg2;
-    if (auto ok2 = try_sequence(swapped, fail2, cls2, msg2); ok2.has_value()) {
-        return {
-            std::move(*ok2),
-            {RerouteEntry{"local_undo_swap_priority", failed.edge_id, yielded_id,
-                          "promoted blocked corridor ahead of conflicting earlier corridor"}},
-        };
+    auto order_key = [](const std::vector<CorridorRequest>& seq) {
+        std::vector<std::string> ids;
+        ids.reserve(seq.size());
+        for (const auto& r : seq) ids.push_back(r.edge_id);
+        return ids;
+    };
+
+    struct BacktrackState {
+        std::vector<CorridorRequest> seq;
+        std::vector<RerouteEntry> log;
+        std::size_t fail_idx = 0;
+        std::string fail_cls;
+        std::map<std::string, int> bcounts;
+        std::size_t depth = 0;
+    };
+
+    const std::size_t max_depth = std::min<std::size_t>(ordered.size(), 6);
+    constexpr std::size_t kMaxBacktrackStates = 48;
+
+    std::set<std::vector<std::string>> visited;
+    visited.insert(order_key(ordered));
+
+    std::vector<BacktrackState> queue;
+    queue.push_back({ordered, {}, fail_idx, fail_cls, fail_bcounts, 0});
+
+    std::set<std::string> conflict_edges{initial_failed.edge_id};
+    bool saw_edge_blocker = false;
+    for (const auto& [ow, cnt] : fail_bcounts) {
+        if (ow.rfind("edge:", 0) == 0 && cnt > 0) {
+            saw_edge_blocker = true;
+            conflict_edges.insert(ow.substr(5));
+        }
     }
-    throw PlanFailure("priority_conflict", "corridor priority conflict involving " + failed.edge_id + " and " + yielded_id,
-                      {failed.edge_id, yielded_id});
+
+    for (std::size_t qi = 0; qi < queue.size(); ++qi) {
+        const auto cur = queue[qi]; // copy because queue may reallocate
+        if (cur.depth >= max_depth || cur.fail_idx == 0) continue;
+
+        // Rank preceding edges: direct edge blockers by hit count descending, then remaining predecessors closest-first
+        std::vector<std::pair<int, std::size_t>> ranked;
+        ranked.reserve(cur.fail_idx);
+        for (std::size_t j = 0; j < cur.fail_idx; ++j) {
+            int hits = 0;
+            if (auto bit = cur.bcounts.find("edge:" + cur.seq[j].edge_id); bit != cur.bcounts.end()) {
+                hits = bit->second;
+            }
+            ranked.emplace_back(hits, j);
+        }
+        std::sort(ranked.begin(), ranked.end(), [](const auto& a, const auto& b) {
+            if (a.first != b.first) return a.first > b.first;
+            return a.second > b.second;
+        });
+
+        const std::string failed_id = cur.seq[cur.fail_idx].edge_id;
+        for (const auto& [hits, j] : ranked) {
+            (void)hits;
+            const std::string blocker_id = cur.seq[j].edge_id;
+
+            // Candidate A: promote blocked edge ahead of preceding edge `j`
+            std::vector<std::vector<CorridorRequest>> candidates;
+            {
+                auto cand = cur.seq;
+                auto item = std::move(cand[cur.fail_idx]);
+                cand.erase(cand.begin() + static_cast<std::ptrdiff_t>(cur.fail_idx));
+                cand.insert(cand.begin() + static_cast<std::ptrdiff_t>(j), std::move(item));
+                candidates.push_back(std::move(cand));
+            }
+            // Candidate B: demote blocker `j` behind `fail_idx` (differs when `j + 1 < fail_idx`)
+            if (j + 1 < cur.fail_idx) {
+                auto cand = cur.seq;
+                auto item = std::move(cand[j]);
+                cand.erase(cand.begin() + static_cast<std::ptrdiff_t>(j));
+                cand.insert(cand.begin() + static_cast<std::ptrdiff_t>(cur.fail_idx), std::move(item));
+                candidates.push_back(std::move(cand));
+            }
+
+            for (auto& cand_seq : candidates) {
+                const auto key = order_key(cand_seq);
+                if (!visited.insert(key).second) continue;
+
+                auto cand_log = cur.log;
+                cand_log.push_back(RerouteEntry{
+                    "local_undo_swap_priority",
+                    failed_id,
+                    blocker_id,
+                    "promoted blocked corridor ahead of conflicting earlier corridor"});
+
+                std::size_t nfail = 0;
+                std::string ncls, nmsg;
+                std::map<std::string, int> nbcounts;
+                if (auto ok = try_sequence(cand_seq, nfail, ncls, nmsg, nbcounts); ok.has_value()) {
+                    return {std::move(*ok), std::move(cand_log)};
+                }
+
+                // Ensure the newly failed edge is still solo-feasible against static obstacles
+                (void)route_free_segment(cand_seq[nfail], obstacles, max_expansions);
+
+                conflict_edges.insert(cand_seq[nfail].edge_id);
+                conflict_edges.insert(blocker_id);
+                for (const auto& [ow, cnt] : nbcounts) {
+                    if (ow.rfind("edge:", 0) == 0 && cnt > 0) {
+                        saw_edge_blocker = true;
+                        conflict_edges.insert(ow.substr(5));
+                    }
+                }
+
+                if (cur.depth + 1 < max_depth && visited.size() < kMaxBacktrackStates) {
+                    queue.push_back({
+                        std::move(cand_seq),
+                        std::move(cand_log),
+                        nfail,
+                        std::move(ncls),
+                        std::move(nbcounts),
+                        cur.depth + 1});
+                }
+            }
+        }
+    }
+
+    if (fail_cls == "budget_exhausted" && !saw_edge_blocker) {
+        throw PlanFailure(fail_cls, fail_msg);
+    }
+    std::vector<std::string> conflicting(conflict_edges.begin(), conflict_edges.end());
+    throw PlanFailure(
+        "priority_conflict",
+        "corridor priority conflict involving " + initial_failed.edge_id,
+        std::move(conflicting));
 }
 
 } // namespace btk::plan

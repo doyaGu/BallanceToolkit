@@ -56,7 +56,18 @@ PlanCatalog::PlanCatalog(yyjson_val* root) {
         std::size_t i, m;
         yyjson_val *k, *v;
         yyjson_obj_foreach(ba, i, m, k, v) {
-            branch_archetypes_.emplace(yyjson_get_str(k), yyjson_get_len(k));
+            std::string name(yyjson_get_str(k), yyjson_get_len(k));
+            branch_archetypes_.insert(name);
+            if (yyjson_val* defs = yyjson_obj_get(v, "defaults"); defs && yyjson_is_obj(defs)) {
+                std::size_t len = 0;
+                char* raw = yyjson_val_write(defs, 0, &len);
+                if (raw) {
+                    branch_defaults_json_.emplace(std::move(name), std::string(raw, len));
+                    std::free(raw);
+                }
+            } else {
+                branch_defaults_json_.emplace(std::move(name), "{}");
+            }
         }
     }
     if (yyjson_val* rp = yyjson_obj_get(root, "router_profile"); rp && yyjson_is_obj(rp)) {
@@ -107,6 +118,14 @@ std::vector<std::string> PlanCatalog::edge_kinds() const {
 
 std::vector<std::string> PlanCatalog::branch_archetype_names() const {
     return {branch_archetypes_.begin(), branch_archetypes_.end()};
+}
+
+std::string PlanCatalog::branch_defaults_json(std::string_view archetype) const {
+    auto it = branch_defaults_json_.find(std::string(archetype));
+    if (it == branch_defaults_json_.end()) {
+        throw std::invalid_argument("unknown plan branch archetype: " + std::string(archetype));
+    }
+    return it->second;
 }
 
 const NodeKindSpec& PlanCatalog::require_node_kind(std::string_view kind) const {

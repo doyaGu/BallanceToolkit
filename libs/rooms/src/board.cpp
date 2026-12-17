@@ -1,7 +1,9 @@
 #include "btk/rooms/board.hpp"
+#include "btk/rooms/compile.hpp"
 
 #include "btk/core/json_util.hpp"
 
+#include <algorithm>
 #include <deque>
 #include <stdexcept>
 
@@ -126,6 +128,84 @@ std::string RoomBoard::compile_gameplay_semantics_json(bool pretty) const {
     }
     yyjson_mut_obj_add_val(doc.get(), root, "subgoals", goals);
     return doc.dump(pretty);
+}
+
+BoardSpec RoomBoard::to_board_spec() const {
+    BoardSpec b;
+    b.name = name_;
+    const auto& g = RoomCatalog::instance().geometry();
+
+    auto coord_id = [&](TileCoord c) -> std::string {
+        return "t_" + std::to_string(std::get<0>(c)) + "_" +
+               std::to_string(std::get<1>(c)) + "_" + std::to_string(std::get<2>(c));
+    };
+
+    std::map<TileCoord, std::string> ids;
+    std::set<std::string> used_ids;
+    for (const auto& [coord, t] : tiles_) {
+        std::string tid = (!t.label.empty() && !used_ids.contains(t.label))
+            ? t.label
+            : coord_id(coord);
+        used_ids.insert(tid);
+        ids[coord] = tid;
+    }
+
+    for (const auto& [coord, t] : tiles_) {
+        const auto c = tile_center(coord);
+        if (t.role == "checkpoint") {
+            const int sec_after = std::max(2, t.sector);
+            b.add_checkpoint(ids[coord], c.x, c.y, c.z, "+x", sec_after - 1, sec_after);
+            continue;
+        }
+        TileNode tn;
+        tn.id = ids[coord];
+        tn.cx = c.x;
+        tn.cy = c.y;
+        tn.cz = c.z;
+        tn.size = g.tile;
+        tn.deck = std::get<2>(coord);
+        tn.sector = t.sector;
+        if (!t.ball.empty()) tn.trafo = t.ball;
+        if (t.role == "start") {
+            tn.native_pad = "Floor_Start";
+            b.start_tile = tn.id;
+            b.start_dir = "+x";
+        } else if (t.role == "finish") {
+            b.goal_tile = tn.id;
+            b.goal_dir = "+x";
+        }
+        b.add_tile(std::move(tn));
+    }
+
+    for (const auto& lk : links_) {
+        const int dc = std::get<0>(lk.v) - std::get<0>(lk.u);
+        const int dr = std::get<1>(lk.v) - std::get<1>(lk.u);
+        std::string dir = "+x";
+        if (dc > 0) dir = "+x";
+        else if (dc < 0) dir = "-x";
+        else if (dr > 0) dir = "+z";
+        else if (dr < 0) dir = "-z";
+
+        LinkSpec ls;
+        ls.u = ids.at(lk.u);
+        ls.v = ids.at(lk.v);
+        ls.direction = dir;
+        ls.kind = lk.kind;
+        ls.latch_id = lk.latch_id;
+        ls.sector = tiles_.at(lk.u).sector;
+        b.connect(std::move(ls));
+    }
+
+    for (const auto& bx : boxes_) {
+        b.box_starts.push_back(ids.at(bx.tile));
+    }
+    return b;
+}
+
+CompileBoardResult RoomBoard::compile(
+    const std::filesystem::path& out_dir,
+    std::optional<std::filesystem::path> elements_dir) const {
+    return compile_board(to_board_spec(), out_dir, std::move(elements_dir));
 }
 
 } // namespace btk::rooms

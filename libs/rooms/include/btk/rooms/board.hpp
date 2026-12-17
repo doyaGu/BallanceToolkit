@@ -3,6 +3,7 @@
 #include "btk/core/types.hpp"
 #include "btk/rooms/catalog.hpp"
 
+#include <filesystem>
 #include <map>
 #include <optional>
 #include <set>
@@ -12,6 +13,9 @@
 #include <vector>
 
 namespace btk::rooms {
+
+struct BoardSpec;
+struct CompileBoardResult;
 
 using TileCoord = std::tuple<int, int, int>; // (col, row, deck)
 
@@ -60,6 +64,14 @@ public:
 
     /// Emits `gameplay_semantics.json` subgoals for this board.
     std::string compile_gameplay_semantics_json(bool pretty = true) const;
+
+    /// Converts this grid board into a `BoardSpec` for full 3D compilation.
+    BoardSpec to_board_spec() const;
+
+    /// Compiles this board via `compile_board(to_board_spec(), ...)`.
+    CompileBoardResult compile(
+        const std::filesystem::path& out_dir,
+        std::optional<std::filesystem::path> elements_dir = std::nullopt) const;
 
     const std::map<TileCoord, RoomTile>& tiles() const noexcept { return tiles_; }
     const std::vector<RoomLink>& links() const noexcept { return links_; }

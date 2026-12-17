@@ -65,17 +65,18 @@ std::string starter_route(bool room) {
     yyjson_mut_obj_add_real(d, start, "z", 0);
     yyjson_mut_obj_add_str(d, start, "heading", "+x");
     auto* sectors = yyjson_mut_obj_add_arr(d, root, "sectors");
-    auto road = [&](yyjson_mut_val* sector) {
+    auto road = [&](yyjson_mut_val* sector, int length, bool railings) {
         auto* piece = yyjson_mut_arr_add_obj(d, sector);
-        yyjson_mut_obj_add_int(d, piece, "road", room ? 10 : 25);
-        if (!room) yyjson_mut_obj_add_str(d, piece, "railings", "both");
+        yyjson_mut_obj_add_int(d, piece, "road", length);
+        if (railings) yyjson_mut_obj_add_str(d, piece, "railings", "both");
     };
     auto* first = yyjson_mut_arr_add_arr(d, sectors);
-    road(first);
     if (!room) {
-        road(yyjson_mut_arr_add_arr(d, sectors));
+        road(first, 25, true);
+        road(yyjson_mut_arr_add_arr(d, sectors), 25, true);
         return doc.dump(false);
     }
+    road(first, 10, false);
 
     auto* piece = yyjson_mut_arr_add_obj(d, first);
     yyjson_mut_obj_add_str(d, piece, "id", "vault_room");
@@ -95,6 +96,7 @@ std::string starter_route(bool room) {
     tile("t2", 2, 0);
     tile("t3", 1, 1);
     tile("t4", 1, -1);
+    tile("t5", 1, -2);
     auto* links = yyjson_mut_obj_add_arr(d, vault, "links");
     auto link = [&](const char* u, const char* v, const char* dir, const char* kind) {
         auto* edge = yyjson_mut_arr_add_obj(d, links);
@@ -107,14 +109,16 @@ std::string starter_route(bool room) {
     link("t1", "t2", "+x", "open");
     link("t4", "t1", "+z", "open");
     link("t1", "t3", "+z", "push_opening");
+    link("t5", "t4", "+z", "open");
     auto* stop = yyjson_mut_arr_add_obj(d, yyjson_mut_obj_add_arr(d, vault, "stoppers"));
     yyjson_mut_obj_add_str(d, stop, "id", "stop_n");
     yyjson_mut_obj_add_str(d, stop, "tile", "t1");
     yyjson_mut_obj_add_str(d, stop, "side", "+z");
     auto* box = yyjson_mut_arr_add_obj(d, yyjson_mut_obj_add_arr(d, vault, "boxes"));
     yyjson_mut_obj_add_str(d, box, "id", "box_01");
-    yyjson_mut_obj_add_str(d, box, "tile", "t1");
-    road(first);
+    yyjson_mut_obj_add_str(d, box, "tile", "t4");
+    road(first, 10, false);
+    road(yyjson_mut_arr_add_arr(d, sectors), 25, true);
     return doc.dump(false);
 }
 
