@@ -26,9 +26,6 @@ std::optional<std::string> suggest_closest(
     std::string_view input,
     const std::vector<std::string>& candidates);
 
-/// Returns a migration hint if `cmd_name` was retired or moved under a subcommand group.
-std::optional<std::string> find_retired_hint(std::string_view cmd_name);
-
 /// Dispatches top-level argv tokens (excluding argv[0]) against the command tree.
 int dispatch_cli(const std::vector<CommandSpec>& commands, const std::vector<std::string>& tokens);
 

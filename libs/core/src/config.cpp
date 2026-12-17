@@ -18,7 +18,7 @@ struct SettingSpec {
 constexpr std::array<SettingSpec, 3> kSettings = {{
     {"nmo", "NMO", true},
     {"game", "BALLANCE", true},
-    {"elements", "BALLANCE_ELEMENTS_DIR", true},
+    {"elements", "BTK_ELEMENTS_DIR", true},
 }};
 
 std::string get_env_str(const char* name) {
@@ -64,32 +64,32 @@ std::filesystem::path expand_path(std::string_view raw, const std::filesystem::p
 } // namespace
 
 std::filesystem::path user_config_path() {
-    if (auto raw = get_env_str("BALLANCE_CONFIG"); !raw.empty()) {
+    if (auto raw = get_env_str("BTK_CONFIG"); !raw.empty()) {
         return std::filesystem::path(raw);
     }
 #if defined(_WIN32)
     auto appdata = get_env_str("APPDATA");
     std::filesystem::path base = appdata.empty() ? (home_dir() / "AppData" / "Roaming") : std::filesystem::path(appdata);
-    return base / "ballance-toolkit" / "config.toml";
+    return base / "btk" / "config.toml";
 #else
     auto xdg = get_env_str("XDG_CONFIG_HOME");
     std::filesystem::path base = xdg.empty() ? (home_dir() / ".config") : std::filesystem::path(xdg);
-    return base / "ballance-toolkit" / "config.toml";
+    return base / "btk" / "config.toml";
 #endif
 }
 
 std::filesystem::path cache_dir() {
-    if (auto raw = get_env_str("BALLANCE_CACHE_DIR"); !raw.empty()) {
+    if (auto raw = get_env_str("BTK_CACHE_DIR"); !raw.empty()) {
         return std::filesystem::path(raw);
     }
 #if defined(_WIN32)
     auto local = get_env_str("LOCALAPPDATA");
     std::filesystem::path base = local.empty() ? (home_dir() / "AppData" / "Local") : std::filesystem::path(local);
-    return base / "ballance-toolkit" / "cache";
+    return base / "btk" / "cache";
 #else
     auto xdg = get_env_str("XDG_CACHE_HOME");
     std::filesystem::path base = xdg.empty() ? (home_dir() / ".cache") : std::filesystem::path(xdg);
-    return base / "ballance-toolkit";
+    return base / "btk";
 #endif
 }
 
@@ -101,7 +101,7 @@ std::optional<std::filesystem::path> project_config_path(
         : std::filesystem::current_path(ec);
     if (ec) return std::nullopt;
     while (true) {
-        auto candidate = cur / "ballance.toml";
+        auto candidate = cur / "btk.toml";
         if (std::filesystem::is_regular_file(candidate, ec)) {
             return candidate;
         }

@@ -58,7 +58,7 @@ std::string starter_route(bool room) {
     auto* d = doc.get();
     auto* root = yyjson_mut_obj(d);
     yyjson_mut_doc_set_root(d, root);
-    yyjson_mut_obj_add_str(d, root, "$schema", "./.ballance/route.schema.json");
+    yyjson_mut_obj_add_str(d, root, "$schema", "./.btk/route.schema.json");
     yyjson_mut_obj_add_int(d, root, "schema_version", 1);
     auto* start = yyjson_mut_obj_add_obj(d, root, "start");
     yyjson_mut_obj_add_real(d, start, "x", 0);
@@ -140,7 +140,7 @@ int cmd_new(const std::vector<std::string>& raw) {
     if (!force && (std::filesystem::exists(dir / "pipeline.json") ||
                    std::filesystem::exists(dir / (tmpl == "graph" ? "level_graph.json" : "route.json"))))
         throw std::invalid_argument("project already exists, use --force to overwrite");
-    std::filesystem::create_directories(dir / ".ballance");
+    std::filesystem::create_directories(dir / ".btk");
     auto write_safe = [&](const std::filesystem::path& p, std::string_view content) {
         if (std::filesystem::exists(p) && !force) {
             throw std::runtime_error("file already exists (pass --force to overwrite): " + p.string());
@@ -148,9 +148,9 @@ int cmd_new(const std::vector<std::string>& raw) {
         write_text_file(p, content);
     };
 
-    write_text_file(dir / ".ballance" / "route.schema.json", btk::route::build_route_schema_json(true) + "\n");
+    write_text_file(dir / ".btk" / "route.schema.json", btk::route::build_route_schema_json(true) + "\n");
     if (!std::filesystem::exists(dir / ".gitignore")) {
-        write_text_file(dir / ".gitignore", "out/\n.ballance/\n");
+        write_text_file(dir / ".gitignore", "out/\n.btk/\n");
     }
 
     const bool graph = tmpl == "graph";
@@ -746,7 +746,7 @@ int cmd_install(const std::vector<std::string>& raw) {
         const auto target = *game / "3D Entities" / "Level" / buf;
         const auto orig = target.string() + ".orig";
         if (std::filesystem::is_regular_file(target) && !std::filesystem::exists(orig)) {
-            if (!std::getenv("BALLANCE_ELEMENTS_DIR")) (void)btk::extract::cached_elements(*game, nmo);
+            if (!std::getenv("BTK_ELEMENTS_DIR")) (void)btk::extract::cached_elements(*game, nmo);
             std::filesystem::copy_file(target, orig);
         }
         std::filesystem::copy_file(src, target, std::filesystem::copy_options::overwrite_existing);

@@ -16,7 +16,7 @@ set(YYJSON_BUILD_MISC OFF CACHE BOOL "" FORCE)
 set(YYJSON_BUILD_DOC OFF CACHE BOOL "" FORCE)
 set(YYJSON_INSTALL OFF CACHE BOOL "" FORCE)
 
-# 2) toml++ (MIT) — header-only TOML parser for ballance.toml and user settings
+# 2) toml++ (MIT) — header-only TOML parser for btk.toml and user settings
 FetchContent_Declare(
     tomlplusplus
     GIT_REPOSITORY https://github.com/marzer/tomlplusplus.git

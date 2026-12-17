@@ -8,8 +8,8 @@ namespace btk::cli {
 
 namespace {
 
-OptionSpec flag(std::string long_name, std::string desc, std::string short_name = {}, bool hidden = false) {
-    return OptionSpec{std::move(long_name), std::move(short_name), "", std::move(desc), "", hidden};
+OptionSpec flag(std::string long_name, std::string desc, std::string short_name = {}) {
+    return OptionSpec{std::move(long_name), std::move(short_name), "", std::move(desc), ""};
 }
 
 OptionSpec val(
@@ -17,11 +17,10 @@ OptionSpec val(
     std::string hint,
     std::string desc,
     std::string short_name = {},
-    std::string def = {},
-    bool hidden = false) {
+    std::string def = {}) {
     return OptionSpec{
         std::move(long_name), std::move(short_name), std::move(hint),
-        std::move(desc), std::move(def), hidden};
+        std::move(desc), std::move(def)};
 }
 
 OptionSpec opt_nmo()  { return val("--nmo", "PATH", "Path to nmo executable (or $NMO / config)"); }
@@ -538,10 +537,8 @@ std::vector<CommandSpec> build_command_tree() {
                 {
                     val("--seed", "N", "Deterministic PRNG seed", "", "1"),
                     val("--episodes", "N", "Number of fuzz episodes", "", "24"),
-                    val("--trials", "N", "Alias for --episodes", "", "", true),
                     val("--steps", "N", "Actions per episode", "", "6"),
                     val("--step-frames", "N", "Frames per action", "", "35"),
-                    val("--hold", "N", "Alias for --step-frames", "", "", true),
                     val("--sector", "N", "Starting sector", "", "1"),
                     val("--ball", "BALL", "Starting ball (Wood|Stone|Paper)"),
                     val("--checkpoints", "N", "Expected checkpoint count"),
@@ -607,7 +604,6 @@ std::vector<CommandSpec> build_command_tree() {
                 "btk verify pool -o <report.json> [options]",
                 {
                     opt_out("Output JSON report file", "FILE"),
-                    val("--output", "FILE", "Alias for --out", "", "", true),
                     val("--level", "1..13", "Official retail level to benchmark", "", "1"),
                     val("--sector", "N", "Starting sector", "", "1"),
                     val("--seed", "N", "Deterministic PRNG seed", "", "1"),
@@ -712,7 +708,7 @@ std::vector<CommandSpec> build_command_tree() {
                     opt_out("Write schema to file", "FILE"),
                     flag("--compact", "Emit minified JSON without indentation"),
                 },
-                {"btk meta schema -o .ballance/route.schema.json"},
+                {"btk meta schema -o .btk/route.schema.json"},
                 {}, cmd_schema,
             },
             CommandSpec{
@@ -761,7 +757,6 @@ std::vector<CommandSpec> build_command_tree() {
                     opt_workers("1"),
                     val("--tries", "N", "Per-sector trial budget", "", "20000"),
                     val("--sector", "N", "Starting sector", "", "1"),
-                    val("--first", "N", "Alias for --sector", "", "", true),
                     val("--last", "N", "Stop after completing sector N"),
                     val("--ball", "BALL", "Starting ball override (Wood|Stone|Paper)"),
                     flag("--quick", "Skip race, shortening, and confirmation passes"),
@@ -810,7 +805,7 @@ std::vector<CommandSpec> build_command_tree() {
                     flag("--no-diagonal", "Restrict to cardinal arrow keys"),
                     opt_workers("auto"),
                     val("--tries", "N", "Per-sector trial budget", "", "20000"),
-                    val("--first", "N", "Starting sector", "", "1"),
+                    val("--sector", "N", "Starting sector", "", "1"),
                     val("--last", "N", "Ending sector"),
                     val("--ball", "BALL", "Starting ball override (unranked modes)"),
                     val("--seeds", "N", "Search seeds", "", "3"),
@@ -872,10 +867,10 @@ std::vector<CommandSpec> build_command_tree() {
     // -------------------------------------------------------------------------
     cmds.push_back(CommandSpec{
         "config", CommandGroup::Setup,
-        "Inspect or save nmo, game, and elements paths in ballance.toml or user config",
+        "Inspect or save nmo, game, and elements paths in btk.toml or user config",
         "btk config [path | set <nmo|game|elements> <value> [--project]] [options]",
         {
-            flag("--project", "Write setting to ./ballance.toml instead of user config"),
+            flag("--project", "Write setting to ./btk.toml instead of user config"),
             opt_json(),
         },
         {

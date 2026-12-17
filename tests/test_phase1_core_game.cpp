@@ -78,7 +78,7 @@ TEST_CASE("OBJ read, MeshBuilder dedup, split, and PackedGeometry", "[phase1][co
     CHECK(chunks[1].face_count() == 1);
 }
 
-TEST_CASE("Config file resolution resolves relative paths against ballance.toml", "[phase1][core][config]") {
+TEST_CASE("Config file resolution resolves relative paths against btk.toml", "[phase1][core][config]") {
     const auto tmp = std::filesystem::temp_directory_path() / "btk_phase1_config_test";
     std::error_code ec;
     std::filesystem::remove_all(tmp, ec);
@@ -86,7 +86,7 @@ TEST_CASE("Config file resolution resolves relative paths against ballance.toml"
     REQUIRE(!ec);
 
     {
-        std::ofstream out(tmp / "ballance.toml");
+        std::ofstream out(tmp / "btk.toml");
         out << "nmo = \"tools/nmo\"\n";
         out << "game = \"./game_dir\"\n";
     }

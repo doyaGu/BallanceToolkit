@@ -69,7 +69,6 @@ struct OptionSpec {
     std::string value_hint;     // e.g. "PATH" (empty => boolean flag)
     std::string description;    // concise one-line help text
     std::string default_value;  // optional default shown in help
-    bool hidden = false;        // compatibility alias not shown in help
 
     bool takes_value() const noexcept { return !value_hint.empty(); }
 };
@@ -85,10 +84,10 @@ struct CommandSpec {
     std::function<int(const std::vector<std::string>&)> handler;
 };
 
-/// Resolves `--nmo`, `$NMO`, `$NMO_BIN`, or saved `ballance.toml`.
+/// Resolves `--nmo`, `$NMO`, or saved `btk.toml`.
 btk::core::Nmo resolve_nmo(const ParsedArgs& args);
 
-/// Resolves `--game`, `$BALLANCE`, `$BALLANCE_GAME_DIR`, or saved `ballance.toml`.
+/// Resolves `--game`, `$BALLANCE`, or saved `btk.toml`.
 std::optional<std::filesystem::path> resolve_game(const ParsedArgs& args);
 
 /// Like resolve_game(), but throws a CliError with setup hint when missing.

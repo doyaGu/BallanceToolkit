@@ -150,7 +150,7 @@ textured as the game draws it, with every piece numbered and coloured by
 sector. Drag to turn it, right-drag to pan, scroll to zoom. Picking a piece
 shows its JSON and opens `route.json` at its line; a failed build shows its
 error and the line of the piece it names, and each warning links to the
-piece it is about. `route.json` points at a JSON Schema in `.ballance/`,
+piece it is about. `route.json` points at a JSON Schema in `.btk/`,
 so editors such as VS Code complete piece kinds and their fields. A route
 error names the sector and piece, and a misspelled kind names the one it
 probably meant.
@@ -169,7 +169,7 @@ on one page, to browse and copy from; each opens in 3D as well.
 
 Settings are looked up in this order: a command's flag (`--nmo`, `--game`,
 `--elements`), then the environment (`NMO`, `BALLANCE`,
-`BALLANCE_ELEMENTS_DIR`), then `ballance.toml` in the project or a folder
+`BTK_ELEMENTS_DIR`), then `btk.toml` in the project or a folder
 above it, then your settings file (`btk config path`). `btk config`
 shows each value and where it came from. The library and the Virtools tables
 are found beside the CLI; `NMO_LIBRARY`, `NMO_DATA_DIR` and `LIBNMO_ROOT`

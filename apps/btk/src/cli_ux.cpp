@@ -8,7 +8,6 @@
 #include <iomanip>
 #include <iostream>
 #include <sstream>
-#include <unordered_map>
 
 #if defined(_WIN32)
 #include <io.h>
@@ -259,11 +258,8 @@ void print_command_help(const CommandSpec& cmd, std::string_view full_name) {
         std::cout << "\n";
     }
 
-    std::vector<OptionSpec> visible;
-    for (const auto& o : cmd.options) {
-        if (!o.hidden) visible.push_back(o);
-    }
-    visible.push_back(OptionSpec{"--help", "-h", "", "Show this help message", "", false});
+    std::vector<OptionSpec> visible = cmd.options;
+    visible.push_back(OptionSpec{"--help", "-h", "", "Show this help message", ""});
 
     std::size_t opt_w = 0;
     for (const auto& o : visible) opt_w = std::max(opt_w, format_option_label(o).size());
@@ -329,50 +325,6 @@ std::optional<std::string> suggest_closest(
     return std::nullopt;
 }
 
-std::optional<std::string> find_retired_hint(std::string_view cmd_name) {
-    static const std::unordered_map<std::string_view, std::string_view> kHints = {
-        {"init",                 "'init' was merged into 'new' — run 'btk new <dir>'"},
-        {"summary",              "'summary' was merged into 'info' — run 'btk info <level> --geometry'"},
-        {"analyze",              "'analyze' was merged into 'info' — run 'btk info <level> --full'"},
-        {"connect",              "'connect' moved to 'plan return' — run 'btk plan return <route.json> ...'"},
-        {"preview",              "'preview' moved to 'view preview' — run 'btk view preview <level> -o <dir>'"},
-        {"export-scene",         "'export-scene' moved to 'view glb' — run 'btk view glb <level> -o <out.glb>'"},
-        {"trace",                "'trace' moved to 'view trace' — run 'btk view trace <steer.csv>'"},
-        {"audit",                "'audit' moved to 'check audit' — run 'btk check audit <source>'"},
-        {"progression",          "'progression' moved to 'check progression' — run 'btk check progression <file>'"},
-        {"camera",               "'camera' moved to 'check camera' — run 'btk check camera <level>'"},
-        {"check-evidence",       "'check-evidence' moved to 'check evidence' — run 'btk check evidence [dir]'"},
-        {"shadow-check",         "'shadow-check' moved to 'verify shadow' — run 'btk verify shadow <level>'"},
-        {"fuzz",                 "'fuzz' moved to 'verify fuzz' — run 'btk verify fuzz <level>'"},
-        {"verify-scenarios",     "'verify-scenarios' moved to 'verify scenarios' — run 'btk verify scenarios ...'"},
-        {"verify-shortcuts",     "'verify-shortcuts' moved to 'verify shortcuts' — run 'btk verify shortcuts ...'"},
-        {"verify-tolerance",     "'verify-tolerance' moved to 'verify tolerance' — run 'btk verify tolerance ...'"},
-        {"verify-native-motion", "'verify-native-motion' moved to 'verify motion' — run 'btk verify motion ...'"},
-        {"verify-pool-search",   "'verify-pool-search' moved to 'verify pool' — run 'btk verify pool ...'"},
-        {"client",               "'client' moved to 'verify client' — run 'btk verify client <level>'"},
-        {"elements",             "'elements' moved to 'extract elements' — run 'btk extract elements ...'"},
-        {"materials",            "'materials' moved to 'extract materials' — run 'btk extract materials <level>'"},
-        {"resources",            "'resources' moved to 'extract resources' — run 'btk extract resources ...'"},
-        {"motion-catalog",       "'motion-catalog' moved to 'extract motions' — run 'btk extract motions ...'"},
-        {"schema",               "'schema' moved to 'meta schema' — run 'btk meta schema'"},
-        {"catalog",              "'catalog' moved to 'meta catalog' — run 'btk meta catalog'"},
-        {"assets",               "'assets' moved to 'meta assets' — run 'btk meta assets'"},
-        {"--list-assets",        "'--list-assets' moved to 'meta assets' — run 'btk meta assets'"},
-        {"solve",                "'solve' moved to 'tas solve' — run 'btk tas solve <level>'"},
-        {"seek",                 "'seek' moved to 'tas seek' — run 'btk tas seek <level>'"},
-        {"refine",               "'refine' moved to 'tas refine' — run 'btk tas refine <level> --route <file>'"},
-        {"records",              "'records' moved to 'tas records' — run 'btk tas records'"},
-        {"history",              "'history' was retired (external zip/unzip snapshot tool removed)"},
-        {"learn",                "'learn' was retired — use 'btk tas solve' or 'btk tas seek'"},
-        {"explore",              "'explore' was retired — use 'btk tas solve' or 'btk tas seek'"},
-        {"autopilot",            "'autopilot' was retired — use 'btk try' or 'btk tas solve'"},
-    };
-    if (auto it = kHints.find(cmd_name); it != kHints.end()) {
-        return std::string(it->second);
-    }
-    return std::nullopt;
-}
-
 int dispatch_cli(const std::vector<CommandSpec>& commands, const std::vector<std::string>& tokens) {
     if (tokens.empty()) {
         print_root_help(commands);
@@ -395,10 +347,6 @@ int dispatch_cli(const std::vector<CommandSpec>& commands, const std::vector<std
         }
         const CommandSpec* cmd = find_command(commands, tokens[1]);
         if (!cmd) {
-            if (auto rh = find_retired_hint(tokens[1])) {
-                print_error("unknown command '" + tokens[1] + "'", *rh);
-                return 2;
-            }
             std::vector<std::string> names;
             for (const auto& c : commands) names.push_back(c.name);
             auto sug = suggest_closest(tokens[1], names);
@@ -425,10 +373,6 @@ int dispatch_cli(const std::vector<CommandSpec>& commands, const std::vector<std
 
     const CommandSpec* cmd = find_command(commands, first);
     if (!cmd) {
-        if (auto rh = find_retired_hint(first)) {
-            print_error("unknown command '" + std::string(first) + "'", *rh);
-            return 2;
-        }
         std::vector<std::string> names;
         for (const auto& c : commands) names.push_back(c.name);
         auto sug = suggest_closest(first, names);
@@ -523,7 +467,6 @@ std::string generate_completion_script(
                 for (const auto& sc : c.subcommands) {
                     out << "        " << sc.name << ") _arguments";
                     for (const auto& o : sc.options) {
-                        if (o.hidden) continue;
                         out << " '" << o.long_name << "[" << esc_single_posix(o.description) << "]'";
                         if (!o.short_name.empty()) {
                             out << " '" << o.short_name << "[" << esc_single_posix(o.description) << "]'";
@@ -534,7 +477,6 @@ std::string generate_completion_script(
                 if (c.handler) {
                     out << "        *) _arguments";
                     for (const auto& o : c.options) {
-                        if (o.hidden) continue;
                         out << " '" << o.long_name << "[" << esc_single_posix(o.description) << "]'";
                         if (!o.short_name.empty()) {
                             out << " '" << o.short_name << "[" << esc_single_posix(o.description) << "]'";
@@ -546,7 +488,6 @@ std::string generate_completion_script(
             } else {
                 out << "      _arguments";
                 for (const auto& o : c.options) {
-                    if (o.hidden) continue;
                     out << " '" << o.long_name << "[" << esc_single_posix(o.description) << "]'";
                     if (!o.short_name.empty()) {
                         out << " '" << o.short_name << "[" << esc_single_posix(o.description) << "]'";
@@ -582,9 +523,7 @@ std::string generate_completion_script(
                     << "        COMPREPLY=( $(compgen -W \"";
                 for (const auto& sc : c.subcommands) out << sc.name << " ";
                 if (c.handler) {
-                    for (const auto& o : c.options) {
-                        if (!o.hidden) out << o.long_name << " ";
-                    }
+                    for (const auto& o : c.options) out << o.long_name << " ";
                 }
                 out << "\" -- \"$cur\") )\n"
                     << "        return 0\n"
@@ -592,24 +531,18 @@ std::string generate_completion_script(
                     << "      case \"$sub\" in\n";
                 for (const auto& sc : c.subcommands) {
                     out << "        " << sc.name << ") COMPREPLY=( $(compgen -W \"";
-                    for (const auto& o : sc.options) {
-                        if (!o.hidden) out << o.long_name << " ";
-                    }
+                    for (const auto& o : sc.options) out << o.long_name << " ";
                     out << "\" -- \"$cur\") ) ;;\n";
                 }
                 if (c.handler) {
                     out << "        *) COMPREPLY=( $(compgen -W \"";
-                    for (const auto& o : c.options) {
-                        if (!o.hidden) out << o.long_name << " ";
-                    }
+                    for (const auto& o : c.options) out << o.long_name << " ";
                     out << "\" -- \"$cur\") ) ;;\n";
                 }
                 out << "      esac\n";
             } else {
                 out << "      COMPREPLY=( $(compgen -W \"";
-                for (const auto& o : c.options) {
-                    if (!o.hidden) out << o.long_name << " ";
-                }
+                for (const auto& o : c.options) out << o.long_name << " ";
                 out << "\" -- \"$cur\") )\n";
             }
             out << "      ;;\n";
@@ -629,7 +562,7 @@ std::string generate_completion_script(
                     << "' -a '" << sc.name << "' -d '" << esc_single_fish(sc.summary) << "'\n";
             }
             for (const auto& o : c.options) {
-                if (o.hidden || !o.long_name.starts_with("--")) continue;
+                if (!o.long_name.starts_with("--")) continue;
                 out << "complete -c btk -n '__fish_seen_subcommand_from " << c.name
                     << "' -l '" << o.long_name.substr(2) << "'";
                 if (o.short_name.size() == 2 && o.short_name[0] == '-') {

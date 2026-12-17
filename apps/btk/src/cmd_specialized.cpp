@@ -116,7 +116,7 @@ int cmd_seek(const std::vector<std::string>& raw) {
     if (route_input && (!ranked || args.has_flag("--route")))
         throw std::invalid_argument("use --route-in with --mode sr or hr, without --route");
     const bool replay_input = args.has_flag("--route") || route_input.has_value();
-    if (ranked && (!level.official_level || args.get_int("--first", 1) != 1 ||
+    if (ranked && (!level.official_level || args.get_int("--sector", 1) != 1 ||
                    args.has_flag("--on") || (args.has_value("--ball") &&
                    *args.get("--ball") != btk::runtime::retail_start_ball(*level.official_level))))
         throw std::invalid_argument("SR/HR records require a retail level from sector 1 with its original start ball");
@@ -131,7 +131,7 @@ int cmd_seek(const std::vector<std::string>& raw) {
     const bool best_preset = args.has_flag("--best");
     int workers = args.get_int("--workers", default_pool_workers());
     if (workers < 1 || workers > 32) throw std::invalid_argument("--workers must be in 1..32");
-    const int first = args.get_int("--first", 1);
+    const int first = args.get_int("--sector", 1);
     const int tries = args.get_int("--tries", 20000);
     const int again = args.get_int("--again", 1);
     btk::autoplay::select_backend(nmo, args.get_or("--backend", "auto"), workers);
@@ -655,7 +655,7 @@ int cmd_verify_native_motion(const std::vector<std::string>& raw) {
 }
 
 int cmd_verify_pool_search(const std::vector<std::string>& raw) {
-    auto args = parse_args(raw, {"--json"}, {{"-o", "--out"}, {"--output", "--out"}});
+    auto args = parse_args(raw, {"--json"}, {{"-o", "--out"}});
     const auto game = resolve_game(args);
     if (!game.has_value()) throw std::runtime_error("verify-pool-search requires --game or $BALLANCE");
     const std::filesystem::path out_json = args.require_value("--out");

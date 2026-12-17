@@ -97,7 +97,7 @@ int cmd_config(const std::vector<std::string>& raw) {
             throw std::runtime_error("unknown config key (expected nmo, game, or elements): " + key);
         }
         std::filesystem::path target = args.has_flag("--project")
-                                           ? (std::filesystem::current_path() / "ballance.toml")
+                                           ? (std::filesystem::current_path() / "btk.toml")
                                            : btk::core::user_config_path();
         auto existing = std::filesystem::exists(target)
                             ? btk::core::read_config_file(target)

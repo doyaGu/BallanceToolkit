@@ -197,7 +197,6 @@ std::optional<std::filesystem::path> resolve_game(const ParsedArgs& args) {
         return std::filesystem::absolute(*v);
     }
     if (auto v = env_nonempty("BALLANCE")) return std::filesystem::absolute(*v);
-    if (auto v = env_nonempty("BALLANCE_GAME_DIR")) return std::filesystem::absolute(*v);
     auto cfg = btk::core::resolved_config();
     if (auto it = cfg.find("game"); it != cfg.end() && !it->second.value.empty()) {
         return std::filesystem::absolute(it->second.value);

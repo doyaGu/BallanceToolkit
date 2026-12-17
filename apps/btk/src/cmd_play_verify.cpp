@@ -197,7 +197,7 @@ int cmd_solve(const std::vector<std::string>& raw) {
 
     btk::autoplay::SolveOptions opts;
     opts.tries = args.get_int("--tries", 20000);
-    opts.first = args.get_int("--sector", args.get_int("--first", 1));
+    opts.first = args.get_int("--sector", 1);
     if (args.has_value("--last")) opts.last = args.get_int("--last", opts.first);
     opts.on = args.has_flag("--on");
     opts.race = !args.has_flag("--quick") && !args.has_flag("--no-race");
@@ -825,9 +825,9 @@ int cmd_fuzz(const std::vector<std::string>& raw) {
     fopts.workers = 1;
     fopts.hold_frames = 35;
     fopts.seed = args.get_u64("--seed", fopts.seed);
-    fopts.trials = args.get_int("--episodes", args.get_int("--trials", fopts.trials));
+    fopts.trials = args.get_int("--episodes", fopts.trials);
     fopts.steps_per_trial = args.get_int("--steps", fopts.steps_per_trial);
-    fopts.hold_frames = args.get_int("--step-frames", args.get_int("--hold", fopts.hold_frames));
+    fopts.hold_frames = args.get_int("--step-frames", fopts.hold_frames);
     fopts.workers = args.get_int("--workers", fopts.workers);
     fopts.sector = args.get_int("--sector", fopts.sector);
     fopts.ball = args.get_or("--ball", fopts.ball);

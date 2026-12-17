@@ -77,7 +77,7 @@ TEST_CASE("Asset loader prefers explicit override directory over embedded data",
     std::filesystem::remove_all(tmp, ec);
 }
 
-TEST_CASE("toml++ parses ballance.toml configuration cleanly", "[phase0][toml]") {
+TEST_CASE("toml++ parses btk.toml configuration cleanly", "[phase0][toml]") {
     const std::string sample = R"(
 nmo = "/opt/libnmo/cli/nmo"
 game = "/Games/Ballance"

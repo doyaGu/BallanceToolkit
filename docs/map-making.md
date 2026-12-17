@@ -41,7 +41,7 @@ btk dev --try
 ```
 
 `new` writes three things: `route.json`, the level itself; `pipeline.json`,
-the steps a build runs; and `.ballance/`, a schema that lets editors such as
+the steps a build runs; and `.btk/`, a schema that lets editors such as
 VS Code complete piece names and their fields as you type.
 
 `dev` builds the level, then watches the folder and builds again each time
@@ -60,7 +60,7 @@ draws the ball's path.
 
 ```json
 {
-  "$schema": "./.ballance/route.schema.json",
+  "$schema": "./.btk/route.schema.json",
   "schema_version": 1,
   "name": "first-level",
   "start": {"x": 0.0, "z": 0.0, "heading": "+x"},

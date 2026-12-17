@@ -64,22 +64,11 @@ TEST_CASE("Phase 7 CLI version, grouped help, DX hints, meta, config, completion
     REQUIRE(typo_opt.exit_code == 2);
     REQUIRE(typo_opt.stderr_text.find("did you mean '--sector'") != std::string::npos);
 
-    // DX: retired/relocated commands produce clear migration hints
-    auto old_init = run_cli({"init", "demo"});
-    REQUIRE(old_init.exit_code == 2);
-    REQUIRE(old_init.stderr_text.find("btk new") != std::string::npos);
-
-    auto old_hist = run_cli({"history", "."});
-    REQUIRE(old_hist.exit_code == 2);
-    REQUIRE(old_hist.stderr_text.find("retired") != std::string::npos);
-
-    auto old_learn = run_cli({"learn", "1"});
-    REQUIRE(old_learn.exit_code == 2);
-    REQUIRE(old_learn.stderr_text.find("retired") != std::string::npos);
-
-    auto old_solve = run_cli({"solve", "1"});
-    REQUIRE(old_solve.exit_code == 2);
-    REQUIRE(old_solve.stderr_text.find("tas solve") != std::string::npos);
+    // Unknown/retired commands exit 2 cleanly without legacy shims
+    REQUIRE(run_cli({"init", "demo"}).exit_code == 2);
+    REQUIRE(run_cli({"history", "."}).exit_code == 2);
+    REQUIRE(run_cli({"learn", "1"}).exit_code == 2);
+    REQUIRE(run_cli({"solve", "1"}).exit_code == 2);
 
     // Metadata subcommands
     auto cat = run_cli({"meta", "catalog", "--json"});
@@ -224,7 +213,7 @@ TEST_CASE("Phase 7 CLI studio commands: new, pieces, check, view, plan return, e
     auto n1 = run_cli({"new", r_dir.string(), "--template", "route", "--name", "RouteDemo", "--json"});
     REQUIRE(n1.exit_code == 0);
     REQUIRE(std::filesystem::exists(r_dir / "route.json"));
-    REQUIRE(std::filesystem::exists(r_dir / ".ballance" / "route.schema.json"));
+    REQUIRE(std::filesystem::exists(r_dir / ".btk" / "route.schema.json"));
 
     auto g_dir = tmp / "graph_proj";
     auto n2 = run_cli({"new", g_dir.string(), "--template", "graph", "--name", "GraphDemo", "--json"});

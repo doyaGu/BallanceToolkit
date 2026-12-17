@@ -14,13 +14,13 @@ struct ConfigEntry {
     std::string source; // "env", "project", "user"
 };
 
-/// Returns the user settings path ($BALLANCE_CONFIG or platform config dir).
+/// Returns the user settings path ($BTK_CONFIG or platform config dir).
 std::filesystem::path user_config_path();
 
-/// Returns the derived cache directory ($BALLANCE_CACHE_DIR or platform cache dir).
+/// Returns the derived cache directory ($BTK_CACHE_DIR or platform cache dir).
 std::filesystem::path cache_dir();
 
-/// Returns the nearest `ballance.toml` at or above `start` (defaults to cwd).
+/// Returns the nearest `btk.toml` at or above `start` (defaults to cwd).
 std::optional<std::filesystem::path> project_config_path(
     const std::optional<std::filesystem::path>& start = std::nullopt);
 
@@ -28,8 +28,8 @@ std::optional<std::filesystem::path> project_config_path(
 /// resolving relative paths against the config file's parent directory.
 std::map<std::string, std::string> read_config_file(const std::filesystem::path& path);
 
-/// Resolves all settings using exact BallanceToolkit precedence:
-/// environment > nearest ballance.toml > user config.toml.
+/// Resolves all settings using precedence:
+/// environment > nearest btk.toml > user config.toml.
 std::map<std::string, ConfigEntry> resolved_config(
     const std::optional<std::filesystem::path>& start = std::nullopt);
 
