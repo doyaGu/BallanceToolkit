@@ -197,9 +197,7 @@ TEST_CASE("Phase 7 CLI new -> build -> check progression -> plan -> dev --once -
     auto qdir = tmp / "quoted_level";
     auto qinit = run_cli({"new", qdir.string(), "--name", "Level \"Alpha\" \\ 1", "--json"});
     REQUIRE(qinit.exit_code == 0);
-    std::ifstream qrf(qdir / "route.json");
-    std::string qtext((std::istreambuf_iterator<char>(qrf)), std::istreambuf_iterator<char>());
-    auto qdoc = btk::core::JsonDoc::parse(qtext);
+    auto qdoc = btk::core::JsonDoc::parse_file(qdir / "route.json");
     REQUIRE(btk::core::json_str(qdoc.root(), "name").value_or("") == "Level \"Alpha\" \\ 1");
     auto qpdoc = btk::core::JsonDoc::parse_file(qdir / "pipeline.json");
     auto* qpack = yyjson_obj_get(qpdoc.root(), "pack");
