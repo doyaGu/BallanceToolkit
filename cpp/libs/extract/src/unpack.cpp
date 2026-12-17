@@ -33,8 +33,6 @@ const std::set<std::string> kSupportedClasses = {
     "CKMesh", "CKMaterial", "CKTexture", "CKGroup",
     "CK3dObject", "CK3dEntity", "CKCamera", "CKTargetCamera", "CKLight", "CKTargetLight",
     "CKBeObject", "CKDataArray",
-    "CKBehavior", "CKBehaviorIO", "CKBehaviorLink",
-    "CKParameterIn", "CKParameterOut", "CKParameterLocal", "CKParameter", "CKParameterOperation",
 };
 
 std::string to_lower(std::string_view s) {
@@ -447,6 +445,42 @@ UnpackResult unpack_level(
         }
         if (auto it = class_counts.find("CKDataArray"); it != class_counts.end()) {
             res.counts.data_arrays = static_cast<std::size_t>(it->second);
+            // Export CKDataArray tables into data_arrays.json so repack preserves them.
+            btk::core::JsonMutDoc dadoc;
+            yyjson_mut_val* daroot = yyjson_mut_obj(dadoc.get());
+            yyjson_mut_doc_set_root(dadoc.get(), daroot);
+            yyjson_mut_obj_add_int(dadoc.get(), daroot, "schema_version", 1);
+            yyjson_mut_val* da_arr = yyjson_mut_arr(dadoc.get());
+            std::map<std::pair<std::string, std::string>, int> da_occ;
+            for (const auto& o : all_objs) {
+                if (o.class_name != "CKDataArray") continue;
+                const int occ = da_occ[{o.class_name, o.name}]++;
+                try {
+                    auto dumped = nmo.run_json({"data", "dump", "--id", std::to_string(o.id), source.string()});
+                    yyjson_val* data = yyjson_obj_get(dumped.root(), "data");
+                    yyjson_val* cols = data ? yyjson_obj_get(data, "columns") : nullptr;
+                    yyjson_val* rows = data ? yyjson_obj_get(data, "rows") : nullptr;
+                    if (!cols || !yyjson_is_arr(cols) || yyjson_arr_size(cols) == 0) continue;
+                    yyjson_mut_val* entry = yyjson_mut_obj(dadoc.get());
+                    yyjson_mut_val* tgt = yyjson_mut_obj_add_obj(dadoc.get(), entry, "target");
+                    yyjson_mut_obj_add_str(dadoc.get(), tgt, "class", "CKDataArray");
+                    yyjson_mut_obj_add_strcpy(dadoc.get(), tgt, "name", o.name.c_str());
+                    if (occ > 0) yyjson_mut_obj_add_int(dadoc.get(), tgt, "occurrence", occ);
+                    yyjson_mut_obj_add_val(dadoc.get(), entry, "columns", yyjson_val_mut_copy(dadoc.get(), cols));
+                    if (rows && yyjson_is_arr(rows)) {
+                        yyjson_mut_obj_add_val(dadoc.get(), entry, "rows", yyjson_val_mut_copy(dadoc.get(), rows));
+                    } else {
+                        yyjson_mut_obj_add_arr(dadoc.get(), entry, "rows");
+                    }
+                    yyjson_mut_arr_append(da_arr, entry);
+                } catch (...) {
+                    res.warnings.push_back("could not dump CKDataArray #" + std::to_string(o.id) + " (" + o.name + ")");
+                }
+            }
+            if (yyjson_mut_arr_size(da_arr) > 0) {
+                yyjson_mut_obj_add_val(dadoc.get(), daroot, "arrays", da_arr);
+                btk::core::write_text_atomic(stage / "data_arrays.json", dadoc.dump(true) + "\n");
+            }
         }
 
         std::error_code rm_ec;

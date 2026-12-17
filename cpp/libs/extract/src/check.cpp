@@ -660,6 +660,114 @@ void rule_depth_test_cubes(CheckContext& ctx) {
 
 void rule_meshes_and_shadow_geometry(CheckContext& ctx) {
     if (ctx.names_by_class.find("CKMesh") == ctx.names_by_class.end()) return;
+
+    // 1. Check visible mesh vertex normals and welded sharp edges on floor/rail meshes
+    // (matches ballance/extract/check.py:_check_meshes).
+    if (auto bridge = ctx.nmo.native_bridge()) {
+        std::set<uint32_t> visible_meshes;
+        std::set<uint32_t> floor_meshes;
+        auto floor_ids = ctx.member_ids("Phys_Floors");
+        auto rail_ids = ctx.member_ids("Phys_FloorRails");
+        for (const auto& [id, ent] : ctx.entities_by_id) {
+            if (!ent.visible || ent.current_mesh == 0) continue;
+            visible_meshes.insert(static_cast<uint32_t>(ent.current_mesh));
+            if (floor_ids.count(id) || rail_ids.count(id)) {
+                floor_meshes.insert(static_cast<uint32_t>(ent.current_mesh));
+            }
+        }
+        std::vector<std::string> non_unit;
+        std::vector<std::string> welded_hard;
+        for (uint32_t mid : visible_meshes) {
+            std::optional<btk::core::NativeMeshView> mv;
+            try {
+                mv = bridge->mesh_view(ctx.level, mid);
+            } catch (...) {
+                continue;
+            }
+            if (!mv.has_value() || mv->vertex_count == 0 || mv->vertices.size() < static_cast<std::size_t>(mv->vertex_count) * 8) {
+                continue;
+            }
+            bool has_bad_unit = false;
+            bool has_zero_normal = false;
+            bool has_nonzero_normal = false;
+            for (uint32_t vi = 0; vi < mv->vertex_count; ++vi) {
+                const float* v = mv->vertices.data() + static_cast<std::size_t>(vi) * 8;
+                const double nx = v[3], ny = v[4], nz = v[5];
+                if (!std::isfinite(nx) || !std::isfinite(ny) || !std::isfinite(nz)) {
+                    has_bad_unit = true;
+                    continue;
+                }
+                const double n2 = nx * nx + ny * ny + nz * nz;
+                if (n2 <= 1e-12) {
+                    has_zero_normal = true;
+                } else {
+                    has_nonzero_normal = true;
+                    if (std::abs(std::sqrt(n2) - 1.0) > 0.05) {
+                        has_bad_unit = true;
+                    }
+                }
+            }
+            const bool is_floor = floor_meshes.count(mid) > 0;
+            if (has_zero_normal && has_nonzero_normal && is_floor) {
+                has_bad_unit = true;
+            }
+            if (has_bad_unit) {
+                non_unit.push_back(mv->name.empty() ? ("#" + std::to_string(mid)) : mv->name);
+            }
+            if (has_zero_normal && is_floor && mv->indices.size() >= 3) {
+                std::map<uint32_t, std::vector<btk::core::Vec3d>> vfaces;
+                for (std::size_t k = 0; k + 2 < mv->indices.size(); k += 3) {
+                    const uint32_t a = mv->indices[k], b = mv->indices[k + 1], c = mv->indices[k + 2];
+                    if (a >= mv->vertex_count || b >= mv->vertex_count || c >= mv->vertex_count) continue;
+                    const float* pa = mv->vertices.data() + static_cast<std::size_t>(a) * 8;
+                    const float* pb = mv->vertices.data() + static_cast<std::size_t>(b) * 8;
+                    const float* pc = mv->vertices.data() + static_cast<std::size_t>(c) * 8;
+                    const double ux = pb[0] - pa[0], uy = pb[1] - pa[1], uz = pb[2] - pa[2];
+                    const double vx = pc[0] - pa[0], vy = pc[1] - pa[1], vz = pc[2] - pa[2];
+                    const double fnx = uy * vz - uz * vy;
+                    const double fny = uz * vx - ux * vz;
+                    const double fnz = ux * vy - uy * vx;
+                    const double ln = std::sqrt(fnx * fnx + fny * fny + fnz * fnz);
+                    if (ln > 1e-9) {
+                        const btk::core::Vec3d fn{fnx / ln, fny / ln, fnz / ln};
+                        vfaces[a].push_back(fn);
+                        vfaces[b].push_back(fn);
+                        vfaces[c].push_back(fn);
+                    }
+                }
+                bool sharp = false;
+                for (const auto& [vi, fns] : vfaces) {
+                    const float* v = mv->vertices.data() + static_cast<std::size_t>(vi) * 8;
+                    const double n2 = static_cast<double>(v[3]) * v[3] + static_cast<double>(v[4]) * v[4] + static_cast<double>(v[5]) * v[5];
+                    if (n2 <= 1e-12 && fns.size() > 1) {
+                        for (std::size_t i = 0; i < fns.size() && !sharp; ++i) {
+                            for (std::size_t j = i + 1; j < fns.size(); ++j) {
+                                if (fns[i].x * fns[j].x + fns[i].y * fns[j].y + fns[i].z * fns[j].z < 0.2) {
+                                    sharp = true;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    if (sharp) break;
+                }
+                if (sharp) {
+                    welded_hard.push_back(mv->name.empty() ? ("#" + std::to_string(mid)) : mv->name);
+                }
+            }
+        }
+        if (!non_unit.empty()) {
+            std::sort(non_unit.begin(), non_unit.end());
+            ctx.report.add("warning", "mesh_non_unit_normals",
+                           std::to_string(non_unit.size()) + " visible mesh(es) have non-unit or non-finite vertex normals: " + join_sample(non_unit, 10));
+        }
+        if (!welded_hard.empty()) {
+            std::sort(welded_hard.begin(), welded_hard.end());
+            ctx.report.add("warning", "mesh_welded_hard_edges",
+                           std::to_string(welded_hard.size()) + " visible floor mesh(es) have zero-normal vertices shared across sharp edges: " + join_sample(welded_hard, 10));
+        }
+    }
+
     if (ctx.shadow_ids.empty()) return;
 
     std::vector<std::string> bad_matrices;
@@ -745,6 +853,22 @@ void rule_meshes_and_shadow_geometry(CheckContext& ctx) {
                 }
                 if (bleeds) break;
             }
+            if (!bleeds && !hi.idx.oversized.empty()) {
+                for (std::size_t ui : hi.idx.oversized) {
+                    for (const auto& lt : lo.idx.up_tris) {
+                        if (check_pair(hi.idx.up_tris[ui], lt)) { bleeds = true; break; }
+                    }
+                    if (bleeds) break;
+                }
+            }
+            if (!bleeds && !lo.idx.oversized.empty()) {
+                for (std::size_t li : lo.idx.oversized) {
+                    for (const auto& ut : hi.idx.up_tris) {
+                        if (check_pair(ut, lo.idx.up_tris[li])) { bleeds = true; break; }
+                    }
+                    if (bleeds) break;
+                }
+            }
             if (bleeds) {
                 bleed_pairs.push_back(hi.obj->name + " over " + lo.obj->name);
             }
@@ -820,7 +944,9 @@ void rule_script_behaviors(CheckContext& ctx) {
                     yyjson_arr_foreach(arr, i, m, item) {
                         auto dll = to_lower(btk::core::json_str(item, "dll").value_or(""));
                         if (!stock_dlls.empty() && !dll.empty() && !stock_dlls.count(dll)) continue;
-                        if (auto g = btk::core::json_str(item, "guid"); g.has_value()) {
+                        auto g = btk::core::json_str(item, "guid_hex");
+                        if (!g.has_value()) g = btk::core::json_str(item, "guid");
+                        if (g.has_value()) {
                             bb_whitelist.insert(normalize_guid(*g));
                         }
                     }
@@ -834,7 +960,9 @@ void rule_script_behaviors(CheckContext& ctx) {
                 if (arr && yyjson_is_arr(arr)) {
                     std::size_t i = 0, m = 0; yyjson_val* item = nullptr;
                     yyjson_arr_foreach(arr, i, m, item) {
-                        if (auto g = btk::core::json_str(item, "guid"); g.has_value()) {
+                        auto g = btk::core::json_str(item, "guid_hex");
+                        if (!g.has_value()) g = btk::core::json_str(item, "guid");
+                        if (g.has_value()) {
                             op_whitelist.insert(normalize_guid(*g));
                         }
                     }
