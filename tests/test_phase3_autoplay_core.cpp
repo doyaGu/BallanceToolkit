@@ -394,6 +394,34 @@ TEST_CASE("Checkpoint siblings retain independent replies through pruning", "[ph
         fs::path dir;
         ~Cleanup() { std::error_code ec; fs::remove_all(dir, ec); }
     } cleanup{work};
+    SECTION("Probe refills preserve request order and leave the parent unchanged") {
+        auto root = PoolSim::start(btk::core::Nmo(std::string(cli)), game, level, work, 1, "Wood", 2);
+        auto pool = root->pool();
+        const auto frame = root->state().frame;
+        std::vector<SimPool::ProbeCommandsRequest> requests;
+        for (int i = 1; i <= 37; ++i)
+            requests.push_back({root, {"step " + std::to_string(i % 2 ? 50 - i : i) + " 0"}});
+        const auto states = pool->probe_commands_many(requests, false);
+        REQUIRE(states.size() == requests.size());
+        for (int i = 1; i <= 37; ++i)
+            CHECK(states[i - 1].frame == frame + (i % 2 ? 50 - i : i));
+        const auto probes = pool->probe_many({
+            {root, 7, 0, {1, 2, 4, 8, 0}, "0,0"},
+            {root, 3, 0, {}, "0,0"},
+            {root, 1, 0, {8, 4, 2, 1, 0}, "0,0"},
+        });
+        REQUIRE(probes.size() == 3);
+        REQUIRE(probes[0].size() == 5);
+        CHECK(probes[1].empty());
+        REQUIRE(probes[2].size() == 5);
+        CHECK(probes[0][0].keys == 1);
+        CHECK(probes[0][0].frame == frame + 7);
+        CHECK(probes[2][0].keys == 8);
+        CHECK(probes[2][0].frame == frame + 1);
+        CHECK(pool->live_branches() == 1);
+        CHECK(root->step(1).frame == frame + 1);
+        root->close();
+    }
     SECTION("Energy and TT clock follow the restored branch") {
         if (!std::getenv("NMO_TEST_ENERGY")) return;
         btk::core::Nmo nmo{std::string(cli)};

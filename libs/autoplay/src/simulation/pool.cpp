@@ -590,6 +590,62 @@ void SimPool::retire_branches(int count) noexcept {
     }
 }
 
+namespace {
+
+// Bound the wait_any list independently of candidate generation. Refill
+// below half capacity so short probes can overtake a slow tail without a
+// barrier. Indices always refer to the original logical batch.
+template<class Collect>
+void run_probes(SimPool& pool, std::vector<SimPool::BatchItem>& items, Collect collect) {
+    const std::size_t high = static_cast<std::size_t>(pool.workers()) * 4;
+    std::size_t next = 0;
+    std::unordered_map<int64_t, std::size_t> pending;
+    std::vector<int64_t> active;
+    std::vector<SimPool::BatchItem> batch;
+    try {
+        while (next < items.size() || !pending.empty()) {
+            if (next < items.size() && pending.size() <= high / 2) {
+                const auto count = std::min(high - pending.size(), items.size() - next);
+                if (count != items.size()) {
+                    batch.clear();
+                    for (std::size_t i = 0; i < count; ++i)
+                        batch.push_back(std::move(items[next + i]));
+                }
+                const auto jobs = pool.submit_batch(count == items.size() ? items : batch);
+                for (auto job : jobs) {
+                    if (job < 0 || !pending.emplace(job, next).second)
+                        throw std::runtime_error("invalid probe job id");
+                    ++next;
+                }
+                if (jobs.size() != count) throw std::runtime_error("incomplete probe batch");
+            }
+            active.clear();
+            for (const auto& [job, index] : pending) active.push_back(job);
+            auto reply = pool.wait_any(active);
+            auto* results = yyjson_obj_get(reply.root(), "results");
+            if (!yyjson_arr_size(results)) throw std::runtime_error("empty probe response");
+            std::size_t i, n;
+            yyjson_val* item;
+            yyjson_arr_foreach(results, i, n, item) {
+                auto it = pending.find(btk::core::json_int(item, "job").value_or(-1));
+                if (it == pending.end()) throw std::runtime_error("unexpected probe completion");
+                const auto index = it->second;
+                pending.erase(it);
+                if (!btk::core::json_bool(item, "ok").value_or(false))
+                    throw std::runtime_error("probe job failed");
+                collect(index, item, reply);
+            }
+        }
+    } catch (...) {
+        for (const auto& [job, index] : pending) {
+            try { (void)pool.request_cancel(job); } catch (...) {}
+        }
+        throw;
+    }
+}
+
+} // namespace
+
 std::vector<std::vector<btk::runtime::Probe>> SimPool::probe_many(
     const std::vector<ProbeRequest>& requests) {
     std::vector<std::vector<btk::runtime::Probe>> results(requests.size());
@@ -638,48 +694,11 @@ std::vector<std::vector<btk::runtime::Probe>> SimPool::probe_many(
             meta.push_back(Meta{ri, ki, mask});
         }
     }
-    if (items.empty()) return results;
-
-    auto job_ids = submit_batch(items);
-    std::unordered_map<int64_t, Meta> pending;
-    for (std::size_t i = 0; i < job_ids.size(); ++i) pending[job_ids[i]] = meta[i];
-
-    auto cancel_pending = [&]() noexcept {
-        for (const auto& [jid, _] : pending) {
-            try { (void)request_cancel(jid); } catch (...) {}
-        }
-        pending.clear();
-    };
-    while (!pending.empty()) {
-        std::vector<int64_t> active;
-        active.reserve(pending.size());
-        for (const auto& [jid, _] : pending) active.push_back(jid);
-        auto reply = wait_any(active);
-        std::size_t completed = 0;
-        yyjson_val* res_arr = yyjson_obj_get(reply.root(), "results");
-        if (res_arr && yyjson_is_arr(res_arr)) {
-            std::size_t idx, max;
-            yyjson_val* item;
-            yyjson_arr_foreach(res_arr, idx, max, item) {
-                const int64_t jid = btk::core::json_int(item, "job").value_or(-1);
-                auto pit = pending.find(jid);
-                if (pit == pending.end()) continue;
-                const Meta m = pit->second;
-                pending.erase(pit);
-                ++completed;
-                if (!btk::core::json_bool(item, "ok").value_or(false)) {
-                    cancel_pending();
-                    throw std::runtime_error("probe_many job failed");
-                }
-                results[m.req_idx][m.key_idx] =
-                    btk::runtime::Probe::from_json(m.mask, yyjson_obj_get(item, "sample"));
-            }
-        }
-        if (completed == 0) {
-            cancel_pending();
-            throw std::runtime_error("probe_many wait_any returned no matching pending jobs");
-        }
-    }
+    run_probes(*this, items, [&](std::size_t index, yyjson_val* item, const Reply&) {
+        const auto& m = meta[index];
+        results[m.req_idx][m.key_idx] =
+            btk::runtime::Probe::from_json(m.mask, yyjson_obj_get(item, "sample"));
+    });
     return results;
 }
 
@@ -715,45 +734,9 @@ std::vector<btk::runtime::State> SimPool::probe_commands_many(
     for (std::size_t ri = 0; ri < requests.size(); ++ri) {
         items.push_back(BatchItem{"probe", nodes[ri], requests[ri].commands, bodies});
     }
-    auto job_ids = submit_batch(items);
-    std::unordered_map<int64_t, std::size_t> pending;
-    for (std::size_t i = 0; i < job_ids.size(); ++i) pending[job_ids[i]] = i;
-
-    auto cancel_pending = [&]() noexcept {
-        for (const auto& [jid, _] : pending) {
-            try { (void)request_cancel(jid); } catch (...) {}
-        }
-        pending.clear();
-    };
-    while (!pending.empty()) {
-        std::vector<int64_t> active;
-        active.reserve(pending.size());
-        for (const auto& [jid, _] : pending) active.push_back(jid);
-        auto reply = wait_any(active);
-        std::size_t completed = 0;
-        yyjson_val* res_arr = yyjson_obj_get(reply.root(), "results");
-        if (res_arr && yyjson_is_arr(res_arr)) {
-            std::size_t idx, max;
-            yyjson_val* item;
-            yyjson_arr_foreach(res_arr, idx, max, item) {
-                const int64_t jid = btk::core::json_int(item, "job").value_or(-1);
-                auto pit = pending.find(jid);
-                if (pit == pending.end()) continue;
-                const std::size_t ri = pit->second;
-                pending.erase(pit);
-                ++completed;
-                if (!btk::core::json_bool(item, "ok").value_or(false)) {
-                    cancel_pending();
-                    throw std::runtime_error("probe_commands_many job failed");
-                }
-                results[ri] = parse_state_val(yyjson_obj_get(item, "state"), reply);
-            }
-        }
-        if (completed == 0) {
-            cancel_pending();
-            throw std::runtime_error("probe_commands_many wait_any returned no matching pending jobs");
-        }
-    }
+    run_probes(*this, items, [&](std::size_t index, yyjson_val* item, const Reply& reply) {
+        results[index] = parse_state_val(yyjson_obj_get(item, "state"), reply);
+    });
     return results;
 }
 
