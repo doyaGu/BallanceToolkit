@@ -390,8 +390,10 @@ SeekNode* Seeker::seek_pipelined(int budget) {
 
 SeekNode* Seeker::seek(int budget, Observer* observer) {
     auto ppool = root_sim_->pool();
-    if (!observer && !drove_first_ && seed_ == 1 && !objective_.has_value() && !racing_ &&
-        budget - tries >= 32 && ppool) {
+    // Regular guidance already explores direct steering in the frontier.
+    // Reserve the extra greedy probes for terrain guidance or explicit pipelining.
+    if (!observer && (pipeline_ || base_->ways().terrain_search) && !drove_first_ && seed_ == 1 &&
+        !objective_.has_value() && !racing_ && budget - tries >= 32 && ppool) {
         if (SeekNode* drove = drive_first(budget)) return drove;
     }
     if (!observer && pipeline_ && ppool && ppool->workers() > 1) {
