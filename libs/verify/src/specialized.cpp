@@ -1384,9 +1384,21 @@ PoolSearchVerifyReport run_pool_search_verification(
                     }
                     if (metric("pending_reclaims") || metric("handles") || metric("logical_nodes") != 1 || metric("cache_bytes"))
                         throw std::runtime_error("search did not reclaim pool branches");
-                    for (auto key : {"evictions", "replayed_edges", "replayed_frames"})
-                        if (metric(key) <= btk::core::json_int(before.root(), key).value_or(0))
-                            throw std::runtime_error(std::string("search did not exercise ") + key);
+                    auto delta = [&](const char* key) {
+                        return metric(key) - btk::core::json_int(before.root(), key).value_or(0);
+                    };
+                    if (delta("evictions") <= 0)
+                        throw std::runtime_error("search did not exercise evictions");
+                    // A cold branch may be restored entirely by snapshot import.
+                    // Require actual work on the receiver even with zero replay.
+                    auto imports = [](yyjson_val* root) {
+                        return btk::core::json_int(yyjson_obj_get(root, "simulation"), "imports").value_or(0);
+                    };
+                    auto edges = delta("replayed_edges"), frames = delta("replayed_frames");
+                    if (edges < 0 || frames < 0 || (edges == 0) != (frames == 0))
+                        throw std::runtime_error("inconsistent replay counters");
+                    if (!edges && imports(after.root()) <= imports(before.root()))
+                        throw std::runtime_error("search did not exercise a cold import or replay");
                     auto jobs = [](yyjson_val* root, int i) {
                         return btk::core::json_int(yyjson_arr_get(yyjson_obj_get(root,"workers"),i),"jobs_executed").value_or(0);
                     };
