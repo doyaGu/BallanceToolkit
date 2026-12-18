@@ -261,6 +261,7 @@ struct PoolSearchVerifyOptions {
     std::optional<int> turn;
     std::string start_ball = "Wood";
     std::function<void(const std::string&)> log;
+    bool force_terrain = false;
 };
 
 struct PoolSearchVerifyReport {
@@ -273,6 +274,7 @@ struct PoolSearchVerifyReport {
     std::map<int, PoolWidthRun> runs;
     std::map<std::string, std::array<int, 2>> completion_reversals;
     std::string error;
+    bool force_terrain = false;
 
     std::string to_json(bool pretty = true) const;
 };

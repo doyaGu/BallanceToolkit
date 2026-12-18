@@ -172,8 +172,9 @@ public:
     std::shared_ptr<Ways> ways(const btk::runtime::State& state);
     std::shared_ptr<Guide> guide(int sector, const btk::runtime::State& state, bool retry = false);
 
-    std::unique_ptr<Seeker> prepare_sector_seeker(int sector, const std::shared_ptr<PoolSim>& sim, int seed) {
-        terrain_search_ = needs_material_change(sector, sim);
+    std::unique_ptr<Seeker> prepare_sector_seeker(
+        int sector, const std::shared_ptr<PoolSim>& sim, int seed, bool force_terrain = false) {
+        terrain_search_ = force_terrain || needs_material_change(sector, sim);
         return make_seeker(sector, bodies_of(sim), sim, seed - 1);
     }
     Solution solve(const SolveOptions& opts = {});

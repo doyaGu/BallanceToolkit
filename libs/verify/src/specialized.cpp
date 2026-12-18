@@ -1182,6 +1182,7 @@ std::string PoolSearchVerifyReport::to_json(bool pretty) const {
     yyjson_mut_val* root = yyjson_mut_obj(doc.get());
     yyjson_mut_doc_set_root(doc.get(), root);
     yyjson_mut_obj_add_bool(doc.get(), root, "passed", passed);
+    yyjson_mut_obj_add_bool(doc.get(), root, "force_terrain", force_terrain);
     yyjson_mut_obj_add_strcpy(doc.get(), root, "executable", executable.c_str());
     yyjson_mut_obj_add_strcpy(doc.get(), root, "executable_sha256", executable_sha256.c_str());
     yyjson_mut_obj_add_strcpy(doc.get(), root, "level_nmo", level_nmo.c_str());
@@ -1254,6 +1255,7 @@ PoolSearchVerifyReport run_pool_search_verification(
         report.level_sha256 = btk::core::sha256_file(level_nmo);
     }
     report.ball = opts.start_ball;
+    report.force_terrain = opts.force_terrain;
 
     const auto work_root = out_json.parent_path().empty()
                                ? (std::filesystem::temp_directory_path() / "btk_pool_verify")
@@ -1299,7 +1301,7 @@ PoolSearchVerifyReport run_pool_search_verification(
             btk::autoplay::Solver solver(std::move(cfg));
             auto root = PoolSim::start(nmo, game_dir, level_nmo, dir / "search", opts.sector,
                                        opts.start_ball, width, width == 1 ? std::nullopt : std::optional<int>(opts.cache));
-            auto seeker = solver.prepare_sector_seeker(opts.sector, root, opts.seed);
+            auto seeker = solver.prepare_sector_seeker(opts.sector, root, opts.seed, opts.force_terrain);
             PoolWidthRun run;
             run.workers = width;
             auto pool = root->pool();

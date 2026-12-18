@@ -655,7 +655,7 @@ int cmd_verify_native_motion(const std::vector<std::string>& raw) {
 }
 
 int cmd_verify_pool_search(const std::vector<std::string>& raw) {
-    auto args = parse_args(raw, {"--json"}, {{"-o", "--out"}});
+    auto args = parse_args(raw, {"--json", "--terrain"}, {{"-o", "--out"}});
     const auto game = resolve_game(args);
     if (!game.has_value()) throw std::runtime_error("verify-pool-search requires --game or $BALLANCE");
     const std::filesystem::path out_json = args.require_value("--out");
@@ -663,6 +663,7 @@ int cmd_verify_pool_search(const std::vector<std::string>& raw) {
     auto nmo = resolve_nmo(args);
 
     btk::verify::PoolSearchVerifyOptions opts;
+    opts.force_terrain = args.has_flag("--terrain");
     opts.sector = args.get_int("--sector", 1);
     opts.seed = args.get_int("--seed", 1);
     opts.tries = args.get_int("--tries", 3000);
