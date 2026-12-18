@@ -213,7 +213,7 @@ SimPool::Reply SimPool::request_setup(const std::optional<std::string>& command)
     return reply;
 }
 
-SimPool::Reply SimPool::request_root(const std::optional<int64_t>& node) {
+SimPool::Reply SimPool::request_root(const std::optional<int64_t>& node, int prepare_frames) {
     const int64_t seq = next_seq();
     btk::core::JsonMutDoc doc;
     yyjson_mut_val* root = yyjson_mut_obj(doc.get());
@@ -221,6 +221,7 @@ SimPool::Reply SimPool::request_root(const std::optional<int64_t>& node) {
     yyjson_mut_obj_add_sint(doc.get(), root, "id", seq);
     yyjson_mut_obj_add_str(doc.get(), root, "op", "root");
     if (node.has_value()) yyjson_mut_obj_add_sint(doc.get(), root, "node", *node);
+    if (prepare_frames > 0) yyjson_mut_obj_add_sint(doc.get(), root, "prepare_frames", prepare_frames);
     auto reply = exchange(doc.dump(), "root", seq);
     ensure_ok(reply, "root");
     return reply;
@@ -886,7 +887,14 @@ void PoolSim::drain() {
 std::shared_ptr<PoolHandle> PoolSim::ensure_source() {
     drain();
     if (!handle_) {
-        auto reply = pool_->request_root();
+        // Early steering begins before all runtime objects have been activated.
+        // A neutral branch prepares the encoding baseline on each lane. The
+        // search still starts at the exact first controllable frame.
+        const int prepare = !pool_->fork_ && pool_->workers_ > 1 && !opening_.empty() &&
+                                    latest_.frame >= btk::runtime::kSteerFrom
+                                ? std::max(0, btk::runtime::kSettledStart - latest_.frame)
+                                : 0;
+        auto reply = pool_->request_root(std::nullopt, prepare);
         const int64_t nd = btk::core::json_int(reply.root(), "node").value_or(-1);
         accept(nd, pool_->parse_state_val(yyjson_obj_get(reply.root(), "state"), reply));
     }

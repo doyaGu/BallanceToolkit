@@ -70,7 +70,7 @@ public:
     Reply exchange(const std::string& json_payload, std::string_view op_name, int64_t seq);
     Reply request_simple(std::string_view op_name);
     Reply request_setup(const std::optional<std::string>& command = std::nullopt);
-    Reply request_root(const std::optional<int64_t>& node = std::nullopt);
+    Reply request_root(const std::optional<int64_t>& node = std::nullopt, int prepare_frames = 0);
     Reply request_advance(int64_t node, const std::vector<std::string>& commands, bool bodies = true);
     Reply request_probe_cmd(int64_t node, const std::vector<std::string>& commands, bool bodies = true);
     Reply request_submit_advance(int64_t node, const std::vector<std::string>& commands, bool bodies = true, int worker = -1);

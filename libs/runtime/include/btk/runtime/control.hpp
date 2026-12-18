@@ -26,6 +26,8 @@ inline constexpr int kMostFrames = 10000;
 // Earliest retail start at 16.666666 ms per frame (Level 1).
 // Other maps may spawn the player later.
 inline constexpr int kSteerFrom = 276;
+// Artificial checkpoint starts use the original settling interval.
+inline constexpr int kSettledStart = 360;
 
 struct BodyState {
     std::string name;

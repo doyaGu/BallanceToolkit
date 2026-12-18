@@ -346,9 +346,6 @@ bool supports_steer_early_stop(const btk::core::Nmo& nmo) {
     return supported;
 }
 
-// Artificial checkpoint starts use the original settling interval.
-static constexpr int kSettledStart = 360;
-
 int steer_from(int sector) noexcept {
     if (sector <= 1) return kSteerFrom;
     constexpr double kFrameMs = 16.666666;
