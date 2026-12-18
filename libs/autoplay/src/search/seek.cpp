@@ -50,7 +50,7 @@ bool is_command_failed_err(const std::string& err) noexcept {
 SeekNode* Seeker::drive_first(int budget, int max_rounds, SeekNode* start) {
     drove_first_ = true;
     auto ppool = root_sim_->pool();
-    if (!ppool || ppool->workers() <= 1 || objective_.has_value() || racing_) return nullptr;
+    if (!ppool || objective_.has_value() || racing_) return nullptr;
     SeekNode* cur = start ? start : root_;
     if (start != nullptr) ++drive_triggers_;
     if (cur->left < drive_best_left_) drive_best_left_ = cur->left;
@@ -391,7 +391,7 @@ SeekNode* Seeker::seek_pipelined(int budget) {
 SeekNode* Seeker::seek(int budget, Observer* observer) {
     auto ppool = root_sim_->pool();
     if (!observer && !drove_first_ && seed_ == 1 && !objective_.has_value() && !racing_ &&
-        budget - tries >= 32 && ppool && ppool->workers() > 1) {
+        budget - tries >= 32 && ppool) {
         if (SeekNode* drove = drive_first(budget)) return drove;
     }
     if (!observer && pipeline_ && ppool && ppool->workers() > 1) {

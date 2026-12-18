@@ -109,9 +109,11 @@ Solver::Solver(SolverConfig cfg)
       work_(std::move(cfg.work)),
       log_(std::move(cfg.log)),
       workers_(std::max(1, cfg.workers)),
-      turn_(cfg.turn.value_or(cfg.workers > 8 ? std::max(kDefaultTurn, cfg.workers / 2) : kDefaultTurn)),
-      at_once_(cfg.at_once.value_or(cfg.workers > 8 ? std::max(kDefaultAtOnce, cfg.workers * 4) : kDefaultAtOnce)),
-      pipeline_(cfg.pipeline.value_or(cfg.workers > 8)),
+      // Logical frontier size and commit order define the search tree.
+      // Worker count controls physical dispatch only.
+      turn_(cfg.turn.value_or(kDefaultTurn)),
+      at_once_(cfg.at_once.value_or(kDefaultAtOnce)),
+      pipeline_(cfg.pipeline.value_or(false)),
       mode_(cfg.mode),
       sector_beam_(std::max(1, cfg.sector_beam)),
       book_(std::make_shared<Book>(cfg.book_path)) {}
