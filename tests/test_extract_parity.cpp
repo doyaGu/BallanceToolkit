@@ -48,6 +48,7 @@ void write_file(const std::filesystem::path& p, const std::string& content) {
     out << content;
 }
 
+#if !defined(_WIN32)
 void write_executable_script(const std::filesystem::path& p, const std::string& content) {
     write_file(p, content);
     std::filesystem::permissions(
@@ -64,6 +65,7 @@ std::string read_text(const std::filesystem::path& p) {
     oss << in.rdbuf();
     return oss.str();
 }
+#endif
 
 } // namespace
 
@@ -199,6 +201,7 @@ TEST_CASE("surfaces::inspect_surfaces handles nullptr spec, missing receivers, a
         std::invalid_argument);
 }
 
+#if !defined(_WIN32)
 TEST_CASE("release::pack_release runs prop shadow checks when surface_checks is absent from route.json", "[extract][release]") {
     TempDir tmp("release");
     const auto proj = tmp.path / "proj";
@@ -1028,4 +1031,5 @@ elif args[:2] == ['mesh', 'export']:
     CHECK(btk::core::json_str(yyjson_obj_get(yyjson_arr_get(lparams, 1), "object"), "name").value_or("") == "ColHull_Mesh");
     CHECK(btk::core::json_str(yyjson_obj_get(yyjson_arr_get(lparams, 2), "object"), "name").value_or("") == "SmokeTex");
 }
+#endif
 

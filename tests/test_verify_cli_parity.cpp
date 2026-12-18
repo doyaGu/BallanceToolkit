@@ -616,10 +616,15 @@ TEST_CASE("CLI bundled short flags and verify --play option boundary checks", "[
     const auto tmp = make_temp_dir("cli_short_flags");
     DirGuard guard{tmp};
 
+    const auto dummy_game = tmp / "dummy_game";
+    write_file(dummy_game / "3D Entities" / "Level" / "Level_01.NMO", "NMO");
+    const auto dummy_nmo = tmp / "nonexistent_nmo";
+
     // 1. Bundled short flags: `btk tas solve 1 -qw 99` must expand `-q -w 99` and reject
     // out-of-bounds workers (instead of silently ignoring `-qw` or treating `99` as positional)
     {
-        const auto res = run_cli({"tas", "solve", "1", "-qw", "99"});
+        const auto res = run_cli(
+            {"tas", "solve", "1", "-qw", "99", "--game", dummy_game.string(), "--nmo", dummy_nmo.string()});
         CHECK(res.exit_code == 2);
         const std::string combined = res.stdout_text + "\n" + res.stderr_text;
         CHECK(combined.find("invalid solve bounds") != std::string::npos);
@@ -628,21 +633,40 @@ TEST_CASE("CLI bundled short flags and verify --play option boundary checks", "[
 
     // 2. Bundled value flag not last (`-wq 99`) must fail cleanly on usage
     {
-        const auto res = run_cli({"tas", "solve", "1", "-wq", "99"});
+        const auto res = run_cli(
+            {"tas", "solve", "1", "-wq", "99", "--game", dummy_game.string(), "--nmo", dummy_nmo.string()});
         CHECK(res.exit_code != 0);
     }
 
-    // 3. `btk verify --play <built> -w=2` must not swallow `<built>` or fail option parsing
+    // 3. `btk verify --play <built> -w=2` must not swallow `<built>` or fail option parsing.
+    // Perturb route.json whitespace after build so the build gate blocks live nmo execution in
+    // hermetic CI environments while still proving `--play` resolved to `autoplay_solve` (play_frames==0).
     const auto proj = tmp / "proj";
     const auto built = tmp / "built";
     REQUIRE(run_cli({"new", proj.string(), "--name", "FlagsCheck"}).exit_code == 0);
     REQUIRE(run_cli({"build", (proj / "route.json").string(), "-o", built.string(), "--name", "FlagsCheck"}).exit_code == 0);
+    {
+        std::ofstream route_append(built / "route.json", std::ios::binary | std::ios::app);
+        route_append << "\n";
+    }
 
-    const auto vres = run_cli({"verify", "--play", built.string(), "-w=2", "--json"});
+    const auto vres = run_cli(
+        {"verify", "--play", built.string(), "-w=2", "--game", dummy_game.string(),
+         "--nmo", dummy_nmo.string(), "--json"});
     REQUIRE_FALSE(vres.stdout_text.empty());
     auto vdoc = btk::core::JsonDoc::parse(vres.stdout_text);
     CHECK(btk::core::json_str(vdoc.root(), "status").has_value());
-    CHECK(yyjson_obj_get(vdoc.root(), "gates") != nullptr);
+    yyjson_val* gates = yyjson_obj_get(vdoc.root(), "gates");
+    REQUIRE(gates != nullptr);
+    bool saw_autoplay_solve = false;
+    std::size_t gi = 0, gm = 0;
+    yyjson_val* gval = nullptr;
+    yyjson_arr_foreach(gates, gi, gm, gval) {
+        if (btk::core::json_str(gval, "gate_id").value_or("") == "autoplay_solve") {
+            saw_autoplay_solve = true;
+        }
+    }
+    CHECK(saw_autoplay_solve);
 }
 
 TEST_CASE("verify_level with play_frames==0 and gameplay_contracts skips gameplay cleanly", "[verify][gates]") {

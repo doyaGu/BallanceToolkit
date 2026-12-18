@@ -241,14 +241,15 @@ TEST_CASE("core::config validation, _applied attribution, write_config, game_cac
     CHECK_THROWS_AS(read_config_file(tmp / "bad_type.toml"), std::invalid_argument);
 
     // write_config + read_config_file roundtrip
+    const auto fake_nmo_path = tmp / "fake_nmo";
     write_config(user_cfg, {
-        {"nmo", "/opt/nmo"},
+        {"nmo", fake_nmo_path.string()},
         {"game", (tmp / "game_a").string()},
         {"ignored_unknown", "xyz"},
     });
     auto read_user = read_config_file(user_cfg);
     CHECK(read_user.size() == 2);
-    CHECK(read_user["nmo"] == "/opt/nmo");
+    CHECK(std::filesystem::weakly_canonical(read_user["nmo"]) == std::filesystem::weakly_canonical(fake_nmo_path));
 
     // Project config overrides user config
     write_config(tmp / "proj" / "btk.toml", {{"game", (tmp / "game_b").string()}});
