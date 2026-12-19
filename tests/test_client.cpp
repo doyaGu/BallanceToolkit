@@ -38,6 +38,12 @@ TEST_CASE("Capture comparison fails a missing player patch and rejects stale pix
         fs::temp_directory_path() /
         ("btk-visual-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
     auto ref = root / "ref", current = root / "current";
+    // Release the file before atomic replacement or directory cleanup on Windows.
+    auto read = [](const fs::path& path) {
+        std::ifstream input(path, std::ios::binary);
+        REQUIRE(input.is_open());
+        return std::string(std::istreambuf_iterator<char>(input), {});
+    };
     auto write = [&](fs::path dir, bool absent) {
         fs::create_directories(dir);
         Canvas image(200, 200, {20, 20, 20, 255});
@@ -77,8 +83,7 @@ TEST_CASE("Capture comparison fails a missing player patch and rejects stale pix
         write_text_atomic(ref / "replay.log", "[ToolkitProbe] shadow-off 1 Floor\n");
         CHECK(check().status == "passed");
         auto watch = [&](fs::path dir, std::string shift) {
-            std::ifstream input(dir / "frames.json");
-            std::string record((std::istreambuf_iterator<char>(input)), {});
+            auto record = read(dir / "frames.json");
             record.replace(record.find("{}"), 2, R"({"Gate":[1,0,0,0,0,1,0,0,0,0,1,0,)" + shift + ",0,0,1]}");
             write_text_atomic(dir / "frames.json", record);
         };
@@ -107,8 +112,7 @@ TEST_CASE("Capture comparison fails a missing player patch and rejects stale pix
     btk::core::write_text_atomic(regions, R"([{"frame":1,"name":"</script>","rect":[0,0,20,20],"limit":0.2}])");
     CHECK_THROWS(compare_captures(ref, current, regions, {}, page));
     CHECK(compare_captures(ref, current, regions, root / "diff", page).status == "failed");
-    std::ifstream input(page);
-    std::string html((std::istreambuf_iterator<char>(input)), {});
+    const auto html = read(page);
     CHECK(html.find("data:image/png;base64,iVBOR") != std::string::npos);
     CHECK(html.find(R"(\u003c/script>)") != std::string::npos);
     CHECK_THROWS(compare_captures(ref, current, regions, root / "diff", page));
