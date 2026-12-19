@@ -71,8 +71,8 @@ TEST_CASE("Receiver checks require the top face, channel and matching screenshot
         write_text_atomic(png, "image");
         if (tick == std::string("2")) manifest += ",";
         manifest += std::string(R"({"frame":)") + tick + R"(,"sha256":")" + btk::core::sha256_file(png) +
-                    R"(","material":"Ball_Wood","ball":)" + matrix + R"(,"bodies":{"Deck":)" + matrix +
-                    "}}";
+                    R"(","view":[1,0,0,0,0,1,0,0,0,0,1,0,0,-6,0,1],"material":"Ball_Wood","ball":)" +
+                    matrix + R"(,"bodies":{"Deck":)" + matrix + "}}";
         log += std::string("[ToolkitProbe] receiver ") + tick +
                " Floor TT_SimpleShadow Material\n[ToolkitProbe] receivers " + tick + " 1\n";
     }
@@ -112,8 +112,18 @@ TEST_CASE("Receiver checks require the top face, channel and matching screenshot
         CHECK(check().status == "review");
         CHECK(check().json.find("\"overlay\"") != std::string::npos);
     }
+    SECTION("raised moving gates obscure the receiver along the camera ray") {
+        auto gate = floor;
+        gate.name = "Deck";
+        gate.groups.clear();
+        gate.bind[13] = -2;
+        scene.push_back(gate);
+        CHECK(check().json.find("sightline_blocker") != std::string::npos);
+        scene[1].visible = false;
+        CHECK(check().json.find("sightline_blocker") == std::string::npos);
+    }
     SECTION("contact over a visible edge outside the centre ray") {
-        scene[0].packed.positions = {.5f,0,-1,.5f,0,1,4,0,-1};
+        scene[0].packed.positions = {.5f, 0, -1, .5f, 0, 1, 4, 0, -1};
         auto hit = check();
         CHECK(hit.status == "passed");
         CHECK(hit.json.find("edge_contact") != std::string::npos);

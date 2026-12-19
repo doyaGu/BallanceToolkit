@@ -180,7 +180,7 @@ VisualResult shadow_pixels(const fs::path& normal, const fs::path& control,
         auto o = yyjson_mut_arr_add_obj(d, frames);
         yyjson_mut_obj_add_int(d, o, "frame", tick);
         auto kind = core::json_str(row, "kind").value();
-        for (auto key : {"kind", "surface", "receiver", "material", "support"})
+        for (auto key : {"kind", "surface", "receiver", "material", "support", "sightline_blocker"})
             if (auto value = core::json_str(row, key)) yyjson_mut_obj_add_strcpy(d, o, key, value->data());
         auto verdict = [&](const std::string& reason) {
             yyjson_mut_obj_add_strcpy(d, o, "result", reason.c_str());
@@ -250,10 +250,14 @@ VisualResult shadow_pixels(const fs::path& normal, const fs::path& control,
             verdict("unconfirmed_control");
         else if (reverse * 20 > count)
             verdict("contaminated");
-        else if (kind != "receiver" && kind != "overlay")
+        else if (kind != "receiver" && kind != "overlay" && kind != "missing_channel")
             verdict("uncertain_surface");
+        else if (count >= 40 && peak >= 75)
+            verdict("passed");
+        else if (core::json_str(row, "sightline_blocker"))
+            verdict("occluded");
         else
-            verdict(count >= 40 && peak >= 75 ? "passed" : "absent");
+            verdict("absent");
     }
     yyjson_mut_obj_add_int(d, root, "passed", passed);
     yyjson_mut_obj_add_int(d, root, "failed", failed);

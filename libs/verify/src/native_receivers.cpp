@@ -1,5 +1,6 @@
 #include "native_capture.hpp"
 #include "face_distance.hpp"
+#include "sightline.hpp"
 #include "btk/core/shadow.hpp"
 namespace btk::verify {
 using namespace capture;
@@ -81,6 +82,45 @@ struct Surface {
         return "unknown";
     }
 };
+// Test the renderer's view of the receiver, including moving gates. A blocked
+// ray explains an inconclusive differential, but cannot prove a visible shadow.
+std::string blocker(const std::vector<SceneObject>& scene, const Poses& poses, V view, Vec3d point,
+                    const SceneObject* receiver) {
+    if (yyjson_arr_size(view) != 16) return {};
+    Mat4d m;
+    for (size_t i = 0; i < 16; ++i)
+        m[i] = yyjson_get_num(yyjson_arr_get(view, i));
+    auto eye = moved({}, m, core::kIdentityMat4d);
+    auto delta = v_sub(point, eye);
+    double best = v_len(delta) - .08;
+    if (best <= 0) return {};
+    auto dir = v_unit(delta);
+    Vec3d inv;
+    for (int i = 0; i < 3; ++i)
+        inv[i] = std::abs(dir[i]) < 1e-12 ? 1e30 : 1. / dir[i];
+    std::string result;
+    for (auto& o : scene) {
+        if (!o.visible || o.packed.empty() || &o == receiver) continue;
+        auto pose = poses.find(o.name);
+        if (pose == poses.end() &&
+            !detail::ray_aabb_hit(eye, inv, best, o.packed.bbox_min, o.packed.bbox_max))
+            continue;
+        for (size_t i = 0; i < o.triangle_count(); ++i) {
+            ShadowTri3 tri;
+            for (size_t j = 0; j < 3; ++j) {
+                auto p = o.packed.positions.data() + 9 * i + 3 * j;
+                tri[j] = {p[0], p[1], p[2]};
+                if (pose != poses.end()) tri[j] = moved(tri[j], o.bind, pose->second);
+            }
+            double t;
+            if (detail::ray_tri_hit(eye, dir, tri[0], tri[1], tri[2], .5, best, t)) {
+                best = t;
+                result = o.name;
+            }
+        }
+    }
+    return result;
+}
 struct Contact {
     Surface visible, physical, rail, receiver;
     bool finish = false, ambiguous = false;
@@ -113,7 +153,8 @@ Contact beneath(const std::vector<SceneObject>& scene, Vec3d ball, const Poses& 
             double distance = detail::face_distance(ball, f, &nearest);
             if (physical && distance <= 2.15 && v_dot(v_sub(ball, f[0]), normal) >= 0) {
                 auto& support = rail ? result.rail : result.physical;
-                if (nearest.y < ball.y && distance < support.distance) support = {&o, i, nearest.y, distance};
+                if (nearest.y < ball.y && distance < support.distance)
+                    support = {&o, i, nearest.y, distance};
             }
             if (!o.visible) continue;
             bool inside = true;
@@ -163,7 +204,8 @@ NativeReport verify_receivers(const std::vector<extract::SceneObject>& scene, co
     auto mode = std::string(core::json_str(obj, "playback").value_or("unknown"));
     r.str(r.root, "mode", mode);
     r.str(r.root, "tape_sha256", core::sha256_text(movie.tape));
-    yyjson_mut_obj_add_bool(r.d, r.root, "inputs_match", core::json_bool(obj, "inputs_match").value_or(false));
+    yyjson_mut_obj_add_bool(r.d, r.root, "inputs_match",
+                            core::json_bool(obj, "inputs_match").value_or(false));
     if (mode == "keys")
         require(core::json_str(obj, "tape_sha256") == core::sha256_text(movie.tape), "changed input movie");
     r.str(r.root, "map_sha256", digest);
@@ -245,7 +287,6 @@ NativeReport verify_receivers(const std::vector<extract::SceneObject>& scene, co
             result.ambiguous = false;
             if (events.samples[f].channels.contains(bearing.object->name + " TT_SimpleShadow Material"))
                 result.receiver = bearing;
-            else result.receiver = {};
             yyjson_mut_obj_add_bool(r.d, row, "edge_contact", true);
         }
         auto& top = result.visible;
@@ -265,6 +306,9 @@ NativeReport verify_receivers(const std::vector<extract::SceneObject>& scene, co
         if (support.object) r.str(row, "support", support.object->name);
         auto& backing = result.receiver;
         if (backing.object) {
+            auto obstruction = blocker(scene, poses, yyjson_obj_get(frame, "view"),
+                                       {ball.x, backing.y, ball.z}, backing.object);
+            if (!obstruction.empty()) r.str(row, "sightline_blocker", obstruction);
             r.str(row, "receiver", backing.object->name);
             r.str(row, "receiver_material", backing.material());
             r.num(row, "receiver_face", backing.face);
