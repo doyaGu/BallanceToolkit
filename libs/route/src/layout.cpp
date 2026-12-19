@@ -2713,25 +2713,7 @@ BuildRouteResult build_route_doc(
         if (file.empty() || file == "Floor_Modul_18.obj") return;
         const auto under = std::filesystem::path(file).stem().string() + "_Under.obj";
         if (!bottoms.contains(file)) {
-            btk::core::MeshBuilder bottom;
-            for (const auto& tri : btk::core::read_obj(out_dir / file)) {
-                const auto mat = tri.material.value_or("");
-                if (!mat.starts_with("Floor_Top") && !mat.starts_with("Floor_Trafo") &&
-                    !mat.starts_with("Modul01_Floor")) {
-                    continue;
-                }
-                const auto& p = tri.points;
-                const auto normal = v_cross(v_sub(p[1], p[0]), v_sub(p[2], p[0]));
-                if (v_dot(normal, normal) <= 1e-12) continue;
-                const auto up = tri.normals
-                    ? ((*tri.normals)[0].y + (*tri.normals)[1].y + (*tri.normals)[2].y) / 3.0
-                    : btk::core::obj_unit(normal).y;
-                if (up <= 0.5) continue;
-                auto corner = [](btk::core::Vec3d v) -> btk::core::MeshCorner {
-                    return {{v.x, v.y - 5.0, v.z}, {v.x / 5.0, v.z / 5.0}, btk::core::Vec3d{0.0, -1.0, 0.0}};
-                };
-                bottom.add_triangle("Floor_Side", {0.0, -1.0, 0.0}, corner(p[0]), corner(p[2]), corner(p[1]));
-            }
+            auto bottom = detail::floor_underside(out_dir / file);
             if (!bottom.face_count()) return;
             bottom.write_obj(out_dir / under);
             bottoms.insert(file);
@@ -3314,6 +3296,10 @@ BuildRouteResult build_route_file(
     BuildRouteOptions eff_opts = opts;
     if (!eff_opts.route_dir.has_value() && route_json_path.has_parent_path()) {
         eff_opts.route_dir = route_json_path.parent_path();
+    }
+    if (btk::core::json_str(doc.root(), "format") == "btk.scene.v1") {
+        return detail::build_scene(doc.root(), route_json_path.parent_path().empty()
+            ? std::filesystem::current_path() : route_json_path.parent_path(), out_dir, eff_opts);
     }
     return build_route_doc(doc.root(), out_dir, eff_opts);
 }

@@ -74,8 +74,8 @@ std::vector<CommandSpec> build_command_tree() {
 
     cmds.push_back(CommandSpec{
         "build", CommandGroup::Authoring,
-        "Compile route.json into a Virtools level project folder",
-        "btk build <route.json> -o <out_dir> [options]",
+        "Compile a route or editable scene into a Virtools level project folder",
+        "btk build <route.json|scene.json> -o <out_dir> [options]",
         {
             opt_out("Output project directory", "DIR"),
             val("--name", "NAME", "Override level name"),
@@ -89,6 +89,7 @@ std::vector<CommandSpec> build_command_tree() {
         },
         {
             "btk build route.json -o build/project",
+            "btk build scene.json -o build/scene --pack build/level.nmo",
             "btk build route.json -o build/project --incremental --pack build/level.nmo",
         },
         {}, cmd_build,

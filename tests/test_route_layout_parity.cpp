@@ -1,6 +1,7 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include "btk/core/obj.hpp"
+#include "btk/core/project.hpp"
 #include "btk/core/types.hpp"
 #include "btk/route/layout.hpp"
 
@@ -549,4 +550,50 @@ TEST_CASE("route::layout emits routes_witness.json on branch roles and normalize
         }
     }
     CHECK(checked_mat);
+}
+
+TEST_CASE("Editable scenes resolve pinned faces, author meshes and ordered graphs", "[route][scene]") {
+    TempDirGuard temp("scene");
+    const auto root = temp.path / "source";
+    const auto elem = temp.path / "elements";
+    const auto out = temp.path / "built";
+    const auto src = root / "scene.json";
+    std::filesystem::create_directories(elem);
+    write_native_box_with_mat(elem / "pad.obj", {0, 1, 0, 1, 0, 1}, "Floor_Top");
+    write_text(root / "model.obj", "v 0 0 0\nv 1 0 0\nv 0 0 1\nf 1 2 3\n");
+    write_text(root / "lift.json", R"({"sym":"lift","name":"First"})");
+    write_text(root / "gate.json", R"({"sym":"gate","name":"Second"})");
+    btk::route::BuildRouteOptions opts;
+    opts.elements_dir = elem;
+    auto recipe = [&](std::string faces, std::string model = "model.obj") {
+        write_text(src, R"({"format":"btk.scene.v1","manifest":{"groups":[{"name":"Sector_01"}],
+            "scenes":[{"objects":[{"name":"Top","mesh":{"obj":"top.obj"}},
+             {"name":"Art","mesh":{"obj":"art.obj"}},{"name":"Under","mesh":{"obj":"bottom.obj"}}]}]},
+            "meshes":{"top.obj":{"element":"pad.obj","faces":)" + faces +
+            R"(,"sha256":")" + btk::core::sha256_file(elem / "pad.obj") +
+            R"("},"bottom.obj":{"element":"pad.obj","underside":true},"art.obj":{"source":")" +
+            model + R"("}},"graphs":["lift.json","gate.json"]})");
+    };
+    recipe("[0,1]");
+    SECTION("compile") {
+        auto res = btk::route::build_route_file(src, out, opts);
+        CHECK(res.object_count == 3);
+        CHECK(res.sector_count == 1);
+        CHECK(btk::core::read_obj(out / "top.obj").size() == 2);
+        CHECK(btk::core::read_obj(out / "bottom.obj").size() == 2);
+        CHECK(read_text(out / "art.obj") == read_text(root / "model.obj"));
+        auto graphs = read_text(out / "script_graphs.json");
+        CHECK(graphs.find("First") < graphs.find("Second"));
+        CHECK(graphs.find("Second") != std::string::npos);
+        CHECK_THROWS(btk::route::build_route_file(src, out, opts));
+        CHECK(read_text(out / "script_graphs.json") == graphs);
+        return;
+    }
+    SECTION("changed element") { write_text(elem / "pad.obj", "changed"); }
+    SECTION("duplicate faces") { recipe("[1,1]"); }
+    SECTION("unknown face") { recipe("[200]"); }
+    SECTION("outside source") { recipe("[1]", "../elements/pad.obj"); }
+    SECTION("duplicate symbol") { write_text(root / "gate.json", R"({"sym":"lift"})"); }
+    CHECK_THROWS(btk::route::build_route_file(src, out, opts));
+    CHECK_FALSE(std::filesystem::exists(out));
 }

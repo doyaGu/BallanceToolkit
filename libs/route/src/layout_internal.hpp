@@ -1,6 +1,7 @@
 #pragma once
 
 #include "btk/route/layout.hpp"
+#include "btk/core/obj.hpp"
 
 #include <array>
 #include <optional>
@@ -10,6 +11,10 @@
 #include <vector>
 
 namespace btk::route::detail {
+
+btk::core::MeshBuilder floor_underside(const std::filesystem::path& file);
+BuildRouteResult build_scene(yyjson_val* source, const std::filesystem::path& root,
+                             const std::filesystem::path& out, const BuildRouteOptions& opts);
 
 struct RampSpec {
     double y0 = 0.0;
