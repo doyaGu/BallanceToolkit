@@ -13,3 +13,22 @@ TEST_CASE("Read native signal order and distinguish recipients", "[physics]") {
     CHECK(trace.signals[1].recipient == "All_Sound");
     CHECK(trace.signals[2].frame == 24);
 }
+
+TEST_CASE("Relative sweep catches tunneling and rejects incomplete poses", "[physics]") {
+    auto pose = [](int frame, int id, std::string name, int x) {
+        return std::to_string(frame) + "," + std::to_string(id) + ",\"" + name +
+               "\",1,0,0,0,0,1,0,0,0,0,1,0," + std::to_string(x) + ",0,0,1\n";
+    };
+    auto sweep = [](std::string rows) {
+        std::istringstream csv("frame,id,name,m0,...\n" + rows);
+        return btk::verify::closest_approach(csv, "A", "B", 10, 11, 2.);
+    };
+    auto rows = pose(10, 1, "A", -3) + pose(10, 2, "B", 3) + pose(11, 1, "A", 3);
+    auto hit = sweep(rows + pose(11, 2, "B", -3));
+    REQUIRE(hit);
+    CHECK(hit->frame == 10.5);
+    CHECK(hit->gap == -2.);
+    CHECK_FALSE(sweep(rows));
+    CHECK_FALSE(sweep(rows + pose(11, 3, "B", -3)));
+    CHECK_FALSE(sweep(rows + pose(11, 2, "B", -3) + pose(11, 2, "B", -3)));
+}

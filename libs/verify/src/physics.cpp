@@ -8,11 +8,72 @@
 #include <charconv>
 #include <fstream>
 #include <regex>
+#include <cmath>
+#include <sstream>
+#include <iomanip>
 #include <set>
 #include <stdexcept>
 
 namespace btk::verify {
 namespace fs = std::filesystem;
+namespace {
+double closest_fraction(core::Vec3d p, core::Vec3d q) {
+    auto d = v_sub(q, p);
+    double len2 = v_dot(d, d);
+    return len2 > 0 ? std::clamp(-v_dot(p, d) / len2, 0., 1.) : 0.;
+}
+} // namespace
+
+// Sweep the relative center trajectory. IVP poses are sampled after each step,
+// so a crossing between two non-overlapping endpoint samples still counts.
+std::optional<Approach> closest_approach(std::istream& csv, const std::string& a, const std::string& b,
+                                         int first, int last, double radii) {
+    if (a == b || first < 0 || last <= first || radii <= 0) throw std::invalid_argument("invalid sweep");
+    std::string line;
+    int frame = first;
+    long long ids[2] = {};
+    std::optional<core::Vec3d> centers[2], previous;
+    std::optional<Approach> best;
+    if (!std::getline(csv, line) || !line.starts_with("frame,id,name,m0,")) return {};
+    while (std::getline(csv, line)) {
+        int f = 0;
+        if (std::from_chars(line.data(), line.data() + line.size(), f).ec != std::errc{}) return {};
+        if (f < first) continue;
+        if (f > last) break;
+        if (f != frame) {
+            if (f != frame + 1 || !centers[0] || !centers[1]) return {};
+            frame = f;
+            centers[0].reset();
+            centers[1].reset();
+        }
+        std::istringstream row(line);
+        long long id;
+        char sep;
+        std::string name;
+        if (!(row >> f >> sep) || sep != ',' || !(row >> id >> sep) || sep != ',' ||
+            !(row >> std::quoted(name)))
+            return {};
+        if (name != a && name != b) continue;
+        int k = name == a ? 0 : 1;
+        if (centers[k] || id <= 0 || (ids[k] && id != ids[k])) return {};
+        ids[k] = id;
+        double m[16];
+        for (auto& value : m)
+            if (!(row >> sep >> value) || sep != ',' || !std::isfinite(value)) return {};
+        centers[k] = core::Vec3d{m[12], m[13], m[14]};
+        if (!centers[0] || !centers[1]) continue;
+        auto p = v_sub(*centers[0], *centers[1]);
+        if (previous) {
+            double t = closest_fraction(*previous, p);
+            double gap = v_len(v_lerp(*previous, p, t)) - radii;
+            if (!best || gap < best->gap) best = Approach{frame - 1 + t, gap};
+        }
+        previous = p;
+    }
+    if (frame != last || !centers[0] || !centers[1]) return {};
+    return best;
+}
+
 Playback read_playback(std::istream& log) {
     Playback trace;
     std::string line;
@@ -136,6 +197,33 @@ void timing(Checks& checks, Val* rule, const Playback& trace, int frames) {
         checks.finish(o, "passed", "all cycles in range");
 }
 
+double scalar(Val* obj, const char* key) {
+    auto v = yyjson_obj_get(obj, key);
+    if (!yyjson_is_num(v) || !std::isfinite(yyjson_get_num(v)))
+        throw std::runtime_error(std::string("expected number: ") + key);
+    return yyjson_get_num(v);
+}
+void clearance(Checks& checks, Val* rule, const fs::path& folder, int frames) {
+    fields(rule, {"a", "b", "first", "last", "radius_a", "radius_b", "min_gap", "max_gap"});
+    int first = number(rule, "first", 0, frames), last = number(rule, "last", first + 1, frames);
+    double ra = scalar(rule, "radius_a"), rb = scalar(rule, "radius_b"), minimum = scalar(rule, "min_gap");
+    bool contact = yyjson_obj_get(rule, "max_gap");
+    double maximum = contact ? scalar(rule, "max_gap") : minimum;
+    if (ra <= 0 || rb <= 0 || maximum < minimum) throw std::runtime_error("invalid clearance range");
+    std::ifstream log(folder / "physics.csv");
+    auto result = closest_approach(log, required(rule, "a"), required(rule, "b"), first, last, ra + rb);
+    auto o = checks.add("swept_spheres", rule);
+    if (!result) return checks.finish(o, "inconclusive", "missing, ambiguous or discontinuous body poses");
+    yyjson_mut_obj_add_real(checks.doc, o, "closest_frame", result->frame);
+    yyjson_mut_obj_add_real(checks.doc, o, "gap", result->gap);
+    if (result->gap < minimum)
+        checks.finish(o, "failed", "insufficient clearance");
+    else if (contact && result->gap > maximum)
+        checks.finish(o, "failed", "bodies never close enough");
+    else
+        checks.finish(o, "passed", "closest distance in range");
+}
+
 std::string steering(Val* points) {
     if (!yyjson_arr_size(points)) throw std::runtime_error("expected steering points");
     size_t i, n;
@@ -171,6 +259,7 @@ Playback replay(const fs::path& folder, const fs::path& level, const core::Nmo& 
     else
         cmd.insert(cmd.end(), {"--steer", steer, "--steer-object", "Ball_Wood,Ball_Stone,Ball_Paper",
                                "--steer-log", (folder / "steer.csv").string()});
+    cmd.insert(cmd.end(), {"--physics-log", (folder / "physics.csv").string()});
     cmd.push_back(fs::absolute(harness).string());
     core::ProcessOptions opts;
     opts.cwd = fs::absolute(game);
@@ -201,12 +290,13 @@ PhysicsReport run_physics(const fs::path& level, const fs::path& suite, const fs
     std::string status = "passed";
     std::set<std::string> ids;
     for (auto c : cases) {
-        fields(c, {"id", "frames", "keys", "points", "points_file", "timing"});
+        fields(c, {"id", "frames", "keys", "points", "points_file", "timing", "clearance"});
         auto id = required(c, "id");
         if (!ids.insert(id).second) throw std::runtime_error("duplicate case: " + id);
         int frames = number(c, "frames", 1, 1000000);
         auto times = items(c, "timing");
-        if (times.empty()) throw std::runtime_error("case needs checks");
+        auto gaps = items(c, "clearance");
+        if (times.empty() && gaps.empty()) throw std::runtime_error("case needs checks");
         auto points = yyjson_obj_get(c, "points");
         if (int(points != nullptr) + int(yyjson_obj_get(c, "keys") != nullptr) +
                 int(yyjson_obj_get(c, "points_file") != nullptr) !=
@@ -238,6 +328,8 @@ PhysicsReport run_physics(const fs::path& level, const fs::path& suite, const fs
         Checks checks{doc, yyjson_mut_obj_add_arr(doc, run, "checks")};
         for (auto r : times)
             timing(checks, r, trace, frames);
+        for (auto r : gaps)
+            clearance(checks, r, folder, frames);
         put(doc, run, "status", checks.status);
         if (status == "passed" || checks.status == "failed") status = checks.status;
     }

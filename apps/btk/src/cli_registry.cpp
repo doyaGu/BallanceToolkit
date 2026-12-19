@@ -556,11 +556,12 @@ std::vector<CommandSpec> build_command_tree() {
             },
             CommandSpec{
                 "physics", CommandGroup::CheckVerify,
-                "Replay IVP inputs on a packed map and check message timing",
+                "Replay IVP inputs on a packed map and check timing and moving bodies",
                 "btk verify physics <level.nmo> <suite.json> -o <out_dir> [options]",
                 {opt_out("Report and native logs", "DIR"), opt_nmo(), opt_game(), opt_json()},
                 {R"(Suite: {"version":1,"cases":[{"id":"door","frames":900,"keys":"Up@280-650","timing":[{"from":"Open","to":"Close","min":60,"max":80}]}]})",
-                 "Use points (XZ pairs) or points_file relative to the suite instead of keys for steering."},
+                 "Use points (XZ pairs) or points_file relative to the suite instead of keys for steering.",
+                 R"(Optional clearance: [{"a":"Ball_Wood","b":"Cargo","first":300,"last":500,"radius_a":2,"radius_b":2,"min_gap":-0.1,"max_gap":0.1}] (swept spheres).)"},
                 {}, cmd_verify_physics,
             },
             CommandSpec{
