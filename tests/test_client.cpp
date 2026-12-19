@@ -69,13 +69,31 @@ TEST_CASE("Capture comparison fails a missing player patch and rejects stale pix
                 R"("map_sha256":"level","player_sha256":"p","loader_sha256":"l","base_sha256":"b",)"
                 R"("tape_sha256":"t","shadow_control":")" + std::string(dir == ref ? "disabled" : "normal") + R"("})");
         }
-        const auto check = [&] {
+        const auto check = [&](const std::vector<btk::extract::SceneObject>* mesh = nullptr) {
             return shadow_pixels(current, ref, R"({"map_sha256":"level","logical":1,"rendered":1,
-                "frames":[{"frame":1,"kind":"receiver","receiver":"Floor","receiver_y":0}]})");
+                "frames":[{"frame":1,"kind":"receiver","receiver":"Floor","receiver_y":0}]})", mesh);
         };
         CHECK_THROWS(check());
         write_text_atomic(ref / "replay.log", "[ToolkitProbe] shadow-off 1 Floor\n");
         CHECK(check().status == "passed");
+        auto watch = [&](fs::path dir, std::string shift) {
+            std::ifstream input(dir / "frames.json");
+            std::string record((std::istreambuf_iterator<char>(input)), {});
+            record.replace(record.find("{}"), 2, R"({"Gate":[1,0,0,0,0,1,0,0,0,0,1,0,)" + shift + ",0,0,1]}");
+            write_text_atomic(dir / "frames.json", record);
+        };
+        btk::extract::SceneObject gate;
+        gate.name = "Gate";
+        gate.packed.positions = {-1,0,0,1,0,0,0,0,1};
+        std::vector scene{gate};
+        watch(ref, "0");
+        watch(current, "0.0005");
+        CHECK(check().status == "review");
+        CHECK(check(&scene).status == "passed");
+        write(current, true);
+        watch(current, "0.01");
+        CHECK(check(&scene).status == "review");
+        write(ref, false);
         write(current, false);
         CHECK(check().status == "failed");
         write(current, true);

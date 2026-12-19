@@ -634,12 +634,13 @@ int cmd_verify_branches(const std::vector<std::string>& raw) {
 }
 
 int cmd_verify_shadow_pixels(const std::vector<std::string>& raw) {
-    auto args = parse_args(raw, {"--json"});
+    auto args = parse_args(raw, {"--json", "--subpixel"});
     auto level = args.require_positional(0, "level.nmo");
     auto normal = args.require_positional(1, "normal");
-    auto coverage = btk::verify::verify_receivers(btk::extract::load_scene(level, resolve_nmo(args), true),
-                                                 btk::core::sha256_file(level), normal);
-    auto report = btk::view::shadow_pixels(normal, args.require_value("--control"), coverage.json);
+    auto scene = btk::extract::load_scene(level, resolve_nmo(args), true);
+    auto coverage = btk::verify::verify_receivers(scene, btk::core::sha256_file(level), normal);
+    auto report = btk::view::shadow_pixels(normal, args.require_value("--control"), coverage.json,
+                                           args.has_flag("--subpixel") ? &scene : nullptr);
     std::cout << (args.has_flag("--json") ? report.json : report.status) << "\n";
     return report.status == "passed" ? 0 : report.status == "failed" ? 1 : 3;
 }

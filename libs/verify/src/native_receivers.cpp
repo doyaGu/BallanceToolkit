@@ -1,3 +1,4 @@
+#include "btk/core/rebind.hpp"
 #include "native_capture.hpp"
 #include "face_distance.hpp"
 #include "sightline.hpp"
@@ -50,15 +51,6 @@ struct Events {
     }
 };
 Vec3d center(const Mat4d& m) { return {m[12], m[13], m[14]}; }
-Vec3d moved(Vec3d p, const Mat4d& rest, const Mat4d& live) {
-    auto a = core::turn_vec(rest, {1, 0, 0}), b = core::turn_vec(rest, {0, 1, 0}),
-         c = core::turn_vec(rest, {0, 0, 1});
-    auto det = v_dot(a, v_cross(b, c));
-    require(std::abs(det) > 1e-10, "singular mesh transform");
-    auto d = v_sub(p, center(rest));
-    return core::place_point(live, {v_dot(d, v_cross(b, c)) / det, v_dot(d, v_cross(c, a)) / det,
-                                    v_dot(d, v_cross(a, b)) / det});
-}
 bool matches(V arr, const Mat4d& m) {
     if (yyjson_arr_size(arr) != 16) return false;
     for (size_t i = 0; i < 16; ++i) {
@@ -90,7 +82,7 @@ std::string blocker(const std::vector<SceneObject>& scene, const Poses& poses, V
     Mat4d m;
     for (size_t i = 0; i < 16; ++i)
         m[i] = yyjson_get_num(yyjson_arr_get(view, i));
-    auto eye = moved({}, m, core::kIdentityMat4d);
+    auto eye = core::rebind_point({}, m, core::kIdentityMat4d);
     auto delta = v_sub(point, eye);
     double best = v_len(delta) - .08;
     if (best <= 0) return {};
@@ -110,7 +102,7 @@ std::string blocker(const std::vector<SceneObject>& scene, const Poses& poses, V
             for (size_t j = 0; j < 3; ++j) {
                 auto p = o.packed.positions.data() + 9 * i + 3 * j;
                 tri[j] = {p[0], p[1], p[2]};
-                if (pose != poses.end()) tri[j] = moved(tri[j], o.bind, pose->second);
+                if (pose != poses.end()) tri[j] = core::rebind_point(tri[j], o.bind, pose->second);
             }
             double t;
             if (detail::ray_tri_hit(eye, dir, tri[0], tri[1], tri[2], .5, best, t)) {
@@ -145,7 +137,7 @@ Contact beneath(const std::vector<SceneObject>& scene, Vec3d ball, const Poses& 
             for (int j = 0; j < 3; ++j) {
                 auto pt = geom.positions.data() + i * 9 + 3 * j;
                 f[j] = {pt[0], pt[1], pt[2]};
-                if (track) f[j] = moved(f[j], o.bind, live->second);
+                if (track) f[j] = core::rebind_point(f[j], o.bind, live->second);
             }
             auto normal = v_cross(v_sub(f[1], f[0]), v_sub(f[2], f[0]));
             if (normal.y <= 1e-9) continue;

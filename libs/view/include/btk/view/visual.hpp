@@ -27,7 +27,8 @@ struct VisualResult {
     std::string status, json;
 };
 VisualResult shadow_pixels(const std::filesystem::path& normal, const std::filesystem::path& control,
-                           const std::string& receiver_report);
+                           const std::string& receiver_report,
+                           const std::vector<extract::SceneObject>* subpixel = nullptr);
 void write_tas_editor(const std::filesystem::path& capture, const std::filesystem::path& html,
                       const std::string& movie);
 double changed_fraction(const Canvas& a, const Canvas& b, const Region& region);

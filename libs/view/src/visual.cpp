@@ -1,4 +1,5 @@
 #include "btk/view/visual.hpp"
+#include "btk/core/rebind.hpp"
 #include "btk/view/client.hpp"
 #include "btk/core/embedded_assets.hpp"
 #include <fstream>
@@ -100,7 +101,8 @@ core::Vec3d center(const core::Mat4d& m) { return {m[12], m[13], m[14]}; }
 } // namespace
 
 VisualResult shadow_pixels(const fs::path& normal, const fs::path& control,
-                           const std::string& receiver_report) {
+                           const std::string& receiver_report,
+                           const std::vector<extract::SceneObject>* subpixel) {
     auto on = load(normal), off = load(control);
     auto report = core::JsonDoc::parse(receiver_report),
          subject = core::JsonDoc::parse_file(normal / "playback.json"),
@@ -161,6 +163,9 @@ VisualResult shadow_pixels(const fs::path& normal, const fs::path& control,
     yyjson_mut_obj_add_str(
         d, root, "criterion",
         "mean RGB darkening > 15 in at least 40 pixels, peak >= 25, at most 5% reverse changes");
+    double peak_world = 0, peak_screen = 0;
+    int adjusted = 0;
+    yyjson_mut_obj_add_bool(d, root, "subpixel", subpixel != nullptr);
     int passed = 0, failed = 0, review = 0, exempt = 0, previous = -1;
     std::string last;
     yyjson_mut_val* end = nullptr;
@@ -206,7 +211,7 @@ VisualResult shadow_pixels(const fs::path& normal, const fs::path& control,
             previous = tick;
         };
         if (f.view != g.view || f.projection != g.projection || f.ball != g.ball ||
-            f.material != g.material || f.bodies != g.bodies) {
+            f.material != g.material || (!subpixel && f.bodies != g.bodies)) {
             verdict("misaligned");
             continue;
         }
@@ -214,6 +219,35 @@ VisualResult shadow_pixels(const fs::path& normal, const fs::path& control,
         int w = a.width(), h = a.height();
         if (w != int(c.width()) || h != int(c.height()))
             throw std::invalid_argument("different image dimensions");
+        if (f.bodies != g.bodies) {
+            bool aligned = subpixel && f.bodies.size() == g.bodies.size();
+            double world = 0, screen = 0;
+            for (auto& [body, pose] : f.bodies) {
+                if (!aligned || !g.bodies.contains(body)) { aligned = false; break; }
+                auto& other = g.bodies.at(body);
+                if (pose == other) continue;
+                auto mesh = std::find_if(subpixel->begin(), subpixel->end(),
+                                         [&](auto& obj){ return obj.name == body; });
+                if (mesh == subpixel->end() || mesh->packed.empty()) { aligned = false; break; }
+                auto& xyz = mesh->packed.positions;
+                for (size_t j = 0; j + 2 < xyz.size(); j += 3) {
+                    core::Vec3d point{xyz[j], xyz[j + 1], xyz[j + 2]};
+                    auto p = core::rebind_point(point, mesh->bind, pose);
+                    auto q = core::rebind_point(point, mesh->bind, other);
+                    auto u = project(f,p,w,h), v = project(g,q,w,h);
+                    world = std::max(world, v_dist(p,q));
+                    screen = std::max(screen, std::hypot(u.x-v.x,u.y-v.y));
+                    if ((u.r == 0) != (v.r == 0) || world >= .001 || screen >= 1./32) {
+                        aligned = false; break;
+                    }
+                }
+            }
+            if (!aligned) { verdict("misaligned"); continue; }
+            ++adjusted;
+            yyjson_mut_obj_add_real(d, o, "watched_drift_px", screen);
+            peak_screen = std::max(peak_screen,screen);
+            peak_world = std::max(peak_world,world);
+        }
         auto ground = center(f.ball);
         ground.y =
             core::json_num(row, "receiver_y").value_or(core::json_num(row, "y").value_or(ground.y - 2.));
@@ -259,6 +293,9 @@ VisualResult shadow_pixels(const fs::path& normal, const fs::path& control,
         else
             verdict("absent");
     }
+    yyjson_mut_obj_add_int(d, root, "subpixel_frames", adjusted);
+    yyjson_mut_obj_add_real(d, root, "peak_watched_drift_px", peak_screen);
+    yyjson_mut_obj_add_real(d, root, "peak_watched_drift_world", peak_world);
     yyjson_mut_obj_add_int(d, root, "passed", passed);
     yyjson_mut_obj_add_int(d, root, "failed", failed);
     yyjson_mut_obj_add_int(d, root, "review", review);
