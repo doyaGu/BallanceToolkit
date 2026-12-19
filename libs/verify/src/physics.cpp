@@ -1,0 +1,249 @@
+#include "btk/verify/physics.hpp"
+#include "btk/core/json_util.hpp"
+#include "btk/core/process.hpp"
+#include "btk/core/project.hpp"
+#include "btk/runtime/harness.hpp"
+#include "btk/verify/suites.hpp"
+#include <algorithm>
+#include <charconv>
+#include <fstream>
+#include <regex>
+#include <set>
+#include <stdexcept>
+
+namespace btk::verify {
+namespace fs = std::filesystem;
+Playback read_playback(std::istream& log) {
+    Playback trace;
+    std::string line;
+    while (std::getline(log, line)) {
+        if (line.starts_with("Frames: ")) {
+            std::from_chars(line.data() + 8, line.data() + line.size(), trace.frames);
+            continue;
+        }
+        if (!line.starts_with("[")) continue;
+        auto start = line.find(" sends \"");
+        if (start == std::string::npos) continue;
+        start += 8;
+        auto end = line.find("\" to ", start);
+        if (end == std::string::npos) continue;
+        int frame = 0;
+        auto [p, ec] = std::from_chars(line.data() + 1, line.data() + start, frame);
+        if (ec != std::errc{} || *p != ']') continue;
+        auto target = line.substr(end + 5);
+        target.resize(std::min(target.size(), target.rfind('#')));
+        trace.signals.push_back({frame, line.substr(start, end - start), target});
+    }
+    return trace;
+}
+
+namespace {
+using Val = yyjson_val;
+void fields(Val* obj, std::initializer_list<std::string_view> keys) {
+    if (!yyjson_is_obj(obj)) throw std::runtime_error("expected physics suite object");
+    size_t i, n;
+    Val *k, *v;
+    std::set<std::string_view> seen;
+    yyjson_obj_foreach(obj, i, n, k, v) {
+        std::string_view name = yyjson_get_str(k);
+        if (!seen.insert(name).second || std::find(keys.begin(), keys.end(), name) == keys.end())
+            throw std::runtime_error("unknown or duplicate physics field: " + std::string(name));
+    }
+}
+std::string required(Val* obj, const char* key) {
+    auto s = core::json_str(obj, key);
+    if (!s || s->empty()) throw std::runtime_error(std::string("missing string: ") + key);
+    return std::string(*s);
+}
+int number(Val* obj, const char* key, int min, int max) {
+    auto v = yyjson_obj_get(obj, key);
+    if (!yyjson_is_int(v) || yyjson_get_sint(v) < min || yyjson_get_sint(v) > max)
+        throw std::runtime_error(std::string("expected in-range integer: ") + key);
+    return static_cast<int>(yyjson_get_sint(v));
+}
+std::vector<Val*> items(Val* obj, const char* key) {
+    auto arr = yyjson_obj_get(obj, key);
+    if (!arr) return {};
+    if (!yyjson_arr_size(arr)) throw std::runtime_error(std::string("expected nonempty array: ") + key);
+    std::vector<Val*> out;
+    size_t i, n;
+    Val* v;
+    yyjson_arr_foreach(arr, i, n, v) out.push_back(v);
+    return out;
+}
+void put(yyjson_mut_doc* doc, yyjson_mut_val* obj, const char* key, const std::string& value) {
+    yyjson_mut_obj_add_strcpy(doc, obj, key, value.c_str());
+}
+struct Checks {
+    yyjson_mut_doc* doc;
+    yyjson_mut_val* array;
+    std::string status = "passed";
+    yyjson_mut_val* add(const char* type, Val* rule) {
+        auto o = yyjson_mut_arr_add_obj(doc, array);
+        put(doc, o, "type", type);
+        yyjson_mut_obj_add_val(doc, o, "rule", yyjson_val_mut_copy(doc, rule));
+        return o;
+    }
+    void finish(yyjson_mut_val* o, const std::string& result, const std::string& reason) {
+        put(doc, o, "status", result);
+        put(doc, o, "reason", reason);
+        if (status == "passed" || result == "failed") status = result;
+    }
+};
+void timing(Checks& checks, Val* rule, const Playback& trace, int frames) {
+    fields(rule, {"from", "to", "min", "max", "recipient"});
+    auto from = required(rule, "from"), to = required(rule, "to");
+    if (from == to) throw std::runtime_error("timing needs distinct signals");
+    int lo = number(rule, "min", 0, frames), hi = number(rule, "max", lo, frames);
+    auto recipient = yyjson_obj_get(rule, "recipient") ? required(rule, "recipient") : "";
+    auto o = checks.add("timing", rule);
+    auto pairs = yyjson_mut_obj_add_arr(checks.doc, o, "pairs");
+    int open = -1, count = 0;
+    std::string error;
+    for (const auto& e : trace.signals) {
+        if (recipient.empty() ? e.recipient == "All_Sound" : e.recipient != recipient) continue;
+        if (e.name == from) {
+            if (open >= 0) {
+                error = "retrigger before completion";
+                break;
+            }
+            open = e.frame;
+        } else if (e.name == to) {
+            if (open < 0) {
+                error = "unexpected completion";
+                break;
+            }
+            auto pair = yyjson_mut_arr_add_obj(checks.doc, pairs);
+            yyjson_mut_obj_add_int(checks.doc, pair, "start", open);
+            yyjson_mut_obj_add_int(checks.doc, pair, "end", e.frame);
+            int dt = e.frame - open;
+            yyjson_mut_obj_add_int(checks.doc, pair, "elapsed", dt);
+            if (dt < lo || dt > hi) {
+                error = "outside timing window";
+                break;
+            }
+            ++count;
+            open = -1;
+        }
+    }
+    if (trace.frames != frames || trace.signals.empty())
+        checks.finish(o, "inconclusive", "missing playback evidence");
+    else if (!error.empty())
+        checks.finish(o, "failed", error);
+    else if (open >= 0 || !count)
+        checks.finish(o, "failed", "missing signal");
+    else
+        checks.finish(o, "passed", "all cycles in range");
+}
+
+std::string steering(Val* points) {
+    if (!yyjson_arr_size(points)) throw std::runtime_error("expected steering points");
+    size_t i, n;
+    Val* p;
+    yyjson_arr_foreach(points, i, n, p) {
+        if (!yyjson_is_num(yyjson_arr_get(p, 0)) || !yyjson_is_num(yyjson_arr_get(p, 1)))
+            throw std::runtime_error("expected XZ steering coordinates");
+    }
+    return format_steer_points_json(points) + "@276";
+}
+Playback replay(const fs::path& folder, const fs::path& level, const core::Nmo& nmo, const fs::path& game,
+                int frames, const std::string& keys, const std::string& steer) {
+    fs::create_directories(folder);
+    fs::copy_file(level, folder / "Level_01.NMO", fs::copy_options::overwrite_existing);
+    auto harness = runtime::ensure_harness(nmo, 1, "Wood");
+    std::vector<std::string> cmd = {nmo.executable(),
+                                    "behavior",
+                                    "run",
+                                    "--physics",
+                                    "ivp",
+                                    "--delta",
+                                    "16.667",
+                                    "--seed",
+                                    "1",
+                                    "--write",
+                                    folder.string(),
+                                    "--path",
+                                    fs::absolute(game).string(),
+                                    "-n",
+                                    std::to_string(frames)};
+    if (!keys.empty())
+        cmd.insert(cmd.end(), {"--keys", keys});
+    else
+        cmd.insert(cmd.end(), {"--steer", steer, "--steer-object", "Ball_Wood,Ball_Stone,Ball_Paper",
+                               "--steer-log", (folder / "steer.csv").string()});
+    cmd.push_back(fs::absolute(harness).string());
+    core::ProcessOptions opts;
+    opts.cwd = fs::absolute(game);
+    opts.env_overrides = runtime::harness_run_env(nmo);
+    opts.output_log = folder / "runtime.log";
+    auto child = core::PipeProcess::spawn(cmd, opts);
+    child.close_stdin();
+    if (child.wait() != 0) throw std::runtime_error("IVP replay failed: " + folder.string());
+    std::ifstream log(*opts.output_log);
+    return read_playback(log);
+}
+} // namespace
+
+PhysicsReport run_physics(const fs::path& level, const fs::path& suite, const fs::path& out,
+                          const core::Nmo& nmo, const fs::path& game) {
+    auto input = core::JsonDoc::parse_file(suite);
+    fields(input.root(), {"version", "cases"});
+    number(input.root(), "version", 1, 1);
+    auto cases = items(input.root(), "cases");
+    if (cases.empty()) throw std::runtime_error("missing physics cases");
+    core::JsonMutDoc report;
+    auto doc = report.get();
+    auto root = yyjson_mut_obj(doc);
+    yyjson_mut_doc_set_root(doc, root);
+    put(doc, root, "level_sha256", core::sha256_file(level));
+    put(doc, root, "suite_sha256", core::sha256_file(suite));
+    auto runs = yyjson_mut_obj_add_arr(doc, root, "runs");
+    std::string status = "passed";
+    std::set<std::string> ids;
+    for (auto c : cases) {
+        fields(c, {"id", "frames", "keys", "points", "points_file", "timing"});
+        auto id = required(c, "id");
+        if (!ids.insert(id).second) throw std::runtime_error("duplicate case: " + id);
+        int frames = number(c, "frames", 1, 1000000);
+        auto times = items(c, "timing");
+        if (times.empty()) throw std::runtime_error("case needs checks");
+        auto points = yyjson_obj_get(c, "points");
+        if (int(points != nullptr) + int(yyjson_obj_get(c, "keys") != nullptr) +
+                int(yyjson_obj_get(c, "points_file") != nullptr) !=
+            1)
+            throw std::runtime_error("choose exactly one of keys, points, points_file");
+        core::JsonDoc route;
+        if (yyjson_obj_get(c, "points_file")) {
+            route = core::JsonDoc::parse_file(suite.parent_path() / required(c, "points_file"));
+            points = route.root();
+        }
+        std::string keys, steer;
+        if (points)
+            steer = steering(points);
+        else {
+            keys = required(c, "keys");
+            if (!std::regex_match(
+                    keys,
+                    std::regex(
+                        R"(((Up|Down|Left|Right)@[0-9]+(-[0-9]+)?)(,(Up|Down|Left|Right)@[0-9]+(-[0-9]+)?)*)")))
+                throw std::runtime_error("expected directional keys");
+        }
+        auto folder = fs::absolute(out) / ("run-" + std::to_string(yyjson_mut_arr_size(runs) + 1));
+        auto trace = replay(folder, level, nmo, game, frames, keys, steer);
+        auto run = yyjson_mut_arr_add_obj(doc, runs);
+        put(doc, run, "id", id);
+        put(doc, run, "directory", folder.filename().string());
+        put(doc, run, keys.empty() ? "steer" : "keys", keys.empty() ? steer : keys);
+        yyjson_mut_obj_add_int(doc, run, "frames", trace.frames);
+        Checks checks{doc, yyjson_mut_obj_add_arr(doc, run, "checks")};
+        for (auto r : times)
+            timing(checks, r, trace, frames);
+        put(doc, run, "status", checks.status);
+        if (status == "passed" || checks.status == "failed") status = checks.status;
+    }
+    put(doc, root, "status", status);
+    PhysicsReport result{status, report.dump(YYJSON_WRITE_PRETTY), out / "physics.json"};
+    core::write_text_atomic(result.path, result.json);
+    return result;
+}
+} // namespace btk::verify

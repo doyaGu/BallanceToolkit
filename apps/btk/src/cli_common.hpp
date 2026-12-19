@@ -144,6 +144,7 @@ int cmd_export_scene(const std::vector<std::string>& raw);
 int cmd_records(const std::vector<std::string>& raw);
 int cmd_seek(const std::vector<std::string>& raw);
 int cmd_view(const std::vector<std::string>& raw);
+int cmd_verify_physics(const std::vector<std::string>& raw);
 int cmd_verify_scenarios(const std::vector<std::string>& raw);
 int cmd_verify_shortcuts(const std::vector<std::string>& raw);
 int cmd_verify_native_motion(const std::vector<std::string>& raw);

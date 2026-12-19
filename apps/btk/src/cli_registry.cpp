@@ -503,7 +503,7 @@ std::vector<CommandSpec> build_command_tree() {
     cmds.push_back(CommandSpec{
         "verify", CommandGroup::CheckVerify,
         "Run physics and runtime verification gates, fuzzers, and specialized suites",
-        "btk verify <level|1..13> [options]\n  btk verify <shadow|fuzz|scenarios|shortcuts|tolerance|motion|pool|client> ...",
+        "btk verify <level|1..13> [options]\n  btk verify <shadow|physics|fuzz|scenarios|shortcuts|tolerance|motion|pool|client> ...",
         {
             OptionSpec{"--play", "", "FRAMES", "Also run live headless play or autoplay solve", "", true},
             val("--sector", "N", "Starting sector", "", "1"),
@@ -553,6 +553,15 @@ std::vector<CommandSpec> build_command_tree() {
                 },
                 {"btk verify fuzz build/my-level.nmo --episodes 32 --seed 7"},
                 {}, cmd_fuzz,
+            },
+            CommandSpec{
+                "physics", CommandGroup::CheckVerify,
+                "Replay IVP inputs on a packed map and check message timing",
+                "btk verify physics <level.nmo> <suite.json> -o <out_dir> [options]",
+                {opt_out("Report and native logs", "DIR"), opt_nmo(), opt_game(), opt_json()},
+                {R"(Suite: {"version":1,"cases":[{"id":"door","frames":900,"keys":"Up@280-650","timing":[{"from":"Open","to":"Close","min":60,"max":80}]}]})",
+                 "Use points (XZ pairs) or points_file relative to the suite instead of keys for steering."},
+                {}, cmd_verify_physics,
             },
             CommandSpec{
                 "scenarios", CommandGroup::CheckVerify,

@@ -11,6 +11,7 @@
 #include "btk/extract/scene.hpp"
 #include "btk/runtime/control.hpp"
 #include "btk/runtime/harness.hpp"
+#include "btk/verify/physics.hpp"
 #include "btk/verify/specialized.hpp"
 #include "btk/verify/traces.hpp"
 #include "btk/view/sheet.hpp"
@@ -580,6 +581,18 @@ int cmd_view(const std::vector<std::string>& raw) {
         std::cout << out_png.string() << "\n";
     }
     return 0;
+}
+
+int cmd_verify_physics(const std::vector<std::string>& raw) {
+    auto args = parse_args(raw, {"--json"}, {{"-o", "--out"}});
+    const auto game = resolve_game(args);
+    if (!game) throw std::runtime_error("verify physics requires --game or $BALLANCE");
+    const auto report = btk::verify::run_physics(
+        args.require_positional(0, "level.nmo"), args.require_positional(1, "suite.json"),
+        args.require_value("--out"), resolve_nmo(args), *game);
+    if (args.has_flag("--json")) std::cout << report.json << "\n";
+    else std::cout << report.status << "  " << report.path.string() << "\n";
+    return report.status == "passed" ? 0 : report.status == "failed" ? 1 : 3;
 }
 
 int cmd_verify_scenarios(const std::vector<std::string>& raw) {
