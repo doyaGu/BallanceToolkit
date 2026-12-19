@@ -354,10 +354,10 @@ void phase_tracks(std::map<std::string, Track>& tracks, const std::map<std::stri
 
 } // namespace
 
-std::set<std::string> build_scene_tracks(yyjson_val* meshes, yyjson_val* scenes, const std::filesystem::path& stage) {
+SceneTracks build_scene_tracks(yyjson_val* meshes, yyjson_val* scenes, const std::filesystem::path& stage) {
     std::map<std::string, Track> tracks;
     std::map<std::string, std::string> next;
-    std::set<std::string> materials;
+    SceneTracks result;
     std::map<std::string, yyjson_val*> joins;
     std::size_t i, n;
     yyjson_val *key, *spec;
@@ -411,13 +411,17 @@ std::set<std::string> build_scene_tracks(yyjson_val* meshes, yyjson_val* scenes,
         try {
             auto mesh = render(track);
             for (const auto& face : core::extract_faces(mesh))
-                if (face.material) materials.insert(*face.material);
+                if (face.material) result.materials.insert(*face.material);
+            if (track.kind == "floor")
+                result.group_presets[name] = track.material == "Floor_Wood" ? "wood_floor" : "stone_floor";
+            else if (track.kind == "beam" || track.kind == "rail")
+                result.group_presets[name] = "rail";
             mesh.write_obj(stage / name);
         } catch (const std::exception& e) {
             throw std::invalid_argument("meshes." + name + ": " + e.what());
         }
     }
-    return materials;
+    return result;
 }
 
 } // namespace btk::route::detail

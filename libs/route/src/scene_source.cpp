@@ -7,6 +7,7 @@
 #include "btk/core/json_util.hpp"
 #include "btk/core/obj.hpp"
 #include "btk/core/project.hpp"
+#include "btk/game/catalog.hpp"
 
 #include <chrono>
 #include <filesystem>
@@ -101,6 +102,38 @@ void emit_mesh(yyjson_val* spec, const fs::path& root, const BuildRouteOptions& 
         btk::core::drop_derivable_normals(output);
 }
 
+// Explicit groups (including an empty list for decoration) always win.
+void fill_track_groups(yyjson_mut_doc* doc, yyjson_mut_val* manifest, const SceneTracks& tracks) {
+    if (tracks.group_presets.empty()) return;
+    const auto& presets = game::catalog().group_presets;
+    auto* groups = yyjson_mut_obj_get(manifest, "groups");
+    if (groups && !yyjson_mut_is_arr(groups)) throw std::invalid_argument("expected manifest.groups array");
+    std::set<std::string> declared;
+    std::size_t i, n, j, m;
+    yyjson_mut_val *group, *scene, *obj;
+    yyjson_mut_arr_foreach(groups, i, n, group) {
+        auto* name = yyjson_mut_is_str(group) ? group : yyjson_mut_obj_get(group, "name");
+        if (yyjson_mut_is_str(name)) declared.emplace(yyjson_mut_get_str(name));
+    }
+    yyjson_mut_arr_foreach(yyjson_mut_obj_get(manifest, "scenes"), i, n, scene) {
+        yyjson_mut_arr_foreach(yyjson_mut_obj_get(scene, "objects"), j, m, obj) {
+            if (yyjson_mut_obj_get(obj, "groups")) continue;
+            auto* file = yyjson_mut_obj_get(yyjson_mut_obj_get(obj, "mesh"), "obj");
+            if (!yyjson_mut_is_str(file)) continue;
+            auto it = tracks.group_presets.find(yyjson_mut_get_str(file));
+            if (it == tracks.group_presets.end()) continue;
+            auto* list = yyjson_mut_obj_add_arr(doc, obj, "groups");
+            for (const auto& name : presets.at(it->second)) {
+                yyjson_mut_arr_add_strcpy(doc, list, name.c_str());
+                if (!declared.insert(name).second) continue;
+                if (!groups) groups = yyjson_mut_obj_add_arr(doc, manifest, "groups");
+                auto* entry = yyjson_mut_arr_add_obj(doc, groups);
+                yyjson_mut_obj_add_strcpy(doc, entry, "name", name.c_str());
+            }
+        }
+    }
+}
+
 void fill_track_materials(yyjson_mut_doc* doc, yyjson_mut_val* manifest, std::set<std::string> needed) {
     if (needed.empty()) return;
     auto* materials = yyjson_mut_obj_get(manifest, "materials");
@@ -178,7 +211,7 @@ BuildRouteResult build_scene(yyjson_val* source, const fs::path& root,
         }
     }
     if (needed.size() != yyjson_obj_size(meshes)) throw std::invalid_argument("unreferenced scene meshes");
-    auto materials = build_scene_tracks(meshes, scenes, stage);
+    auto tracks = build_scene_tracks(meshes, scenes, stage);
     if (auto* checks = yyjson_obj_get(source, "surface_checks")) {
         if (!yyjson_is_obj(checks)) throw std::invalid_argument("expected surface_checks object");
         btk::core::JsonMutDoc doc;
@@ -219,7 +252,9 @@ BuildRouteResult build_scene(yyjson_val* source, const fs::path& root,
     }
     btk::core::JsonMutDoc doc;
     yyjson_mut_doc_set_root(doc.get(), yyjson_val_mut_copy(doc.get(), manifest));
-    fill_track_materials(doc.get(), yyjson_mut_doc_get_root(doc.get()), std::move(materials));
+    auto* compiled = yyjson_mut_doc_get_root(doc.get());
+    fill_track_groups(doc.get(), compiled, tracks);
+    fill_track_materials(doc.get(), compiled, std::move(tracks.materials));
     btk::core::write_text_atomic(stage / "manifest.json", doc.dump(true));
     for (const auto& name : btk::core::project_inputs(stage)) (void)input_path(stage, name);
     if (fs::exists(out)) {

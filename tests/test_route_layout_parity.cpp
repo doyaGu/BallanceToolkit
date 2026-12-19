@@ -827,3 +827,31 @@ TEST_CASE("Closed scene sweeps weld their ends without coincident caps", "[route
         CHECK(max_v == 13);
     }
 }
+
+TEST_CASE("Generated track groups follow the stock presets unless explicitly authored", "[scene][groups]") {
+    TempDirGuard tmp("group_defaults");
+    const auto src = tmp.path / "scene.json", out = tmp.path / "out";
+    write_text(src, R"({"format":"btk.scene.v1","manifest":{"groups":[{"name":"Shadow"}],"scenes":[{
+        "objects":[{"name":"A","mesh":{"obj":"stone.obj"}},{"name":"B","mesh":{"obj":"wood.obj"}},
+                   {"name":"C","mesh":{"obj":"rail.obj"}},{"name":"D","mesh":{"obj":"rail.obj"},"groups":[]}]
+        }]},"meshes":{
+        "stone.obj":{"sweep":{"kind":"floor","segments":[{"line":[2,0,0]}]}},
+        "wood.obj":{"sweep":{"kind":"floor","paving":"wood","segments":[{"line":[2,0,0]}]}},
+        "rail.obj":{"sweep":{"kind":"rail","segments":[{"line":[2,0,0]}]}}}})");
+    btk::route::build_route_file(src, out);
+    auto doc = btk::core::JsonDoc::parse_file(out / "manifest.json");
+    auto* items = yyjson_obj_get(yyjson_arr_get(yyjson_obj_get(doc.root(),"scenes"),0),"objects");
+    auto groups = [&](int index) {
+        std::set<std::string> result;
+        std::size_t i,n;
+        yyjson_val* name;
+        yyjson_arr_foreach(yyjson_obj_get(yyjson_arr_get(items,index),"groups"),i,n,name)
+            result.insert(yyjson_get_str(name));
+        return result;
+    };
+    CHECK(groups(0) == std::set<std::string>{"Phys_Floors","Shadow","Sound_HitID_01","Sound_RollID_01"});
+    CHECK(groups(1) == std::set<std::string>{"Phys_Floors","Shadow","Sound_HitID_02","Sound_RollID_02"});
+    CHECK(groups(2) == std::set<std::string>{"Phys_FloorRails","Sound_HitID_03","Sound_RollID_03"});
+    CHECK(groups(3).empty());
+    CHECK(yyjson_arr_size(yyjson_obj_get(doc.root(),"groups")) == 9);
+}
