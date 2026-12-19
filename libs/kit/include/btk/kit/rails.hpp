@@ -33,6 +33,8 @@ struct Ring {
 struct RailRun {
     std::vector<Ring> rings;
     bool is_beam = false;
+    bool cap_start = true;
+    bool cap_end = true;
 };
 
 class Rails {

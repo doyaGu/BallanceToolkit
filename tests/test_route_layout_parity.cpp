@@ -657,3 +657,58 @@ TEST_CASE("Scene sweeps build tapered concave solids and playable tracks", "[rou
     }
     CHECK_FALSE(std::filesystem::exists(out));
 }
+
+TEST_CASE("Scene connectors weld transformed rail ports without internal caps", "[route][scene][connect]") {
+    TempDirGuard tmp("port");
+    const auto out = tmp.path / "out";
+    const auto src = tmp.path / "scene.json";
+    auto scene = [&](std::string spec) {
+        write_text(src, R"({"format":"btk.scene.v1","manifest":{"scenes":[{"objects":[
+            {"name":"A","mesh":{"obj":"a.obj"},"transform":{"position":[-6,0,0]}},
+            {"name":"B","mesh":{"obj":"b.obj"},"transform":{"position":[20,3,-20],"rotation_euler_deg":[0,90,0]}},
+            {"name":"C","mesh":{"obj":"c.obj"}}]}]},"meshes":{
+            "a.obj":{"sweep":{"kind":"rail","bank":5,"segments":[{"line":[6,0,0]}]}},
+            "b.obj":{"sweep":{"kind":"rail","bank":-3,"gauge":3.5,"radius":0.3,"segments":[{"line":[6,0,0]}]}},
+            "c.obj":{"connect":)" + spec + "}}}");
+        btk::route::build_route_file(src, out);
+    };
+    SECTION("downstream tube centres, gauge, bank and vertices are inherited") {
+        scene(R"({"from":"a.obj","to":"b.obj"})");
+        const auto link = btk::core::read_obj(out / "c.obj");
+        const auto a = btk::core::read_obj(out / "a.obj");
+        const auto b = btk::core::read_obj(out / "b.obj");
+        REQUIRE(a.size() == 112);
+        REQUIRE(b.size() == 112);
+        for (int side : {0,1}) {
+            int matches = 0;
+            for (const auto& tri : (side ? b : a)) {
+                for (auto p : tri.points) {
+                    if (std::abs(p.x - (side ? 0 : 6)) > 1e-6) continue;
+                    ++matches;
+                    if (side) p = {20 + p.z, p.y + 3, -20};
+                    else p.x -= 6;
+                    bool hit = false;
+                    for (const auto& lt : link) for (auto q : lt.points)
+                        if (v_dist(p,q) < 1e-5) hit = true;
+                    REQUIRE(hit);
+                }
+            }
+            CHECK(matches == 48);
+        }
+        return;
+    }
+    SECTION("grade cannot reach target") {
+        CHECK_THROWS(scene(R"({"from":"a.obj","to":"b.obj","max_grade":0.01})"));
+    }
+    SECTION("absent target") {
+        CHECK_THROWS(scene(R"({"from":"a.obj","to":"other.obj"})"));
+    }
+    SECTION("two links using one end") {
+        CHECK_THROWS(build_tracks(tmp, {
+            {"a", R"({"sweep":{"kind":"floor","segments":[{"line":[5,0,0]}]}})"},
+            {"b", R"({"sweep":{"kind":"floor","origin":[20,0,0],"segments":[{"line":[10,0,0]}]}})"},
+            {"c", R"({"connect":{"from":"a.obj","to":"b.obj"}})"},
+            {"d", R"({"connect":{"from":"a.obj","to":"b.obj"}})"}}));
+    }
+    CHECK_FALSE(std::filesystem::exists(out));
+}

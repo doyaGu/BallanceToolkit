@@ -6,6 +6,6 @@
 
 namespace btk::route::detail {
 
-void build_scene_tracks(yyjson_val* meshes, const std::filesystem::path& stage);
+void build_scene_tracks(yyjson_val* meshes, yyjson_val* scenes, const std::filesystem::path& stage);
 
 }

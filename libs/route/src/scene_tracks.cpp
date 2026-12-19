@@ -1,6 +1,7 @@
 #include "scene_tracks.hpp"
 
 #include "btk/core/obj.hpp"
+#include "btk/core/gltf.hpp"
 #include "btk/core/path.hpp"
 #include "btk/kit/rails.hpp"
 #include "btk/kit/shapes.hpp"
@@ -195,6 +196,8 @@ core::MeshBuilder render(const Track& track) {
     } else {
         kit::Rails rails;
         auto& run = rails.runs.emplace_back();
+        run.cap_start = track.cap_start;
+        run.cap_end = track.cap_end;
         run.is_beam = track.kind == "beam";
         for (const auto& cut : track.cuts) {
             auto side = [&](const Ring& r, double sign) {
@@ -214,18 +217,139 @@ core::MeshBuilder render(const Track& track) {
     return mesh;
 }
 
+struct Placement {
+    Vec3d position{};
+    double yaw = 0;
+    yyjson_val* scene = nullptr;
+};
+
+Placement placement(yyjson_val* scenes, std::string_view name) {
+    Placement result;
+    std::size_t i,n,j,m;
+    yyjson_val *scene, *obj;
+    yyjson_arr_foreach(scenes,i,n,scene) {
+        yyjson_arr_foreach(yyjson_obj_get(scene, "objects"),j,m,obj) {
+            if (core::json_str(yyjson_obj_get(obj, "mesh"), "obj") != name) continue;
+            if (result.scene) throw std::invalid_argument("ambiguous connector mesh: " + std::string(name));
+            result.scene = scene;
+            auto* tr = yyjson_obj_get(obj, "transform");
+            if (!tr) continue;
+            if (!yyjson_is_obj(tr)) throw std::invalid_argument("invalid track transform");
+            std::size_t k, count;
+            yyjson_val *key, *v;
+            yyjson_obj_foreach(tr,k,count,key,v) {
+                std::string_view field(yyjson_get_str(key), yyjson_get_len(key));
+                const Vec3d vec{coord(v,0,3), coord(v,1,3), coord(v,2,3)};
+                if (field == "position") result.position = vec;
+                else if (field == "rotation_euler_deg" && vec.x == 0 && vec.z == 0) result.yaw = vec.y;
+                else if (field != "scale" || vec != Vec3d{1,1,1})
+                    throw std::invalid_argument("connector placements support translation and yaw only");
+            }
+        }
+    }
+    if (!result.scene) throw std::invalid_argument("missing connector placement");
+    return result;
+}
+
+Station relative_to(Station s, const Placement& src, const Placement& dest) {
+    if (src.scene != dest.scene) throw std::invalid_argument("connector crosses scene boundaries");
+    auto& r = s.ring;
+    const auto offset = core::transform_point_vt(v_sub(src.position, dest.position), 1, -dest.yaw, {});
+    const auto pos = core::transform_point_vt(centre(r), 1, src.yaw - dest.yaw, offset);
+    const auto dir = core::transform_point_vt({r.dx,0,r.dz}, 1, src.yaw - dest.yaw, {});
+    r = {pos.x, pos.y, pos.z, dir.x, dir.z, r.bank, r.gauge, r.radius};
+    return s;
+}
+
+// Solve in the outgoing frame. Use the actual two attachment rings at the ends
+// so tessellation and the connector's sampling interval cannot open a seam.
+Track connect(yyjson_val* spec, const Station& start, const Station& end, const Track& source) {
+    const auto& a = start.ring;
+    const auto& b = end.ring;
+    auto delta = v_sub(centre(b), centre(a));
+    const auto solved = core::solve_connector_bezier(
+        {delta.x*a.dx + delta.z*a.dz, delta.x*a.dz - delta.z*a.dx, delta.y},
+        {b.dx*a.dx + b.dz*a.dz, b.dx*a.dz - b.dz*a.dx}, start.slope, end.slope,
+        number(spec, "min_radius", 8), number(spec, "max_grade", 1));
+    core::JsonMutDoc doc;
+    auto* segments = yyjson_mut_arr(doc.get());
+    yyjson_mut_doc_set_root(doc.get(), segments);
+    auto* bezier = yyjson_mut_obj_add_arr(doc.get(), yyjson_mut_arr_add_obj(doc.get(), segments), "bezier");
+    for (const auto& p : {solved.p1, solved.p2, solved.end}) {
+        auto* point = yyjson_mut_arr_add_arr(doc.get(), bezier);
+        for (double v : p) yyjson_mut_arr_add_real(doc.get(), point, v);
+    }
+    auto json = core::JsonDoc::parse(doc.dump());
+    const auto samples = core::sample_path(json.root(), number(spec, "step", 1), number(spec, "tolerance", 0.01));
+    Track track;
+    track.kind = source.kind;
+    track.section = source.section;
+    track.cap_start = track.cap_end = false;
+    for (const auto& s : samples) {
+        const double u = s.u*s.u*(3-2*s.u);
+        Ring r{a.x + a.dx*s.fwd + a.dz*s.right, a.y + s.up, a.z + a.dz*s.fwd - a.dx*s.right,
+               a.dx*s.dx + a.dz*s.dz, a.dz*s.dx - a.dx*s.dz,
+               std::lerp(a.bank,b.bank,u), std::lerp(a.gauge,b.gauge,u), std::lerp(a.radius,b.radius,u)};
+        track.cuts.push_back({r, s.distance, s.slope, std::lerp(start.width,end.width,u),
+                              std::lerp(start.depth,end.depth,u)});
+    }
+    track.cuts.front().ring = a;
+    track.cuts.back().ring = b;
+    return track;
+}
+
 } // namespace
 
-void build_scene_tracks(yyjson_val* meshes, const std::filesystem::path& stage) {
+void build_scene_tracks(yyjson_val* meshes, yyjson_val* scenes, const std::filesystem::path& stage) {
+    std::map<std::string, Track> tracks;
+    std::map<std::string, yyjson_val*> joins;
     std::size_t i, n;
     yyjson_val *key, *spec;
     yyjson_obj_foreach(meshes, i, n, key, spec) {
         auto* sweep = yyjson_obj_get(spec, "sweep");
-        if (!sweep) continue;
+        auto* join = yyjson_obj_get(spec, "connect");
+        if (!sweep && !join) continue;
         const std::string name(yyjson_get_str(key), yyjson_get_len(key));
-        if (yyjson_obj_size(spec) != 1) throw std::invalid_argument(name + ": expected only sweep");
+        if (yyjson_obj_size(spec) != 1) throw std::invalid_argument(name + ": expected one mesh generator");
         try {
-            render(read_sweep(sweep)).write_obj(stage / name);
+            if (join) joins.emplace(name, join);
+            else tracks.emplace(name, read_sweep(sweep));
+        } catch (const std::exception& e) {
+            throw std::invalid_argument("meshes." + name + ": " + e.what());
+        }
+    }
+    for (const auto& [name, join] : joins) {
+        try {
+            std::set<std::string_view> allowed{"from","to","min_radius","max_grade","step","tolerance"};
+            std::size_t index, count;
+            yyjson_val *field, *value;
+            yyjson_obj_foreach(join, index, count, field, value) {
+                if (!allowed.erase({yyjson_get_str(field), yyjson_get_len(field)}))
+                    throw std::invalid_argument("unknown or duplicate connector field");
+            }
+            auto endpoint = [&](const char* field) -> Track& {
+                const std::string id(core::json_str(join, field).value_or(""));
+                if (!tracks.contains(id) || joins.contains(id))
+                    throw std::invalid_argument(std::string(field) + " must name a sweep mesh");
+                return tracks.at(id);
+            };
+            auto& from = endpoint("from");
+            auto& to = endpoint("to");
+            if (!from.cap_end || !to.cap_start) throw std::invalid_argument("connector port already occupied");
+            if (from.kind == "loft" || from.kind != to.kind || from.section != to.section)
+                throw std::invalid_argument("connector needs matching rail, beam or floor sections");
+            const auto dest = placement(scenes, name);
+            auto start = relative_to(from.cuts.back(), placement(scenes, *core::json_str(join, "from")), dest);
+            auto end = relative_to(to.cuts.front(), placement(scenes, *core::json_str(join, "to")), dest);
+            tracks.emplace(name, connect(join, start, end, from));
+            from.cap_end = to.cap_start = false;
+        } catch (const std::exception& e) {
+            throw std::invalid_argument("meshes." + name + ": " + e.what());
+        }
+    }
+    for (const auto& [name, track] : tracks) {
+        try {
+            render(track).write_obj(stage / name);
         } catch (const std::exception& e) {
             throw std::invalid_argument("meshes." + name + ": " + e.what());
         }

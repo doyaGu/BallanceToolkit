@@ -36,7 +36,7 @@ struct TubeVertex {
     double u = 0.0;
 };
 
-void emit_caps(btk::core::MeshBuilder& mesh, const std::vector<std::array<TubeVertex, 8>>& rings) {
+void emit_caps(btk::core::MeshBuilder& mesh, const std::vector<std::array<TubeVertex, 8>>& rings, const RailRun& path) {
     if (rings.size() < 2) return;
     auto cap_end = [&](const std::array<TubeVertex, 8>& ring, bool reverse_scan) {
         btk::core::Vec3d centre{0.0, 0.0, 0.0};
@@ -69,12 +69,12 @@ void emit_caps(btk::core::MeshBuilder& mesh, const std::vector<std::array<TubeVe
                 {b, {1.0, 0.0}, *out});
         }
     };
-    cap_end(rings.front(), false);
-    cap_end(rings.back(), true);
+    if (path.cap_start) cap_end(rings.front(), false);
+    if (path.cap_end) cap_end(rings.back(), true);
 }
 
-void emit_tube(btk::core::MeshBuilder& mesh, const std::vector<Ring>& raw_run, double side) {
-    const auto run = clean_run(raw_run);
+void emit_tube(btk::core::MeshBuilder& mesh, const RailRun& path, double side) {
+    const auto run = clean_run(path.rings);
     if (run.size() < 2) return;
     std::vector<std::array<TubeVertex, 8>> rings;
     std::vector<double> vs;
@@ -106,7 +106,7 @@ void emit_tube(btk::core::MeshBuilder& mesh, const std::vector<Ring>& raw_run, d
         vs.push_back(along / kRailRepeat);
     }
 
-    emit_caps(mesh, rings);
+    emit_caps(mesh, rings, path);
     for (std::size_t s = 0; s + 1 < rings.size(); ++s) {
         const auto& ra = rings[s];
         const auto& rb = rings[s + 1];
@@ -126,8 +126,8 @@ void emit_tube(btk::core::MeshBuilder& mesh, const std::vector<Ring>& raw_run, d
     }
 }
 
-void emit_beam(btk::core::MeshBuilder& mesh, const std::vector<Ring>& raw_run) {
-    const auto run = clean_run(raw_run);
+void emit_beam(btk::core::MeshBuilder& mesh, const RailRun& path) {
+    const auto run = clean_run(path.rings);
     if (run.size() < 2) return;
     std::vector<std::array<TubeVertex, 8>> rings;
     std::vector<double> vs;
@@ -158,7 +158,7 @@ void emit_beam(btk::core::MeshBuilder& mesh, const std::vector<Ring>& raw_run) {
         vs.push_back(along / kRailRepeat);
     }
 
-    emit_caps(mesh, rings);
+    emit_caps(mesh, rings, path);
     for (std::size_t s = 0; s + 1 < rings.size(); ++s) {
         const auto& ra = rings[s];
         const auto& rb = rings[s + 1];
@@ -193,10 +193,10 @@ btk::core::MeshBuilder Rails::build_mesh() const {
     btk::core::MeshBuilder mesh;
     for (const auto& run : runs) {
         if (run.is_beam) {
-            emit_beam(mesh, run.rings);
+            emit_beam(mesh, run);
         } else {
-            emit_tube(mesh, run.rings, -1.0);
-            emit_tube(mesh, run.rings, 1.0);
+            emit_tube(mesh, run, -1.0);
+            emit_tube(mesh, run, 1.0);
         }
     }
     return mesh;
