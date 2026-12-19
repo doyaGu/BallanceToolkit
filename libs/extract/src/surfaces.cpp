@@ -245,6 +245,12 @@ SurfaceReport inspect_surfaces(
                         "nonnegative clearance and known obstacle meshes"});
                     continue;
                 }
+                const auto bounds = btk::core::json_str(sv, "obstacle_bounds").value_or("object");
+                if (bounds != "object" && bounds != "triangles")
+                    throw std::invalid_argument("obstacle_bounds must be object or triangles");
+                const auto touch = btk::core::json_bool(sv, "allow_touch").value_or(false);
+                if (touch && gap != 0.0)
+                    throw std::invalid_argument("allow_touch requires zero clearance");
                 ++rep.sweeps;
                 const auto* moving = it->second;
                 const std::array<double, 6> hull = {
@@ -261,11 +267,30 @@ SurfaceReport inspect_surfaces(
                         obs->packed.bbox_min.z, obs->packed.bbox_max.z,
                     };
                     const double mat[3] = {moving->at.x, moving->at.y, moving->at.z};
-                    std::array<double, 6> expanded{};
-                    for (std::size_t k = 0; k < 6; ++k) {
-                        expanded[k] = ob[k] - hull[k ^ 1] + mat[k / 2];
+                    auto contact = [&](std::array<double, 6> box) {
+                        for (std::size_t k = 0; k < 6; ++k)
+                            box[k] += mat[k / 2] - hull[k ^ 1];
+                        // A flush sliding lid may touch a wall without penetrating it.
+                        // Cap tolerance independently of the authoring joint tolerance.
+                        const double margin = touch ? -std::min(eps, 1e-4) : gap;
+                        return sweep_hit(moving->at, *to, box, margin).has_value();
+                    };
+                    if (!contact(ob)) continue;
+                    // A single mesh can contain disconnected walls on either
+                    // side of the lane. Keep the moving hull conservative.
+                    bool hit = bounds == "object";
+                    const auto& vertices = obs->packed.positions;
+                    for (std::size_t t = 0; !hit && t + 8 < vertices.size(); t += 9) {
+                        std::array<double, 6> box;
+                        for (std::size_t k = 0; k < 3; ++k) {
+                            const auto [lo, hi] = std::minmax(
+                                {vertices[t+k], vertices[t+3+k], vertices[t+6+k]});
+                            box[2*k] = lo;
+                            box[2*k+1] = hi;
+                        }
+                        hit = contact(box);
                     }
-                    if (sweep_hit(moving->at, *to, expanded, gap).has_value()) {
+                    if (hit) {
                         rep.findings.push_back(SurfaceFinding{
                             "swept_bounds_contact", "error", target,
                             "swept AABB contacts obstacle " + avoid});

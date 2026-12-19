@@ -1088,3 +1088,24 @@ TEST_CASE("Surface coverage counts only constraints that ran", "[extract][surfac
     CHECK(rep.sweeps == 0);
     CHECK(rep.findings.size() == 3);
 }
+
+TEST_CASE("Sweeps can refine disconnected obstacle bounds without missing a wall", "[extract][surfaces]") {
+    btk::extract::SceneObject deck, walls;
+    deck.name = "deck";
+    walls.name = "walls";
+    deck.packed = btk::core::pack_triangles({
+        btk::core::Triangle{"Floor_Top", {{{-1,0,-1},{0,0,1},{1,0,-1}}}, {}, {}}
+    });
+    walls.packed = btk::core::pack_triangles({
+        btk::core::Triangle{"wall", {{{-3,-1,-2},{-3,1,-2},{-3,0,2}}}, {}, {}},
+        btk::core::Triangle{"wall", {{{3,-1,-2},{3,1,-2},{3,0,2}}}, {}, {}}
+    });
+    auto doc = btk::core::JsonDoc::parse(R"({"sweeps":[
+        {"target":"deck","avoid":"walls","to":[0,0,5],"obstacle_bounds":"triangles"},
+        {"target":"deck","avoid":"walls","to":[2,0,0],"allow_touch":true,"obstacle_bounds":"triangles"},
+        {"target":"deck","avoid":"walls","to":[5,0,0],"allow_touch":true,"obstacle_bounds":"triangles"}]})");
+    auto report = btk::extract::inspect_surfaces({deck,walls}, doc.root());
+    CHECK(report.sweeps == 3);
+    REQUIRE(report.findings.size() == 1);
+    CHECK(report.findings[0].kind == "swept_bounds_contact");
+}
