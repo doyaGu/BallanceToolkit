@@ -439,7 +439,7 @@ int cmd_client(const std::vector<std::string> &raw) {
             auto token = std::string("/* shadow control */");
             probe.replace(probe.find(token), token.size(), R"(if (mat !is null && BML::CK::GetName(mat) == "TT_SimpleShadow Material") {
                             mesh.SetChannelDestBlend(k, VXBLEND_ONE);
-                            ctx.Log().Info("shadow-off " + sample + " " + BML::CK::GetName(obj));
+                            Visual(ctx, "shadow-off " + sample + " " + BML::CK::GetName(obj));
                         })");
         }
         if (auto sync = args.get("--sync")) {
@@ -661,6 +661,9 @@ int cmd_client(const std::vector<std::string> &raw) {
             classification(d, obj, c);
             status = c.status;
             if (tape) {
+                auto visuals = dir / "Bin/ToolkitVisual.log";
+                if (fs::is_regular_file(visuals) && !fs::is_symlink(visuals))
+                    events += "\n" + read_text_file(visuals);
                 fs::create_directories(*capture);
                 core::write_text_atomic(fs::path(*capture) / "replay.log", events);
                 auto motion = dir / "Bin/ToolkitMotion.csv";

@@ -114,6 +114,18 @@ class ToolkitProbe {
             for (int j = 0; j < 4; ++j) result += " " + m[i][j];
         return result;
     }
+    // Log callbacks can flush to disk and draw the console. Buffer replay samples
+    // separately so dense observation does not stall the game for each matrix.
+    file visuals;
+    bool buffering = false;
+    private void Visual(const BML::Context &in ctx, const string &in line) {
+        if (!streaming) { ctx.Log().Info(line); return; }
+        if (!buffering) {
+            if (visuals.open("ToolkitVisual.log", "w") != 0) return;
+            buffering = true;
+        }
+        visuals.writeString("[ToolkitProbe] " + line + "\n");
+    }
     void OnRender(const BML::Context &in ctx, const BML::RenderEvent &in event) {
         if (phase != 5) return;
         ++sample;
@@ -142,17 +154,17 @@ class ToolkitProbe {
                     for (int k = 0; k < mesh.GetChannelCount(); ++k) {
                         CKMaterial@ mat = mesh.GetChannelMaterial(k);
                         /* shadow control */
-                        if (mat !is null) ctx.Log().Info("receiver " + sample + " " + BML::CK::GetName(obj) + " " + BML::CK::GetName(mat));
+                        if (mat !is null) Visual(ctx, "receiver " + sample + " " + BML::CK::GetName(obj) + " " + BML::CK::GetName(mat));
                     }
                 }
             }
             @groupObject = engine.GetObjectByName("Shadow", groupObject);
         }
-        ctx.Log().Info("receivers " + sample + " " + receivers);
+        Visual(ctx, "receivers " + sample + " " + receivers);
         string tag = "visual " + sample + " ";
-        ctx.Log().Info(tag + "view" + MatrixRows(rc.GetViewTransformationMatrix()));
-        ctx.Log().Info(tag + "projection" + MatrixRows(rc.GetProjectionTransformationMatrix()));
-        ctx.Log().Info(tag + "ball " + BML::CK::GetName(ball) + MatrixRows(ball.GetWorldMatrix()));
+        Visual(ctx, tag + "view" + MatrixRows(rc.GetViewTransformationMatrix()));
+        Visual(ctx, tag + "projection" + MatrixRows(rc.GetProjectionTransformationMatrix()));
+        Visual(ctx, tag + "ball " + BML::CK::GetName(ball) + MatrixRows(ball.GetWorldMatrix()));
         // watched objects
         pending = sample;
     }
@@ -168,7 +180,7 @@ class ToolkitProbe {
             }
             @obj = engine.GetObjectByName(name, obj);
         }
-        if (entity !is null) ctx.Log().Info(tag + "body " + index + MatrixRows(entity.GetWorldMatrix()));
+        if (entity !is null) Visual(ctx, tag + "body " + index + MatrixRows(entity.GetWorldMatrix()));
     }
     // SDL GPU permits backbuffer readback only after the scene has closed.
     private void SaveFrame(const BML::Context &in ctx) {
@@ -181,6 +193,6 @@ class ToolkitProbe {
         VxRect rect;
         rect.SetCorners(0, 0, rc.GetWidth(), rc.GetHeight());
         int result = rc.DumpToFile("frame-" + sample + ".bmp", rect, VXBUFFER_BACKBUFFER);
-        ctx.Log().Info(tag + "capture " + result + " " + rc.GetWidth() + " " + rc.GetHeight());
+        Visual(ctx, tag + "capture " + result + " " + rc.GetWidth() + " " + rc.GetHeight());
     }
 }

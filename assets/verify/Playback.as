@@ -96,6 +96,7 @@
             tape.close();
             inputs.close();
             if (streaming) motion.close();
+            if (buffering) visuals.close();
             done = true;
             ctx.Log().Info("replay-end " + sample + " " + rendered + " " + ticks);
             file marker;
