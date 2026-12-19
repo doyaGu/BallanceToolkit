@@ -1136,11 +1136,25 @@ int cmd_check_evidence(const std::vector<std::string>& raw) {
         : std::filesystem::path(args.positionals[0]);
     const auto insp = btk::core::inspect_project(dir);
     if (args.has_flag("--json")) {
-        std::cout << "{\"status\":\"" << insp.status << "\",\"missing\":" << insp.missing.size()
-                  << ",\"changed\":" << insp.changed.size() << "}\n";
+        btk::core::JsonMutDoc doc;
+        auto* d = doc.get();
+        auto* root = yyjson_mut_obj(d);
+        yyjson_mut_doc_set_root(d, root);
+        yyjson_mut_obj_add_strcpy(d, root, "status", insp.status.c_str());
+        yyjson_mut_obj_add_strcpy(d, root, "build_id", insp.build_id.c_str());
+        yyjson_mut_obj_add_strcpy(d, root, "reason", insp.reason.c_str());
+        yyjson_mut_obj_add_uint(d, root, "missing", insp.missing.size());
+        yyjson_mut_obj_add_uint(d, root, "changed", insp.changed.size());
+        auto* missing = yyjson_mut_obj_add_arr(d, root, "missing_files");
+        auto* changed = yyjson_mut_obj_add_arr(d, root, "changed_files");
+        for (const auto& item : insp.missing) yyjson_mut_arr_add_strcpy(d, missing, item.c_str());
+        for (const auto& item : insp.changed) yyjson_mut_arr_add_strcpy(d, changed, item.c_str());
+        std::cout << doc.dump(true) << "\n";
     } else {
         std::cout << "Evidence [" << insp.status << "]: missing=" << insp.missing.size()
                   << ", changed=" << insp.changed.size() << "\n";
+        for (const auto& item : insp.missing) std::cout << "  missing " << item << "\n";
+        for (const auto& item : insp.changed) std::cout << "  changed " << item << "\n";
     }
     return insp.status == "passed" ? 0 : 1;
 }

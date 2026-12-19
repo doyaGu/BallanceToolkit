@@ -13,7 +13,7 @@
 namespace btk::route::detail {
 
 btk::core::MeshBuilder floor_underside(const std::filesystem::path& file);
-BuildRouteResult build_scene(yyjson_val* source, const std::filesystem::path& root,
+BuildRouteResult build_scene(yyjson_val* source, const std::filesystem::path& file, std::string_view digest,
                              const std::filesystem::path& out, const BuildRouteOptions& opts);
 
 struct RampSpec {

@@ -1,5 +1,7 @@
 #include "btk/core/embedded_assets.hpp"
 #include "btk/core/project.hpp"
+#include "btk/core/scene_record.hpp"
+#include "btk/core/version.hpp"
 
 #include <algorithm>
 #include <array>
@@ -327,12 +329,8 @@ std::vector<std::string> project_inputs(const std::filesystem::path& folder) {
     return std::vector<std::string>(files.begin(), files.end());
 }
 
-void record_project_build(
-    const std::filesystem::path& folder,
-    std::string_view route_json_text,
-    const std::vector<std::string>& warnings,
-    bool native_assets) {
-    write_text_atomic(folder / std::string(kRouteSnapshotFile), std::string(route_json_text) + "\n");
+static void record_build(const std::filesystem::path& folder, const std::vector<std::string>& warnings,
+                         bool native_assets, yyjson_val* scene) {
     auto names = project_inputs(folder);
 
     JsonMutDoc doc;
@@ -343,6 +341,10 @@ void record_project_build(
     yyjson_mut_val* warr = yyjson_mut_arr(doc.get());
     for (const auto& w : warnings) yyjson_mut_arr_add_strcpy(doc.get(), warr, w.c_str());
     yyjson_mut_obj_add_val(doc.get(), root, "warnings", warr);
+    if (scene) {
+        yyjson_mut_obj_add_val(doc.get(), root, "scene", yyjson_val_mut_copy(doc.get(), scene));
+        yyjson_mut_obj_add_str(doc.get(), root, "toolkit_version", kToolkitVersion.data());
+    }
     auto* tools = yyjson_mut_obj_add_obj(doc.get(), root, "tools");
     for (const auto* name : kToolAssets) {
         if (auto asset = load_asset_text(name))
@@ -362,6 +364,16 @@ void record_project_build(
     write_text_atomic(folder / std::string(kBuildRecordFile), doc.dump(true) + "\n");
     std::error_code ec;
     std::filesystem::remove(folder / "validation.json", ec);
+}
+
+void record_project_build(const std::filesystem::path& folder, std::string_view route_json_text,
+                          const std::vector<std::string>& warnings, bool native_assets) {
+    write_text_atomic(folder / std::string(kRouteSnapshotFile), std::string(route_json_text) + "\n");
+    record_build(folder, warnings, native_assets, nullptr);
+}
+
+void record_scene_build(const std::filesystem::path& folder, yyjson_val* provenance, bool native_assets) {
+    record_build(folder, {}, native_assets, provenance);
 }
 
 ProjectInspection inspect_project(const std::filesystem::path& folder) {
@@ -411,6 +423,26 @@ ProjectInspection inspect_project(const std::filesystem::path& folder) {
         out.route_sha256 = it->second;
     }
     std::set<std::string> changed_set;
+    if (auto scene = yyjson_obj_get(root, "scene")) {
+        if (json_str(root, "toolkit_version") != kToolkitVersion) changed_set.insert("toolkit_version");
+        auto deps = yyjson_obj_get(scene, "dependencies");
+        if (!yyjson_arr_size(deps) || out.build_id.empty()) changed_set.insert(std::string(kBuildRecordFile));
+        std::map<std::filesystem::path, std::string> hashes;
+        size_t i, n;
+        yyjson_val* dep;
+        yyjson_arr_foreach(deps, i, n, dep) {
+            std::filesystem::path path(json_str(dep, "path").value_or(""));
+            auto label = std::string(json_str(dep, "kind").value_or("?")) + " " + path.string() + " " +
+                         std::string(json_str(dep, "field").value_or("")) + " -> " +
+                         std::string(json_str(dep, "output").value_or(""));
+            if (!path.is_absolute() || !std::filesystem::is_regular_file(path)) {
+                missing_set.insert(label);
+                continue;
+            }
+            if (!hashes.contains(path)) hashes[path] = sha256_file(path);
+            if (json_str(dep, "sha256") != hashes.at(path)) changed_set.insert(label);
+        }
+    }
     for (const auto& [name, hash] : expected) {
         if (!std::filesystem::is_regular_file(folder / name)) {
             missing_set.insert(name);

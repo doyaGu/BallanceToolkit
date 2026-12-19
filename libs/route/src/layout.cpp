@@ -3289,7 +3289,7 @@ BuildRouteResult build_route_file(
     const std::filesystem::path& route_json_path,
     const std::filesystem::path& out_dir,
     const BuildRouteOptions& opts) {
-    std::ifstream in(route_json_path);
+    std::ifstream in(route_json_path, std::ios::binary);
     if (!in) throw std::runtime_error("cannot open route file: " + route_json_path.string());
     std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
     auto doc = btk::core::JsonDoc::parse(text);
@@ -3298,8 +3298,8 @@ BuildRouteResult build_route_file(
         eff_opts.route_dir = route_json_path.parent_path();
     }
     if (btk::core::json_str(doc.root(), "format") == "btk.scene.v1") {
-        return detail::build_scene(doc.root(), route_json_path.parent_path().empty()
-            ? std::filesystem::current_path() : route_json_path.parent_path(), out_dir, eff_opts);
+        return detail::build_scene(doc.root(), std::filesystem::absolute(route_json_path),
+                                   btk::core::sha256_text(text), out_dir, eff_opts);
     }
     return build_route_doc(doc.root(), out_dir, eff_opts);
 }

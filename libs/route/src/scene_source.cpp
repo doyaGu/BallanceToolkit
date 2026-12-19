@@ -1,6 +1,7 @@
 #include "layout_internal.hpp"
 #include "scene_tracks.hpp"
 #include "scene_graphs.hpp"
+#include "scene_evidence.hpp"
 
 #include "btk/core/geometry.hpp"
 #include "btk/core/embedded_assets.hpp"
@@ -56,7 +57,7 @@ fs::path input_path(const fs::path& root, std::string_view rel) {
 }
 
 void emit_mesh(yyjson_val* spec, const fs::path& root, const BuildRouteOptions& opts,
-               const fs::path& output) {
+               const fs::path& output, SceneEvidence& evidence) {
     auto source = btk::core::json_str(spec, "source");
     auto element = btk::core::json_str(spec, "element");
     if (source.has_value() == element.has_value())
@@ -64,6 +65,7 @@ void emit_mesh(yyjson_val* spec, const fs::path& root, const BuildRouteOptions& 
     if (element && !opts.elements_dir) throw std::invalid_argument("element requires --elements");
     const auto file = element ? input_path(*opts.elements_dir, *element) : input_path(root, *source);
     if (file.extension() != ".obj") throw std::invalid_argument("expected OBJ input");
+    evidence.mesh(output.filename().string(), spec, file, element.has_value());
     auto* faces = yyjson_obj_get(spec, "faces");
     if (btk::core::json_bool(spec, "underside").value_or(false)) {
         if (faces) throw std::invalid_argument("cannot select faces of an underside");
@@ -158,8 +160,10 @@ void fill_track_materials(yyjson_mut_doc* doc, yyjson_mut_val* manifest, std::se
 
 } // namespace
 
-BuildRouteResult build_scene(yyjson_val* source, const fs::path& root,
+BuildRouteResult build_scene(yyjson_val* source, const fs::path& file_path, std::string_view digest,
                              const fs::path& out, const BuildRouteOptions& opts) {
+    const auto root = file_path.parent_path();
+    SceneEvidence evidence(file_path, digest);
     if (opts.incremental) throw std::invalid_argument("incremental builds require a route");
     auto* manifest = yyjson_obj_get(source, "manifest");
     auto* scenes = yyjson_obj_get(manifest, "scenes");
@@ -188,6 +192,7 @@ BuildRouteResult build_scene(yyjson_val* source, const fs::path& root,
         yyjson_val* obj;
         yyjson_arr_foreach(objects, j, count, obj) {
             ++result.object_count;
+            evidence.instance(scene, obj, i, j);
             auto* mesh = yyjson_obj_get(obj, "mesh");
             if (auto name = btk::core::json_str(mesh, "obj")) needed.emplace(*name);
         }
@@ -205,7 +210,7 @@ BuildRouteResult build_scene(yyjson_val* source, const fs::path& root,
         auto* spec = yyjson_obj_get(meshes, name.c_str());
         if (yyjson_obj_get(spec, "sweep") || yyjson_obj_get(spec, "connect")) continue;
         try {
-            emit_mesh(spec, root, opts, stage / path);
+            emit_mesh(spec, root, opts, stage / path, evidence);
         } catch (const std::exception& e) {
             throw std::runtime_error("meshes." + name + ": " + e.what());
         }
@@ -255,7 +260,10 @@ BuildRouteResult build_scene(yyjson_val* source, const fs::path& root,
             auto* file = instance ? yyjson_obj_get(path, "template") : path;
             if (!yyjson_is_str(file)) throw std::invalid_argument("expected graph path or template");
             const std::string rel(yyjson_get_str(file), yyjson_get_len(file));
-            auto graph = btk::core::JsonDoc::parse_file(input_path(root, rel));
+            auto graph_path = input_path(root, rel);
+            evidence.dependency(graph_path, "graph", "/graphs/" + std::to_string(i) +
+                                (instance ? "/template" : ""), "script_graphs.json");
+            auto graph = btk::core::JsonDoc::parse_file(graph_path);
             try {
                 if (instance && !instances.emplace(core::json_str(path, "id").value_or("")).second)
                     throw std::invalid_argument("duplicate graph instance id");
@@ -278,6 +286,7 @@ BuildRouteResult build_scene(yyjson_val* source, const fs::path& root,
     fill_track_materials(doc.get(), compiled, std::move(tracks.materials));
     btk::core::write_text_atomic(stage / "manifest.json", doc.dump(true));
     for (const auto& name : btk::core::project_inputs(stage)) (void)input_path(stage, name);
+    evidence.save(stage);
     if (fs::exists(out)) {
         if (fs::is_symlink(out) || !fs::is_directory(out)) throw std::runtime_error("invalid output directory");
         fs::remove(out); // Empty directory only.

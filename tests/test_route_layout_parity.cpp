@@ -591,6 +591,21 @@ TEST_CASE("Editable scenes resolve pinned faces, author meshes and ordered graph
         CHECK_THROWS(btk::route::build_route_file(src, out, opts));
         CHECK(read_text(out / "script_graphs.json") == graphs);
     }
+    SECTION("scene evidence identifies external dependencies and source fields") {
+        btk::route::build_route_file(src, out, opts);
+        REQUIRE(btk::core::inspect_project(out).status == "passed");
+        auto info = read_text(out / "build_info.json");
+        CHECK(info.find("/manifest/scenes/0/objects/1") != std::string::npos);
+        CHECK(info.find("/meshes/top.obj/element") != std::string::npos);
+        SECTION("external graph") { write_text(root / "lift.json", "{}"); }
+        SECTION("OBJ") { write_text(root / "model.obj", "changed"); }
+        SECTION("element") { write_text(elem / "pad.obj", "changed"); }
+        SECTION("source") { recipe("[1,0]"); }
+        auto stale = btk::core::inspect_project(out);
+        REQUIRE(stale.status == "failed");
+        REQUIRE_FALSE(stale.changed.empty());
+        CHECK(stale.changed.front().find(" -> ") != std::string::npos);
+    }
     SECTION("invalid input leaves the project unpublished") {
         SECTION("changed element") { write_text(elem / "pad.obj", "changed"); }
         SECTION("duplicate faces") { recipe("[1,1]"); }
