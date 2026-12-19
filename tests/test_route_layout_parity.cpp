@@ -1,6 +1,9 @@
 #include <catch2/catch_test_macros.hpp>
 
+#include "btk/core/nmo.hpp"
 #include "btk/core/obj.hpp"
+#include "btk/extract/scene.hpp"
+#include "btk/extract/surfaces.hpp"
 #include "btk/core/project.hpp"
 #include "btk/core/types.hpp"
 #include "btk/route/layout.hpp"
@@ -675,6 +678,21 @@ TEST_CASE("Scene connectors weld transformed rail ports without internal caps", 
     };
     SECTION("downstream tube centres, gauge, bank and vertices are inherited") {
         scene(R"({"from":"a.obj","to":"b.obj"})");
+        auto doc = btk::core::JsonDoc::parse_file(out / "scene_checks.json");
+        auto* checks = yyjson_obj_get(doc.root(), "surface_checks");
+        auto world = btk::extract::load_scene(out, btk::core::Nmo("unused", false), true);
+        auto audit = btk::extract::inspect_surfaces(world, checks);
+        REQUIRE(audit.joints == 32);
+        REQUIRE(audit.findings.empty());
+        for (auto& obj : world) {
+            if (obj.name != "B") continue;
+            for (std::size_t k = 2; k < obj.packed.positions.size(); k += 3)
+                obj.packed.positions[k] -= 0.05f;
+        }
+        auto shifted = btk::extract::inspect_surfaces(world, checks);
+        CHECK(shifted.status == "failed");
+        REQUIRE(shifted.findings.size() == 16);
+        for (const auto& finding : shifted.findings) CHECK(finding.kind == "open_joint");
         const auto link = btk::core::read_obj(out / "c.obj");
         const auto a = btk::core::read_obj(out / "a.obj");
         const auto b = btk::core::read_obj(out / "b.obj");

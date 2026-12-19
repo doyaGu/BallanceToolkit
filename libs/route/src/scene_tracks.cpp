@@ -246,6 +246,7 @@ struct Placement {
     Vec3d position{};
     double yaw = 0;
     yyjson_val* scene = nullptr;
+    std::string name;
 };
 
 Placement placement(yyjson_val* scenes, std::string_view name) {
@@ -257,6 +258,8 @@ Placement placement(yyjson_val* scenes, std::string_view name) {
             if (core::json_str(yyjson_obj_get(obj, "mesh"), "obj") != name) continue;
             if (result.scene) throw std::invalid_argument("ambiguous connector mesh: " + std::string(name));
             result.scene = scene;
+            result.name = core::json_str(obj, "name").value_or("");
+            if (result.name.empty()) throw std::invalid_argument("connector requires named objects");
             auto* tr = yyjson_obj_get(obj, "transform");
             if (!tr) continue;
             if (!yyjson_is_obj(tr)) throw std::invalid_argument("invalid track transform");
@@ -284,6 +287,40 @@ Station relative_to(Station s, const Placement& src, const Placement& dest) {
     const auto dir = core::transform_point_vt({r.dx,0,r.dz}, 1, src.yaw - dest.yaw, {});
     r = {pos.x, pos.y, pos.z, dir.x, dir.z, r.bank, r.gauge, r.radius};
     return s;
+}
+
+// Record the expected full ring in world space, before mesh tessellation or
+// export. A single long edge may be covered by several shorter texture bands.
+void add_joint(SceneTracks& result, const Track& track, const Station& cut,
+               const Placement& source, const Placement& join) {
+    const auto& r = cut.ring;
+    const auto [right, up] = r.axes();
+    auto world = [&](Vec3d p) {
+        return core::transform_point_vt(p, 1, source.yaw, source.position);
+    };
+    auto loop = [&](const std::vector<Vec3d>& points) {
+        for (std::size_t k = 0; k < points.size(); ++k)
+            result.joints.push_back({source.name, join.name, world(points[k]), world(points[(k+1)%points.size()])});
+    };
+    if (track.kind == "floor") {
+        auto ring = kit::section_points(r, cut.width, track.section);
+        for (auto k = ring.size(); k > 0; --k)
+            ring.push_back(v_sub(ring[k-1], v_scale(up, cut.depth)));
+        loop(ring);
+    } else {
+        const bool beam = track.kind == "beam";
+        for (int side : {1, -1}) {
+            if (beam && side < 0) break;
+            std::vector<Vec3d> points;
+            const auto axis = v_add(centre(r), v_scale(right, beam ? 0 : side*r.gauge/2));
+            for (int i = 0; i < 8; ++i) {
+                const double a = (i + (beam ? 0.5 : 0)) * std::numbers::pi / 4;
+                points.push_back(v_add(axis, v_add(v_scale(right, r.radius*std::cos(a)),
+                                                    v_scale(up, r.radius*std::sin(a)))));
+            }
+            loop(points);
+        }
+    }
 }
 
 // Solve in the outgoing frame. Use the actual two attachment rings at the ends
@@ -398,8 +435,12 @@ SceneTracks build_scene_tracks(yyjson_val* meshes, yyjson_val* scenes, const std
             next.emplace(*core::json_str(join, "from"), name);
             next.emplace(name, *core::json_str(join, "to"));
             const auto dest = placement(scenes, name);
-            auto start = relative_to(from.cuts.back(), placement(scenes, *core::json_str(join, "from")), dest);
-            auto end = relative_to(to.cuts.front(), placement(scenes, *core::json_str(join, "to")), dest);
+            const auto a = placement(scenes, *core::json_str(join, "from"));
+            const auto b = placement(scenes, *core::json_str(join, "to"));
+            auto start = relative_to(from.cuts.back(), a, dest);
+            auto end = relative_to(to.cuts.front(), b, dest);
+            add_joint(result, from, from.cuts.back(), a, dest);
+            add_joint(result, to, to.cuts.front(), b, dest);
             tracks.emplace(name, connect(join, start, end, from));
             from.cap_end = to.cap_start = false;
         } catch (const std::exception& e) {

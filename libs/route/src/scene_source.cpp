@@ -212,12 +212,33 @@ BuildRouteResult build_scene(yyjson_val* source, const fs::path& root,
     }
     if (needed.size() != yyjson_obj_size(meshes)) throw std::invalid_argument("unreferenced scene meshes");
     auto tracks = build_scene_tracks(meshes, scenes, stage);
-    if (auto* checks = yyjson_obj_get(source, "surface_checks")) {
-        if (!yyjson_is_obj(checks)) throw std::invalid_argument("expected surface_checks object");
+    auto* checks = yyjson_obj_get(source, "surface_checks");
+    if (checks || !tracks.joints.empty()) {
+        if (checks && !yyjson_is_obj(checks)) throw std::invalid_argument("expected surface_checks object");
         btk::core::JsonMutDoc doc;
         auto* value = yyjson_mut_obj(doc.get());
         yyjson_mut_doc_set_root(doc.get(), value);
-        yyjson_mut_obj_add_val(doc.get(), value, "surface_checks", yyjson_val_mut_copy(doc.get(), checks));
+        auto* sc = checks ? yyjson_val_mut_copy(doc.get(), checks) : yyjson_mut_obj(doc.get());
+        yyjson_mut_obj_add_val(doc.get(), value, "surface_checks", sc);
+        if (!tracks.joints.empty()) {
+            auto* joints = yyjson_mut_obj_get(sc, "joints");
+            if (!joints) joints = yyjson_mut_obj_add_arr(doc.get(), sc, "joints");
+            if (!yyjson_mut_is_arr(joints)) throw std::invalid_argument("expected surface_checks.joints array");
+            for (const auto& edge : tracks.joints) {
+                auto* item = yyjson_mut_arr_add_obj(doc.get(), joints);
+                auto id = edge.left + "/" + edge.right + "/" + std::to_string(yyjson_mut_arr_size(joints));
+                yyjson_mut_obj_add_strcpy(doc.get(), item, "id", id.c_str());
+                yyjson_mut_obj_add_str(doc.get(), item, "scope", "perimeter");
+                yyjson_mut_arr_add_strcpy(doc.get(), yyjson_mut_obj_add_arr(doc.get(), item, "left"), edge.left.c_str());
+                yyjson_mut_arr_add_strcpy(doc.get(), yyjson_mut_obj_add_arr(doc.get(), item, "right"), edge.right.c_str());
+                auto point = [&](const char* key, core::Vec3d p) {
+                    auto* arr = yyjson_mut_obj_add_arr(doc.get(), item, key);
+                    for (auto x : {p.x, p.y, p.z}) yyjson_mut_arr_add_real(doc.get(), arr, x);
+                };
+                point("start", edge.start);
+                point("end", edge.end);
+            }
+        }
         btk::core::write_text_atomic(stage / "scene_checks.json", doc.dump(true));
     }
     if (auto* scripts = yyjson_obj_get(source, "graphs")) {

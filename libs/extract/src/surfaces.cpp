@@ -307,6 +307,9 @@ SurfaceReport inspect_surfaces(
             std::size_t ji = 0, jm = 0;
             yyjson_val* jv = nullptr;
             yyjson_arr_foreach(joints, ji, jm, jv) {
+                const auto scope = btk::core::json_str(jv, "scope").value_or("top");
+                if (scope != "top" && scope != "perimeter")
+                    throw std::invalid_argument("joint scope must be top or perimeter");
                 auto st = parse_vec3(yyjson_obj_get(jv, "start"));
                 auto en = parse_vec3(yyjson_obj_get(jv, "end"));
                 struct Span { int sign; double lo; double hi; };
@@ -353,7 +356,9 @@ SurfaceReport inspect_surfaces(
                         for (std::size_t t = 0; t < nt; ++t) {
                             const float* p = pos.data() + t * 9;
                             Vec3d pts[3] = {{p[0], p[1], p[2]}, {p[3], p[4], p[5]}, {p[6], p[7], p[8]}};
-                            if (btk::core::v_cross(btk::core::v_sub(pts[1], pts[0]), btk::core::v_sub(pts[2], pts[0])).y <= 1e-10) {
+                            const auto normal = btk::core::v_cross(btk::core::v_sub(pts[1], pts[0]),
+                                                                   btk::core::v_sub(pts[2], pts[0]));
+                            if (scope == "top" ? normal.y <= 1e-10 : btk::core::v_len(normal) <= 1e-10) {
                                 continue;
                             }
                             for (int e = 0; e < 3; ++e) {

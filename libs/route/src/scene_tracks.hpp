@@ -1,15 +1,23 @@
 #pragma once
 
 #include "btk/core/json_util.hpp"
+#include "btk/core/types.hpp"
 
 #include <filesystem>
 #include <map>
 #include <set>
 #include <string>
+#include <vector>
 
 namespace btk::route::detail {
 
+struct AttachmentEdge {
+    std::string left, right;
+    core::Vec3d start, end;
+};
+
 struct SceneTracks {
+    std::vector<AttachmentEdge> joints;
     std::set<std::string> materials;
     std::map<std::string, std::string> group_presets;
 };
