@@ -336,3 +336,32 @@ TEST_CASE("verify::geometry, 4-way camera, shadow differential, compare changes,
 
     std::filesystem::remove_all(tmp, ec);
 }
+
+TEST_CASE("Scene comparison binds UVs and material names to oriented faces", "[verify][compare]") {
+    using namespace btk::verify;
+    auto obj = make_quad_object("Deck", {}, 0, 5, 0, 0, 5);
+    auto& mesh = obj.packed;
+    mesh.uvs = {0,0, 1,0, 0,1, 1,0, 1,1, 0,1};
+    mesh.tri_material_id = {1, 2};
+    mesh.material_names_by_id = {{1, "Edge"}, {2, "Top"}};
+    const auto ref = snapshot_scene({obj});
+    mesh.tri_material_id = {8, 9};
+    mesh.material_names_by_id = {{8, "Edge"}, {9, "Top"}};
+    std::rotate(mesh.positions.begin(), mesh.positions.begin() + 9, mesh.positions.end());
+    std::rotate(mesh.uvs.begin(), mesh.uvs.begin() + 6, mesh.uvs.end());
+    std::swap(mesh.tri_material_id[0], mesh.tri_material_id[1]);
+    std::rotate(mesh.positions.begin(), mesh.positions.begin() + 3, mesh.positions.begin() + 9);
+    std::rotate(mesh.uvs.begin(), mesh.uvs.begin() + 2, mesh.uvs.begin() + 6);
+    REQUIRE(compare_snapshots(ref, snapshot_scene({obj})).identical);
+    SECTION("material swapped") {
+        std::swap(mesh.tri_material_id[0], mesh.tri_material_id[1]);
+    }
+    SECTION("UV shifted") {
+        mesh.uvs[1] += 0.1f;
+    }
+    const auto rep = compare_snapshots(ref, snapshot_scene({obj}));
+    REQUIRE_FALSE(rep.identical);
+    REQUIRE(rep.modified.size() == 1);
+    CHECK_FALSE(rep.modified.front().geometry_changed);
+    CHECK(rep.modified.front().surface_changed);
+}

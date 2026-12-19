@@ -1,12 +1,14 @@
 #include "btk/verify/compare.hpp"
 
 #include "btk/core/json_util.hpp"
+#include "btk/core/project.hpp"
 #include "btk/core/shadow.hpp"
 
 #include <algorithm>
 #include <array>
 #include <cmath>
 #include <numeric>
+#include <stdexcept>
 
 namespace btk::verify {
 
@@ -38,6 +40,18 @@ SceneSnapshot snapshot_scene(
                     static_cast<int64_t>(std::llround((static_cast<double>(z) - obj.at.z) * 1000.0)),
                 };
             };
+            // Keep material and UV bindings attached to the same oriented face.
+            // Numeric material IDs and triangle order can change during a repack.
+            using Corner = std::array<int64_t, 5>;
+            using Surface = std::array<Corner, 3>;
+            std::vector<std::pair<Surface, std::string_view>> surfaces;
+            surfaces.reserve(n_tris);
+            const auto& uv = obj.packed.uvs;
+            const auto& ids = obj.packed.tri_material_id;
+            const auto& names = obj.packed.material_names_by_id;
+            if ((!uv.empty() && uv.size() != 6 * n_tris) || (!ids.empty() && ids.size() != n_tris)) {
+                throw std::runtime_error("Incomplete surface data for " + obj.name);
+            }
             std::vector<QTri> tris;
             tris.reserve(n_tris);
             for (std::size_t t = 0; t < n_tris; ++t) {
@@ -45,15 +59,34 @@ SceneSnapshot snapshot_scene(
                 QPt a = quant(p[0], p[1], p[2]);
                 QPt b = quant(p[3], p[4], p[5]);
                 QPt c = quant(p[6], p[7], p[8]);
-                // Canonical cyclic rotation preserving winding
-                if (b <= a && b <= c) {
-                    tris.push_back({b, c, a});
-                } else if (c <= a && c <= b) {
-                    tris.push_back({c, a, b});
-                } else {
-                    tris.push_back({a, b, c});
-                }
+                tris.push_back(std::min({QTri{a,b,c}, QTri{b,c,a}, QTri{c,a,b}}));
+                auto corner = [&](const QPt& point, std::size_t off) -> Corner {
+                    auto texel = [&](std::size_t axis) -> int64_t {
+                        if (uv.empty()) return 0;
+                        const double v = uv[t * 6 + off * 2 + axis];
+                        if (!std::isfinite(v) || std::abs(v) > 9e13) {
+                            throw std::runtime_error("Invalid UV for " + obj.name);
+                        }
+                        return std::llround(v * 1e5);
+                    };
+                    return {point[0], point[1], point[2], texel(0), texel(1)};
+                };
+                const auto x = corner(a, 0), y = corner(b, 1), z = corner(c, 2);
+                const auto mat = ids.empty() ? names.end() : names.find(ids[t]);
+                surfaces.emplace_back(std::min({Surface{x,y,z}, Surface{y,z,x}, Surface{z,x,y}}),
+                                      mat == names.end() ? std::string_view{} : std::string_view(mat->second));
             }
+            std::sort(surfaces.begin(), surfaces.end());
+            std::string bytes(1, uv.empty() ? 0 : 1);
+            for (const auto& [face, material] : surfaces) {
+                for (const auto& pt : face) {
+                    bytes.append(reinterpret_cast<const char*>(pt.data()), pt.size() * sizeof(int64_t));
+                }
+                const uint64_t len = material.size();
+                bytes.append(reinterpret_cast<const char*>(&len), sizeof(len));
+                bytes.append(material);
+            }
+            os.surface_sha256 = btk::core::sha256_text(bytes);
             std::sort(tris.begin(), tris.end());
             std::vector<btk::core::Vec3d> pts;
             std::vector<uint32_t> idx(tris.size() * 3);
@@ -88,8 +121,9 @@ CompareReport compare_snapshots(
         const bool vis_chg = (oa.visible != ob.visible);
         const bool grp_chg = (oa.groups != ob.groups);
         const bool geom_chg = (oa.geometry_sha256 != ob.geometry_sha256);
-        if (pdiff > pos_tol || vis_chg || grp_chg || geom_chg) {
-            rep.modified.push_back(ObjectDiff{name, pdiff, vis_chg, grp_chg, geom_chg});
+        const bool surface_chg = oa.surface_sha256 != ob.surface_sha256;
+        if (pdiff > pos_tol || vis_chg || grp_chg || geom_chg || surface_chg) {
+            rep.modified.push_back(ObjectDiff{name, pdiff, vis_chg, grp_chg, geom_chg, surface_chg});
         }
     }
     for (const auto& [name, _] : b.objects) {
@@ -134,6 +168,7 @@ std::string CompareReport::to_json(bool pretty) const {
         yyjson_mut_obj_add_bool(doc.get(), mo, "visibility_changed", m.visibility_changed);
         yyjson_mut_obj_add_bool(doc.get(), mo, "groups_changed", m.groups_changed);
         yyjson_mut_obj_add_bool(doc.get(), mo, "geometry_changed", m.geometry_changed);
+        yyjson_mut_obj_add_bool(doc.get(), mo, "surface_changed", m.surface_changed);
         yyjson_mut_arr_append(mod, mo);
     }
     yyjson_mut_obj_add_val(doc.get(), root, "modified", mod);
@@ -179,6 +214,7 @@ std::vector<HumanChange> describe_changes(
             out.push_back(HumanChange{"moved", m.name, std::to_string(m.position_diff) + "u"});
         }
         if (m.geometry_changed) out.push_back(HumanChange{"reshaped", m.name, ""});
+        else if (m.surface_changed) out.push_back(HumanChange{"retextured", m.name, ""});
         if (m.visibility_changed) {
             const bool now_vis = b.objects.contains(m.name) ? b.objects.at(m.name).visible : true;
             out.push_back(HumanChange{now_vis ? "shown" : "hidden", m.name, ""});

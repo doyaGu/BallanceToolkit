@@ -655,7 +655,8 @@ int cmd_compare(const std::vector<std::string>& raw) {
         for (const auto& m : rep.modified) {
             std::cout << "  modified " << m.name
                       << " (pos_diff=" << m.position_diff
-                      << ", geom=" << (m.geometry_changed ? "yes" : "no") << ")\n";
+                      << ", geom=" << (m.geometry_changed ? "yes" : "no")
+                      << ", surface=" << (m.surface_changed ? "yes" : "no") << ")\n";
         }
     } else {
         auto changes = btk::verify::describe_changes(snap_a, snap_b, rep);

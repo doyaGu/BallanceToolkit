@@ -19,6 +19,7 @@ struct ObjectSnapshot {
     std::set<std::string> groups;
     std::size_t triangle_count = 0;
     std::string geometry_sha256;
+    std::string surface_sha256;
 };
 
 struct SceneSnapshot {
@@ -32,6 +33,7 @@ struct ObjectDiff {
     bool visibility_changed = false;
     bool groups_changed = false;
     bool geometry_changed = false;
+    bool surface_changed = false;
 };
 
 struct CompareReport {
