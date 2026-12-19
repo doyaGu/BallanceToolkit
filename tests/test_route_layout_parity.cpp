@@ -591,6 +591,17 @@ TEST_CASE("Editable scenes resolve pinned faces, author meshes and ordered graph
         CHECK_THROWS(btk::route::build_route_file(src, out, opts));
         CHECK(read_text(out / "script_graphs.json") == graphs);
     }
+    SECTION("compiled Physicalize targets survive removal of declared receivers and groups") {
+        write_text(root / "lift.json", R"({"sym":"lift","local_parameters":[{"sym":"deck",
+            "object":{"name":"Top"}}],"sub_behaviors":[{"block_guid":"{7522370E-37EC15EC}",
+            "target_parameter":{"source":"deck"}}]})");
+        btk::route::build_route_file(src, out, opts);
+        auto checks = btk::core::JsonDoc::parse_file(out / "scene_checks.json");
+        auto* spec = yyjson_obj_get(checks.root(), "surface_checks");
+        auto* names = yyjson_obj_get(spec, "script_physics");
+        REQUIRE(yyjson_arr_size(names) == 1);
+        CHECK(std::string(yyjson_get_str(yyjson_arr_get_first(names))) == "Top");
+    }
     SECTION("scene evidence identifies external dependencies and source fields") {
         btk::route::build_route_file(src, out, opts);
         REQUIRE(btk::core::inspect_project(out).status == "passed");

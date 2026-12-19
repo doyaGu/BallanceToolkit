@@ -144,6 +144,36 @@ TEST_CASE("scene::load_scene reads groups.objects & groups.members and transform
     CHECK(b.packed.normals[2] == Approx(0.0).margin(1e-4));
 }
 
+TEST_CASE("Surface roles distinguish decks, barriers, rails and historical receivers", "[extract][surfaces]") {
+    btk::extract::SceneObject floor;
+    floor.name = "floor";
+    floor.groups = {"Phys_Floors"};
+    floor.packed = btk::core::pack_triangles({
+        btk::core::Triangle{"Floor_Top_Profile", {{{0, 0, 0}, {0, 0, 2}, {2, 0, 0}}}, {}, {}}
+    });
+    auto rail = floor, barrier = floor, art = floor, collider = floor, bridge = floor;
+    rail.name = "rail";
+    barrier.name = "stop";
+    art.name = "art";
+    art.groups.clear();
+    collider.name = "hidden";
+    collider.visible = false;
+    bridge.name = "bridge";
+    bridge.groups.clear();
+    auto spec = btk::core::JsonDoc::parse(R"({"roles":{"rail":"rail","stop":"barrier",
+         "art":"decoration","hidden":"hidden_collider"},"script_physics":["bridge"]})");
+    auto rep = btk::extract::inspect_surfaces({rail, barrier, art, collider, floor, bridge}, spec.root());
+    CHECK(rep.receivers == 2);
+    REQUIRE(rep.findings.size() == 2);
+    CHECK(rep.findings[0].detail.find("triangle[0] material=Floor_Top_Profile") != std::string::npos);
+    CHECK(rep.findings[1].detail.find("Physicalize") != std::string::npos);
+    CHECK(rep.status == "review");
+    auto prior = btk::core::JsonDoc::parse(R"({"previous_receivers":["bridge"]})");
+    CHECK(btk::extract::inspect_surfaces({bridge}, prior.root()).receivers == 1);
+    auto required = btk::core::JsonDoc::parse(R"({"roles":{"bridge":"moving_deck","floor":"deck"}})");
+    CHECK(btk::extract::inspect_surfaces({bridge, floor}, required.root()).status == "failed");
+}
+
 TEST_CASE("surfaces::inspect_surfaces handles nullptr spec, missing receivers, and layered shadow receiver checks", "[extract][surfaces]") {
     btk::extract::SceneObject base;
     base.name = "Prop_Platform";
@@ -189,6 +219,12 @@ TEST_CASE("surfaces::inspect_surfaces handles nullptr spec, missing receivers, a
     CHECK(rep_ok.status == "passed");
     CHECK(rep_ok.findings.empty());
     CHECK(rep_ok.triangles_matched == 2);
+
+    auto shifted = view1;
+    for (std::size_t i = 1; i < shifted.packed.positions.size(); i += 3) shifted.packed.positions[i] += .25f;
+    auto gap = btk::extract::inspect_surfaces({base, shifted, view2}, nullptr, props.root());
+    CHECK(gap.status == "failed");
+    CHECK(gap.to_json().find("changed_surface") != std::string::npos);
 
     // 3. Missing layered views detected when _View parts are absent
     auto rep_missing_view = btk::extract::inspect_surfaces({base}, nullptr, props.root());

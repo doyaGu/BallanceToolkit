@@ -23,6 +23,10 @@ struct SurfaceReport {
     std::size_t joints = 0;
     std::size_t sweeps = 0;
     std::size_t receivers = 0;
+    std::size_t roles = 0;
+    std::size_t script_targets = 0;
+    std::size_t unresolved_physics = 0;
+    bool script_inventory = false;
     std::size_t solids = 0;
     double tolerance = 1e-4;
     std::size_t layered_objects = 0;

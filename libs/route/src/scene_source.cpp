@@ -104,6 +104,25 @@ void emit_mesh(yyjson_val* spec, const fs::path& root, const BuildRouteOptions& 
         btk::core::drop_derivable_normals(output);
 }
 
+// Walk the instantiated graph. The target pin references a local symbol, not a display name.
+void physical_targets(yyjson_val* graph, std::map<std::string, std::string> symbols,
+                      std::set<std::string>& targets, size_t& unresolved) {
+    size_t i, n;
+    yyjson_val* item;
+    yyjson_arr_foreach(yyjson_obj_get(graph, "local_parameters"), i, n, item) {
+        auto sym = core::json_str(item, "sym");
+        if (sym) symbols[std::string(*sym)] = core::json_str(yyjson_obj_get(item, "object"), "name").value_or("");
+    }
+    yyjson_arr_foreach(yyjson_obj_get(graph, "sub_behaviors"), i, n, item) {
+        if (yyjson_obj_get(item, "sub_behaviors")) physical_targets(item, symbols, targets, unresolved);
+        if (core::json_str(item, "block_guid") != "{7522370E-37EC15EC}") continue;
+        auto pin = yyjson_obj_get(item, "target_parameter");
+        auto it = symbols.find(std::string(core::json_str(pin, "source").value_or("")));
+        if (it != symbols.end() && !it->second.empty()) targets.insert(it->second);
+        else ++unresolved;
+    }
+}
+
 // Explicit groups (including an empty list for decoration) always win.
 void fill_track_groups(yyjson_mut_doc* doc, yyjson_mut_val* manifest, const SceneTracks& tracks) {
     if (tracks.group_presets.empty()) return;
@@ -217,35 +236,6 @@ BuildRouteResult build_scene(yyjson_val* source, const fs::path& file_path, std:
     }
     if (needed.size() != yyjson_obj_size(meshes)) throw std::invalid_argument("unreferenced scene meshes");
     auto tracks = build_scene_tracks(meshes, scenes, stage);
-    auto* checks = yyjson_obj_get(source, "surface_checks");
-    if (checks || !tracks.joints.empty()) {
-        if (checks && !yyjson_is_obj(checks)) throw std::invalid_argument("expected surface_checks object");
-        btk::core::JsonMutDoc doc;
-        auto* value = yyjson_mut_obj(doc.get());
-        yyjson_mut_doc_set_root(doc.get(), value);
-        auto* sc = checks ? yyjson_val_mut_copy(doc.get(), checks) : yyjson_mut_obj(doc.get());
-        yyjson_mut_obj_add_val(doc.get(), value, "surface_checks", sc);
-        if (!tracks.joints.empty()) {
-            auto* joints = yyjson_mut_obj_get(sc, "joints");
-            if (!joints) joints = yyjson_mut_obj_add_arr(doc.get(), sc, "joints");
-            if (!yyjson_mut_is_arr(joints)) throw std::invalid_argument("expected surface_checks.joints array");
-            for (const auto& edge : tracks.joints) {
-                auto* item = yyjson_mut_arr_add_obj(doc.get(), joints);
-                auto id = edge.left + "/" + edge.right + "/" + std::to_string(yyjson_mut_arr_size(joints));
-                yyjson_mut_obj_add_strcpy(doc.get(), item, "id", id.c_str());
-                yyjson_mut_obj_add_str(doc.get(), item, "scope", "perimeter");
-                yyjson_mut_arr_add_strcpy(doc.get(), yyjson_mut_obj_add_arr(doc.get(), item, "left"), edge.left.c_str());
-                yyjson_mut_arr_add_strcpy(doc.get(), yyjson_mut_obj_add_arr(doc.get(), item, "right"), edge.right.c_str());
-                auto point = [&](const char* key, core::Vec3d p) {
-                    auto* arr = yyjson_mut_obj_add_arr(doc.get(), item, key);
-                    for (auto x : {p.x, p.y, p.z}) yyjson_mut_arr_add_real(doc.get(), arr, x);
-                };
-                point("start", edge.start);
-                point("end", edge.end);
-            }
-        }
-        btk::core::write_text_atomic(stage / "scene_checks.json", doc.dump(true));
-    }
     if (auto* scripts = yyjson_obj_get(source, "graphs")) {
         if (!yyjson_is_arr(scripts)) throw std::invalid_argument("expected graph paths");
         btk::core::JsonMutDoc doc;
@@ -278,6 +268,56 @@ BuildRouteResult build_scene(yyjson_val* source, const fs::path& file_path, std:
             }
         }
         btk::core::write_text_atomic(stage / "script_graphs.json", doc.dump(true));
+    }
+    auto* checks = yyjson_obj_get(source, "surface_checks");
+    {
+        if (checks && !yyjson_is_obj(checks)) throw std::invalid_argument("expected surface_checks object");
+        btk::core::JsonMutDoc doc;
+        auto* value = yyjson_mut_obj(doc.get());
+        yyjson_mut_doc_set_root(doc.get(), value);
+        auto* sc = checks ? yyjson_val_mut_copy(doc.get(), checks) : yyjson_mut_obj(doc.get());
+        yyjson_mut_obj_add_val(doc.get(), value, "surface_checks", sc);
+        for (const char* reserved : {"script_physics", "unresolved_physics", "previous_receivers"})
+            if (yyjson_obj_get(checks, reserved)) throw std::invalid_argument(std::string("generated field: ") + reserved);
+        std::set<std::string> targets;
+        size_t unresolved = 0;
+        if (fs::is_regular_file(stage / "script_graphs.json")) {
+            auto graphs = core::JsonDoc::parse_file(stage / "script_graphs.json");
+            yyjson_val* graph;
+            yyjson_arr_foreach(yyjson_obj_get(graphs.root(), "scripts"), i, n, graph)
+                physical_targets(graph, {}, targets, unresolved);
+        }
+        auto bindings = yyjson_mut_obj_add_arr(doc.get(), sc, "script_physics");
+        for (const auto& name : targets) yyjson_mut_arr_add_strcpy(doc.get(), bindings, name.c_str());
+        yyjson_mut_obj_add_uint(doc.get(), sc, "unresolved_physics", unresolved);
+        if (auto baseline = core::json_str(checks, "baseline")) {
+            auto path = input_path(root, *baseline);
+            evidence.dependency(path, "baseline", "/surface_checks/baseline", "scene_checks.json");
+            auto old = core::JsonDoc::parse_file(path);
+            auto receivers = yyjson_obj_get(yyjson_obj_get(old.root(), "surface_checks"), "receivers");
+            if (!yyjson_is_arr(receivers)) throw std::invalid_argument("baseline requires surface_checks.receivers");
+            yyjson_mut_obj_add_val(doc.get(), sc, "previous_receivers", yyjson_val_mut_copy(doc.get(), receivers));
+        }
+        if (!tracks.joints.empty()) {
+            auto* joints = yyjson_mut_obj_get(sc, "joints");
+            if (!joints) joints = yyjson_mut_obj_add_arr(doc.get(), sc, "joints");
+            if (!yyjson_mut_is_arr(joints)) throw std::invalid_argument("expected surface_checks.joints array");
+            for (const auto& edge : tracks.joints) {
+                auto* item = yyjson_mut_arr_add_obj(doc.get(), joints);
+                auto id = edge.left + "/" + edge.right + "/" + std::to_string(yyjson_mut_arr_size(joints));
+                yyjson_mut_obj_add_strcpy(doc.get(), item, "id", id.c_str());
+                yyjson_mut_obj_add_str(doc.get(), item, "scope", "perimeter");
+                yyjson_mut_arr_add_strcpy(doc.get(), yyjson_mut_obj_add_arr(doc.get(), item, "left"), edge.left.c_str());
+                yyjson_mut_arr_add_strcpy(doc.get(), yyjson_mut_obj_add_arr(doc.get(), item, "right"), edge.right.c_str());
+                auto point = [&](const char* key, core::Vec3d p) {
+                    auto* arr = yyjson_mut_obj_add_arr(doc.get(), item, key);
+                    for (auto x : {p.x, p.y, p.z}) yyjson_mut_arr_add_real(doc.get(), arr, x);
+                };
+                point("start", edge.start);
+                point("end", edge.end);
+            }
+        }
+        btk::core::write_text_atomic(stage / "scene_checks.json", doc.dump(true));
     }
     btk::core::JsonMutDoc doc;
     yyjson_mut_doc_set_root(doc.get(), yyjson_val_mut_copy(doc.get(), manifest));

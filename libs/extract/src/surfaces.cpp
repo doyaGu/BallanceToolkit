@@ -43,8 +43,19 @@ bool is_block_or_wall_name(std::string_view name) {
     return true;
 }
 
-bool is_walking_surface(const SceneObject& obj) {
-    if (is_block_or_wall_name(obj.name)) return false;
+struct WalkingFace {
+    std::string detail;
+    double projected_area = 0;
+    bool broad = false;
+};
+
+WalkingFace walking_face(const SceneObject& obj) {
+    WalkingFace face;
+    if (is_block_or_wall_name(obj.name)) return face;
+    auto lo = obj.packed.bbox_min, hi = obj.packed.bbox_max;
+    // A scripted upright stopper can have wood on its narrow top. Only infer
+    // a deck from a low, broad span. Explicit roles bypass this heuristic.
+    face.broad = std::min(hi.x - lo.x, hi.z - lo.z) > hi.y - lo.y;
     const auto& pos = obj.packed.positions;
     const std::size_t n_tris = pos.size() / 9;
     for (std::size_t t = 0; t < n_tris; ++t) {
@@ -60,11 +71,17 @@ bool is_walking_surface(const SceneObject& obj) {
         if (!walk_mat) continue;
         const float* p = pos.data() + t * 9;
         const Vec3d a{p[0], p[1], p[2]}, b{p[3], p[4], p[5]}, c{p[6], p[7], p[8]};
-        if (btk::core::v_cross(btk::core::v_sub(b, a), btk::core::v_sub(c, a)).y > 1e-10) {
-            return true;
+        const auto normal = v_cross(v_sub(b, a), v_sub(c, a));
+        if (normal.y <= 1e-10) continue;
+        const double area = normal.y * .5;
+        if (area > face.projected_area) {
+            face.projected_area = area;
+            face.detail = "triangle[" + std::to_string(t) + "] material=" + (mat.empty() ? "unknown" : mat) +
+                          " normal_y=" + std::to_string(normal.y / v_len(normal)) +
+                          " projected_area=" + std::to_string(area);
         }
     }
-    return false;
+    return face;
 }
 
 std::vector<std::string> parse_names(yyjson_val* val) {
@@ -423,12 +440,65 @@ SurfaceReport inspect_surfaces(
             if (explicit_receivers.insert(name).second) receivers.push_back(it->second);
         }
     }
-    // Declared receivers are mandatory. A partial list must not hide other
-    // visible roads, especially after importing a scene with custom floors.
+    auto names = [&](const char* key) {
+        auto list = parse_names(yyjson_obj_get(spec_obj, key));
+        return std::set<std::string>(list.begin(), list.end());
+    };
+    auto scripted = names("script_physics");
+    auto previous = names("previous_receivers");
+    rep.script_inventory = yyjson_is_arr(yyjson_obj_get(spec_obj, "script_physics"));
+    rep.script_targets = scripted.size();
+    rep.unresolved_physics = yyjson_get_uint(yyjson_obj_get(spec_obj, "unresolved_physics"));
+    std::map<std::string, std::string> roles;
+    if (auto raw = yyjson_obj_get(spec_obj, "roles")) {
+        if (!yyjson_is_obj(raw)) throw std::invalid_argument("surface_checks.roles must map object names to roles");
+        const std::set<std::string> allowed{"deck", "moving_deck", "rail", "barrier", "hidden_collider", "decoration"};
+        size_t i, n;
+        yyjson_val *key, *value;
+        yyjson_obj_foreach(raw, i, n, key, value) {
+            std::string name(yyjson_get_str(key));
+            if (!objects.contains(name) || !yyjson_is_str(value) || !allowed.contains(yyjson_get_str(value)) ||
+                !roles.emplace(name, yyjson_get_str(value)).second)
+                throw std::invalid_argument("invalid or ambiguous surface role for " + name);
+        }
+    }
+    rep.roles = roles.size();
+    std::map<std::string, std::string> reasons;
+    for (const auto& name : previous)
+        if (!objects.contains(name))
+            rep.findings.push_back({"lost_receiver", "warning", name, "baseline receiver missing or ambiguous"});
     for (const auto& obj : scene) {
-        if (obj.visible && !explicit_receivers.contains(obj.name) && has_group(obj, "Phys_Floors") &&
-            is_walking_surface(obj))
+        const auto& name = obj.name;
+        const bool floor = has_group(obj, "Phys_Floors"), bound = scripted.contains(name);
+        const bool physical = bound || std::any_of(obj.groups.begin(), obj.groups.end(),
+                                                  [](const auto& g) { return g.starts_with("Phys_"); });
+        if (auto it = roles.find(name); it != roles.end()) {
+            const auto& role = it->second;
+            const bool deck = role == "deck" || role == "moving_deck";
+            if (role == "decoration" ? physical : (!physical || obj.packed.empty()))
+                rep.findings.push_back({"role_physics", "error", name, role + " conflicts with physics or mesh"});
+            if (role != "decoration" && (role == "hidden_collider") == obj.visible)
+                rep.findings.push_back({"role_visibility", "error", name, role + " conflicts with visibility"});
+            if (role == "moving_deck" && !bound && rep.script_inventory)
+                rep.findings.push_back({"missing_binding", "error", name, "moving_deck requires a Physicalize target"});
+            if (!deck) continue;
+            if (explicit_receivers.insert(name).second) receivers.push_back(&obj);
+            reasons[name] = "declared " + role;
+            continue;
+        }
+        if (explicit_receivers.contains(name)) continue;
+        if (previous.contains(name)) {
             receivers.push_back(&obj);
+            reasons[name] = "previous receiver";
+            if (!physical)
+                rep.findings.push_back({"lost_physics", "warning", name, "baseline receiver has no physical binding"});
+            continue;
+        }
+        if (!obj.visible || (!floor && !bound)) continue;
+        auto face = walking_face(obj);
+        if (face.detail.empty() || (!floor && !face.broad)) continue;
+        receivers.push_back(&obj);
+        reasons[name] = (floor ? "Phys_Floors " : "Physicalize target, broad top ") + face.detail;
     }
     if (props_arr && yyjson_is_arr(props_arr)) {
         std::size_t pi = 0, pm = 0;
@@ -452,7 +522,8 @@ SurfaceReport inspect_surfaces(
             const bool is_exp = explicit_receivers.count(obj->name) > 0;
             rep.findings.push_back(SurfaceFinding{
                 "missing_receiver", is_exp ? "error" : "warning", obj->name,
-                "walking surface missing Shadow receiver group or geometry"});
+                "walking surface missing Shadow receiver group or geometry; " +
+                    (reasons.contains(obj->name) ? reasons.at(obj->name) : "declared receiver")});
         }
     }
 
@@ -629,6 +700,11 @@ std::string SurfaceReport::to_json(bool pretty) const {
     };
     add("joints", declared_joints, joints);
     add("sweeps", declared_sweeps, sweeps);
+    yyjson_mut_obj_add_uint(doc.get(), coverage, "roles", roles);
+    yyjson_mut_obj_add_uint(doc.get(), coverage, "script_targets", script_targets);
+    yyjson_mut_obj_add_uint(doc.get(), coverage, "unresolved_physics", unresolved_physics);
+    yyjson_mut_obj_add_str(doc.get(), coverage, "script_physics",
+                           !script_inventory ? "unchecked" : unresolved_physics ? "incomplete" : "checked");
     yyjson_mut_obj_add_uint(doc.get(), root, "joints", joints);
     yyjson_mut_obj_add_uint(doc.get(), root, "sweeps", sweeps);
     yyjson_mut_obj_add_uint(doc.get(), root, "receivers", receivers);
