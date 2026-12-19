@@ -31,6 +31,35 @@
         (keys + 205).WriteUChar((mask >> 3) & 1);
         return Mask(input) == mask;
     }
+    // Authoring only. Read the player and choose a key mask for the next tick.
+    // No body transforms, forces or camera controls are written.
+    int correctFrom = 0;
+    int selected = 0;
+    file guide;
+    float lastX=0, lastZ=0, carryX=0, carryZ=0;
+    private int Correct(CKContext@ engine, int mask) {
+        float x=guide.readFloat(), z=guide.readFloat();
+        CKDataArray@ level=cast<CKDataArray>(engine.GetObjectByName("CurrentLevel"));
+        if (level is null) return mask;
+        CK3dEntity@ ball=cast<CK3dEntity>(level.GetElementObject(0,1));
+        if (ball is null) return mask;
+        VxVector pos;
+        ball.GetPosition(pos);
+        float dx=x-pos.x, dz=z-pos.z;
+        float vx=dx-lastX, vz=dz-lastZ;
+        lastX=dx; lastZ=dz;
+        if (nextFrame<correctFrom || abs(dx)+abs(dz)>15 || abs(vx)+abs(vz)>2) {
+            carryX=0; carryZ=0; return mask;
+        }
+        carryX+=0.9f*dx+22*vx+((mask&1)-((mask>>1)&1));
+        carryZ+=0.9f*dz+22*vz+(((mask>>2)&1)-((mask>>3)&1));
+        int u=carryX>0.5f?1:(carryX< -0.5f?-1:0);
+        int l=carryZ>0.5f?1:(carryZ< -0.5f?-1:0);
+        carryX-=u; carryZ-=l;
+        if(abs(carryX)>0.5f)carryX=0;
+        if(abs(carryZ)>0.5f)carryZ=0;
+        return (u==1?1:(u==-1?2:0))+(l==1?4:(l==-1?8:0));
+    }
     private void Playback(const BML::Context &in ctx) {
         if (done) return;
         CKContext@ engine;
@@ -47,6 +76,10 @@
         if (lastFrame == 0) {
             done = true;
             if (tape.open("Toolkit.bin", "r") < 0 || inputs.open("ToolkitInputs.bin","w") < 0) return;
+            if (correctFrom > 0) {
+                if (guide.open("ToolkitGuide.bin","r") < 0) return;
+                guide.mostSignificantByteFirst = false;
+            }
             tape.mostSignificantByteFirst = false;
             nextFrame = int(tape.readUInt(4));
             lastFrame = int(tape.readUInt(4));
@@ -77,6 +110,7 @@
         // Observe the tick just completed. Set up the next one only after reading it.
         int actual = Mask(input);
         int expected = int(tape.readUInt(1));
+        if (correctFrom > 0) expected = selected;
         inputs.writeUInt(actual,1);
         if (!recording && actual != expected) {
             ctx.Log().Error("input desync " + sample); done = true; return;
@@ -88,6 +122,7 @@
         if (!recording && sample < lastFrame) {
             int next = int(tape.readUInt(1));
             tape.movePos(-1);
+            if (correctFrom > 0) { next=Correct(engine,next); selected=next; }
             if (!Arrows(input,next)) { done=true; ctx.Log().Error("arrow input unavailable"); }
         }
     }

@@ -300,7 +300,7 @@ int cmd_tas_editor(const std::vector<std::string> &raw) {
     fs::path dir(args.require_positional(0, "capture"));
     auto meta = core::JsonDoc::parse_file(dir / "playback.json");
     auto mode = core::json_str(meta.root(), "playback");
-    if (mode != "keys" && mode != "record") throw std::invalid_argument("expected native TAS capture");
+    if (mode != "keys" && mode != "record" && mode != "assisted") throw std::invalid_argument("expected native TAS capture");
     auto digest = std::string(core::json_str(meta.root(), "map_sha256").value_or(""));
     auto tape = verify::prepare_playback(dir / "movie.json", digest);
     view::write_tas_editor(dir, args.require_value("--out"),
@@ -363,6 +363,12 @@ int cmd_client(const std::vector<std::string> &raw) {
         if (replay || record < 2) throw std::invalid_argument("use either --record N or --replay");
         replay = "";
     }
+    auto guide = args.get("--guide");
+    int correct = args.get_int("--rerecord-from", 0);
+    if (guide.has_value() != args.has_value("--rerecord-from") ||
+        (guide && (!replay || record || args.has_value("--sync") || args.has_value("--park-at") ||
+                   args.has_value("--edit") || args.has_value("--baseline"))))
+        throw std::invalid_argument("use --guide DIR --rerecord-from FRAME with an unedited --replay movie");
     int park = args.get_int("--park-at", 0);
     if (args.has_value("--park-at") && (!replay || record || park < 1 || args.has_value("--sync")))
         throw std::invalid_argument("--park-at requires a standalone native input movie");
@@ -437,6 +443,11 @@ int cmd_client(const std::vector<std::string> &raw) {
         probe.insert(probe.find("        ctx.Events().OnPostStartMenu"),
                      "        Playback(ctx);\n        ctx.Events().OnBallOff(BML::EventCallback(this.Fall));\n");
         probe.insert(probe.find("    }\n    int sample"), "        Playback(ctx);\n");
+        if (guide) {
+            if (correct<=tape->first || correct>tape->last || !tape->reference.empty())
+                throw std::invalid_argument("invalid guide correction range");
+            probe.replace(probe.find("int correctFrom = 0;"), 20, "int correctFrom = " + std::to_string(correct) + ";");
+        }
         if (park) {
             if (park < tape->first || park >= tape->last || !tape->reference.empty())
                 throw std::invalid_argument("park frame must precede the end of a TAS movie");
@@ -563,7 +574,11 @@ int cmd_client(const std::vector<std::string> &raw) {
         if (tape) {
             core::write_text_atomic(binary.parent_path() / "Toolkit.bin", tape->tape);
             field(d, obj, "render_schedule", tape->sparse ? "sparse" : "normal");
-            field(d, obj, "playback", record ? "record" : "keys");
+            if (guide) {
+                core::write_text_atomic(binary.parent_path() / "ToolkitGuide.bin", verify::recording_targets(*tape, *guide));
+                yyjson_mut_obj_add_int(d.get(), obj, "rerecord_from", correct);
+            }
+            field(d, obj, "playback", guide ? "assisted" : record ? "record" : "keys");
             field(d, obj, "tape_sha256", core::sha256_text(tape->tape));
         }
         std::function<void()> update;
@@ -653,12 +668,17 @@ int cmd_client(const std::vector<std::string> &raw) {
                     yyjson_mut_obj_add_int(d.get(), obj, "checkpoints", evidence.checkpoints);
                     yyjson_mut_obj_add_bool(d.get(), obj, "native_finish", evidence.finish);
                     yyjson_mut_obj_add_bool(d.get(), obj, "fell", evidence.fell);
-                    if (!record) yyjson_mut_obj_add_bool(d.get(), obj, "inputs_match", evidence.synced);
+                    if (!record && !guide) yyjson_mut_obj_add_bool(d.get(), obj, "inputs_match", evidence.synced);
                     bool range = evidence.last == tape->last && !evidence.fell &&
                                  masks.size() == size_t(tape->last - tape->first + 1) &&
                                  evidence.observed == tape->last - tape->first + 1 && fs::is_regular_file(actual);
-                    field(d, obj, "physics_replay", evidence.complete ? "passed" : range ? "partial" : "failed");
-                    status = evidence.complete ? "passed" : range && (record || (evidence.synced && !tape->full)) ? "review" : "failed";
+                    if (guide) {
+                        field(d, obj, "physics_replay", "assisted");
+                        status = range ? "review" : "failed";
+                    } else {
+                        field(d, obj, "physics_replay", evidence.complete ? "passed" : range ? "partial" : "failed");
+                        status = evidence.complete ? "passed" : range && (record || (evidence.synced && !tape->full)) ? "review" : "failed";
+                    }
                 }
                 if (auto sync = args.get("--sync")) {
                     int until = tape->edited ? tape->edited-1 : tape->last;

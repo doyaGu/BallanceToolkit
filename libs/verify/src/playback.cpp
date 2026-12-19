@@ -1,6 +1,8 @@
 #include "btk/verify/playback.hpp"
 #include "btk/verify/traces.hpp"
 #include <algorithm>
+#include <bit>
+#include <cstdint>
 #include <fstream>
 #include <sstream>
 #include <cmath>
@@ -188,6 +190,67 @@ std::string input_movie(const ClientPlayback& tape, const std::string& masks) {
             yyjson_mut_arr_add_int(d, e, v);
     }
     return doc.dump(YYJSON_WRITE_PRETTY);
+}
+
+std::string recording_targets(const ClientPlayback& tape, const std::filesystem::path& capture) {
+    std::string line, result;
+    auto append = [&](float f) {
+        uint32_t bits = std::bit_cast<uint32_t>(f);
+        for (int i = 0; i < 4; ++i)
+            result.push_back(char(bits >> (8 * i)));
+    };
+    if (std::filesystem::is_regular_file(capture)) {
+        auto doc = core::JsonDoc::parse_file(capture);
+        auto points = yyjson_obj_get(doc.root(), "xz");
+        if (core::json_str(doc.root(), "format") != "btk.tas.targets.v1" ||
+            core::json_str(doc.root(), "map_sha256") != tape.map_digest ||
+            core::json_int(doc.root(), "first") != tape.first ||
+            yyjson_arr_size(points) < size_t(tape.last - tape.first + 1))
+            throw std::invalid_argument("invalid TAS guide range or map");
+        size_t i, n;
+        yyjson_val* pt;
+        yyjson_arr_foreach(points, i, n, pt) {
+            if (i > size_t(tape.last - tape.first)) break;
+            if (yyjson_arr_size(pt) != 2) throw std::invalid_argument("expected target pair");
+            for (int k = 0; k < 2; ++k) {
+                auto v = yyjson_arr_get(pt, k);
+                if (!yyjson_is_num(v) || !(std::abs(yyjson_get_num(v)) <= 1e8))
+                    throw std::invalid_argument("invalid guide coordinate");
+                append(float(yyjson_get_num(v)));
+            }
+        }
+        return result;
+    }
+    auto doc = core::JsonDoc::parse_file(capture / "playback.json");
+    if (core::json_str(doc.root(), "map_sha256") != tape.map_digest ||
+        core::json_str(doc.root(), "playback") != "keys")
+        throw std::invalid_argument("expected a same-map native arrow run as guide");
+    auto source = prepare_playback(capture / "movie.json", tape.map_digest);
+    if (source.first != tape.first || source.last < tape.last ||
+        source.tape.compare(9, tape.tape.size() - 9, tape.tape, 9) != 0)
+        throw std::invalid_argument("guide inputs differ from movie");
+    std::ifstream csv(capture / "motion.csv");
+    if (!std::getline(csv, line) || !line.starts_with("frame,id,name,m0,"))
+        throw std::invalid_argument("missing native guide motion");
+    int expected = tape.first;
+    while (expected <= tape.last && std::getline(csv, line)) {
+        std::istringstream stream(line);
+        int frame, id;
+        std::string name;
+        if (!(stream >> frame) || stream.get() != ',' || !(stream >> id) || stream.get() != ',' ||
+            !(stream >> std::quoted(name)))
+            throw std::invalid_argument("invalid guide sample");
+        if (name != "Ball_Wood" && name != "Ball_Stone" && name != "Ball_Paper") continue;
+        if (frame != expected++) throw std::invalid_argument("missing guide tick");
+        core::Mat4d matrix;
+        for (auto& x : matrix)
+            if (stream.get() != ',' || !(stream >> x) || !std::isfinite(x) || std::abs(x) > 1e8)
+                throw std::invalid_argument("invalid guide matrix");
+        append(float(matrix[12]));
+        append(float(matrix[14]));
+    }
+    if (expected <= tape.last) throw std::invalid_argument("short guide motion");
+    return result;
 }
 
 // Compare logged logic ticks, including every watched entity. Render timing is irrelevant.

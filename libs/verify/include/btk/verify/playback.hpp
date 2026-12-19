@@ -15,6 +15,8 @@ struct ClientPlayback {
 ClientPlayback prepare_playback(const std::filesystem::path& run, const std::string& digest, int until = 0,
                                 const std::vector<std::string>& edits = {}, int record = 0);
 std::string input_movie(const ClientPlayback& tape, const std::string& masks);
+/// Little-endian horizontal targets for a separate assisted recording pass.
+std::string recording_targets(const ClientPlayback& tape, const std::filesystem::path& capture);
 int compare_motion(const std::filesystem::path& reference, const std::filesystem::path& actual, int first,
                    int last);
 struct ClientEvidence {

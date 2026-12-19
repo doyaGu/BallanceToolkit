@@ -121,6 +121,15 @@ TEST_CASE("TAS replays only arrow ticks, checks native finish and detects prefix
     auto path=dir/"movie.json";
     write_text_atomic(path,input_movie(tape,keys));
     CHECK(prepare_playback(path,"level").tape==tape.tape);
+    write_text_atomic(dir/"playback.json",R"({"map_sha256":"level","playback":"keys"})");
+    CHECK(recording_targets(tape,dir).size() == 24);
+    write_text_atomic(dir/"guide.json",R"({"format":"btk.tas.targets.v1","map_sha256":"level","first":10,"xz":[[0,0],[1,0],[2,0]]})");
+    CHECK(recording_targets(tape,dir/"guide.json") == recording_targets(tape,dir));
+    write_text_atomic(dir/"guide.json",R"({"format":"btk.tas.targets.v1","map_sha256":"level","first":10,"xz":[[0,0],[1,0]]})");
+    CHECK_THROWS(recording_targets(tape,dir/"guide.json"));
+    write_text_atomic(csv,poses.substr(0,poses.find("12,1,")));
+    CHECK_THROWS(recording_targets(tape,dir));
+    write_text_atomic(csv,poses);
     auto sparse = tape;
     sparse.sparse = true;
     sparse.samples = {10, 12};
