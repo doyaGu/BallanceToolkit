@@ -10,6 +10,7 @@ add_library(btk_route ${BTK_LIB_TYPE}
     src/room_slice.cpp
     src/scenery.cpp
     src/scene_source.cpp
+    src/scene_tracks.cpp
     src/schema.cpp
     src/shadow_split.cpp
     src/specs.cpp

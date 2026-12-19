@@ -1,4 +1,5 @@
 #include "layout_internal.hpp"
+#include "scene_tracks.hpp"
 
 #include "btk/core/geometry.hpp"
 #include "btk/core/json_util.hpp"
@@ -144,13 +145,16 @@ BuildRouteResult build_scene(yyjson_val* source, const fs::path& root,
         const fs::path path(name);
         if (path.has_parent_path() || path.extension() != ".obj" || name.find('\0') != std::string::npos)
             throw std::invalid_argument("invalid scene mesh name: " + name);
+        auto* spec = yyjson_obj_get(meshes, name.c_str());
+        if (yyjson_obj_get(spec, "sweep")) continue;
         try {
-            emit_mesh(yyjson_obj_get(meshes, name.c_str()), root, opts, stage / path);
+            emit_mesh(spec, root, opts, stage / path);
         } catch (const std::exception& e) {
             throw std::runtime_error("meshes." + name + ": " + e.what());
         }
     }
     if (needed.size() != yyjson_obj_size(meshes)) throw std::invalid_argument("unreferenced scene meshes");
+    build_scene_tracks(meshes, stage);
     if (auto* checks = yyjson_obj_get(source, "surface_checks")) {
         if (!yyjson_is_obj(checks)) throw std::invalid_argument("expected surface_checks object");
         btk::core::JsonMutDoc doc;

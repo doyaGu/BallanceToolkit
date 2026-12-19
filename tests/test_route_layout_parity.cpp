@@ -597,3 +597,63 @@ TEST_CASE("Editable scenes resolve pinned faces, author meshes and ordered graph
     CHECK_THROWS(btk::route::build_route_file(src, out, opts));
     CHECK_FALSE(std::filesystem::exists(out));
 }
+
+namespace {
+void build_tracks(const TempDirGuard& tmp, const std::map<std::string, std::string>& tracks) {
+    std::string objects, meshes;
+    for (const auto& [name, spec] : tracks) {
+        if (!objects.empty()) { objects += ","; meshes += ","; }
+        objects += R"({"name":")" + name + R"(","mesh":{"obj":")" + name + R"(.obj"}})";
+        meshes += "\"" + name + ".obj\":" + spec;
+    }
+    write_text(tmp.path / "scene.json",
+        R"({"format":"btk.scene.v1","manifest":{"scenes":[{"objects":[)" + objects +
+        R"(]}]},"meshes":{)" + meshes + "}}");
+    btk::route::build_route_file(tmp.path / "scene.json", tmp.path / "out");
+}
+}
+
+TEST_CASE("Scene sweeps build tapered concave solids and playable tracks", "[route][scene][sweep]") {
+    TempDirGuard tmp("sweep");
+    const auto out = tmp.path / "out";
+    SECTION("closed L-section with taper, cut at half length and nonzero origin") {
+        build_tracks(tmp, {{"girder", R"({"sweep":{"kind":"loft","origin":[4,2,9],"step":10,
+            "section":[[0,0],[2,0],[2,1],[1,1],[1,3],[0,3]],"scale_y":[[0,1],[0.5,2],[1,1]],
+            "segments":[{"line":[10,0,0]}]}})"}});
+        auto tris = btk::core::read_obj(out / "girder.obj");
+        REQUIRE(tris.size() == 32);
+        double volume = 0, highest = 0;
+        for (const auto& t : tris) {
+            const auto& p = t.points;
+            volume += v_dot(p[0], v_cross(p[1], p[2])) / 6;
+            for (auto v : p) highest = std::max(highest, v.y);
+        }
+        CHECK(std::abs(volume - 60) < 1e-6);
+        CHECK(highest == 8);
+        return;
+    }
+    SECTION("banked floor, rail and beam") {
+        build_tracks(tmp, {
+            {"road", R"({"sweep":{"kind":"floor","section":"v","bank":[[0,0],[1,8]],
+                "width":[[0,5],[1,8]],"segments":[{"arc":{"angle":60,"radius":18}}]}})"},
+            {"rail", R"({"sweep":{"kind":"rail","segments":[{"line":[2,0,0]}]}})"},
+            {"beam", R"({"sweep":{"kind":"beam","segments":[{"line":[2,0,0]}]}})"}});
+        CHECK(btk::core::read_obj(out / "road.obj").size() > 12);
+        CHECK(btk::core::read_obj(out / "rail.obj").size() == 64);
+        CHECK(btk::core::read_obj(out / "beam.obj").size() == 32);
+        return;
+    }
+    SECTION("crossed outline") {
+        CHECK_THROWS(build_tracks(tmp, {{"x", R"({"sweep":{"kind":"loft","section":[[0,0],[1,1],[0,1],[1,0]],
+            "segments":[{"line":[3,0,0]}]}})"}}));
+    }
+    SECTION("inside of curve turns backwards") {
+        CHECK_THROWS(build_tracks(tmp, {{"x", R"({"sweep":{"kind":"floor","width":10,
+            "segments":[{"arc":{"angle":90,"radius":3}}]}})"}}));
+    }
+    SECTION("tubes touch midway") {
+        CHECK_THROWS(build_tracks(tmp, {{"x", R"({"sweep":{"kind":"rail","gauge":[[0,4],[0.37,0.7],[1,4]],
+            "segments":[{"line":[3,0,0]}]}})"}}));
+    }
+    CHECK_FALSE(std::filesystem::exists(out));
+}
