@@ -164,6 +164,11 @@ TEST_CASE("Striping follows both triangles of a sloping turn", "[room-component]
                "runs":[{"id":"Drop","from":"a","to":"b","marking":{"width":0.6}}]})");
     CHECK(w.audit().status == "passed");
     CHECK(fs::exists(w.out / "A_Drop_mark.obj"));
+    auto scene = btk::extract::load_scene(w.out, btk::core::Nmo("unused", false), true);
+    auto stripe = std::find_if(scene.begin(), scene.end(), [](auto& o) { return o.name == "A_Drop_mark"; });
+    REQUIRE(stripe != scene.end());
+    CHECK(stripe->has_group("Shadow"));
+    CHECK_FALSE(stripe->has_group("Phys_Floors"));
 }
 
 TEST_CASE("A sampled diagonal seam is distinct from an overlapping floor", "[room-component]") {

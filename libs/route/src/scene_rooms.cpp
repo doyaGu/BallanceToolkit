@@ -190,7 +190,7 @@ struct Writer {
     }
     std::map<std::string, P> centers;
     void shape(std::string name, P at, core::MeshBuilder shape, const std::string& purpose,
-               std::string preset = "stone_floor") {
+               std::string preset = "stone_floor", bool receive = false) {
         require(shape.face_count() && shape.vertex_count() <= core::kMaxMeshVertices,
                 "empty or oversized " + name);
         std::vector<std::string> membership;
@@ -199,6 +199,9 @@ struct Writer {
             if (purpose == "moving_deck") std::erase(membership, "Phys_Floors");
             if (purpose == "barrier") std::erase(membership, "Shadow");
         }
+        // Projected stripes are the visible surface. Give them the same
+        // shadow channel as the deck without creating a second collider.
+        if (purpose == "decoration" && receive) membership.push_back("Shadow");
         centers[name] = at;
         if (purpose == "dynamic" || purpose == "rolling_weight") membership.clear();
         object(name, at, membership);
@@ -403,7 +406,7 @@ struct Builder : Writer {
                         for (auto p : t.points)
                             reach = std::max(reach, std::abs(q.y + center.y - p.y) + .01);
             shape(name + "_mark", center, kit::project_marking(faces, triangles, .016, reach),
-                  "decoration");
+                  "decoration", "stone_floor", true);
         }
         auto edge = text(spec, "edge", a.edge);
         require(edge == "guard" || edge == "open", "invalid guard style");
