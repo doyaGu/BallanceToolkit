@@ -416,6 +416,8 @@ std::vector<CommandSpec> build_command_tree() {
                 {
                     val("--compare", "CSV", "Second trace CSV to diff against"),
                     val("--html", "FILE", "Write interactive offline HTML timeline"),
+                    val("--cell-size", "U", "Spatial revisit grid spacing", "", "10"),
+                    val("--areas", "JSON", "Named volumes [{name,low:[x,y,z],high:[x,y,z],role}]"),
                     val("--minimum", "SEC", "Minimum span duration in seconds", "", "4"),
                     val("--frame-ms", "MS", "Frame duration in milliseconds", "", "16.667"),
                     val("--tolerance", "U", "Position comparison tolerance", "", "0.1"),

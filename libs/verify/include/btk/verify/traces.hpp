@@ -38,6 +38,14 @@ struct PacingSpan {
     std::string keys;
 };
 
+struct TraceArea {
+    std::string name;
+    core::Vec3d low, high;
+    std::string role;
+};
+
+std::vector<TraceArea> read_trace_areas(const std::filesystem::path& file);
+
 struct PacingOptions {
     std::optional<std::filesystem::path> compare_csv;
     double frame_ms = 16.667;
@@ -47,9 +55,14 @@ struct PacingOptions {
     std::vector<std::pair<int, std::string>> events;
     std::string camera_json;
     std::optional<std::filesystem::path> html_out;
+    double cell_size = 10.0;
+    std::vector<TraceArea> areas;
 };
 
+std::string analyze_space(const std::vector<TraceRow>& rows, const PacingOptions& opts);
+
 struct PacingReport {
+    std::string space_json;
     double frame_ms = 16.667;
     std::size_t events = 0;
     bool compared = false;

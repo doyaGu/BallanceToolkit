@@ -26,7 +26,7 @@ output{display:block;font:15px/1.7 ui-monospace,monospace;white-space:pre-wrap;m
 <output id="status"></output>
 <nav><button id="prev">−1</button><button id="play">Play</button><button id="next">+1</button><select id="rate" aria-label="Playback speed"><option value="1">1×</option><option value="5">5×</option><option value="30">30×</option></select><button id="jump" hidden>First divergence</button></nav>
 </article>
-<aside><h2>Jump to a frame</h2><nav><button id="signals">Events</button><button id="segments">Long stretches</button><button id="camera" hidden>Camera</button></nav><p id="legend"></p><div id="list"></div></aside></main>
+<aside><h2>Jump to a frame</h2><nav><button id="signals">Events</button><button id="segments">Long stretches</button><button id="space">Space</button><button id="camera" hidden>Camera</button></nav><p id="legend"></p><div id="list"></div></aside></main>
 <p>Time is based on sampled frames. Gaps are skipped. A long hold can be deliberate. Positions show the recorded trajectories, not the game camera.</p>
 <script>
 const {rows,other,events,report,tracks}=/*DATA*/;
@@ -69,12 +69,21 @@ function draw(){
 function pause(){cancelAnimationFrame(timer);timer=null;get('play').textContent='Play'}
 function move(i){cursor.value=Math.max(0,Math.min(last,i));draw()}
 function seek(frame){pause();let i=rows.findIndex(r=>r[0]>=frame);move(i<0?last:i)}
-function show(signals){
+function jumpList(legend,entries){
  get('list').replaceChildren();
- get('legend').textContent=signals?'Recorded signals by frame':'Longest spans first, starting frame shown';
- const entries=signals?events:report.spans.map(s=>[s.start,s.kind+' '+s.keys+' · '+s.seconds+' s']);
+ get('legend').textContent=legend;
  if(!entries.length)get('list').textContent='No matching entries';
  for(const [frame,label] of entries){let b=document.createElement('button');b.textContent=frame+'    '+label;b.onclick=()=>seek(frame);get('list').append(b)}
+}
+get('space').onclick=()=>{
+ const s=report.space;
+ const entries=s.areas.flatMap(a=>a.visits.map((v,i)=>[v.frame,a.name+' · '+a.role+' · visit '+(i+1)+' · '+v.ball+(v.since?' · '+v.since:'')]));
+ for(const r of s.returns) entries.push([r.frame,r.kind+' · '+r.first+' → '+r.frame+' · '+r.ball+(r.since?' · '+r.since:'')]);
+ jumpList(s.columns+' XZ cells · '+s.stacked+' stacked · '+s.revisited+' revisited on the same level',entries.sort((a,b)=>a[0]-b[0]));
+};
+function show(signals){
+ jumpList(signals?'Recorded signals by frame':'Longest spans first, starting frame shown',
+  signals?events:report.spans.map(s=>[s.start,s.kind+' '+s.keys+' · '+s.seconds+' s']));
 }
 get('play').onclick=()=>{
  if(timer){pause();return}

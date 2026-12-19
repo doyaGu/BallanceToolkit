@@ -18,6 +18,7 @@ add_executable(btk_tests
     test_phase5_route_rooms_plan.cpp
     test_phase6_view_verify.cpp
     test_phase7_cli.cpp
+    test_design.cpp
     test_client.cpp
     test_physics.cpp
     test_specialized.cpp

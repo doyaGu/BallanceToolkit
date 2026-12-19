@@ -158,6 +158,10 @@ std::string PacingReport::to_json(bool pretty) const {
     auto d = doc.get();
     yyjson_mut_obj_add_real(d,root,"frame_ms",frame_ms);
     yyjson_mut_obj_add_uint(d,root,"events",events);
+    if (!space_json.empty()) {
+        auto space = btk::core::JsonDoc::parse(space_json);
+        yyjson_mut_obj_add_val(d,root,"space",yyjson_val_mut_copy(d,space.root()));
+    }
     if (!camera_json.empty()) {
         auto camera = btk::core::JsonDoc::parse(camera_json);
         auto copy = yyjson_val_mut_copy(d,camera.root());
@@ -223,6 +227,7 @@ PacingReport inspect_trace(const std::filesystem::path& steer_csv, const PacingO
     for (size_t i=0; i<rows.size(); ++i)
         if (rows[i].frame < 0 || (i && rows[i].frame<=rows[i-1].frame)) throw std::invalid_argument("unordered steer trace");
 
+    rep.space_json = analyze_space(rows, opts);
     const double dt = opts.frame_ms / 1000.0;
     rep.start_frame = rows.front().frame;
     rep.end_frame = rows.back().frame;

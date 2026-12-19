@@ -7,6 +7,7 @@ add_library(btk_verify ${BTK_LIB_TYPE}
     src/report.cpp
     src/shadow_render.cpp
     src/scenario_actions.cpp
+    src/space.cpp
     src/specialized.cpp
     src/suites.cpp
     src/tolerance.cpp
