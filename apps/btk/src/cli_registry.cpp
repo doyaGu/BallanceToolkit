@@ -591,6 +591,15 @@ std::vector<CommandSpec> build_command_tree() {
                 {}, cmd_verify_physics,
             },
             CommandSpec{
+                "rooms", CommandGroup::CheckVerify,
+                "Probe reusable mechanisms with timed IVP placements and export surface layers",
+                "btk verify rooms <project_dir> <suite.json> -o <out_dir> [options]",
+                {opt_out("Output report directory", "DIR"),opt_nmo(),opt_game(),opt_json()},
+                {"btk verify rooms build/project trials.json -o out/trials",
+                 R"(Case fields: id, relay, ball, frames, steps [{frame, at, offset, velocity}], expect, forbid. Frames relative to the first probe placement. Use a port name, object name or world XYZ for at.)"},
+                {}, cmd_verify_rooms,
+            },
+            CommandSpec{
                 "scenarios", CommandGroup::CheckVerify,
                 "Replay an authored gameplay scenario suite against a built project",
                 "btk verify scenarios <project_dir> <suite.json> -o <out_dir> [options]",

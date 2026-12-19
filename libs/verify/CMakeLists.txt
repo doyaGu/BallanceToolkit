@@ -9,6 +9,7 @@ add_library(btk_verify ${BTK_LIB_TYPE}
     src/physics.cpp
     src/playback.cpp
     src/report.cpp
+    src/room_trials.cpp
     src/shadow_render.cpp
     src/scenario_actions.cpp
     src/space.cpp

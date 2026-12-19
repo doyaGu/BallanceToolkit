@@ -989,7 +989,13 @@ void attach_scripts_file(
                      {{p.deck, p.home}, {p.gate, p.closed}, {p.weight, p.spawn}}}) {
                 first = physics(place(physics(first, target, false), target, at), target, true);
             }
-            link(graph, first, input(entries.at(S::home)), 2);
+            // Before BallNav starts the active ball may still be parked at the
+            // world origin. Settle the bodies now, but arm sensors on gameplay.
+            int ready = add_node(graph, g_wait_msg, "Wait for active player");
+            set_val({ready, "input_param:Message", 0}, "Counter active", true);
+            wire(by_name_op(graph, "All_Gameplay", t_beobj), {ready, "target", 0});
+            link(graph, first, input(ready));
+            link(graph, output(ready), input(entries.at(S::home)), 1);
             for (auto [state, read] : entries) {
                 Pin player{read, "output_param:Cell Value", 0};
                 Pins pending{output(read, "Found")};

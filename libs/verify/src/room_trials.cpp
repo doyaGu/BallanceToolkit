@@ -1,0 +1,533 @@
+#include "btk/verify/room_trials.hpp"
+#include "btk/core/bridge.hpp"
+#include "btk/core/process.hpp"
+#include "btk/core/project.hpp"
+#include "btk/extract/release.hpp"
+#include "btk/extract/surfaces.hpp"
+#include "btk/runtime/harness.hpp"
+#include "btk/verify/models.hpp"
+
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <fstream>
+#include <iomanip>
+#include <set>
+#include <sstream>
+
+namespace btk::verify {
+namespace fs = std::filesystem;
+namespace {
+using P = core::Vec3d;
+using Face = std::array<P, 3>;
+using Object = extract::SceneObject;
+using V = yyjson_val*;
+using M = yyjson_mut_val*;
+Face face(const Object& o, size_t i) {
+    Face tri;
+    for (size_t j = 0; j < 3; ++j) {
+        auto a = o.packed.positions.data() + 9 * i + 3 * j;
+        tri[j] = {a[0], a[1], a[2]};
+    }
+    return tri;
+}
+P normal(const Face& f) { return v_cross(v_sub(f[1], f[0]), v_sub(f[2], f[0])); }
+template <class Points> auto interval(const Points& points, P axis) {
+    double lo = 1e99, hi = -lo;
+    for (auto p : points) {
+        auto a = v_dot(p, axis);
+        lo = std::min(lo, a);
+        hi = std::max(hi, a);
+    }
+    return std::pair{lo, hi};
+}
+} // namespace
+// Continuous separating-axis test. The moving deck/gate is a translated
+// convex hull, like the native Convex input. Touching support is intentional.
+bool sweep_intersects(const Object& moving, P delta, const Object& obstacle) {
+    std::vector<P> vertices, axes, edges;
+    for (size_t i = 0; i < moving.triangle_count(); ++i) {
+        auto f = face(moving, i);
+        axes.push_back(normal(f));
+        for (int j = 0; j < 3; j++) {
+            vertices.push_back(f[j]);
+            edges.push_back(v_sub(f[(j + 1) % 3], f[j]));
+        }
+    }
+    if (vertices.empty()) throw std::invalid_argument("empty moving collider");
+    for (size_t i = 0; i < obstacle.triangle_count(); ++i) {
+        auto tri = face(obstacle, i);
+        double first = 0, last = 1;
+        auto test = [&](P axis) {
+            if (v_len(axis) < 1e-8) return true;
+            axis = v_unit(axis);
+            auto [a, b] = interval(vertices, axis);
+            auto [c, d] = interval(tri, axis);
+            double speed = v_dot(delta, axis);
+            constexpr double eps = .001;
+            if (std::abs(speed) < 1e-9) return b > c + eps && a < d - eps;
+            auto t = (c + eps - b) / speed, u = (d - eps - a) / speed;
+            first = std::max(first, std::min(t, u));
+            last = std::min(last, std::max(t, u));
+            return last > first;
+        };
+        if (!test({1, 0, 0}) || !test({0, 1, 0}) || !test({0, 0, 1}) || !test(normal(tri))) continue;
+        bool hit = true;
+        for (auto n : axes)
+            if (!test(n)) {
+                hit = false;
+                break;
+            }
+        for (int j = 0; j < 3 && hit; ++j)
+            for (auto edge : edges)
+                if (!test(v_cross(edge, v_sub(tri[(j + 1) % 3], tri[j])))) {
+                    hit = false;
+                    break;
+                }
+        if (hit) return true;
+    }
+    return false;
+}
+namespace {
+void need(bool ok, const std::string& msg) {
+    if (!ok) throw std::invalid_argument("room trial: " + msg);
+}
+std::string label(V o, const char* key) {
+    auto name = core::json_str(o, key);
+    need(name && !name->empty() &&
+             name->find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_") ==
+                 name->npos,
+         key);
+    return std::string(*name);
+}
+P vector(V a) {
+    need(yyjson_arr_size(a) == 3, "expected XYZ");
+    auto x = [&](int i) {
+        auto n = yyjson_arr_get(a, i);
+        need(yyjson_is_num(n) && std::isfinite(yyjson_get_num(n)), "coordinate");
+        return yyjson_get_num(n);
+    };
+    return {x(0), x(1), x(2)};
+}
+int number(V o, const char* key, int max) {
+    auto v = core::json_int(o, key);
+    need(v && *v >= 0 && *v <= max, key);
+    return static_cast<int>(*v);
+}
+std::vector<std::string> labels(V a) {
+    std::vector<std::string> result;
+    if (a) need(yyjson_is_arr(a), "expected event array");
+    size_t i, n;
+    V v;
+    yyjson_arr_foreach(a, i, n, v) {
+        need(yyjson_is_str(v), "event");
+        result.emplace_back(yyjson_get_str(v));
+    }
+    return result;
+}
+using Scene = std::vector<Object>;
+using Index = std::map<std::string, const Object*>;
+void overlay(const fs::path& path, const Scene& scene, const std::set<std::string>& bound) {
+    std::ostringstream out;
+    double x = 1e8, z = x, right = -x, bottom = -z;
+    std::array<std::ostringstream, 3> panes;
+    for (const auto& obj : scene) {
+        if (obj.packed.empty()) continue;
+        bool phys =
+            bound.contains(obj.name) || obj.has_group("Phys_Floors") || obj.has_group("Phys_FloorRails");
+        std::array<bool, 3> active{obj.visible, phys, obj.has_group("Shadow")};
+        if (!active[0] && !active[1] && !active[2]) continue;
+        for (size_t i = 0; i < obj.triangle_count(); ++i) {
+            auto t = face(obj, i);
+            if (normal(t).y <= 1e-7) continue;
+            for (auto p : t) {
+                x = std::min(x, p.x);
+                z = std::min(z, p.z);
+                right = std::max(right, p.x);
+                bottom = std::max(bottom, p.z);
+            }
+            for (int j = 0; j < 3; ++j)
+                if (active[j]) {
+                    panes[j] << "M";
+                    for (auto p : t)
+                        panes[j] << p.x << " " << p.z << " ";
+                    panes[j] << "Z";
+                }
+        }
+    }
+    need(right > x && bottom > z, "no upward faces");
+    out << R"(<!doctype html><html lang="zh"><meta charset="utf-8"><title>承重面检查</title><style>body{background:#101827;color:#fff;font:16px system-ui;margin:3vw}label{padding-right:2em}svg{display:block;margin-top:20px;width:100%;height:75vh;background:#192539}path{mix-blend-mode:screen;fill-opacity:.65}#v:not(:checked)~svg .v,#p:not(:checked)~svg .p,#s:not(:checked)~svg .s{display:none}</style><h2>房间 · 上向面叠图</h2><p>初始位置的 XZ 投影。碰撞层含声明的脚本物理化目标。重叠楼层会投到同一平面。</p>)";
+    std::array<const char*, 3> colors{"#ff6457", "#50db9e", "#669eff"}, names{"可见面", "碰撞面", "接影面"},
+        ids{"v", "p", "s"};
+    for (int i = 0; i < 3; ++i)
+        out << "<input checked type=checkbox id=" << ids[i] << "><label for=" << ids[i]
+            << " style='color:" << colors[i] << "'>" << names[i] << "</label>";
+    out << "<svg viewBox='" << x - 3 << " " << z - 3 << " " << right - x + 6 << " " << bottom - z + 6
+        << "'>";
+    for (int i = 0; i < 3; ++i)
+        out << "<path class='" << ids[i] << "' fill='" << colors[i] << "' d='" << panes[i].str() << "'/>";
+    core::write_text_atomic(path, out.str() + "</svg></html>");
+}
+struct Report {
+    core::JsonMutDoc doc;
+    yyjson_mut_doc* d = doc.get();
+    M root = yyjson_mut_obj(d);
+    bool failed = false, review = false;
+    Report() { yyjson_mut_doc_set_root(d, root); }
+    void str(M o, const char* key, const std::string& value) {
+        yyjson_mut_obj_add_strcpy(d, o, key, value.c_str());
+    }
+    void append(M a, const std::string& value) { yyjson_mut_arr_add_strcpy(d, a, value.c_str()); }
+    void embed(M o, const char* key, const std::string& json) {
+        auto j = core::JsonDoc::parse(json);
+        yyjson_mut_obj_add_val(d, o, key, yyjson_val_mut_copy(d, j.root()));
+    }
+};
+struct Trial {
+    Report& report;
+    const core::BridgeProgram& p;
+    const Scene& scene;
+    const Index& objects;
+    const core::Nmo& nmo;
+    fs::path game, folder, level;
+    V ports;
+    void run(V c, M record) {
+        auto d = report.d;
+        auto ball = label(c, "ball");
+        need(ball == "Stone" || ball == "Paper" || ball == "Wood", "ball");
+        auto frames = number(c, "frames", 10000);
+        auto steps = yyjson_obj_get(c, "steps");
+        need(yyjson_arr_size(steps) > 0 && yyjson_arr_size(steps) <= 32, "expected 1..32 steps");
+        auto expected = labels(yyjson_obj_get(c, "expect")), banned = labels(yyjson_obj_get(c, "forbid"));
+        need(!expected.empty() || !banned.empty(), "missing event assertions");
+        auto known = std::set<std::string>{"Reset", "Key",    "Weight", "Borrow",   "Docked",
+                                           "Home",  "Recall", "Return", "Ball Off", "Counter active"};
+        for (auto& list : {expected, banned})
+            for (auto& e : list)
+                need(known.contains(e), "unknown event " + e);
+        std::map<std::string, std::pair<int, int>> windows;
+        if (auto timing = yyjson_obj_get(c, "windows")) {
+            need(yyjson_is_obj(timing), "windows must be an object");
+            size_t j, m;
+            V k, v;
+            yyjson_obj_foreach(timing, j, m, k, v) {
+                std::string event = yyjson_get_str(k);
+                need(std::find(expected.begin(), expected.end(), event) != expected.end(),
+                     "window for unexpected event " + event);
+                auto begin = number(v, "first", frames - 1), end = number(v, "last", frames - 1);
+                need(begin <= end, "inverted event window");
+                windows.emplace(event, std::pair{begin, end});
+            }
+        }
+        runtime::ProbePlacement probe{};
+        probe.game = game;
+        std::map<int, P> starts;
+        size_t i, n;
+        V step;
+        int prev = -5;
+        yyjson_arr_foreach(steps, i, n, step) {
+            auto at = yyjson_obj_get(step, "at");
+            P pos;
+            if (yyjson_is_str(at)) {
+                auto name = label(step, "at");
+                if (auto port = yyjson_obj_get(ports, name.c_str()))
+                    pos = vector(yyjson_obj_get(port, "at"));
+                else {
+                    need(objects.contains(name), "unknown anchor " + name);
+                    pos = objects.at(name)->at;
+                }
+            } else
+                pos = vector(at);
+            if (auto v = yyjson_obj_get(step, "offset"))
+                pos = v_add(pos, vector(v));
+            else
+                pos.y += 2.1;
+            P vel{};
+            if (auto v = yyjson_obj_get(step, "velocity")) vel = vector(v);
+            auto frame = number(step, "frame", frames);
+            need((i || frame == 0) && frame - prev >= 5 && frame + 5 < frames, "probe step spacing");
+            prev = frame;
+            starts[frame] = pos;
+            if (!i) {
+                probe.position = pos;
+                probe.velocity = vel;
+            } else
+                probe.steps.push_back({pos, vel, frame});
+        }
+        fs::create_directory(folder);
+        fs::copy_file(level, folder / "Level_01.NMO");
+        auto harness = folder / "probe.cmo";
+        runtime::write_harness(harness, nmo, 1, ball, std::nullopt, probe);
+        std::vector<std::string> actors = {"Ball_" + ball, p.deck, p.gate, p.weight};
+        // The Lua hook only observes positions. All placements live in the separate
+        // harness and never enter the level. The bridge and gate translate rigidly.
+        std::string script = "function on_frame(run)\nif run.frame>=355 then\n";
+        for (auto& name : actors) {
+            need(name.find_first_not_of(
+                     "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_") == name.npos,
+                 "invalid actor name");
+            script += "print('POSE',run.frame,'" + name + "',run:entity('" + name + "'))\n";
+        }
+        core::write_text_atomic(folder / "observe.lua", script + "end end\n");
+        core::ProcessOptions opts;
+        opts.cwd = game;
+        opts.env_overrides = runtime::harness_run_env(nmo);
+        // At 16.667 ms the 6 s stock spawn timer fires on zero-based frame 359.
+        constexpr int origin = 359;
+        int count = frames + origin;
+        auto result = core::run_process({nmo.executable(), "behavior", "run", "--physics", "ivp", "--seed",
+                                         "1", "--delta", "16.667", "--write", folder.string(), "--path",
+                                         game.string(), "-n", std::to_string(count), "--lua",
+                                         (folder / "observe.lua").string(), harness.string()},
+                                        opts);
+        need(!result.exit_code, "IVP execution failed " + result.stderr_text.substr(0, 400));
+        std::istringstream raw(result.stdout_text);
+        std::ostringstream events;
+        std::map<int, std::map<std::string, P>> samples;
+        std::string line;
+        while (std::getline(raw, line)) {
+            if (line.starts_with("POSE")) {
+                std::istringstream in(line);
+                std::string tag, name;
+                int frame;
+                P v;
+                if (in >> tag >> frame >> name >> v.x >> v.y >> v.z) samples[frame][name] = v;
+            } else if (line.find(" sends \"") != line.npos || line.starts_with("Frames: "))
+                events << line << "\n";
+        }
+        core::write_text_atomic(folder / "events.log", events.str());
+        std::istringstream stream(events.str());
+        auto trace = read_playback(stream);
+        need(trace.frames == count, "short runtime trace");
+        auto errors = yyjson_mut_obj_add_arr(d, record, "errors");
+        auto fail = [&](const std::string& reason) {
+            report.failed = true;
+            report.append(errors, reason);
+        };
+        auto signals = yyjson_mut_obj_add_arr(d, record, "events");
+        size_t matched = 0;
+        int motion = -1, death = -1;
+        std::set<int> cut;
+        for (auto& [frame, pos] : starts) {
+            int placed = 0;
+            for (int f = frame + origin; f <= frame + origin + 3; ++f)
+                if (samples[f].contains(actors[0]) && v_dist(samples[f].at(actors[0]), pos) < 1.) {
+                    placed = f;
+                    break;
+                }
+            if (!placed)
+                fail("placement not observed at " + std::to_string(frame));
+            else
+                cut.insert(placed);
+        }
+        for (auto& ev : trace.signals) {
+            if (ev.recipient == "All_Sound") continue;
+            if (ev.frame < origin) {
+                if (ev.recipient == "Script_Dispatcher" && ev.name.find("_Relay_") != ev.name.npos)
+                    fail("relay active before placement: " + ev.name);
+                continue;
+            }
+            auto key = ev.name;
+            if (key.starts_with(p.id + "_"))
+                key.erase(0, p.id.size() + 1);
+            else if (key != "Ball Off" && key != "Counter active") {
+                if (ev.recipient == "Script_Dispatcher" && key.find("_Relay_") != key.npos)
+                    fail("foreign relay event " + key);
+                continue;
+            }
+            auto e = yyjson_mut_arr_add_obj(d, signals);
+            report.str(e, "name", key);
+            yyjson_mut_obj_add_int(d, e, "frame", ev.frame - origin);
+            if (auto it = windows.find(key); it != windows.end()) {
+                auto [lo, hi] = it->second;
+                if (ev.frame - origin < lo || ev.frame - origin > hi) fail("outside frame window: " + key);
+            }
+            if (key == "Ball Off" && (matched >= expected.size() || expected[matched] != key))
+                fail("unexpected Ball Off");
+            if (matched < expected.size() && expected[matched] == key) ++matched;
+            if (std::find(banned.begin(), banned.end(), key) != banned.end()) fail("forbidden " + key);
+            if (key == "Borrow" || key == "Return") motion = ev.frame;
+            if (key == "Ball Off") {
+                motion = -1;
+                death = ev.frame;
+                cut.insert(ev.frame);
+                cut.insert(ev.frame + 1);
+            }
+            if (key == "Counter active" && death >= 0) {
+                // A dead ball keeps falling until the stock respawn graph
+                // teleports it. Never sweep that discontinuity as player input.
+                for (int f = death + 1; f <= ev.frame; ++f) {
+                    if (samples[f].contains(actors.front()) && samples[f - 1].contains(actors.front()) &&
+                        v_dist(samples[f].at(actors.front()), samples[f - 1].at(actors.front())) > 8.)
+                        cut.insert(f);
+                }
+                death = -1;
+                for (auto target : {p.deck, p.gate}) {
+                    auto dest = target == p.deck ? p.home : p.closed;
+                    if (!samples[ev.frame].contains(target) ||
+                        v_dist(samples[ev.frame].at(target), dest) > .002)
+                        fail("failed to reset " + target);
+                }
+            }
+            if (key == "Docked" || key == "Home") {
+                bool home = key == "Home";
+                if (motion < 0 || std::abs(ev.frame - motion - p.duration_ms / 16.667) > 3)
+                    fail("unexpected travel duration");
+                for (auto target : {p.deck, p.gate}) {
+                    auto dest = target == p.deck ? (home ? p.home : p.away) : (home ? p.closed : p.open);
+                    if (!samples[ev.frame].contains(target) ||
+                        v_dist(samples[ev.frame].at(target), dest) > .002)
+                        fail("misaligned " + target);
+                }
+                motion = -1;
+            }
+        }
+        if (matched != expected.size()) fail("missing " + expected[matched]);
+        if (motion >= 0) fail("unfinished motion");
+        if (death >= 0) fail("unfinished respawn");
+        auto cuts = yyjson_mut_obj_add_arr(d, record, "discontinuities");
+        for (int f : cut)
+            yyjson_mut_arr_add_int(d, cuts, f - origin);
+        auto parts = yyjson_mut_obj_add_arr(d, record, "contact_intervals");
+        int first = origin;
+        std::ofstream csv(folder / "positions.csv");
+        csv << "frame,name,x,y,z\n";
+        auto inspect = [&](int end) {
+            if (end <= first) return;
+            auto path = folder / ("segment-" + std::to_string(first) + ".csv");
+            std::ofstream file(path);
+            file << std::setprecision(10)
+                 << "frame,id,name,m0,m1,m2,m3,m4,m5,m6,m7,m8,m9,m10,m11,m12,m13,m14,m15\n";
+            for (int f = first; f <= end; ++f)
+                for (int j = 0; j < 3; ++j) {
+                    auto& v = samples.at(f).at(actors[j]);
+                    file << f << "," << j + 1 << "," << std::quoted(actors[j])
+                         << ",1,0,0,0,0,1,0,0,0,0,1,0," << v.x << "," << v.y << "," << v.z << ",1\n";
+                }
+            file.close();
+            auto result = inspect_penetration(scene, path, {p.deck, p.gate}, 2, .12);
+            auto part = yyjson_mut_arr_add_obj(d, parts);
+            report.embed(part, "contacts", result.json);
+            auto detail = core::JsonDoc::parse(result.json);
+            size_t k, m;
+            V row;
+            yyjson_arr_foreach(yyjson_obj_get(detail.root(), "bodies"), k, m, row) {
+                if (core::json_int(row, "intervals") != end - first ||
+                    core::json_bool(row, "near_threshold").value_or(false))
+                    report.review = true;
+            }
+            if (result.failures) fail("ball penetration in " + path.filename().string());
+        };
+        for (int f = origin; f < count; ++f) {
+            for (auto& name : actors) {
+                need(samples[f].contains(name), "missing " + name + " at " + std::to_string(f));
+                auto v = samples[f][name];
+                csv << f << "," << name << "," << v.x << "," << v.y << "," << v.z << "\n";
+            }
+            if (cut.contains(f)) {
+                inspect(f - 1);
+                first = f;
+            }
+        }
+        inspect(count - 1);
+        report.str(record, "ball", ball);
+        report.str(record, "relay", p.id);
+        yyjson_mut_obj_add_uint(d, record, "frames", frames);
+        yyjson_mut_obj_add_int(d, record, "origin", origin);
+    }
+};
+} // namespace
+
+PhysicsReport run_room_trials(const fs::path& project, const fs::path& suite, const fs::path& out,
+                              const core::Nmo& nmo, const fs::path& game) {
+    auto evidence = core::inspect_project(project);
+    need(evidence.status == "passed", "rebuild project before probing");
+    auto setup = core::JsonDoc::parse_file(project / "scene_checks.json");
+    auto checks = yyjson_obj_get(setup.root(), "surface_checks");
+    auto programs = core::JsonDoc::parse_file(project / "scripts.json");
+    std::map<std::string, core::BridgeProgram> relays;
+    std::set<std::string> targets;
+    size_t i, n;
+    V v;
+    yyjson_arr_foreach(yyjson_obj_get(programs.root(), "scripts"), i, n, v) {
+        if (core::json_str(v, "kind") != "borrow_bridge") continue;
+        auto p = core::BridgeProgram::parse(v);
+        relays.emplace(p.id, p);
+        targets.insert({p.deck, p.gate, p.weight});
+    }
+    need(!relays.empty(), "no room relays");
+    auto tests = core::JsonDoc::parse_file(suite);
+    auto cases = yyjson_obj_get(tests.root(), "cases");
+    need(yyjson_arr_size(cases) > 0, "missing cases");
+    auto root = fs::absolute(out);
+    auto run =
+        root / ("probe-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    need(fs::create_directories(run), "cannot create clean probe folder");
+    auto level = run / "candidate.nmo";
+    extract::pack_release(project, level, nmo);
+    auto scene = extract::load_scene(level, nmo, true);
+    Index objects;
+    for (auto& obj : scene)
+        if (!objects.emplace(obj.name, &obj).second)
+            throw std::runtime_error("ambiguous object " + obj.name);
+    auto surfaces = extract::inspect_surfaces(scene, checks);
+    overlay(run / "layers.html", scene, targets);
+    Report report;
+    report.str(report.root, "build_id", evidence.build_id);
+    report.str(report.root, "level_sha256", core::sha256_file(level));
+    report.str(report.root, "suite_sha256", core::sha256_file(suite));
+    report.str(report.root, "folder", run.filename().string());
+    report.embed(report.root, "surfaces", surfaces.to_json());
+    report.failed = surfaces.status == "failed";
+    report.review = surfaces.status == "review";
+    if (yyjson_obj_get(checks, "extension_effects")) {
+        report.review = true;
+        yyjson_mut_obj_add_val(report.d, report.root, "extension_effects",
+                               yyjson_val_mut_copy(report.d, yyjson_obj_get(checks, "extension_effects")));
+    }
+    auto conflicts = yyjson_mut_obj_add_arr(report.d, report.root, "sweep_conflicts");
+    for (const auto& [id, p] : relays) {
+        for (auto& name : {p.deck, p.gate}) {
+            auto& moving = *objects.at(name);
+            auto delta = name == p.deck ? v_sub(p.away, p.home) : v_sub(p.open, p.closed);
+            for (auto& o : scene) {
+                if (o.name == name || o.name == p.weight || o.packed.empty()) continue;
+                if (!o.has_group("Phys_Floors") && !o.has_group("Phys_FloorRails") &&
+                    !targets.contains(o.name))
+                    continue;
+                auto relative = delta;
+                if (o.name == p.deck) relative = v_sub(delta, v_sub(p.away, p.home));
+                if (o.name == p.gate) relative = v_sub(delta, v_sub(p.open, p.closed));
+                if (sweep_intersects(moving, relative, o)) {
+                    report.failed = true;
+                    report.append(conflicts, name + " / " + o.name);
+                }
+            }
+        }
+    }
+    auto records = yyjson_mut_obj_add_arr(report.d, report.root, "cases");
+    std::set<std::string> ids;
+    yyjson_arr_foreach(cases, i, n, v) {
+        auto key = label(v, "relay"), id = label(v, "id");
+        need(ids.insert(id).second && relays.contains(key), "duplicate case or unknown relay " + key);
+        auto r = yyjson_mut_arr_add_obj(report.d, records);
+        report.str(r, "id", id);
+        Trial{report,
+              relays.at(key),
+              scene,
+              objects,
+              nmo,
+              fs::absolute(game),
+              run / id,
+              level,
+              yyjson_obj_get(checks, "ports")}
+            .run(v, r);
+    }
+    std::string status = report.failed ? "failed" : report.review ? "review" : "passed";
+    report.str(report.root, "status", status);
+    auto json = report.doc.dump(YYJSON_WRITE_PRETTY);
+    auto output = root / "rooms.json";
+    core::write_text_atomic(output, json);
+    return {status, json, output};
+}
+} // namespace btk::verify

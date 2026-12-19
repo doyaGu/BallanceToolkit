@@ -4,6 +4,8 @@
 #include "btk/core/project.hpp"
 #include "btk/core/bridge.hpp"
 #include <chrono>
+#include "btk/verify/room_trials.hpp"
+#include "btk/kit/sculpt.hpp"
 
 namespace {
 namespace fs = std::filesystem;
@@ -105,4 +107,22 @@ TEST_CASE("Native relays bind their own objects, state, ball filters and events"
     CHECK(w.audit().status == "passed");
     CHECK_THROWS(w.build(relay, R"([{"type":"unit","id":"X","weight_balls":["Rubber"]}])"));
     CHECK_THROWS(w.build(relay, R"([{"type":"unit","id":"X"},{"type":"unit","id":"X"}])"));
+}
+
+TEST_CASE("Continuous room sweeps catch a thin obstruction between clear endpoints", "[room-component]") {
+    auto box = [](btk::core::Vec3d center, btk::core::Vec3d half, double angle = 0) {
+        btk::kit::SculptMesh mesh;
+        mesh.add_box("Floor_Wood", center, half, angle);
+        btk::extract::SceneObject o;
+        o.packed = btk::core::pack_triangles(btk::core::read_obj_text(mesh.mesh().to_obj_text()));
+        return o;
+    };
+    using btk::verify::sweep_intersects;
+    auto slab = box({0, 1, 0}, {1, 1, 2});
+    auto wall = box({6, 2, 0}, {.05, 3, 4}, 17);
+    CHECK_FALSE(sweep_intersects(slab, {}, wall));
+    CHECK_FALSE(sweep_intersects(slab, {-12, 0, 0}, wall));
+    CHECK(sweep_intersects(slab, {12, 0, 0}, wall));
+    CHECK_FALSE(sweep_intersects(slab, {12, 0, 0}, box({6, -1, 0}, {10, 1, 4})));
+    CHECK_THROWS(sweep_intersects({}, {1, 0, 0}, wall));
 }

@@ -8,6 +8,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <vector>
 
 namespace btk::runtime {
 
@@ -30,12 +31,17 @@ std::filesystem::path ensure_harness(
     int sector = 1,
     std::string_view ball = "Wood");
 
+struct ProbeStep {
+    core::Vec3d position, velocity;
+    int delay_frames;
+};
 struct ProbePlacement {
     std::filesystem::path game;
     btk::core::Vec3d position;
     btk::core::Vec3d velocity{};
     int delay_frames = 0;
     std::optional<btk::core::Vec3d> rehearsal;
+    std::vector<ProbeStep> steps{};
 };
 
 /// Writes a fresh harness `.cmo` to `out`.

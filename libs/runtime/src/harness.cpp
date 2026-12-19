@@ -347,6 +347,8 @@ void write_harness(
     if (probe) {
         std::string entries = R"(,{"name":"Probe Spawn"})";
         if (probe->rehearsal) entries += R"(,{"name":"Probe Rehearsal"})";
+        for (size_t i = 0; i < probe->steps.size(); ++i)
+            entries += ",{\"name\":\"Probe Step " + std::to_string(i) + "\"}";
         manifest.insert(manifest.find(']', manifest.find("\"scripts\"")), entries);
     }
     write_text_file(work / "manifest.json", manifest);
@@ -624,6 +626,11 @@ void write_harness(
             }
         };
         place("Probe Spawn", "Probe Ball Physics", probe->position, probe->delay_frames, probe->velocity);
+        for (size_t i = 0; i < probe->steps.size(); ++i) {
+            const auto& step = probe->steps[i];
+            auto name = "Probe Step " + std::to_string(i);
+            place(name.c_str(), (name + " Physics").c_str(), step.position, step.delay_frames, step.velocity);
+        }
         if (probe->rehearsal) place("Probe Rehearsal", "Rehearsal Ball Physics", *probe->rehearsal, 0, {});
     }
     auto scripted = work / "scripted.cmo";
