@@ -58,3 +58,86 @@ TEST_CASE("Cold launches compare sampled bodies by name and reject assisted or c
     fs::copy_file(c.root / "1/replay.log", c.root / "4/replay.log", fs::copy_options::overwrite_existing);
     CHECK(check().status == "failed");
 }
+
+TEST_CASE("Receiver checks require the top face, channel and matching screenshot", "[native-evidence]") {
+    Cold c;
+    c.run(1);
+    auto dir = c.root / "1";
+    std::string manifest = R"({"map_sha256":")" + c.hash + R"(","frames":[)";
+    std::string matrix = "[1,0,0,0,0,1,0,0,0,0,1,0,0,2,0,1]";
+    std::string log;
+    for (auto tick : {"1", "2"}) {
+        auto png = dir / ("frame-" + std::string(tick) + ".png");
+        write_text_atomic(png, "image");
+        if (tick == std::string("2")) manifest += ",";
+        manifest += std::string(R"({"frame":)") + tick + R"(,"sha256":")" + btk::core::sha256_file(png) +
+                    R"(","material":"Ball_Wood","ball":)" + matrix + R"(,"bodies":{"Deck":)" + matrix +
+                    "}}";
+        log += std::string("[ToolkitProbe] receiver ") + tick +
+               " Floor TT_SimpleShadow Material\n[ToolkitProbe] receivers " + tick + " 1\n";
+    }
+    std::string end = "[ToolkitProbe] replay-end 2 2 2\n";
+    write_text_atomic(dir / "frames.json", manifest + "]}");
+    write_text_atomic(dir / "replay.log", log + end);
+    btk::extract::SceneObject floor;
+    floor.name = "Floor";
+    floor.groups = {"Phys_Floors", "Shadow"};
+    floor.packed.positions = {-4, 0, -4, 0, 0, 4, 4, 0, -4};
+    std::vector scene{floor};
+    auto check = [&](yyjson_val* names = nullptr) {
+        return btk::verify::verify_receivers(scene, c.hash, dir, names);
+    };
+    REQUIRE(check().status == "passed");
+    auto branches = btk::core::JsonDoc::parse(R"({"covered":["Floor"],"missing":["Floor","Exit"]})");
+    auto partial = check(branches.root());
+    CHECK(partial.status == "review");
+    auto doc = btk::core::JsonDoc::parse(partial.json);
+    CHECK(yyjson_arr_size(yyjson_obj_get(doc.root(), "unverified_branches")) == 1);
+    SECTION("missing channel despite membership") {
+        write_text_atomic(dir / "replay.log",
+                          "[ToolkitProbe] receivers 1 1\n[ToolkitProbe] receivers 2 1\n" + end);
+        CHECK(check().status == "failed");
+    }
+    SECTION("changed image") {
+        write_text_atomic(dir / "frame-2.png", "other");
+        CHECK(check().json.find("image_mismatch") != std::string::npos);
+    }
+    SECTION("decoration over a valid receiver") {
+        auto decal = floor;
+        decal.name = "Mark";
+        decal.groups.clear();
+        for (int i : {1, 4, 7})
+            decal.packed.positions[i] = .02f;
+        scene.push_back(decal);
+        CHECK(check().status == "review");
+        CHECK(check().json.find("\"overlay\"") != std::string::npos);
+    }
+    SECTION("hidden physics") {
+        scene[0].visible = false;
+        CHECK(check().json.find("no_visible_support") != std::string::npos);
+    }
+    SECTION("rail") {
+        scene[0].groups = {"Phys_FloorRails"};
+        CHECK(check().json.find("\"rail\"") != std::string::npos);
+    }
+    SECTION("air and finish") {
+        scene.clear();
+        CHECK(check().json.find("airborne") != std::string::npos);
+        floor.groups = {"PE_Levelende"};
+        floor.packed = {};
+        scene.push_back(floor);
+        CHECK(check().json.find("\"finish\"") != std::string::npos);
+    }
+    SECTION("moving mesh uses the render transform") {
+        scene[0].name = "Deck";
+        scene[0].bind[13] = 2;
+        write_text_atomic(
+            dir / "replay.log",
+            "[ToolkitProbe] receiver 1 Deck TT_SimpleShadow Material\n[ToolkitProbe] receivers 1 "
+            "1\n[ToolkitProbe] receiver 2 Deck TT_SimpleShadow Material\n[ToolkitProbe] receivers 2 1\n" +
+                end);
+        CHECK(check().status == "passed");
+        scene[0].bind[13] = 6;
+        CHECK(check().json.find("airborne") != std::string::npos);
+    }
+}

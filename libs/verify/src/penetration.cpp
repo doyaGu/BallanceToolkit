@@ -1,3 +1,4 @@
+#include "face_distance.hpp"
 #include "btk/verify/models.hpp"
 #include "btk/core/json_util.hpp"
 #include <algorithm>
@@ -29,19 +30,6 @@ bool rigid(const Axes& m) {
     return v_dist(v_cross(m[0], m[1]), m[2]) < .001 && std::abs(v_dot(m[0], m[1])) < .001;
 }
 Vec3d local(const Axes& a, Vec3d p) { return {v_dot(p, a[0]), v_dot(p, a[1]), v_dot(p, a[2])}; }
-double distance(Vec3d p, const Face& f) {
-    auto n = v_cross(v_sub(f[1], f[0]), v_sub(f[2], f[0]));
-    bool inside = v_len(n) > 1e-10;
-    double best = 1e20;
-    for (int i = 0; i < 3; ++i) {
-        auto e = v_sub(f[(i + 1) % 3], f[i]), r = v_sub(p, f[i]);
-        if (v_dot(v_cross(e, r), n) < 0) inside = false;
-        auto t = std::clamp(v_dot(r, e) / std::max(1e-18, v_dot(e, e)), 0., 1.);
-        best = std::min(best, v_dist(r, v_scale(e, t)));
-    }
-    return inside ? std::abs(v_dot(v_sub(p, f[0]), v_unit(n))) : best;
-}
-
 struct Body {
     std::vector<Face> faces;
     double reach = 0;
@@ -105,7 +93,7 @@ struct Body {
             auto pos = local(actor.axes, v_add(v_sub(v_scale(v, c), v_scale(v_cross(axis, v), s)),
                                                v_scale(axis, v_dot(axis, v) * (1 - c))));
             for (size_t j = 0; j < faces.size(); ++j) {
-                double depth = radius - distance(pos, faces[j]);
+                double depth = radius - detail::face_distance(pos, faces[j]);
                 deepest = std::max(deepest, depth);
                 if (depth > peak) {
                     peak = depth;

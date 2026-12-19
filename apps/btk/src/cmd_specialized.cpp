@@ -1,4 +1,5 @@
 #include "cli_common.hpp"
+#include "btk/core/project.hpp"
 #include "btk/verify/native_evidence.hpp"
 #include "tas_records.hpp"
 
@@ -600,6 +601,18 @@ int cmd_readability(const std::vector<std::string>& raw) {
 int cmd_verify_stability(const std::vector<std::string>& raw) {
     auto args = parse_args(raw, {"--json"});
     auto report = btk::verify::verify_stability(args.require_positional(0, "captures"));
+    std::cout << (args.has_flag("--json") ? report.json : report.status) << "\n";
+    return report.status == "passed" ? 0 : report.status == "failed" ? 1 : 3;
+}
+
+int cmd_verify_receivers(const std::vector<std::string>& raw) {
+    auto args = parse_args(raw, {"--json"});
+    auto level = args.require_positional(0, "level.nmo");
+    btk::core::JsonDoc branches;
+    if (auto path = args.get("--branches")) branches = btk::core::JsonDoc::parse_file(*path);
+    auto report = btk::verify::verify_receivers(
+        btk::extract::load_scene(level, resolve_nmo(args), true), btk::core::sha256_file(level),
+        args.require_positional(1, "capture"), branches.root());
     std::cout << (args.has_flag("--json") ? report.json : report.status) << "\n";
     return report.status == "passed" ? 0 : report.status == "failed" ? 1 : 3;
 }

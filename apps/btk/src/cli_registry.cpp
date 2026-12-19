@@ -611,6 +611,14 @@ std::vector<CommandSpec> build_command_tree() {
                 {}, cmd_verify_stability,
             },
             CommandSpec{
+                "receivers", CommandGroup::CheckVerify,
+                "Match native render channels to visible faces under the ball",
+                "btk verify receivers <level.nmo> <capture> [options]",
+                {val("--branches", "FILE", "JSON object mapping branch IDs to ordered surface names"), opt_nmo(), opt_json()},
+                {"btk verify receivers level.nmo out/client --branches branches.json --json"},
+                {}, cmd_verify_receivers,
+            },
+            CommandSpec{
                 "rooms", CommandGroup::CheckVerify,
                 "Probe reusable mechanisms with timed IVP placements and export surface layers",
                 "btk verify rooms <project_dir> <suite.json> -o <out_dir> [options]",
