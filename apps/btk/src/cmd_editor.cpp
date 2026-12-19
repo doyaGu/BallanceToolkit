@@ -50,6 +50,7 @@ struct Generation {
     std::vector<std::string> warnings;
     std::map<std::string, btk::route::NamedLocation> poses;
     size_t sectors = 0;
+    std::string instances, checks;
 };
 struct Session {
     fs::path source, workspace, cache;
@@ -61,12 +62,13 @@ struct Session {
     std::shared_ptr<Sim> play;
     std::map<int, std::shared_ptr<Sim>> saves;
     int next_node = 1;
+    bool is_scene = false;
     Session(const ParsedArgs &args)
         : source(fs::canonical(args.require_positional(0, "route"))),
           workspace(fs::absolute(args.require_positional(1, "workspace"))), game(resolve_game(args)),
           nmo(resolve_nmo(args)) {
         if (!fs::is_regular_file(source) || source.extension() != ".json")
-            throw std::invalid_argument("expected route.json");
+            throw std::invalid_argument("expected a route or scene JSON file");
         if (auto path = args.get("--elements"))
             elements = *path;
         else if (game)
@@ -77,6 +79,7 @@ struct Session {
             throw std::runtime_error("cannot create editor cache");
         original = sha256_file(source);
         auto doc = JsonDoc::parse_file(source);
+        is_scene = json_str(doc.root(), "format") == "btk.scene.v1";
         auto text = dump(doc.root());
         auto draft = workspace / "native-session.json";
         if (source == fs::weakly_canonical(draft))
@@ -105,20 +108,33 @@ struct Session {
     Generation build(const std::string &text) {
         Generation g;
         auto route = JsonDoc::parse(text);
-        auto layout = btk::route::layout_route(route.root());
-        g.poses = std::move(layout.entry_poses);
+        if ((json_str(route.root(), "format") == "btk.scene.v1") != is_scene)
+            throw std::invalid_argument("cannot change editor document format");
         g.folder = cache / identifier();
         g.text = text;
         btk::route::BuildRouteOptions opts;
         opts.elements_dir = elements;
         opts.route_dir = source.parent_path();
         opts.name = source.stem().string();
-        auto res = btk::route::build_route_doc(route.root(), g.folder, opts);
+        btk::route::BuildRouteResult res;
+        if (is_scene) {
+            opts.scene_asset_root = source.parent_path();
+            auto draft = fs::path(g.folder.string() + ".json");
+            write_text_atomic(draft, text);
+            res = btk::route::build_route_file(draft, g.folder, opts);
+            auto record = JsonDoc::parse_file(g.folder / "build_info.json");
+            g.instances = dump(yyjson_obj_get(yyjson_obj_get(record.root(),"scene"),"instances"));
+            g.checks = read_text_file(g.folder / "scene_checks.json");
+        } else {
+            auto layout = btk::route::layout_route(route.root());
+            g.poses = std::move(layout.entry_poses);
+            res = btk::route::build_route_doc(route.root(), g.folder, opts);
+        }
         g.sectors = res.sector_count;
         g.warnings = std::move(res.warnings);
         auto scene = btk::extract::load_scene(g.folder, nmo, true);
         g.scene = btk::view::build_web_scene(scene, game ? std::optional<fs::path>(*game / "Textures")
-                                                         : std::nullopt);
+                                                         : std::nullopt, {}, is_scene);
         return g;
     }
     void persist(const std::string &text) {
@@ -132,6 +148,7 @@ struct Session {
         write_text_atomic(workspace / "native-session.json", doc.dump(YYJSON_WRITE_PRETTY));
     }
     void change(std::string action, yyjson_val *input) {
+        if (is_scene) throw std::invalid_argument("Scene inspection is read-only");
         if (action == "save") {
             if (original != sha256_file(source))
                 throw std::runtime_error("source changed externally; preserving both files");
@@ -179,6 +196,7 @@ struct Session {
         if (!g.folder.empty() && g.folder.parent_path() == cache) {
             std::error_code ec;
             fs::remove_all(g.folder, ec);
+            if (is_scene) fs::remove(g.folder.string()+".json", ec);
         }
         g = {};
     }
@@ -198,6 +216,10 @@ struct Session {
         yyjson_mut_obj_add_uint(d, o, "sectors", g.sectors);
         yyjson_mut_obj_add_uint(d, o, "triangles", g.scene.triangle_count);
         add_json(d, o, "route", g.text);
+        if (is_scene) {
+            add_json(d,o,"instances",g.instances);
+            add_json(d,o,"checks",g.checks);
+        }
         auto marks = yyjson_mut_obj_add_obj(d, o, "poses");
         for (auto &[id, p] : g.poses) {
             auto a = yyjson_mut_arr(d);

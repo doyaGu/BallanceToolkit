@@ -212,7 +212,7 @@ bool is_see_through_material(std::string_view material) noexcept {
 WebScene build_web_scene(
     const std::vector<btk::extract::SceneObject>& scene,
     const std::optional<std::filesystem::path>& game_textures_dir,
-    const std::vector<std::string>& unframed_prefixes) {
+    const std::vector<std::string>& unframed_prefixes, bool separate_objects) {
     const auto presets = load_material_presets();
 
     std::map<std::string, std::filesystem::path> tex_files;
@@ -229,10 +229,12 @@ WebScene build_web_scene(
         int sector = 0;
         std::string material;
         std::array<uint8_t, 3> colour{};
+        std::string object;
         bool operator<(const BatchKey& o) const noexcept {
             if (sector != o.sector) return sector < o.sector;
             if (material != o.material) return material < o.material;
-            return colour < o.colour;
+            if (colour != o.colour) return colour < o.colour;
+            return object < o.object;
         }
     };
 
@@ -275,7 +277,7 @@ WebScene build_web_scene(
                 mat = obj.groups.empty() ? std::string("Default") : obj.groups.front();
             }
             const auto col_u8 = colour_of_obj_u8(obj, mat);
-            auto& b = groups[BatchKey{sec, mat, col_u8}];
+            auto& b = groups[BatchKey{sec, mat, col_u8, separate_objects ? obj.name : ""}];
             if (b.material.empty()) {
                 b.sector = sec;
                 b.material = mat;
@@ -345,7 +347,7 @@ WebScene build_web_scene(
 
     std::size_t first = 0;
     std::map<std::string, bool> tex_alpha;
-    for (const auto& [_, b] : groups) {
+    for (const auto& [batch, b] : groups) {
         const std::size_t count = b.positions.size() / 9;
         if (count == 0) continue;
         all_pos.insert(all_pos.end(), b.positions.begin(), b.positions.end());
@@ -381,6 +383,7 @@ WebScene build_web_scene(
         }
 
         yyjson_mut_val* bo = yyjson_mut_obj(jdoc.get());
+        if (separate_objects) yyjson_mut_obj_add_strcpy(jdoc.get(), bo, "object", batch.object.c_str());
         yyjson_mut_obj_add_int(jdoc.get(), bo, "sector", b.sector);
         yyjson_mut_obj_add_strcpy(jdoc.get(), bo, "material", b.material.c_str());
         if (!tex_key.empty()) yyjson_mut_obj_add_strcpy(jdoc.get(), bo, "texture", tex_key.c_str());

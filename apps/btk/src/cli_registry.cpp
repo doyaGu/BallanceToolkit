@@ -184,7 +184,7 @@ std::vector<CommandSpec> build_command_tree() {
     cmds.push_back(CommandSpec{
         "editor", CommandGroup::Authoring,
         "Launch local interactive route editor and live play workbench",
-        "btk editor <route.json> <workspace> [options]",
+        "btk editor <route.json|scene.json> <workspace> [options]",
         {
             val("--port", "PORT", "HTTP server port"),
             flag("--open", "Open editor in your browser"),

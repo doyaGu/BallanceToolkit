@@ -22,6 +22,7 @@ struct WebScene {
 WebScene build_web_scene(
     const std::vector<btk::extract::SceneObject>& scene,
     const std::optional<std::filesystem::path>& game_textures_dir = std::nullopt,
-    const std::vector<std::string>& unframed_prefixes = {});
+    const std::vector<std::string>& unframed_prefixes = {},
+    bool separate_objects = false);
 
 } // namespace btk::view

@@ -121,6 +121,8 @@ void main() {
       const n = meta.triangles * 3;
       const blocks = [new Float32Array(buffer, 0, n * 3), new Float32Array(buffer, n * 12, n * 3),
         new Float32Array(buffer, n * 24, n * 2)];
+      this.positions = blocks[0];
+      this.shifts = new Map();
       gl.bindVertexArray(this.vao);
       blocks.forEach((data, i) => {
         gl.bindBuffer(gl.ARRAY_BUFFER, this.buffers[i]);
@@ -134,6 +136,54 @@ void main() {
       }
       if (first) this.fit();
       this.redraw();
+    }
+
+    // Ray-test the actual triangle ranges. Multiple material batches may
+    // belong to one object. Distances are in the same basis as project().
+    pick(clientX, clientY) {
+      const r = this.canvas.getBoundingClientRect(), k = Math.tan(FOV / 2);
+      const x = (2 * (clientX - r.left) - r.width) * k / r.height;
+      const y = (1 - 2 * (clientY - r.top) / r.height) * k;
+      const {forward, right, up, eye} = this._basis();
+      const dir = forward.map((v,i) => v + x * right[i] + y * up[i]);
+      const sub = (a,b) => [a[0]-b[0],a[1]-b[1],a[2]-b[2]];
+      const p = this.positions, vertex = n => p.subarray(n, n+3);
+      let nearest = Infinity, hit = null;
+      for (const b of this.meta.batches) {
+        if (!b.object) continue;
+        const origin = sub(eye, this.shifts.get(b.object) || [0,0,0]);
+        for (let n=b.first*9; n<(b.first+b.count)*9; n+=9) {
+          const a=vertex(n), u=sub(vertex(n+3),a), v=sub(vertex(n+6),a);
+          const h=cross(dir,v), det=dot(u,h);
+          if (Math.abs(det)<1e-8) continue;
+          const s=sub(origin,a), f=dot(s,h)/det;
+          if (f<0 || f>1) continue;
+          const q=cross(s,u), g=dot(dir,q)/det;
+          if (g<0 || f+g>1) continue;
+          const t=dot(v,q)/det;
+          if (t>Math.max(.05,this.camera.dist*.01) && t<nearest) {
+            nearest=t; hit=b.object;
+          }
+        }
+      }
+      return hit;
+    }
+
+    locate(name, focus=false) {
+      this.selected=name;
+      const lo=[Infinity,Infinity,Infinity], hi=lo.map(v=>-v);
+      for(const b of this.meta.batches) if(b.object===name) {
+        for(let n=b.first*9;n<(b.first+b.count)*9;n++) {
+          const i=n%3, p=this.positions[n];
+          lo[i]=Math.min(lo[i],p); hi[i]=Math.max(hi[i],p);
+        }
+      }
+      this.redraw();
+      if(!Number.isFinite(lo[0]))return null;
+      const shift=this.shifts.get(name)||[0,0,0];
+      const center=lo.map((v,i)=>(v+hi[i])*.5+shift[i]);
+      if(focus)this.lookAt(center,Math.max(35,Math.hypot(...lo.map((v,i)=>hi[i]-v))*2));
+      return center;
     }
 
     _texture(key, url) {
@@ -290,7 +340,7 @@ void main() {
             gl.uniform1f(this.u.hasTex, tex ? 1 : 0);
             gl.uniform1f(this.u.environment, b.environment ? 1 : 0);
             gl.uniform4fv(this.u.diffuse, b.diffuse);
-            gl.uniform3fv(this.u.emissive, b.emissive);
+            gl.uniform3fv(this.u.emissive, b.object && this.selected===b.object ? [.15,.6,.45] : b.emissive);
             gl.uniform3fv(this.u.specular, b.specular);
             gl.uniform1f(this.u.power, b.power);
             gl.uniform1f(this.u.fade, this.sector === null || b.sector === this.sector || b.sector === 0 ? 1 : 0.35);

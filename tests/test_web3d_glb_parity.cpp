@@ -445,3 +445,17 @@ TEST_CASE("web3d computes flat normals for zero-normal OBJs, parses multi-digit 
         CHECK(std::abs(by_mat["P_Box"].colour[k] - (box_spec->colour[k] / 255.0)) < 0.01);
     }
 }
+
+TEST_CASE("Editor hit ranges retain object ownership across shared materials", "[view][web3d]") {
+    auto a = make_synth_quad("left", {"Phys_Floors"}, 0, 5, 0, 0, 0, 5);
+    auto b = make_synth_quad("right", {"Phys_Floors"}, 5, 10, 0, 0, 0, 5);
+    auto ordinary = btk::view::build_web_scene({a,b});
+    auto editor = btk::view::build_web_scene({a,b}, std::nullopt, {}, true);
+    CHECK(ordinary.triangle_count == editor.triangle_count);
+    auto doc = btk::core::JsonDoc::parse(editor.meta_json);
+    auto ranges = yyjson_obj_get(doc.root(), "batches");
+    REQUIRE(yyjson_arr_size(ranges) == 2);
+    CHECK(btk::core::json_str(yyjson_arr_get(ranges, 0), "object") == "left");
+    CHECK(btk::core::json_str(yyjson_arr_get(ranges, 1), "object") == "right");
+    CHECK(btk::core::json_int(yyjson_arr_get(ranges, 1), "first") == 2);
+}

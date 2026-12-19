@@ -3,11 +3,12 @@
 <title>Ballance · Route editor</title>
 <style>
 *{box-sizing:border-box}body{margin:0;background:#10151c;color:#e5eaf2;font:14px/1.45 system-ui,sans-serif;--line:1px solid #313a47;--accent:#77dec1}body,main,section,aside{min-height:0}body{height:100dvh;display:grid;grid-template-rows:auto 1fr auto}header,footer,.row{display:flex;align-items:center;gap:7px;flex-wrap:wrap}header{padding:12px 18px;border-bottom:var(--line)}h1{font-size:16px;margin:0 14px 0 0;letter-spacing:.02em}h1 i{color:var(--accent);font-style:normal}h2{font-size:11px;text-transform:uppercase;letter-spacing:.13em;color:#a3aec1;margin:16px 0 9px}h2:first-child{margin-top:0}.grow{flex:1}button,select,input,a{font:inherit;color:inherit;border:1px solid #3a4656;background:#232b38;padding:6px 10px;border-radius:6px;cursor:pointer;text-decoration:none}button:hover,a:hover,select:hover{border-color:var(--accent)}button:disabled{opacity:.4;cursor:default}.primary,.active{background:var(--accent);color:#102620;border-color:transparent;font-weight:600}main{display:grid;grid-template-columns:222px minmax(0,1fr) 318px}aside{overflow:auto;background:#161d27;padding:14px}aside:first-child{border-right:var(--line)}aside:last-child{border-left:var(--line)}section{position:relative;overflow:hidden;min-height:300px;background:#1c2633}canvas,#markers{position:absolute;inset:0;width:100%;height:100%}canvas{outline:none;touch-action:none}#markers{pointer-events:none}#markers span{position:absolute;background:#131d2be0;border:1px solid #9fd9f4;color:#d7f5ff;border-radius:50%;transform:translate(-50%,-50%);font-size:11px;padding:2px 5px;cursor:pointer;pointer-events:auto}#markers span.selected{background:var(--accent);color:#132433;border-color:white;z-index:2}#markers span.ball{background:#ffb84f;border-color:white;width:16px;height:16px;pointer-events:none;z-index:3}.hint{color:#abb9cc;font-size:12px}.help,.tools{position:absolute;left:14px;right:14px;padding:9px 12px;border-radius:8px;background:#0d131ddd}.help{bottom:12px;pointer-events:none}.tools{top:12px;display:flex;align-items:center;gap:6px;flex-wrap:wrap}.tools button,select{font-size:13px}.list button{display:flex;width:100%;text-align:left;gap:9px;align-items:center;margin:4px 0;overflow-wrap:anywhere}.list small{font:12px ui-monospace,monospace;opacity:.7}textarea,pre{font:12px/1.6 ui-monospace,monospace;white-space:pre-wrap;overflow-wrap:anywhere;background:#0d141e;padding:12px;color:#c7deec;border:var(--line);border-radius:6px;width:100%}textarea{height:30vh;min-height:150px;resize:vertical;tab-size:2}textarea:focus{outline:1px solid var(--accent)}pre{max-height:25vh;overflow:auto;margin:9px 0}#palette{width:100%;margin-bottom:6px}#name{max-width:26vw;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}footer{padding:8px 16px;border-top:var(--line);color:#adbfce;font-size:12px}#notice{max-height:90px;overflow:auto;white-space:pre-wrap}.bad{color:#ff9b93}#frames{width:66px}#playbar[hidden]{display:none}#playbar{margin-top:9px}#info{color:var(--accent)}.line{margin:8px 0}.warning{color:#ffc46c}@media(max-width:960px){main{grid-template-columns:175px minmax(0,1fr) 260px}aside{padding:9px}}@media(max-width:720px){body{height:auto}main{display:flex;flex-direction:column}section{height:48vh;order:-1}.list{max-height:27vh;overflow:auto}header{padding:10px}#name{display:none}}
+[hidden]{display:none!important}.scene #list button{overflow-wrap:anywhere;text-align:left}.scene #list{max-height:none}.scene #actions,.scene #whole,.scene #palette,.scene #insert,.scene #description,.scene aside:first-child h2:nth-of-type(2){display:none}.scene #code{height:25vh}.scene #filter{width:100%;margin:5px 0 10px}#field{color:#77dec1;font:12px/1.55 monospace;overflow-wrap:anywhere;white-space:pre-wrap;margin:10px 0}
 </style></head>
 <body>
 <header><h1><i>◩</i> Ballance <span class="hint">/ Route editor</span></h1><span id="name"></span><span id="saved" class="hint"></span><div class="grow"></div><button id="undo">Undo</button><button id="redo">Redo</button><button id="verify">Verify</button><a href="/level.nmo" download="level.nmo">Export NMO</a><button id="save" class="primary">Save route</button></header>
 <main>
-<aside><h2>Route</h2><div class="list" id="list"></div>
+<aside><h2 id="outline">Route</h2><input hidden id="filter" placeholder="Filter objects or fields"><div class="list" id="list"></div>
 <h2>Add after selection</h2><select id="palette"></select><button id="insert">Insert example</button>
 <p id="description" class="hint"></p></aside>
 <section>
@@ -17,7 +18,7 @@
 </section>
 <aside><div class="row"><strong id="title" class="grow"></strong><button id="whole">Edit route</button></div>
 <div class="row line" id="actions"><button id="up" title="Move up">↑</button><button id="down" title="Move down">↓</button><button id="duplicate">Duplicate</button><button id="remove">Delete</button></div>
-<textarea id="code" spellcheck="false" aria-label="Route JSON"></textarea>
+<div id="field" hidden></div><textarea id="code" spellcheck="false" aria-label="Route JSON"></textarea>
 <div class="row line"><button id="reset">Reset</button><button id="preview">Preview</button><button id="apply" class="primary grow">Apply</button></div>
 <div id="warnings" class="hint warning"></div>
 <h2>Local play</h2>
@@ -57,7 +58,9 @@ function pins(){
  $('markers').replaceChildren();
  if(!state||mode==='before')return;
  const doc=mode==='preview'?previewState:state;
- if($('show').checked&&doc?.route.sectors[sector])pieces(sector,doc.route).forEach((p,i)=>{
+ if(doc?.instances){
+   if($('show').checked&&selectedPoint)pin(selectedPoint,selectedObject,'selected',null);
+ }else if($('show').checked&&doc?.route.sectors[sector])pieces(sector,doc.route).forEach((p,i)=>{
   const xyz=doc.poses[entity(p,i)];if(xyz)pin(xyz,i+1,i===index?'selected':'',()=>select(sector,i));
  });
  if(local)pin(local.position,'','ball',null);
@@ -66,10 +69,43 @@ async function scene(which=''){
  const q='?mode='+which;
  const [meta,bin]=await Promise.all([api('scene'+q),fetch('/scene.bin'+q).then(r=>r.arrayBuffer())]);
  mode=which;view.load(meta,bin,key=>'/texture/'+encodeURIComponent(key)+q);
+ if(state.instances && !which)inspectObject(selectedObject);
  $('info').textContent=which==='before'?'Previous build':which==='preview'?'Preview · unsaved':'Sector '+(sector+1);
  pins();
 }
+let selectedObject='',selectedPoint=null;
+function inspectObject(name,focus=false){
+ const item=state.instances.find(x=>x.name===name)||state.instances[0];
+ if(!item)return;
+ selectedObject=item.name;
+ if(view?.meta)selectedPoint=view.locate(item.name,focus);
+ const fields=item.field.split(' -> ');
+ const read=path=>path.split('/').slice(1).reduce((v,k)=>v?.[k],state.route);
+ $('title').textContent=item.name;
+ $('field').textContent=item.field+'\n'+(state.checks.surface_checks.roles?.[item.name]||'object')+' · '+item.mesh+'\n'+item.id;
+ $('code').value=JSON.stringify(read(fields.at(-1)),null,2);
+ $('list').replaceChildren();
+ const filter=$('filter').value.toLowerCase();
+ for(const e of state.instances){
+   if(!(e.name+' '+e.field+' '+e.id).toLowerCase().includes(filter))continue;
+   const b=document.createElement('button');b.textContent=e.name;
+   if(e===item)b.className='active';
+   b.onclick=()=>inspectObject(e.name,true);
+   $('list').append(b);
+ }
+ if(focus)$('list').querySelector('.active')?.scrollIntoView({block:'nearest'});
+ pins();
+}
+$('filter').oninput=()=>inspectObject(selectedObject);
+let down;
+$('canvas').addEventListener('pointerdown',e=>down=[e.clientX,e.clientY]);
+$('canvas').addEventListener('pointerup',e=>{
+ if(!state?.instances||!down||mode||!view?.meta||Math.hypot(e.clientX-down[0],e.clientY-down[1])>4)return;
+ const hit=view.pick(e.clientX,e.clientY);
+ if(hit)inspectObject(hit);
+});
 function select(s,i,all=false){
+ if(state.instances)return inspectObject(selectedObject);
  whole=all;sector=Math.max(0,Math.min(s,state.route.sectors.length-1));index=Math.max(0,Math.min(i,pieces().length-1));
  const piece=pieces()[index];if(!piece)whole=true;
  $('code').value=JSON.stringify(whole?state.route:piece,null,2);
@@ -92,6 +128,14 @@ function select(s,i,all=false){
 }
 function refresh(value){
  state=value;
+ if(state.instances){
+   document.body.classList.add('scene');
+   $('outline').textContent='Scene objects';
+   $('filter').hidden=$('field').hidden=false;
+   $('code').readOnly=true;
+   document.querySelector('h1 span').textContent='/ Scene inspector';
+   for(const id of ['apply','preview','save','spawn','reset'])$(id).disabled=true;
+ }
  $('name').textContent=state.source.split('/').pop();$('name').title=state.source;
  $('saved').textContent=state.saved?'Saved':'Draft';
  $('undo').disabled=!state.undo_count;$('redo').disabled=!state.redo_count;$('before').disabled=!state.before_available;

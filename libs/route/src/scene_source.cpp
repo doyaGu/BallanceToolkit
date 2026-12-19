@@ -185,7 +185,7 @@ void fill_track_materials(yyjson_mut_doc* doc, yyjson_mut_val* manifest, std::se
 
 BuildRouteResult build_scene(yyjson_val* source, const fs::path& file_path, std::string_view digest,
                              const fs::path& out, const BuildRouteOptions& opts) {
-    const auto root = file_path.parent_path();
+    const auto root = opts.scene_asset_root.value_or(file_path.parent_path());
     SceneEvidence evidence(file_path, digest);
     RoomParts rooms;
     if (yyjson_obj_get(source, "rooms")) {

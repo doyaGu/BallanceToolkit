@@ -390,6 +390,8 @@ struct BuildRouteOptions {
     std::optional<std::filesystem::path> elements_dir;
     std::optional<std::filesystem::path> route_dir;
     bool incremental = false;
+    // A workspace draft may live apart from its immutable input assets.
+    std::optional<std::filesystem::path> scene_asset_root;
     bool fail_on_proximity_hazard = false;
     // Scene packs are validated inside the build transaction before either output is replaced.
     std::optional<std::filesystem::path> scene_package;
