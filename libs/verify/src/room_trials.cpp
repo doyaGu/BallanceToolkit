@@ -201,8 +201,19 @@ struct Trial {
         need(yyjson_arr_size(steps) > 0 && yyjson_arr_size(steps) <= 32, "expected 1..32 steps");
         auto expected = labels(yyjson_obj_get(c, "expect")), banned = labels(yyjson_obj_get(c, "forbid"));
         need(!expected.empty() || !banned.empty(), "missing event assertions");
-        auto known = std::set<std::string>{"Reset", "Key",    "Weight", "Borrow",   "Docked",
-                                           "Home",  "Recall", "Return", "Ball Off", "Counter active"};
+        auto known = std::set<std::string>{"Reset",
+                                           "Key",
+                                           "Weight",
+                                           "Borrow",
+                                           "Docked",
+                                           "Home",
+                                           "Recall",
+                                           "Return",
+                                           "Ball Off",
+                                           "Counter active",
+                                           "Checkpoint reached",
+                                           "Trafo",
+                                           "Refresh"};
         for (auto& list : {expected, banned})
             for (auto& e : list)
                 need(known.contains(e), "unknown event " + e);
@@ -268,6 +279,20 @@ struct Trial {
             actors.push_back(relay.deck);
             actors.push_back(relay.gate);
         }
+        // A checkpoint probe starts in sector one. Observe both the original
+        // player and the destination ball of an explicitly selected native pad.
+        auto activation = yyjson_obj_get(c, "activation");
+        std::string destination, device;
+        if (activation) {
+            device = label(activation, "object");
+            auto target = label(activation, "ball");
+            need(target != ball && (target == "Stone" || target == "Wood" || target == "Paper"),
+                 "transformation needs a different ball");
+            need(objects.contains(device) && objects.at(device)->has_group("P_Trafo_" + target),
+                 "unknown transformation pad");
+            destination = "Ball_" + target;
+            actors.push_back(destination);
+        }
         // The Lua hook only observes positions. All placements live in the separate
         // harness and never enter the level. The bridge and gate translate rigidly.
         std::string script = "function on_frame(run)\nif run.frame>=355 then\n";
@@ -316,6 +341,12 @@ struct Trial {
         auto signals = yyjson_mut_obj_add_arr(d, record, "events");
         size_t matched = 0;
         int motion = -1, death = -1;
+        int sector = 1, transformed = -1;
+        bool active = false, respawned = false;
+        int switch_frame = count;
+        auto player = [&](int frame) -> const std::string& {
+            return frame < switch_frame ? actors.front() : destination;
+        };
         std::set<int> cut;
         for (auto& [frame, pos] : starts) {
             int placed = 0;
@@ -330,7 +361,7 @@ struct Trial {
                 cut.insert(placed);
         }
         for (auto& ev : trace.signals) {
-            if (ev.recipient == "All_Sound") continue;
+            if (ev.recipient == "All_Sound" && ev.name != "Trafo") continue;
             if (ev.frame < origin) {
                 if (ev.recipient == "Script_Dispatcher" && ev.name.find("_Relay_") != ev.name.npos)
                     fail("relay active before placement: " + ev.name);
@@ -339,7 +370,36 @@ struct Trial {
             auto key = ev.name;
             if (key.starts_with(p.id + "_"))
                 key.erase(0, p.id.size() + 1);
-            else if (key != "Ball Off" && key != "Counter active") {
+            else if (key == "Checkpoint reached") {
+                ++sector;
+                respawned = false;
+            } else if (key == "Trafo") {
+                if (transformed >= 0) fail("multiple transformations need separate trials");
+                transformed = ev.frame;
+                if (activation) {
+                    if (yyjson_is_true(yyjson_obj_get(activation, "after_respawn")) &&
+                        (!respawned || sector < 2))
+                        fail("activation before checkpoint respawn");
+                    auto pad = objects.at(device);
+                    auto group = "Sector_" + std::string(sector < 10 ? "0" : "") + std::to_string(sector);
+                    if (!pad->has_group(group) || !samples[ev.frame].contains(actors.front()) ||
+                        v_dist(samples[ev.frame].at(actors.front()), pad->at) > 4.)
+                        fail("unexpected transformation at " + device + " in " + group);
+                }
+            } else if (key == "Refresh" && transformed >= 0 && !active) {
+                if (activation) {
+                    active = samples[ev.frame].contains(destination) &&
+                             v_dist(samples[ev.frame].at(destination), objects.at(device)->at) < 4.5;
+                    if (!active)
+                        fail("new ball not observed on " + device);
+                    else {
+                        switch_frame = ev.frame;
+                        cut.insert(ev.frame);
+                        if (starts.rbegin()->first + origin > transformed)
+                            fail("cannot place the original ball after a transformation");
+                    }
+                }
+            } else if (key != "Ball Off" && key != "Counter active") {
                 if (ev.recipient == "Script_Dispatcher" && key.find("_Relay_") != key.npos)
                     fail("foreign relay event " + key);
                 continue;
@@ -373,6 +433,18 @@ struct Trial {
                 if (!samples[ev.frame].contains(p.weight) ||
                     v_dist(samples[ev.frame].at(p.weight), p.spawn) > .25)
                     fail("counterweight drift after respawn");
+                if (yyjson_obj_get(c, "resetpoint")) {
+                    auto marker = label(c, "resetpoint");
+                    need(objects.contains(marker) && objects.at(marker)->has_group("PR_Resetpoints"),
+                         "invalid resetpoint");
+                    auto expected =
+                        "PR_Resetpoint_" + std::string(sector < 10 ? "0" : "") + std::to_string(sector);
+                    if (marker != expected || !samples[ev.frame].contains(actors.front()) ||
+                        v_dist(samples[ev.frame].at(actors.front()), objects.at(marker)->at) > .75)
+                        fail("wrong respawn point for sector " + std::to_string(sector));
+                    else
+                        respawned = true;
+                }
                 death = -1;
                 for (auto target : {p.deck, p.gate}) {
                     auto dest = target == p.deck ? p.home : p.closed;
@@ -398,6 +470,15 @@ struct Trial {
             }
         }
         if (matched != expected.size()) fail("missing " + expected[matched]);
+        if (transformed >= 0 && !activation) report.review = true;
+        if (activation && yyjson_is_true(yyjson_obj_get(activation, "after_respawn")) &&
+            (!respawned || sector < 2 || death >= 0))
+            fail("missing checkpoint and respawn evidence before activation");
+        if (activation && !active) fail("missing pad activation");
+        if (yyjson_obj_get(c, "resetpoint") && !respawned) fail("missing resetpoint evidence");
+        yyjson_mut_obj_add_int(d, record, "sector", sector);
+        if (active) report.str(record, "activated", device);
+        if (respawned) report.str(record, "respawned_at", label(c, "resetpoint"));
         if (motion >= 0) fail("unfinished motion");
         if (death >= 0) fail("unfinished respawn");
         auto cuts = yyjson_mut_obj_add_arr(d, record, "discontinuities");
@@ -415,8 +496,8 @@ struct Trial {
                  << "frame,id,name,m0,m1,m2,m3,m4,m5,m6,m7,m8,m9,m10,m11,m12,m13,m14,m15\n";
             for (int f = first; f <= end; ++f)
                 for (int j = 0; j < 3; ++j) {
-                    auto& v = samples.at(f).at(actors[j]);
-                    file << f << "," << j + 1 << "," << std::quoted(actors[j])
+                    auto& v = samples.at(f).at(j == 0 ? player(f) : actors[j]);
+                    file << f << "," << j + 1 << "," << std::quoted(j == 0 ? player(f) : actors[j])
                          << ",1,0,0,0,0,1,0,0,0,0,1,0," << v.x << "," << v.y << "," << v.z << ",1\n";
                 }
             file.close();
@@ -460,7 +541,7 @@ struct Trial {
                 auto tol = core::json_num(hold, "tolerance").value_or(.1);
                 need(lo <= hi && tol > 0 && std::isfinite(tol), "invalid hold");
                 for (int f = lo; f <= hi; ++f) {
-                    if (v_dist(samples.at(f + origin).at(actors.front()), pos) > tol) {
+                    if (v_dist(samples.at(f + origin).at(player(f + origin)), pos) > tol) {
                         fail("ball left expected hold at frame " + std::to_string(f));
                         break;
                     }

@@ -83,6 +83,7 @@ struct Model {
       edges = yyjson_mut_obj_add_arr(d, spec, "edges");
     Names flags, custom, initial, used, ids;
     std::map<std::string, Port> ports;
+    std::map<int, std::string> resets;
     Model(V src) : scene(src), journey(get(scene, "journey")) {
         check(yyjson_is_obj(journey), "expected scene.journey");
         yyjson_mut_doc_set_root(d, root);
@@ -114,7 +115,8 @@ struct Model {
         check(ids.insert(e.id).second, "duplicate operation " + e.id);
         auto& a = ports.at(e.from);
         auto& b = ports.at(e.to);
-        check(a.sector == b.sector, "crossing sectors requires a checkpoint: " + e.id);
+        check(e.action == "checkpoint" ? b.sector == a.sector + 1 : a.sector == b.sector,
+              "crossing sectors requires a checkpoint: " + e.id);
         auto arrive = [&](const Guard& g) {
             for (auto& f : g.need)
                 if (!e.add.contains(f)) {
@@ -229,6 +231,52 @@ struct Model {
             }
         }
     }
+    void checkpoints(const std::string& start) {
+        // Sector is the loaded retail sector, not the room visit number.
+        // A one-way checkpoint owns the only transition to the next sector.
+        check(ports.at(start).sector == 1, "start outside sector 1");
+        resets.emplace(1, start);
+        flags.insert("checkpoint.1");
+        initial.insert("checkpoint.1");
+        each(get(journey, "checkpoints"), [&](V item) {
+            Edge e{name(item, "id"), name(item, "from"), name(item, "to")};
+            use(e.from);
+            use(e.to);
+            auto n = ports.at(e.to).sector;
+            check(!get(item, "both") && resets.emplace(n, e.to).second,
+                  "duplicate or reversible checkpoint");
+            auto flag = "checkpoint." + std::to_string(n);
+            e.guard.read(item, "");
+            flags.insert(flag);
+            e.add.insert(flag);
+            e.action = "checkpoint";
+            add(e);
+        });
+        for (auto& p : used)
+            check(resets.contains(ports.at(p).sector), "missing checkpoint for " + p);
+    }
+    void respawns() {
+        auto death = get(journey, "respawn");
+        if (!death) return;
+        check(yyjson_is_obj(death), "respawn must be an object");
+        auto keep = names(death, "retain");
+        for (auto& f : keep)
+            check(custom.contains(f), "only declared puzzle flags can survive death: " + f);
+        for (const auto& at : used) {
+            auto sector = ports.at(at).sector;
+            Edge e{"respawn." + at, at, resets.at(sector)};
+            e.action = "respawn";
+            e.optional = true;
+            for (auto& f : flags) {
+                if (keep.contains(f) || f.starts_with("checkpoint.") || f.starts_with("ball.")) continue;
+                (initial.contains(f) ? e.add : e.remove).insert(f);
+            }
+            // By default the current ball survives. A declared reset ball
+            // describes a level-specific respawn contract.
+            if (get(death, "ball")) e.ball(name(death, "ball"));
+            add(e);
+        }
+    }
     core::JsonDoc build() {
         std::map<std::string, V> defs;
         each(get(scene, "rooms"), [&](V r) {
@@ -277,13 +325,16 @@ struct Model {
         });
         check(extensions.size() == yyjson_arr_size(get(scene, "graphs")),
               "supply journey.extensions for every custom graph");
+        checkpoints(start);
         each(get(scene, "room_programs"), [&](V v) {
             auto p = core::BridgeProgram::parse(v);
             auto id = p.id.substr(0, p.id.size() - 6);
             native(defs.at(id), id, p);
         });
         for (auto& f : custom)
-            check(flags.insert(f).second, "reserved flag " + f);
+            check(!f.starts_with("checkpoint.") && !f.starts_with("ball.") && flags.insert(f).second,
+                  "reserved flag " + f);
+        respawns();
         for (auto g : {ports.at(start).access, ports.at(start).entry}) {
             for (auto& f : g.need)
                 check(initial.contains(f), "start requires " + f);

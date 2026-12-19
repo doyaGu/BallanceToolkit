@@ -377,11 +377,14 @@ int cmd_progression(const std::vector<std::string>& raw) {
         std::cout << "progression: " << rep.status
                   << " (" << rep.states << " states, " << rep.transitions << " transitions, "
                   << rep.finishes << " finishes, " << rep.trapped_states << " trapped)\n";
-        if (!rep.reason.empty()) {
-            std::cout << "  reason: " << rep.reason << "\n";
+        if (!rep.reason.empty()) std::cout << "  reason: " << rep.reason << "\n";
+        if (rep.shortest_trap) {
+            std::cout << "  shortest trap: start";
+            for (auto& action : *rep.shortest_trap) std::cout << " -> " << action;
+            std::cout << "\n";
         }
     }
-    return rep.status == "failed" ? 1 : 0;
+    return rep.status == "passed" ? 0 : 1;
 }
 
 int cmd_pipeline(const std::vector<std::string>& raw) {

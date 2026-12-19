@@ -26,6 +26,7 @@ struct ProgressionReport {
     std::vector<std::string> unreachable_regions;
     std::vector<std::string> unreachable_edges;
     int trapped_states = 0;
+    std::optional<std::vector<std::string>> shortest_trap;
     std::vector<ProgressionTrapExample> examples;
 
     std::string to_json(bool pretty = true) const;

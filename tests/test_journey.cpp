@@ -53,3 +53,30 @@ TEST_CASE("Room logic takes the clear rule after arming and honors the native se
           std::vector<std::string>{"A.Key.home", "A_fork", "A.Weight.keyed", "A_out"});
     CHECK(analyze(bridge_model("Wood")).finishes == 0);
 }
+
+TEST_CASE("Only checkpoints change the loaded sector and death respects retained state", "[journey]") {
+    auto make = [](std::string cp, std::string death) {
+        auto src = core::JsonDoc::parse(
+            R"({"manifest":{"scenes":[{"objects":[]}]},"meshes":{},"room_types":{"u":{"ports":{"a":{},"b":{},"c":{}},"runs":[]}},
+ "rooms":[{"id":"L","type":"u"},{"id":"R","type":"u","sector":2}],
+ "journey":{"start":"L_a","finish":["R_c"],"flags":["coin"],"passages":[
+ {"id":"take","from":"R_a","to":"R_b","set":["coin"]},{"id":"use","from":"R_a","to":"R_c","needs":["coin","checkpoint.2"]}],)" +
+            cp + death + "}}");
+        return route::compile_journey(src.root());
+    };
+    std::string cp = R"("checkpoints":[{"id":"cp","from":"L_a","to":"R_a"}])";
+    auto good = analyze(make(cp, R"(,"respawn":{"retain":["coin"]})"));
+    CHECK(good.status == "passed");
+    CHECK(good.shortest.value() == std::vector<std::string>{"cp", "take", "respawn.R_b", "use"});
+    CHECK(analyze(make(cp, R"(,"respawn":{})")).finishes == 0);
+    CHECK_THROWS(make(cp, R"(,"respawn":{"retain":["checkpoint.2"]})"));
+    CHECK_THROWS(make(R"("checkpoints":[{"id":"cp","from":"R_a","to":"L_a"}])", ""));
+}
+TEST_CASE("Shortest trap is the first irreversible action, including a multi-entry loop", "[journey]") {
+    auto doc = model(
+        R"(,"initial":["pass"],"passages":[{"id":"mistake","from":"A_a","to":"A_b","become":"Stone","clear":["pass"]}])");
+    auto bad = analyze(doc);
+    REQUIRE(bad.shortest_trap);
+    CHECK(*bad.shortest_trap == std::vector<std::string>{"mistake"});
+    CHECK(bad.finishes == 1);
+}

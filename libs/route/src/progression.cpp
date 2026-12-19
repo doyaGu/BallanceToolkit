@@ -98,6 +98,10 @@ std::string ProgressionReport::to_json(bool pretty) const {
         yyjson_mut_obj_add_val(doc.get(), root, "unreachable_edges", ue);
 
         yyjson_mut_obj_add_int(doc.get(), root, "trapped_states", trapped_states);
+        if (shortest_trap) {
+            auto path = yyjson_mut_obj_add_arr(doc.get(), root, "shortest_trap");
+            for (auto& op : *shortest_trap) yyjson_mut_arr_add_strcpy(doc.get(), path, op.c_str());
+        }
         yyjson_mut_val* exa = yyjson_mut_arr(doc.get());
         for (const auto& ex : examples) {
             yyjson_mut_val* eo = yyjson_mut_obj(doc.get());
@@ -394,6 +398,8 @@ ProgressionReport analyze_progression(
     }
     std::sort(rep.unreachable_edges.begin(), rep.unreachable_edges.end());
     rep.trapped_states = static_cast<int>(traps.size());
+    // BFS discovery order minimizes the number of actions, including resets.
+    if (!traps.empty()) rep.shortest_trap = witness(traps.front());
     for (std::size_t i = 0; i < std::min<std::size_t>(5, traps.size()); ++i) {
         const auto& st = nodes[static_cast<std::size_t>(traps[i])];
         rep.examples.push_back(ProgressionTrapExample{
