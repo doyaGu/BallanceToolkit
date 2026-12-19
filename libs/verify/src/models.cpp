@@ -135,14 +135,38 @@ ModelReport inspect_models(const std::vector<extract::SceneObject>& scene,
         else
             ++result.suspects;
         auto v = yyjson_mut_arr_add_obj(d, findings);
-        yyjson_mut_obj_add_strcpy(d, v, "object", object.name.c_str());
+        // The native reader can return byte strings from legacy CK files.
+        // Preserve their exact identity without relaxing the writer for the rest of the report.
+        auto label = yyjson_mut_strncpy(d, object.name.data(), object.name.size());
+        yyjson_write_err error{};
+        auto encoded = yyjson_mut_val_write_opts(label, 0, nullptr, nullptr, &error);
+        if (encoded) {
+            std::free(encoded);
+            yyjson_mut_obj_add_val(d, v, "object", label);
+        } else if (error.code == YYJSON_WRITE_ERROR_INVALID_STRING) {
+            constexpr char hex[] = "0123456789abcdef";
+            std::string bytes;
+            for (unsigned char c : object.name) {
+                bytes += hex[c >> 4];
+                bytes += hex[c & 15];
+            }
+            yyjson_mut_obj_add_strcpy(d, v, "object", ("bytes:" + bytes).c_str());
+            yyjson_mut_obj_add_strcpy(d, v, "object_bytes_hex", bytes.c_str());
+            yyjson_mut_obj_add_str(d, v, "encoding_error", "object");
+        } else {
+            throw std::runtime_error("Cannot serialize model finding object name");
+        }
         yyjson_mut_obj_add_str(d, v, "kind", kind);
         yyjson_mut_obj_add_str(d, v, "severity", failed ? "failed" : "review");
         yyjson_mut_obj_add_uint(d, v, "count", count);
         auto pos = yyjson_mut_obj_add_arr(d, v, "position");
         auto center = v_lerp(object.packed.bbox_min, object.packed.bbox_max, .5);
-        for (double x : {center.x, center.y, center.z})
-            yyjson_mut_arr_add_real(d, pos, x);
+        for (double x : {center.x, center.y, center.z}) {
+            if (std::isfinite(x))
+                yyjson_mut_arr_add_real(d, pos, x);
+            else
+                yyjson_mut_arr_add_null(d, pos);
+        }
     };
     size_t matched = 0;
     for (auto& [name, objects] : before) {
@@ -169,6 +193,9 @@ ModelReport inspect_models(const std::vector<extract::SceneObject>& scene,
                         break;
                     }
             }
+            auto center = v_lerp(obj->packed.bbox_min, obj->packed.bbox_max, .5);
+            if (!std::isfinite(center.x) || !std::isfinite(center.y) || !std::isfinite(center.z))
+                issue(*obj, "invalid_bounds", true, 1);
             issue(*obj, "invalid_data", true, s.invalid);
             if (!s.area) issue(*obj, "degenerate_faces", true, s.degenerate);
             if (paired ? signature(s) != signature(r) : !common) {

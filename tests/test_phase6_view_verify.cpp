@@ -1,6 +1,8 @@
 #include <catch2/catch_test_macros.hpp>
 
+#include "btk/core/json_util.hpp"
 #include "btk/extract/scene.hpp"
+#include <limits>
 #include "btk/verify/camera_occlusion.hpp"
 #include "btk/verify/compare.hpp"
 #include "btk/verify/geometry.hpp"
@@ -383,6 +385,20 @@ TEST_CASE("Overlooks need an early, unblocked stock view of a lower entrance", "
     CHECK(report.to_json().find("Lower") != std::string::npos);
     auto roof = make_quad_object("Roof", {}, -50, 50, 7, -50, 50);
     CHECK(analyze_camera_occlusion_4way({floor, roof}, {sample}, opts).overlooks.empty());
+}
+
+TEST_CASE("Model findings retain legacy name bytes and identify invalid bounds", "[models]") {
+    auto obj = make_quad_object("A\xe4", {}, 0, 2, 0, 0, 2);
+    obj.packed.bbox_max.y = std::numeric_limits<double>::infinity();
+    auto report = btk::verify::inspect_models({obj});
+    CHECK(report.failures == 1);
+    const auto doc = btk::core::JsonDoc::parse(report.json);
+    auto finding = yyjson_arr_get_first(yyjson_obj_get(doc.root(), "findings"));
+    CHECK(btk::core::json_str(finding, "object_bytes_hex") == "41e4");
+    CHECK(btk::core::json_str(finding, "kind") == "invalid_bounds");
+    CHECK(yyjson_is_null(yyjson_arr_get(yyjson_obj_get(finding, "position"), 1)));
+    obj.name = "护栏";
+    CHECK(btk::verify::inspect_models({obj}).json.find(obj.name) != std::string::npos);
 }
 
 TEST_CASE("Model checks distinguish planar panels from new holes, missing pieces and lost UVs", "[models]") {
