@@ -5,6 +5,7 @@ add_library(btk_verify ${BTK_LIB_TYPE}
     src/geometry.cpp
     src/layer.cpp
     src/models.cpp
+    src/native_evidence.cpp
     src/penetration.cpp
     src/physics.cpp
     src/playback.cpp

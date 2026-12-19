@@ -1,4 +1,5 @@
 #include "cli_common.hpp"
+#include "btk/verify/native_evidence.hpp"
 #include "tas_records.hpp"
 
 #include "btk/autoplay/pool.hpp"
@@ -594,6 +595,13 @@ int cmd_readability(const std::vector<std::string>& raw) {
     if (args.has_flag("--json")) std::cout << report << "\n";
     else std::cout << "readability: " << state << " (use --json for cue and first-play evidence)\n";
     return state == "passed" ? 0 : 3;
+}
+
+int cmd_verify_stability(const std::vector<std::string>& raw) {
+    auto args = parse_args(raw, {"--json"});
+    auto report = btk::verify::verify_stability(args.require_positional(0, "captures"));
+    std::cout << (args.has_flag("--json") ? report.json : report.status) << "\n";
+    return report.status == "passed" ? 0 : report.status == "failed" ? 1 : 3;
 }
 
 int cmd_verify_rooms(const std::vector<std::string>& raw) {

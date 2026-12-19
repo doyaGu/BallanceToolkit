@@ -603,6 +603,14 @@ std::vector<CommandSpec> build_command_tree() {
                 {}, cmd_verify_physics,
             },
             CommandSpec{
+                "stability", CommandGroup::CheckVerify,
+                "Compare ten Ballanced + BML+ cold starts in numbered directories 1 through 10",
+                "btk verify stability <captures> [options]",
+                {opt_json()},
+                {"btk verify stability out/cold --json"},
+                {}, cmd_verify_stability,
+            },
+            CommandSpec{
                 "rooms", CommandGroup::CheckVerify,
                 "Probe reusable mechanisms with timed IVP placements and export surface layers",
                 "btk verify rooms <project_dir> <suite.json> -o <out_dir> [options]",
