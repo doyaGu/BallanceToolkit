@@ -272,7 +272,7 @@ public:
         std::function<void(SeekNode*)> merged;
         std::function<void()> end_round;
     };
-    SeekNode* seek(int tries = 20000, Observer* observer = nullptr);
+    SeekNode* seek(int tries = 20000, Observer* observer = nullptr, bool strict_budget = false);
     SeekNode* drive_first(int budget, int max_rounds = 36, SeekNode* start = nullptr);
     SeekNode* race(SeekNode* goal, int tries);
     SeekNode* shorten(SeekNode* goal, int passes = 3);

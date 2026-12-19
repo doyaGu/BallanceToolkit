@@ -176,6 +176,12 @@ Solution solve_bounded(Solver &solver, const SolverConfig &cfg, const SolveOptio
     }
     if (!requests.empty())
         throw std::invalid_argument("unknown room goal: " + requests.begin()->first);
+    const bool constrained = !limits.goals.empty();
+    for (const auto& g : limits.goals) {
+        if (g.sector < opts.first || g.sector > opts.last.value_or(int(markers.size())))
+            throw std::invalid_argument("constraint outside solve sectors");
+        plan.goals.push_back(g);
+    }
     for (const auto &marker : markers) {
         if (marker.sector < opts.first || (opts.last && marker.sector > *opts.last) ||
             (!finish && marker.kind == "finish"))
@@ -205,8 +211,27 @@ Solution solve_bounded(Solver &solver, const SolverConfig &cfg, const SolveOptio
     TerrainPlanner planner([&]() { return solver.scene(); });
     for (const auto &goal : plan.goals) {
         bind_goals(plan.goals, sim->state(), goal.sector);
-        auto result = search_goal(sim, goal, cfg.workers, limits.nodes - limits.used, limits.frames,
-                                  limits.step, &planner);
+        SearchGoalResult result;
+        int remaining = limits.nodes - limits.used;
+        // Stay in the same simulation. Beyond the last requested visit in a sector,
+        // use the sector navigator for detours that local steering cannot see.
+        if (constrained && remaining > 0 && (goal.kind == "checkpoint" || goal.kind == "finish") &&
+            !subgoal_satisfied(goal, sim->state(), 0)) {
+            for (int seed = 1; seed <= 4 && remaining > 0 && !result.win_sim; ++seed) {
+                auto seeker = solver.prepare_sector_seeker(goal.sector, sim, seed, seed % 2 == 1);
+                auto* node = seeker->seek(std::min(remaining, seed == 4 ? remaining : 2000), nullptr, true);
+                if (node && node->sim && node->state.frame <= limits.frames &&
+                    subgoal_satisfied(goal, node->state, 0)) {
+                    result.win_sim = node->sim->fork();
+                    result.win_commands = node_commands(node);
+                }
+                result.nodes_used += seeker->tries;
+                remaining -= seeker->tries;
+                seeker->close();
+            }
+        } else {
+            result = search_goal(sim, goal, cfg.workers, remaining, limits.frames, limits.step, &planner);
+        }
         limits.used += result.nodes_used;
         if (!result.win_sim || result.win_sim->state().frame > limits.frames || limits.used > limits.nodes) {
             limits.failed = goal.subgoal_id;
@@ -224,6 +249,7 @@ Solution solve_bounded(Solver &solver, const SolverConfig &cfg, const SolveOptio
             sim->close();
         sim = std::move(result.win_sim);
     }
+    limits.goals = std::move(plan.goals);
     sol.frame = sim->state().frame;
     sol.final_state = sim->state();
     sol.finished = sol.missed.empty() && sim->state().finished;

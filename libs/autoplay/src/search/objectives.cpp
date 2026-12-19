@@ -49,6 +49,9 @@ void SemanticSubgoal::validate() const {
     if (kind != "reach" && kind != "checkpoint" && kind != "finish" && kind != "push_box") {
         throw std::invalid_argument("unknown semantic goal kind: " + kind);
     }
+    if (!std::isfinite(radius) || radius <= 0 ||
+        (height_tolerance && (!std::isfinite(*height_tolerance) || *height_tolerance < 0)))
+        throw std::invalid_argument("invalid goal tolerance");
     if (!std::isfinite(target.x) || !std::isfinite(target.y) || !std::isfinite(target.z)) {
         throw std::invalid_argument("goal target must be three finite coordinates");
     }
@@ -127,10 +130,10 @@ bool subgoal_satisfied(
         const auto bpos = btk::runtime::box_position(state, *subgoal.box_name, subgoal.body_id);
         if (!bpos.has_value()) return false;
         return dist_xz(*bpos, subgoal.target) <= subgoal.radius &&
-               std::abs(bpos->y - subgoal.target.y) <= 3.0;
+               std::abs(bpos->y - subgoal.target.y) <= subgoal.height_tolerance.value_or(3.0);
     }
     return dist_xz(state.at, subgoal.target) <= subgoal.radius &&
-           std::abs(state.at.y - subgoal.target.y) <= 3.5;
+           std::abs(state.at.y - subgoal.target.y) <= subgoal.height_tolerance.value_or(3.5);
 }
 
 SubgoalBucket subgoal_state_bucket(
@@ -144,6 +147,14 @@ SubgoalBucket subgoal_state_bucket(
             bx = static_cast<int>(std::llround(bp->x / 1.5));
             bz = static_cast<int>(std::llround(bp->z / 1.5));
         }
+    }
+    // A constrained approach to a narrow port can require a running start.
+    // Preserve opposite velocities in the same cell for these player goals.
+    if (subgoal.height_tolerance && subgoal.kind == "reach") {
+        const double grid = std::clamp(subgoal.radius, .5, 1.5);
+        return {int(std::llround(state.at.x / grid)), int(std::llround(state.at.y)),
+                int(std::llround(state.at.z / grid)), int(std::llround(state.velocity.x * 8.)),
+                int(std::llround(state.velocity.z * 8.))};
     }
     return SubgoalBucket{
         static_cast<int>(std::llround(state.at.x / 1.5)),
@@ -447,6 +458,25 @@ SearchGoalResult search_goal(
                     if (d < subgoal_heuristic(subgoal, start_state) - 1.0) {
                         heap.push(HeapEntry{round4(d), seq++, child, *st, {steer_cmd}});
                     }
+                }
+            }
+            if (subgoal.height_tolerance && subgoal.kind == "reach" && rem_frames > 180) {
+                // Let a contact settle or preload a lateral push before approaching
+                // the next port. Spatial deduplication otherwise drops waiting states.
+                for (int mask : {0, 1, 2, 4, 8}) {
+                    if (nodes_used >= node_budget) break;
+                    std::vector<std::string> commands{
+                        "step 90 " + std::to_string(mask),
+                        "steer " + std::to_string(std::min(steer_frames, rem_frames - 90)) +
+                            " 0 " + fmt3(subgoal.target.x) + "," + fmt3(subgoal.target.z)};
+                    auto [child, st, d] = try_macro_seq(commands);
+                    if (!child || !st) continue;
+                    if (subgoal_satisfied(subgoal, *st, base_cp)) {
+                        cleanup(child);
+                        return SearchGoalResult{child, *st, commands, nodes_used, 0.0};
+                    }
+                    if (d < subgoal_heuristic(subgoal, start_state) - 1.0)
+                        heap.push(HeapEntry{round4(d), seq++, child, *st, commands});
                 }
             }
             if (terrain_planner && nodes_used < node_budget) {

@@ -32,6 +32,7 @@ struct SemanticSubgoal {
     std::optional<int> body_id;
     std::optional<int> checkpoint_sector;
     std::optional<int> event_count;
+    std::optional<double> height_tolerance = std::nullopt;
 
     void validate() const;
 };

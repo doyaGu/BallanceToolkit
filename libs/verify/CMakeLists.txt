@@ -1,5 +1,6 @@
 add_library(btk_verify ${BTK_LIB_TYPE}
     src/camera_occlusion.cpp
+    src/constraints.cpp
     src/compare.cpp
     src/compare_scripts.cpp
     src/geometry.cpp

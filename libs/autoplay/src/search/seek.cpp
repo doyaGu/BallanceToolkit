@@ -388,7 +388,7 @@ SeekNode* Seeker::seek_pipelined(int budget) {
     return nullptr;
 }
 
-SeekNode* Seeker::seek(int budget, Observer* observer) {
+SeekNode* Seeker::seek(int budget, Observer* observer, bool strict_budget) {
     auto ppool = root_sim_->pool();
     // Regular guidance already explores direct steering in the frontier.
     // Reserve the extra greedy probes for terrain guidance or explicit pipelining.
@@ -396,7 +396,7 @@ SeekNode* Seeker::seek(int budget, Observer* observer) {
         !objective_.has_value() && !racing_ && budget - tries >= 32 && ppool) {
         if (SeekNode* drove = drive_first(budget)) return drove;
     }
-    if (!observer && pipeline_ && ppool && ppool->workers() > 1) {
+    if (!strict_budget && !observer && pipeline_ && ppool && ppool->workers() > 1) {
         return seek_pipelined(budget);
     }
     int next_log = tries + 1000;
@@ -437,6 +437,8 @@ SeekNode* Seeker::seek(int budget, Observer* observer) {
                 }
                 std::vector<OptionRec> valid;
                 for (auto& o : opts) if (!o.commands.empty()) valid.push_back(std::move(o));
+                if (strict_budget && static_cast<int>(valid.size()) > budget - tries)
+                    valid.resize(static_cast<size_t>(budget - tries));
                 if (valid.empty()) continue;
 
                 if (!observer && ppool && ppool->workers() > 1) {

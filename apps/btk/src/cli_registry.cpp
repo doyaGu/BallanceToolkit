@@ -936,6 +936,7 @@ std::vector<CommandSpec> build_command_tree() {
                     val("--seeds", "N", "Number of search seeds", "", "1"),
                     val("--again", "N", "Retry attempts per sector", "", "1"),
                     val("--sector-beam", "N", "Cross-sector beam width", "", "1"),
+                    val("--constraints", "FILE", "Ordered branch, port, XYZ, ball and body goals with independent replay"),
                     val("--budget", "N", "Bounded-search node budget"),
                     val("--max-frames", "N", "Bounded-search max frames"),
                     val("--step-frames", "N", "Bounded-search step granularity"),

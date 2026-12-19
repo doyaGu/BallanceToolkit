@@ -2,6 +2,7 @@
 #include "btk/core/project.hpp"
 #include "btk/verify/traces.hpp"
 #include "bounded.hpp"
+#include "btk/verify/constraints.hpp"
 #include "cli_common.hpp"
 
 #include "btk/autoplay/level_analysis.hpp"
@@ -201,6 +202,7 @@ int cmd_solve(const std::vector<std::string>& raw) {
             auto p = std::filesystem::weakly_canonical(std::filesystem::absolute(*path));
             auto rel = p.lexically_relative(std::filesystem::weakly_canonical(*game));
             if ((!rel.empty() && *rel.begin() != "..") || p == std::filesystem::weakly_canonical(level.path) ||
+                (args.has_value("--constraints") && p == std::filesystem::weakly_canonical(args.require_value("--constraints"))) ||
                 !outputs.insert(p).second) throw std::invalid_argument("output overlaps the game, source or another output");
         }
     }
@@ -228,17 +230,24 @@ int cmd_solve(const std::vector<std::string>& raw) {
     btk::autoplay::select_backend(cfg.nmo, args.get_or("--backend", "auto"), cfg.workers);
     if (cfg.nmo.fork_control && args.has_flag("--benchmark"))
         throw std::invalid_argument("--benchmark requires checkpoint pool support");
+    if (args.has_flag("--benchmark") && args.has_value("--constraints"))
+        throw std::invalid_argument("benchmark does not run constraints");
     if (args.has_flag("--benchmark")) return benchmark_solver(args, cfg, opts.first);
     if (args.has_value("--bench-workers")) throw std::invalid_argument("--bench-workers requires --benchmark");
-    const bool bounded = args.has_value("--budget") || args.has_value("--step-frames") ||
+    const auto constraints = args.get("--constraints");
+    if (constraints && (args.has_flag("--no-replay") || cfg.nmo.fork_control))
+        throw std::invalid_argument("constraints require pool and independent replay");
+    const bool bounded = constraints || args.has_value("--budget") || args.has_value("--step-frames") ||
                          args.has_value("--max-frames") || (!level.official_level && !args.has_value("--tries") &&
                          !args.has_value("--last") && !args.has_flag("--quick") && opts.seeds == 1 && cfg.sector_beam == 1);
-    BoundedOptions limits{args.get_int("--budget", 240), args.get_int("--max-frames", 3600),
+    BoundedOptions limits{args.get_int("--budget", constraints ? 2400 : 240), args.get_int("--max-frames", 3600),
                           args.get_int("--step-frames", 20)};
     if (bounded && (opts.tries != 20000 || opts.seeds != 1 || cfg.sector_beam != 1))
         throw std::invalid_argument("choose a per-sector trial budget or a global node/frame budget");
     const auto t0 = std::chrono::steady_clock::now();
     btk::autoplay::Solver solver(cfg);
+    if (constraints)
+        limits.goals = verify::read_constraints(*constraints, core::sha256_file(solver.level_path()), solver.scene());
     auto sol = bounded ? solve_bounded(solver, cfg, opts, limits, level.path) : solver.solve(opts);
     const auto t1 = std::chrono::steady_clock::now();
 
@@ -249,10 +258,17 @@ int cmd_solve(const std::vector<std::string>& raw) {
     double replay_ms = 0.0;
     if (!args.has_flag("--no-replay") && completed) {
         const auto r0 = std::chrono::steady_clock::now();
-        auto rep = solver.replay(sol, opts.first, nullptr, physics);
+        std::vector<runtime::State> states;
+        auto rep = solver.replay(sol, opts.first, constraints ? &states : nullptr, physics);
         const auto r1 = std::chrono::steady_clock::now();
         replay_ms = std::chrono::duration<double, std::milli>(r1 - r0).count();
         replay_ok = sol.matches_replay(rep) && rep.deaths == 0;
+        if (constraints) {
+            std::vector<size_t> ends;
+            size_t count = 0;
+            for (const auto& leg : sol.legs) ends.push_back(count += leg.commands.size());
+            if (!verify::check_legs(limits.goals, ends, states, limits.witnesses)) replay_ok = false;
+        }
         replay_deaths = rep.deaths;
         replay_frame = rep.frame;
     }
@@ -297,6 +313,17 @@ int cmd_solve(const std::vector<std::string>& raw) {
         yyjson_mut_obj_add_uint(doc.get(), root, "trace_rows", count);
         yyjson_mut_obj_add_strcpy(doc.get(), root, "trace_csv", csv.c_str());
     }
+    auto witnesses = [&](auto* d, auto* obj) {
+        auto* array = yyjson_mut_obj_add_arr(d, obj, "constraint_witnesses");
+        for (size_t i=0; i<limits.witnesses.size(); ++i) {
+            auto* row = yyjson_mut_arr_add_obj(d, array);
+            const auto& g = limits.goals[i];
+            yyjson_mut_obj_add_strcpy(d, row, "id", g.subgoal_id.c_str());
+            if (!g.label.empty()) yyjson_mut_obj_add_strcpy(d, row, "branch", g.label.c_str());
+            yyjson_mut_obj_add_int(d, row, "frame", limits.witnesses[i]);
+        }
+    };
+    if (constraints) witnesses(doc.get(), root);
     if (replay_ok && args.has_value("--route-out")) {
         auto path = args.require_value("--route-out");
         btk::core::JsonMutDoc route;
@@ -312,6 +339,7 @@ int cmd_solve(const std::vector<std::string>& raw) {
         if (!sol.legs.empty()) yyjson_mut_obj_add_strcpy(d, input, "ball", sol.legs.front().ball.c_str());
         auto* objective = yyjson_mut_obj_add_obj(d, obj, "objective");
         yyjson_mut_obj_add_bool(d, objective, "require_finish", !opts.last);
+        if (constraints) witnesses(d, objective);
         auto* replay = yyjson_mut_obj_add_obj(d, obj, "replay");
         yyjson_mut_obj_add_bool(d, replay, "replay_verified", true);
         yyjson_mut_obj_add_int(d, replay, "final_frame", replay_frame);
