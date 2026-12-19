@@ -324,6 +324,8 @@ int cmd_visual(const std::vector<std::string> &raw) {
 
 int cmd_client(const std::vector<std::string> &raw) {
     auto args = parse_args(raw, {"--original", "--direct", "--control", "--review", "--json"});
+    if (args.has_value("--playback"))
+        throw std::invalid_argument("only TAS arrow input is supported, use --replay MOVIE");
     auto replay = args.get("--replay");
     const int record = args.get_int("--record", 0);
     if (args.has_value("--record")) {
@@ -472,6 +474,18 @@ int cmd_client(const std::vector<std::string> &raw) {
                     manager.is_regular_file())
                     field(d, obj, "loader_sha256", sha256_file(manager.path()));
             }
+            if (auto sync = args.get("--sync")) {
+                auto meta = core::JsonDoc::parse_file(fs::path(*sync) / "playback.json");
+                auto mode = core::json_str(meta.root(), "playback");
+                if (mode != "keys" && mode != "record")
+                    throw std::invalid_argument("TAS sync requires native input evidence");
+                for (auto key : {"map_sha256", "base_sha256", "player_sha256", "loader_sha256"}) {
+                    auto value = core::json_str(meta.root(), key);
+                    auto current = yyjson_mut_get_str(yyjson_mut_obj_get(obj, key));
+                    if (!current || !value || *value != current)
+                        throw std::invalid_argument(std::string("TAS runtime mismatch in ") + key);
+                }
+            }
             field(d, obj, "probe_sha256", sha256_file(dir / "ModLoader/Mods/ToolkitProbe.mod.as"));
             yyjson_mut_obj_add_int(d.get(), obj, "level_number", 2);
         }
@@ -547,8 +561,9 @@ int cmd_client(const std::vector<std::string> &raw) {
                     yyjson_mut_obj_add_int(d.get(), obj, "checkpoints", evidence.checkpoints);
                     yyjson_mut_obj_add_bool(d.get(), obj, "native_finish", evidence.finish);
                     yyjson_mut_obj_add_bool(d.get(), obj, "fell", evidence.fell);
-                    yyjson_mut_obj_add_bool(d.get(), obj, "inputs_match", evidence.synced);
+                    if (!record) yyjson_mut_obj_add_bool(d.get(), obj, "inputs_match", evidence.synced);
                     bool range = evidence.last == tape->last && !evidence.fell &&
+                                 masks.size() == size_t(tape->last - tape->first + 1) &&
                                  evidence.observed == tape->last - tape->first + 1 && fs::is_regular_file(actual);
                     field(d, obj, "physics_replay", evidence.complete ? "passed" : range ? "partial" : "failed");
                     status = evidence.complete ? "passed" : range && (record || (evidence.synced && !tape->full)) ? "review" : "failed";
@@ -559,7 +574,11 @@ int cmd_client(const std::vector<std::string> &raw) {
                                                        fs::path(*capture) / "motion.csv", tape->first, until);
                     yyjson_mut_obj_add_int(d.get(), obj, "sync_until", until);
                     yyjson_mut_obj_add_int(d.get(), obj, "first_desync", drift);
-                    if (drift) status = "failed";
+                    if (drift) {
+                        yyjson_mut_obj_remove_key(obj, "physics_replay");
+                        field(d, obj, "physics_replay", "desynced");
+                        status = "failed";
+                    }
                 }
                 if (count != samples.frames.size() || status == "failed") status = "failed";
                 else if (auto ref = args.get("--baseline")) {

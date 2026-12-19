@@ -117,6 +117,12 @@ TEST_CASE("TAS replays only arrow ticks, checks native finish and detects prefix
     auto branch=prepare_playback(path,"level",11,{"11-11:8"});
     CHECK(branch.edited==11);
     CHECK(branch.tape.back()==8);
+    auto extended = prepare_playback(path, "level", 16, {"15-16:4"});
+    CHECK(extended.edited == 13);
+    CHECK(extended.tape.substr(9) == keys + std::string("\0\0\4\4", 4));
+    CHECK(prepare_playback(path, "level", 16, {"11-13:4"}).edited == 11);
+    CHECK_THROWS(prepare_playback(dir, "level", 16));
+    CHECK_THROWS(prepare_playback(path, "level", 2000001));
     CHECK_THROWS(prepare_playback(path,"level",11,{"11-12:8"}));
     CHECK_THROWS(prepare_playback(path,"level",11,{"11-11:16"}));
     CHECK_THROWS(prepare_playback(path,"level",11,{"10-11:1"}));

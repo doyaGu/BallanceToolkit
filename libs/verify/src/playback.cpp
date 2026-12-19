@@ -114,7 +114,11 @@ ClientPlayback prepare_playback(const std::filesystem::path& run, const std::str
         }
     }
     if (until) {
-        if (until < out.first || until > out.last) throw std::invalid_argument("stop frame outside movie");
+        if (until < out.first || until > 2000000 || (until > out.last && out.full))
+            throw std::invalid_argument("stop frame outside movie");
+        // Extending a native branch appends released keys. Require agreement
+        // through the entire old movie unless an earlier edit is requested.
+        if (until > out.last) out.edited = out.last + 1;
         if (until < out.last) out.full = false;
         out.last = until;
         keys.resize(out.last - out.first + 1);

@@ -55,7 +55,7 @@
             done = false;
         }
         if (phase != 5) {
-            if (!recording) Arrows(input,0);
+            Arrows(input,0);
             return;
         }
         if (sample == lastFrame || fell) {
