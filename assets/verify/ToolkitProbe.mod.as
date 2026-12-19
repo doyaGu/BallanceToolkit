@@ -41,6 +41,7 @@ class ToolkitProbe {
         ctx.Log().Error("missing " + script + " " + action);
     }
     void OnProcess(const BML::Context &in ctx) {
+        SaveFrame(ctx);
         if (phase == 1 && HasVisibility(ctx, "M_Main_But_1")) {
             phase = 2;
             Activate(ctx, "Menu_Main", "Start");
@@ -65,5 +66,60 @@ class ToolkitProbe {
             CKObject@ ball = levels.GetElementObject(0, 1);
             if (ball !is null) ctx.Log().Info("active-ball " + BML::CK::GetName(ball));
         }
+    }
+    int sample = 0;
+    int pending = 0;
+    private string MatrixRows(const VxMatrix &in m) {
+        string result = "";
+        for (int i = 0; i < 4; ++i)
+            for (int j = 0; j < 4; ++j) result += " " + m[i][j];
+        return result;
+    }
+    void OnRender(const BML::Context &in ctx, const BML::RenderEvent &in event) {
+        if (phase != 5) return;
+        ++sample;
+        if (!(false /* samples */)) return;
+        CKRenderContext@ rc;
+        CKContext@ engine;
+        BML::Engine::BorrowRenderContext(ctx, rc);
+        BML::Engine::BorrowContext(ctx, engine);
+        if (rc is null || engine is null) return;
+        CKDataArray@ levels = cast<CKDataArray>(engine.GetObjectByName("CurrentLevel"));
+        if (levels is null || levels.GetRowCount() < 1 || levels.GetColumnCount() < 2) return;
+        CK3dEntity@ ball = cast<CK3dEntity>(levels.GetElementObject(0, 1));
+        if (ball is null) return;
+        string tag = "visual " + sample + " ";
+        ctx.Log().Info(tag + "view" + MatrixRows(rc.GetViewTransformationMatrix()));
+        ctx.Log().Info(tag + "projection" + MatrixRows(rc.GetProjectionTransformationMatrix()));
+        ctx.Log().Info(tag + "ball " + BML::CK::GetName(ball) + MatrixRows(ball.GetWorldMatrix()));
+        // watched objects
+        pending = sample;
+    }
+    private void Observe(const BML::Context &in ctx, CKContext@ engine, const string &in tag,
+                         const string &in name, int index) {
+        CK3dEntity@ entity;
+        CKObject@ obj = engine.GetObjectByName(name);
+        while (obj !is null) {
+            CK3dEntity@ candidate = cast<CK3dEntity>(obj);
+            if (candidate !is null) {
+                if (entity !is null) return;
+                @entity = candidate;
+            }
+            @obj = engine.GetObjectByName(name, obj);
+        }
+        if (entity !is null) ctx.Log().Info(tag + "body " + index + MatrixRows(entity.GetWorldMatrix()));
+    }
+    // SDL GPU permits backbuffer readback only after the scene has closed.
+    private void SaveFrame(const BML::Context &in ctx) {
+        if (pending == 0) return;
+        pending = 0;
+        CKRenderContext@ rc;
+        BML::Engine::BorrowRenderContext(ctx, rc);
+        if (rc is null) return;
+        string tag = "visual " + sample + " ";
+        VxRect rect;
+        rect.SetCorners(0, 0, rc.GetWidth(), rc.GetHeight());
+        int result = rc.DumpToFile("frame-" + sample + ".bmp", rect, VXBUFFER_BACKBUFFER);
+        ctx.Log().Info(tag + "capture " + result + " " + rc.GetWidth() + " " + rc.GetHeight());
     }
 }

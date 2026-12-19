@@ -650,6 +650,9 @@ std::vector<CommandSpec> build_command_tree() {
                 "Run a real game client (Ballanced or Wine) smoke check on a level",
                 "btk verify client <level|1..13> [options]",
                 {
+                    val("--capture", "DIR", "Save native frames and poses to an empty directory"),
+                    val("--frames", "LIST", "Render frames after control activation", "", "30,90,180"),
+                    val("--watch", "NAME", "Observe a uniquely named 3D object (repeatable)"),
                     val("--ballanced", "DIR", "Native Ballanced runtime directory"),
                     val("--wine", "PATH", "Wine executable for retail Windows Player.exe"),
                     val("--seconds", "N", "Smoke run duration in seconds"),

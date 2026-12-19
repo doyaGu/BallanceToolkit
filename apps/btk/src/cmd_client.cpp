@@ -3,6 +3,7 @@
 #include "btk/core/project.hpp"
 #include "btk/runtime/harness.hpp"
 #include "btk/verify/suites.hpp"
+#include "btk/view/client.hpp"
 #include "cli_common.hpp"
 
 #include <algorithm>
@@ -110,7 +111,7 @@ void configure_native(const fs::path &bin, const fs::path &out) {
 }
 
 fs::path stage_native(const fs::path &root, const fs::path &runtime, const fs::path &game,
-                      const fs::path &level) {
+                      const fs::path &level, const std::string &probe) {
     for (auto tree : {"3D Entities", "Sounds", "Sounds_low", "Text", "Textures"})
         stage_tree(game, root, tree);
     for (auto tree : {"BuildingBlocks", "Managers", "Plugins", "RenderEngines", "ModLoader/Fonts", "Bin/data"})
@@ -148,8 +149,7 @@ fs::path stage_native(const fs::path &root, const fs::path &runtime, const fs::p
     fs::create_directories(loader / "Configs");
     fs::create_directories(loader / "Mods");
     write_text_file(loader / "Configs/BML.cfg", "CustomMap {\n\tI LevelNumber 2\n}\n");
-    write_text_file(loader / "Mods/ToolkitProbe.mod.as",
-                    btk::core::load_asset_text("verify/ToolkitProbe.mod.as").value());
+    write_text_file(loader / "Mods/ToolkitProbe.mod.as", probe);
     copy_input(level, loader / "Maps/Toolkit.nmo");
     copy_input(game / "base.cmo", root / "base.cmo");
 #ifdef _WIN32
@@ -316,6 +316,25 @@ int cmd_client(const std::vector<std::string> &raw) {
     if (!native && !wine) throw std::invalid_argument("Set --ballanced or --wine");
 #endif
     if (native && args.has_flag("--direct")) throw std::invalid_argument("--direct is for Windows Player only");
+    const auto capture = args.get("--capture");
+    if (!capture && (args.has_value("--frames") || args.has_value("--watch")))
+        throw std::invalid_argument("--frames and --watch require --capture");
+    std::string probe;
+    if (native) probe = core::load_asset_text("verify/ToolkitProbe.mod.as").value();
+    view::ClientSamples samples;
+    if (capture) {
+        if (!native || args.has_flag("--control") || args.has_flag("--review"))
+            throw std::invalid_argument("--capture needs a single native Ballanced runtime");
+        if (fs::exists(*capture) && (!fs::is_directory(*capture) || !fs::is_empty(*capture)))
+            throw std::invalid_argument("Capture directory must be empty");
+        samples = view::client_samples(args.get("--frames").value_or("30,90,180"), args.get_all("--watch"));
+        std::string selected, watched;
+        for (int frame : samples.frames) selected += " || sample == " + std::to_string(frame);
+        probe.replace(probe.find("/* samples */"), 13, selected);
+        for (size_t i = 0; i < samples.bodies.size(); ++i)
+            watched += "Observe(ctx, engine, tag, \"" + samples.bodies[i] + "\", " + std::to_string(i) + ");\n";
+        probe.replace(probe.find("// watched objects"), 18, watched);
+    }
     const auto level = resolve_level(args.require_positional(0, "level"), game).path;
     auto nmo = resolve_nmo(args);
     auto run = [&](const fs::path &path, Val *obj) -> std::string {
@@ -330,7 +349,7 @@ int cmd_client(const std::vector<std::string> &raw) {
         TemporaryGame temp;
         auto &dir = temp.root;
         auto binary =
-            native ? stage_native(dir, *native, *game, path) : stage_windows(dir, *game, path, args, nmo);
+            native ? stage_native(dir, *native, *game, path, probe) : stage_windows(dir, *game, path, args, nmo);
         if (!fs::is_regular_file(dir / "3D Entities/Gameplay.nmo"))
             throw std::runtime_error("Missing Gameplay.nmo");
         if (fs::is_regular_file(*game / "Database.tdb")) copy_input(*game / "Database.tdb", dir / "Database.tdb");
@@ -393,9 +412,16 @@ int cmd_client(const std::vector<std::string> &raw) {
         log(dir / "Bin/client.log");
         std::string status;
         if (native) {
-            auto c = btk::verify::classify_ballanced_log(log(dir / "ModLoader/ModLoader.log"), code.value_or(0));
+            auto events = log(dir / "ModLoader/ModLoader.log");
+            auto c = btk::verify::classify_ballanced_log(events, code.value_or(0));
             classification(d, obj, c);
             status = c.status;
+            if (capture && status == "review" && !code) {
+                auto count = view::save_client_samples(samples, events, dir, *capture, digest);
+                yyjson_mut_obj_add_uint(d.get(), obj, "captured_frames", count);
+                field(d, obj, "capture", *capture);
+                if (count != samples.frames.size()) status = "failed";
+            }
         } else {
             auto *errors = yyjson_mut_obj_add_arr(d.get(), obj, "engine_errors");
             for (const auto &f : fs::recursive_directory_iterator(dir)) {
