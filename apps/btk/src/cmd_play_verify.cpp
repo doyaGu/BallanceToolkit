@@ -642,9 +642,18 @@ int cmd_compare(const std::vector<std::string>& raw) {
     auto snap_a = btk::verify::snapshot_scene(scene_a, a.path.string());
     auto snap_b = btk::verify::snapshot_scene(scene_b, b.path.string());
     auto rep = btk::verify::compare_snapshots(snap_a, snap_b, tol);
+    btk::verify::compare_script_files(rep, nmo, a.path, b.path);
+    if (!args.has_flag("--json")) {
+        std::cout << "Unchecked: runtime";
+        if (!rep.arrays_unchecked.empty()) std::cout << ", data arrays (" << rep.arrays_unchecked << ")";
+        if (!rep.scripts_unchecked.empty()) std::cout << ", scripts (" << rep.scripts_unchecked << ")";
+        std::cout << "\n";
+    }
 
     if (args.has_flag("--json")) {
         std::cout << rep.to_json(true) << "\n";
+    } else if (!rep.identical && rep.objects_identical && rep.semantic_changes.empty()) {
+        std::cout << "compare: INCOMPLETE\n";
     } else if (rep.identical) {
         std::cout << "compare: MATCH (" << a.path.filename().string()
                   << " == " << b.path.filename().string() << ")\n";
@@ -652,6 +661,9 @@ int cmd_compare(const std::vector<std::string>& raw) {
         std::cout << "compare: DIFF (only_in_a=" << rep.only_in_a.size()
                   << ", only_in_b=" << rep.only_in_b.size()
                   << ", modified=" << rep.modified.size() << ")\n";
+        for (const auto& c : rep.semantic_changes)
+            std::cout << "  " << c.scope << " " << c.name << " " << c.field
+                      << " " << c.before << " -> " << c.after << "\n";
         for (const auto& m : rep.modified) {
             std::cout << "  modified " << m.name
                       << " (pos_diff=" << m.position_diff

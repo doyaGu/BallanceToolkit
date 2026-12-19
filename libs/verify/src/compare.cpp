@@ -130,6 +130,20 @@ CompareReport compare_snapshots(
         if (!a.objects.contains(name)) rep.only_in_b.push_back(name);
     }
     rep.identical = rep.only_in_a.empty() && rep.only_in_b.empty() && rep.modified.empty();
+    rep.objects_identical = rep.identical;
+    auto physics = [](const SceneSnapshot& scene) {
+        std::map<std::string, std::string> groups;
+        for (const auto& [name, obj] : scene.objects)
+            for (const auto& g : obj.groups)
+                if (g.starts_with("Phys_") || g == "Shadow")
+                    groups[name] += g + " ";
+        return groups;
+    };
+    auto left = physics(a), right = physics(b);
+    for (const auto& [name, groups] : right) left.try_emplace(name);
+    for (const auto& [name, groups] : left)
+        if (groups != right[name])
+            rep.semantic_changes.push_back({"physics_groups", name, "membership", groups, right[name]});
     return rep;
 }
 
@@ -140,10 +154,12 @@ CompareReport compare_nmo_files(
     double pos_tol) {
     const auto sa = btk::extract::load_scene(path_a, nmo, true);
     const auto sb = btk::extract::load_scene(path_b, nmo, true);
-    return compare_snapshots(
+    auto rep = compare_snapshots(
         snapshot_scene(sa, path_a.string()),
         snapshot_scene(sb, path_b.string()),
         pos_tol);
+    compare_script_files(rep, nmo, path_a, path_b);
+    return rep;
 }
 
 std::string CompareReport::to_json(bool pretty) const {
@@ -152,6 +168,33 @@ std::string CompareReport::to_json(bool pretty) const {
     yyjson_mut_doc_set_root(doc.get(), root);
     yyjson_mut_obj_add_bool(doc.get(), root, "identical", identical);
 
+    auto d = doc.get();
+    auto scope = yyjson_mut_obj_add_obj(d, root, "scope");
+    auto state = [&](const char* key, bool checked, bool same) {
+        yyjson_mut_obj_add_str(d, scope, key, !checked ? "unchecked" : same ? "same" : "changed");
+    };
+    state("objects", true, objects_identical);
+    bool scripts_same = true, physics_same = true, arrays_same = true;
+    auto changes = yyjson_mut_obj_add_arr(d, root, "semantic_changes");
+    for (const auto& c : semantic_changes) {
+        if (c.scope == "data_arrays") arrays_same = false;
+        if (c.scope == "scripts") scripts_same = false;
+        if (c.scope == "physics_groups") physics_same = false;
+        auto v = yyjson_mut_arr_add_obj(d, changes);
+        yyjson_mut_obj_add_strcpy(d, v, "scope", c.scope.c_str());
+        yyjson_mut_obj_add_strcpy(d, v, "name", c.name.c_str());
+        yyjson_mut_obj_add_strcpy(d, v, "field", c.field.c_str());
+        yyjson_mut_obj_add_strcpy(d, v, "before", c.before.c_str());
+        yyjson_mut_obj_add_strcpy(d, v, "after", c.after.c_str());
+    }
+    state("physics_groups", true, physics_same);
+    state("scripts", scripts_unchecked.empty(), scripts_same);
+    state("data_arrays", arrays_unchecked.empty(), arrays_same);
+    if (!arrays_unchecked.empty())
+        yyjson_mut_obj_add_strcpy(d, root, "arrays_unchecked", arrays_unchecked.c_str());
+    state("runtime", false, false);
+    if (!scripts_unchecked.empty())
+        yyjson_mut_obj_add_strcpy(d, root, "scripts_unchecked", scripts_unchecked.c_str());
     yyjson_mut_val* oa = yyjson_mut_arr(doc.get());
     for (const auto& s : only_in_a) yyjson_mut_arr_add_strcpy(doc.get(), oa, s.c_str());
     yyjson_mut_obj_add_val(doc.get(), root, "only_in_a", oa);
@@ -182,6 +225,9 @@ std::vector<HumanChange> describe_changes(
     std::vector<HumanChange> out;
     std::set<std::string> paired_a, paired_b;
 
+    for (auto& c : rep.semantic_changes)
+        if (c.scope != "physics_groups")
+            out.push_back({c.scope, c.name, c.field + " " + c.before + " -> " + c.after});
     // Pair uniquely matched removed + added objects with identical groups and position <= 1e-3u as renames
     for (const auto& old_nm : rep.only_in_a) {
         auto ait = a.objects.find(old_nm);

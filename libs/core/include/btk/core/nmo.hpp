@@ -37,6 +37,9 @@ public:
     /// Runs `nmo -f json <args...>` and returns the parsed JSON root document.
     JsonDoc run_json(const std::vector<std::string>& args) const;
 
+    JsonDoc script_view(const std::filesystem::path& path) const;
+    JsonDoc script_graph(const std::filesystem::path& path, int64_t id) const;
+
     std::vector<NmoObjectSummary> object_list(const std::filesystem::path& path) const;
     std::vector<JsonDoc> objects(const std::filesystem::path& path, std::string_view class_name) const;
     std::map<std::string, std::vector<NmoObjectSummary>> groups(const std::filesystem::path& path) const;

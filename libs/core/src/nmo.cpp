@@ -101,6 +101,14 @@ JsonDoc Nmo::run_json(const std::vector<std::string>& args) const {
     return JsonDoc::parse(run(full));
 }
 
+JsonDoc Nmo::script_view(const std::filesystem::path& path) const {
+    return run_json({"script", "view", "--all", path.string()});
+}
+
+JsonDoc Nmo::script_graph(const std::filesystem::path& path, int64_t id) const {
+    return run_json({"script", "graph", "--id", std::to_string(id), path.string()});
+}
+
 std::vector<NmoObjectSummary> Nmo::object_list(const std::filesystem::path& path) const {
     if (auto bridge = native_bridge()) {
         try {

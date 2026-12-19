@@ -475,3 +475,44 @@ TEST_CASE("Recorded mechanism sweeps cover between-tick translation, rotation an
     CHECK(run(-4, 4).status == "unavailable");
     std::filesystem::remove_all(dir);
 }
+
+TEST_CASE("Script comparison follows owner slots and decoded binding values", "[compare][scripts]") {
+    using namespace btk::verify;
+    auto fixture = [](int offset, int delay, std::string target) {
+        auto parse = [&](std::string s) {
+            for (auto& c : s) if (c >= 'A' && c <= 'D') c = char('1' + (c - 'A') + offset);
+            return btk::core::JsonDoc::parse(s);
+        };
+        auto graph = parse(R"({
+            "root_behavior_id":A,"reference_validation":{"broken_count":0},"nodes":[
+            {"object_id":A,"name":"gate","kind":"behavior","owner_behavior_id":0,"owner_slot_index":-1,"owner_slot_kind":0},
+            {"object_id":B,"kind":"behavior","owner_behavior_id":A,"owner_slot_index":0,"owner_slot_kind":7},
+            {"object_id":C,"kind":"link","owner_behavior_id":A,"owner_slot_index":0,"owner_slot_kind":8}],
+            "control_edges":[{"link_id":C,"source":{"object_id":A},"target":{"object_id":B},
+                "initial_activation_delay":75,"activation_delay":)" + std::to_string(delay) + R"(}],"data_edges":[]})");
+        auto view = parse(R"json({"graphs":[{"id":A,"inputs":[],"nodes":[{"id":B,"prototype":"physicalize",
+            "uses":[],"inputs":[{"name":"(target)","type":"entity","source":"gate#A.target (local = #D ()json"
+            + target + R"json())"}]}]}]})json");
+        return ScriptSnapshot{{"gate", script_fields(graph.root(), view.root())}};
+    };
+    auto a = fixture(0, 75, "lift");
+    CompareReport report;
+    compare_scripts(report, a, fixture(4, 75, "lift"));
+    CHECK(report.identical);
+    compare_scripts(report, a, fixture(0, 76, "wheel"));
+    CHECK_FALSE(report.identical);
+    REQUIRE(report.semantic_changes.size() == 2);
+    CHECK(report.to_json().find("activation_delay") != std::string::npos);
+    CHECK(report.to_json().find("wheel") != std::string::npos);
+    CompareReport removed;
+    compare_scripts(removed, a, {});
+    REQUIRE(removed.semantic_changes.size() == 1);
+    CHECK(removed.semantic_changes.front().field == "script");
+    auto panel = make_quad_object("deck", {"Phys_Floors"}, 0, 2, 0, 0, 2);
+    auto before = snapshot_scene({panel});
+    panel.groups.clear();
+    auto diff = compare_snapshots(before, snapshot_scene({panel}));
+    REQUIRE(diff.semantic_changes.size() == 1);
+    CHECK(diff.semantic_changes.front().scope == "physics_groups");
+    CHECK_FALSE(diff.scripts_unchecked.empty());
+}

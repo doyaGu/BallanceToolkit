@@ -36,7 +36,21 @@ struct ObjectDiff {
     bool surface_changed = false;
 };
 
+using ScriptFields = std::map<std::string, std::string>;
+using ScriptSnapshot = std::map<std::string, ScriptFields>;
+
+// Normalize one script graph and its decoded input/message views by owner and slot.
+ScriptFields script_fields(yyjson_val* graph, yyjson_val* views);
+
+struct SemanticChange {
+    std::string scope, name, field, before, after;
+};
+
 struct CompareReport {
+    std::vector<SemanticChange> semantic_changes;
+    std::string scripts_unchecked = "no packed script data";
+    std::string arrays_unchecked = "no packed array data";
+    bool objects_identical = true;
     bool identical = true;
     std::vector<std::string> only_in_a;
     std::vector<std::string> only_in_b;
@@ -53,6 +67,10 @@ CompareReport compare_snapshots(
     const SceneSnapshot& a,
     const SceneSnapshot& b,
     double pos_tol = 1e-4);
+
+void compare_scripts(CompareReport& report, const ScriptSnapshot& a, const ScriptSnapshot& b);
+void compare_script_files(CompareReport& report, const btk::core::Nmo& nmo,
+                          const std::filesystem::path& a, const std::filesystem::path& b);
 
 CompareReport compare_nmo_files(
     const btk::core::Nmo& nmo,
