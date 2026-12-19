@@ -180,8 +180,20 @@ struct Model {
         }
     }
     void native(V def, const std::string& id, const core::BridgeProgram& p) {
+        auto times = yyjson_mut_obj_get(root, "travel_ms");
+        if (!times) times = yyjson_mut_obj_add_obj(d, root, "travel_ms");
+        yyjson_mut_obj_add(times, yyjson_mut_strcpy(d, p.id.c_str()), yyjson_mut_real(d, p.duration_ms));
         using S = core::BridgeState;
         using T = core::BridgeTest;
+        auto decks = yyjson_mut_obj_get(root, "deck_ports");
+        if (!decks) decks = yyjson_mut_obj_add_obj(d, root, "deck_ports");
+        each(get(def, "runs"), [&](V run) {
+            if (id + "_" + name(run, "id") != p.deck) return;
+            auto ends = yyjson_mut_obj(d);
+            yyjson_mut_obj_add(decks, yyjson_mut_strcpy(d, p.id.c_str()), ends);
+            for (auto k : {"from", "to"})
+                str(ends, k, id + "_" + name(run, k));
+        });
         auto key = id + ".key", load = id + ".loaded", away = id + ".away";
         for (auto f : {key, load, away})
             flags.insert(f);

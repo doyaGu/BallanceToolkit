@@ -80,3 +80,27 @@ TEST_CASE("Shortest trap is the first irreversible action, including a multi-ent
     CHECK(*bad.shortest_trap == std::vector<std::string>{"mistake"});
     CHECK(bad.finishes == 1);
 }
+
+TEST_CASE("Ordered witnesses preserve alternatives reaching the same physical state", "[journey]") {
+    auto doc = bridge_model("Stone");
+    auto graph = yyjson_obj_get(doc.root(), "progression");
+    route::ProgressionQuery q{{"A.Weight.home", "A.Key.loaded"}, {"A.Key.home", "A.Weight.home"}, {}};
+    auto proof = route::analyze_progression(graph, {}, 100, q);
+    REQUIRE(proof.shortest);
+    CHECK(*proof.shortest == std::vector<std::string>{"A_fork", "A.Weight.home", "A_fork.back",
+                                                      "A.Key.loaded", "A_fork", "A_out"});
+    q.disabled.insert("A.Weight.home");
+    CHECK_FALSE(route::analyze_progression(graph, {}, 100, q).shortest);
+    q.disabled.insert("typo");
+    CHECK_THROWS(route::analyze_progression(graph, {}, 100, q));
+}
+TEST_CASE("Disabling recall exposes a reachable trap even with an alternate finish", "[journey]") {
+    auto g = core::JsonDoc::parse(R"({"regions":{"a":1,"b":1,"c":1},"start":"a","finish":["c"],
+ "edges":[{"from":"a","to":"c","id":"exit"},{"from":"a","to":"b","id":"borrow"},{"from":"b","to":"a","id":"recall"}]})");
+    CHECK(route::analyze_progression(g.root()).status == "passed");
+    route::ProgressionQuery q;
+    q.disabled = {"recall"};
+    auto bad = route::analyze_progression(g.root(), {}, 100, q);
+    CHECK(bad.trapped_states == 1);
+    CHECK(bad.shortest_trap.value() == std::vector<std::string>{"borrow"});
+}

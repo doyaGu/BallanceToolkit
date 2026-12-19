@@ -123,7 +123,7 @@ std::string ProgressionReport::to_json(bool pretty) const {
 ProgressionReport analyze_progression(
     yyjson_val* spec_obj,
     std::optional<int> sectors,
-    int limit) {
+    int limit, const ProgressionQuery& query) {
     if (!spec_obj || !yyjson_is_obj(spec_obj)) {
         throw std::invalid_argument("progression accepts regions, start, finish, flags, initial and edges");
     }
@@ -276,11 +276,20 @@ ProgressionReport analyze_progression(
         }
     }
 
+    auto observed = query.observed;
+    observed.insert(query.order.begin(), query.order.end());
+    for (auto& id : observed)
+        if (!edge_name_set.contains(id)) throw std::invalid_argument("unknown observed action " + id);
+    for (auto& id : query.disabled)
+        if (!edge_name_set.contains(id)) throw std::invalid_argument("unknown disabled action " + id);
+
     struct State {
         int region = 0;
         FlagSet flags;
+        std::size_t matched = 0;
         bool operator<(const State& o) const noexcept {
             if (region != o.region) return region < o.region;
+            if (matched != o.matched) return matched < o.matched;
             return flags < o.flags;
         }
     };
@@ -308,13 +317,20 @@ ProgressionReport analyze_progression(
         q.pop_front();
         const int reg = nodes[static_cast<std::size_t>(nid)].region;
         if (is_finish[static_cast<std::size_t>(reg)]) {
-            goals.push_back(nid);
+            if (nodes[nid].matched == query.order.size()) goals.push_back(nid);
             continue;
         }
         const FlagSet cur_flags = nodes[static_cast<std::size_t>(nid)].flags;
         for (const auto& e : adj[static_cast<std::size_t>(reg)]) {
             if (!contains_all(cur_flags, e.need) || intersects_any(cur_flags, e.block)) continue;
-            State child{e.dst, apply_flags(cur_flags, e.remove, e.add)};
+            const auto& op = edge_names[e.name_idx];
+            if (query.disabled.contains(op)) continue;
+            auto matched = nodes[nid].matched;
+            if (matched < query.order.size() && observed.contains(op)) {
+                if (op != query.order[matched]) continue;
+                ++matched;
+            }
+            State child{e.dst, apply_flags(cur_flags, e.remove, e.add), matched};
             int cid = -1;
             auto it = state_to_id.find(child);
             if (it == state_to_id.end()) {

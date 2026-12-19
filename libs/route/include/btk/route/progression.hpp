@@ -3,6 +3,7 @@
 #include "btk/core/json_util.hpp"
 
 #include <optional>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -32,10 +33,16 @@ struct ProgressionReport {
     std::string to_json(bool pretty = true) const;
 };
 
+struct ProgressionQuery {
+    // Match a prefix of the selected operations, ignoring unobserved walking edges.
+    std::vector<std::string> order;
+    std::set<std::string> observed, disabled;
+};
+
 /// Checks an authored puzzle progression graph via exact state-space BFS & reverse reachability.
 ProgressionReport analyze_progression(
     yyjson_val* spec_obj,
     std::optional<int> sectors = std::nullopt,
-    int limit = 50000);
+    int limit = 50000, const ProgressionQuery& query = {});
 
 } // namespace btk::route

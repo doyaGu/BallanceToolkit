@@ -576,7 +576,11 @@ PhysicsReport run_room_trials(const fs::path& project, const fs::path& suite, co
     }
     need(!relays.empty(), "no room relays");
     auto tests = core::JsonDoc::parse_file(suite);
-    auto cases = yyjson_obj_get(tests.root(), "cases");
+    core::JsonDoc planned;
+    if (yyjson_obj_get(tests.root(), "solutions")) {
+        planned = plan_room_solutions(setup.root(), tests.root());
+    }
+    auto cases = yyjson_obj_get(planned.root() ? planned.root() : tests.root(), "cases");
     need(yyjson_arr_size(cases) > 0, "missing cases");
     auto root = fs::absolute(out);
     auto run =
@@ -592,6 +596,13 @@ PhysicsReport run_room_trials(const fs::path& project, const fs::path& suite, co
     auto surfaces = extract::inspect_surfaces(scene, checks);
     overlay(run / "layers.html", scene, targets);
     Report report;
+    if (planned.root()) {
+        core::JsonMutDoc copy;
+        yyjson_mut_doc_set_root(copy.get(), yyjson_val_mut_copy(copy.get(), planned.root()));
+        core::write_text_atomic(run / "plan.json", copy.dump(YYJSON_WRITE_PRETTY));
+        yyjson_mut_obj_add_val(report.d, report.root, "solutions",
+                               yyjson_val_mut_copy(report.d, yyjson_obj_get(planned.root(), "solutions")));
+    }
     report.str(report.root, "build_id", evidence.build_id);
     report.str(report.root, "level_sha256", core::sha256_file(level));
     report.str(report.root, "suite_sha256", core::sha256_file(suite));
