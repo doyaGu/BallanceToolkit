@@ -1,5 +1,6 @@
 #include <catch2/catch_test_macros.hpp>
 
+#include "btk/core/embedded_assets.hpp"
 #include "btk/core/json_util.hpp"
 #include "btk/core/process.hpp"
 #include "btk/plan/archetypes.hpp"
@@ -88,7 +89,7 @@ TEST_CASE("Phase 7 CLI version, grouped help, DX hints, meta, config, completion
     REQUIRE(assets.exit_code == 0);
     auto adoc = btk::core::JsonDoc::parse(assets.stdout_text);
     REQUIRE(yyjson_is_arr(adoc.root()));
-    REQUIRE(yyjson_arr_size(adoc.root()) == 22);
+    REQUIRE(yyjson_arr_size(adoc.root()) == btk::core::embedded_assets().size());
 
     auto cfg = run_cli({"config", "--json"});
     REQUIRE(cfg.exit_code == 0);

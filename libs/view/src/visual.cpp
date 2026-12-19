@@ -97,6 +97,32 @@ Screen project(const ClientFrame& f, core::Vec3d point, int w, int h) {
 core::Vec3d center(const core::Mat4d& m) { return {m[12], m[13], m[14]}; }
 } // namespace
 
+void write_tas_editor(const fs::path& capture, const fs::path& html, const std::string& movie) {
+    if (fs::exists(html) || html.extension() != ".html")
+        throw std::invalid_argument("TAS editor requires a new .html file");
+    const auto frames = load(capture);
+    auto doc = core::JsonDoc::parse(movie);
+    if (core::json_str(doc.root(), "map_sha256") != frames.digest ||
+        core::json_int(doc.root(), "first").value_or(-1) > frames.frames.begin()->first ||
+        core::json_int(doc.root(), "last").value_or(-1) < frames.frames.rbegin()->first)
+        throw std::invalid_argument("TAS movie and screenshots differ");
+    auto page = core::load_asset_text("web/tas.html").value();
+    for (const auto& [frame, hash] : frames.hashes) {
+        auto path = capture / ("frame-" + std::to_string(frame) + ".png");
+        if (core::sha256_file(path) != hash) throw std::invalid_argument("TAS screenshot digest mismatch");
+        page += "<template data-frame=\"" + std::to_string(frame) + "\">";
+        embed_png(page, path);
+        page += "</template>";
+    }
+    page += R"(<script id="movie" type="application/json">)";
+    for (char ch : movie) {
+        if (ch == '<') page += "\\u003c";
+        else page += ch;
+    }
+    page += "</script>";
+    core::write_text_atomic(html, page);
+}
+
 double changed_fraction(const Canvas& a, const Canvas& b, const Region& r) {
     if (a.width() != b.width() || a.height() != b.height() || r.x < 0 || r.y < 0 || r.w <= 0 || r.h <= 0 ||
         r.w > a.width() - r.x || r.h > a.height() - r.y)

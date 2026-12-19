@@ -1,0 +1,235 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>BallanceToolkit · TAS</title>
+<style>
+*{box-sizing:border-box}
+:root{--ink:#192e30;--teal:#06756c;--paper:#fffef9;--line:#d8dfd8;--hot:#c1471a}
+body{margin:0;background:#f0f2ec;color:var(--ink);font:14px/1.55 system-ui,sans-serif}
+main{max-width:1120px;margin:auto;padding:20px 3% 28px}
+header,nav,.bar,.row{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+header,.bar{justify-content:space-between}
+header{padding-bottom:17px}
+b,output,.stamp,small{font:600 12px ui-monospace,monospace;letter-spacing:.05em}
+strong{font-size:20px;letter-spacing:-.02em}
+b{background:var(--ink);color:white;padding:6px 9px;border-radius:5px}
+button,input{font:inherit;color:inherit}
+button,input[type=number]{border:1px solid #c9d3cc;background:var(--paper);border-radius:6px;padding:6px 12px}
+button{cursor:pointer}
+button:disabled{opacity:.4;cursor:default}
+button:hover:enabled{border-color:var(--teal);color:var(--teal)}
+#save{background:var(--teal);color:white;border-color:var(--teal);padding-inline:19px}
+article{display:grid;grid-template-columns:1.3fr 1fr;gap:24px;align-items:center}
+figure{background:var(--ink);margin:0;border-radius:10px;overflow:hidden;position:relative}
+#shot{display:block;width:100%;max-height:365px;object-fit:contain;aspect-ratio:4/3}
+figcaption{display:flex;justify-content:space-between;align-items:center;color:white;gap:8px;padding:8px 12px;background:#122425;font-size:12px}
+section,aside{padding:16px;background:var(--paper);border:1px solid var(--line);border-radius:10px}
+.stamp,small{color:var(--teal)}
+#frame{font:620 36px/1 ui-monospace,monospace;width:5.6em;padding:4px 0;border:none;background:transparent}
+#range{width:100%;accent-color:var(--teal);margin:15px 0}
+#samples{display:flex;flex-wrap:wrap;gap:5px;margin:9px 0 14px}
+#samples button{font:12px ui-monospace,monospace;padding:4px 7px}
+#samples .here{background:var(--ink);color:white}
+#status{border-left:3px solid var(--teal);padding:6px 10px;background:#eef6ed}
+#status.dirty{color:#94330b;border-color:var(--hot);background:#fff2df}
+section{margin-top:16px}
+#grid{display:grid;margin:9px 0;gap:2px;user-select:none;touch-action:none}
+#grid button{font:600 12px/1 ui-monospace,monospace;border-radius:3px;padding:0;min-width:0;height:30px;border:none;background:#edf0eb}
+#grid .tick{height:24px;font-size:10px;letter-spacing:-.04em;background:none}
+#grid .on{background:var(--teal);color:white}
+#grid .on:hover{color:white}
+#grid .changed{background:#ffe4cf;color:#913000}
+#grid .on.changed{background:var(--hot);color:white}
+#grid .now{box-shadow:inset 0 0 0 2px #d79f3b}
+#grid button:focus-visible{outline:2px solid var(--ink)}
+#grid label{font-size:17px;align-self:center;text-align:center}
+p{margin:9px 0 0;color:#526664;font-size:13px}
+#extend{padding:4px 9px}
+@media(max-width:760px){article{grid-template-columns:1fr;gap:10px}#shot{max-height:260px}section,aside{padding:10px}header{gap:12px}#frame{font-size:28px}}
+</style>
+<main>
+<header><div class="row"><b>BTK</b><strong>TAS 按键编辑器</strong></div>
+<nav><button id="undo">撤销</button><button id="redo">重做</button><button id="save">导出分支 ↓</button></nav></header>
+<article>
+<figure><img id="shot" alt="原始实机截图"><figcaption><span id="source"></span><span>Ballanced + BML+</span></figcaption></figure>
+<aside>
+<div class="bar"><small>LOGIC FRAME</small><output id="duration"></output></div>
+<div class="bar"><input id="frame" type="number" aria-label="跳到逻辑帧"><nav><button id="prev">−1</button><button id="next">+1</button></nav></div>
+<input id="range" type="range" aria-label="定位逻辑帧">
+<div class="bar"><span>原片截图</span><small id="digest"></small></div>
+<div id="samples"></div>
+<div id="status" role="status"></div>
+</aside>
+</article>
+<section>
+<div class="bar"><div class="row"><strong>按键轨道</strong><output id="keys"></output></div><button id="extend">片尾追加 60 帧</button></div>
+<div id="grid"></div>
+<p>拖过同一行可连续按下或松开。左右方向键逐帧移动，按住 Shift 每次移动 10 帧。用 W、S、A、D 切换四个方向，空格清空当前帧。首帧固定松键。</p>
+<p>绿色为原有按键，橙色为修改。截图始终来自原片。导出的 JSON 可用 <code>btk verify client</code> 的 <code>--replay</code> 选项实机复跑。</p>
+</section>
+</main>
+<script>
+addEventListener('DOMContentLoaded',()=>{
+  const $=id=>document.getElementById(id)
+  const movie=JSON.parse($('movie').textContent), start=movie.first
+  const original=new Uint8Array(movie.last+1)
+  for(const [a,b,m] of movie.inputs)original.fill(m,a,b+1)
+  const track=new Uint8Array(2000001)
+  track.set(original)
+  const samples=Array.from(document.querySelectorAll('template[data-frame]'),t=>({
+    f:Number(t.dataset.frame),src:t.content.querySelector('img').src
+  }))
+  const undo=[],redo=[], labels=['↑','↓','←','→'], grid=$('grid')
+  let last=movie.last, cursor=samples[0].f, shown=-1, drag=null, firstEdit=Infinity
+  $('range').min=$('frame').min=start
+  $('digest').textContent=movie.map_sha256.slice(0,12)
+  for(const sample of samples){
+    const btn=document.createElement('button')
+    btn.textContent=sample.f
+    btn.onclick=()=>move(sample.f)
+    sample.button=btn
+    $('samples').append(btn)
+  }
+  function move(to){
+    if(!Number.isInteger(to))to=cursor
+    cursor=Math.min(last,Math.max(start,to))
+    draw()
+  }
+  function apply(edit,forward){
+    const values=forward?edit.after:edit.before
+    track.set(values,edit.at)
+    last=forward?edit.end:edit.old
+    firstEdit=Infinity
+    for(let i=start;i<=last;i++){
+      if(track[i]!==original[i]){firstEdit=i;break}
+    }
+    move(edit.at)
+  }
+  function change(at,after,end=last){
+    const before=track.slice(at,at+after.length)
+    if(end===last && before.every((v,i)=>v===after[i]))return
+    const edit={at,before,after,end,old:last}
+    undo.push(edit)
+    if(undo.length>256)undo.shift()
+    redo.length=0
+    apply(edit,true)
+  }
+  function history(forward){
+    const from=forward?redo:undo, to=forward?undo:redo
+    if(!from.length)return
+    const item=from.pop()
+    to.push(item)
+    apply(item,forward)
+  }
+  $('undo').onclick=()=>history(false)
+  $('redo').onclick=()=>history(true)
+  $('extend').onclick=()=>change(last+1,new Uint8Array(60),last+60)
+  $('frame').onchange=e=>move(e.target.valueAsNumber)
+  $('range').oninput=e=>move(e.target.valueAsNumber)
+  $('prev').onclick=()=>move(cursor-1)
+  $('next').onclick=()=>move(cursor+1)
+  function draw(){
+    $('range').max=$('frame').max=last
+    $('range').value=$('frame').value=cursor
+    $('duration').textContent=start+' – '+last+'  /  16.667 ms'
+    $('prev').disabled=cursor===start
+    $('next').disabled=cursor===last
+    $('undo').disabled=!undo.length
+    $('redo').disabled=!redo.length
+    $('extend').disabled=last>1999940
+    $('keys').textContent=labels.filter((_,k)=>track[cursor]&(1<<k)).join(' ')||'松键'
+    let shot=samples[0]
+    for(const s of samples)if(Math.abs(cursor-s.f)<Math.abs(cursor-shot.f))shot=s
+    for(const s of samples)s.button.classList.toggle('here',s===shot)
+    if(shown!==shot.f){$('shot').src=shot.src; shown=shot.f}
+    $('source').textContent='原片截图  #'+shown+(shown===cursor?'':'  ·  相邻采样')
+    $('status').classList.toggle('dirty',firstEdit!==Infinity)
+    $('status').textContent=firstEdit===Infinity?'原片输入未修改':'从第 '+firstEdit+' 帧起需要实机复跑'
+    const n=Math.min(last-start+1,Math.max(5,Math.min(33,Math.floor((grid.clientWidth-32)/28))))
+    const left=Math.max(start,Math.min(last-n+1,cursor-Math.floor(n/2)))
+    grid.style.gridTemplateColumns='26px repeat('+n+',minmax(0,1fr))'
+    grid.replaceChildren()
+    for(let k=-1;k<4;k++){
+      const label=document.createElement('label')
+      label.textContent=labels[k]||'#'
+      grid.append(label)
+      for(let f=left;f<left+n;f++){
+        const cell=document.createElement('button'),bit=1<<k
+        cell.dataset.f=f
+        cell.dataset.k=k
+        cell.classList.toggle('now',f===cursor)
+        if(k<0){
+          cell.classList.add('tick')
+          cell.textContent=f%5===0||f===cursor?f%1000:'·'
+          cell.onclick=()=>move(f)
+        }else{
+          const on=Boolean(track[f]&bit)
+          cell.disabled=f===start
+          cell.classList.toggle('on',on)
+          cell.classList.toggle('changed',Boolean((track[f]^(original[f]||0))&bit))
+          cell.textContent=on?labels[k]:''
+          cell.setAttribute('aria-pressed',on)
+          cell.onclick=e=>{if(e.detail===0)change(f,[track[f]^bit])}
+        }
+        cell.title='第 '+f+' 帧 '+(labels[k]||'')
+        grid.append(cell)
+      }
+    }
+  }
+  grid.onpointerdown=e=>{
+    const t=e.target, f=Number(t.dataset.f), k=Number(t.dataset.k)
+    if(!(k>=0)||f===start||e.button!==0)return
+    e.preventDefault()
+    grid.setPointerCapture(e.pointerId)
+    drag={f,k,to:f,on:!(track[f]&(1<<k))}
+    grid.onpointermove(e)
+  }
+  grid.onpointermove=e=>{
+    if(!drag)return
+    const t=document.elementFromPoint(e.clientX,e.clientY)
+    if(!t||!(Number(t.dataset.f)>start))return
+    drag.to=Number(t.dataset.f)
+    for(const c of grid.children){
+      if(Number(c.dataset.k)!==drag.k)continue
+      const f=Number(c.dataset.f)
+      const inRange=(f-drag.f)*(f-drag.to)<=0
+      c.style.outline=inRange?'2px solid #e99860':''
+    }
+  }
+  grid.onpointercancel=()=>{drag=null;draw()}
+  grid.onpointerup=()=>{
+    if(!drag)return
+    const {f,k,to,on}=drag
+    drag=null
+    const a=Math.min(f,to), b=Math.max(f,to), bit=1<<k
+    change(a,track.slice(a,b+1).map(m=>on?m|bit:m&~bit))
+  }
+  document.addEventListener('keydown',e=>{
+    if(e.target.tagName==='INPUT'&&e.target.type==='number')return
+    const key=e.key.toLowerCase(), k=['w','s','a','d'].indexOf(key)
+    if(e.metaKey||e.ctrlKey){
+      if(key!=='z')return
+      history(e.shiftKey)
+    }else if(key==='arrowleft'||key==='arrowright')move(cursor+(key==='arrowleft'?-1:1)*(e.shiftKey?10:1))
+    else if((k>=0||key===' ')&&cursor>start)change(cursor,[k<0?0:track[cursor]^(1<<k)])
+    else return
+    e.preventDefault()
+  })
+  $('save').onclick=()=>{
+    const inputs=[]
+    for(let i=start,j;i<=last;i=j){
+      for(j=i+1;j<=last&&track[i]===track[j];j++){}
+      if(track[i])inputs.push([i,j-1,track[i]])
+    }
+    const file=new Blob([JSON.stringify({...movie,last,inputs},null,2)],{type:'application/json'})
+    const a=document.createElement('a')
+    a.href=URL.createObjectURL(file)
+    a.download='tas-'+movie.map_sha256.slice(0,8)+'-'+last+'.json'
+    a.click()
+    setTimeout(()=>URL.revokeObjectURL(a.href),1000)
+  }
+  addEventListener('resize',draw)
+  draw()
+})
+</script>

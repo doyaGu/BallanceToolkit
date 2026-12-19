@@ -69,7 +69,14 @@ TEST_CASE("Capture comparison fails a missing player patch and rejects stale pix
     CHECK(html.find("data:image/png;base64,iVBOR") != std::string::npos);
     CHECK(html.find(R"(\u003c/script>)") != std::string::npos);
     CHECK_THROWS(compare_captures(ref, current, regions, root / "diff", page));
+    auto editor = root / "editor.html";
+    std::string movie = R"({"map_sha256":"level","first":1,"last":2,"inputs":[]})";
+    CHECK_THROWS(write_tas_editor(current, editor, "{}"));
+    write_tas_editor(current, editor, movie);
+    CHECK(fs::file_size(editor) > 1000);
+    CHECK_THROWS(write_tas_editor(current, editor, movie));
     btk::core::write_text_atomic(current / "frame-1.png", "invalid");
+    CHECK_THROWS(write_tas_editor(current, root / "stale.html", movie));
     CHECK_THROWS(compare_captures(ref, current));
     fs::remove_all(root);
 }

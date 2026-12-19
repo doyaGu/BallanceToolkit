@@ -277,6 +277,19 @@ std::string observe(Doc &d, Val *obj) {
 }
 } // namespace
 
+int cmd_tas_editor(const std::vector<std::string> &raw) {
+    auto args = parse_args(raw, {}, {{"-o", "--out"}});
+    fs::path dir(args.require_positional(0, "capture"));
+    auto meta = core::JsonDoc::parse_file(dir / "playback.json");
+    auto mode = core::json_str(meta.root(), "playback");
+    if (mode != "keys" && mode != "record") throw std::invalid_argument("expected native TAS capture");
+    auto digest = std::string(core::json_str(meta.root(), "map_sha256").value_or(""));
+    auto tape = verify::prepare_playback(dir / "movie.json", digest);
+    view::write_tas_editor(dir, args.require_value("--out"),
+                           verify::input_movie(tape, tape.tape.substr(9)));
+    return 0;
+}
+
 int cmd_penetration(const std::vector<std::string> &raw) {
     auto args = parse_args(raw, {"--json"});
     const auto level = args.require_positional(0, "level");

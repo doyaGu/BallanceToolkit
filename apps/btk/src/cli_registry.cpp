@@ -349,7 +349,7 @@ std::vector<CommandSpec> build_command_tree() {
     cmds.push_back(CommandSpec{
         "view", CommandGroup::LevelPlay,
         "Render orthographic sheets, review previews, glTF 3D exports, or trace timelines",
-        "btk view <source> -o <out.png> [options]\n  btk view <preview|glb|trace> ...",
+        "btk view <source> -o <out.png> [options]\n  btk view <preview|glb|trace|tas> ...",
         {
             opt_out("Output PNG image path", "FILE"),
             val("--views", "LIST", "Panels to render: top,front,side,iso,view", "", "top,front,side,iso"),
@@ -371,6 +371,14 @@ std::vector<CommandSpec> build_command_tree() {
             "btk view trace steer.csv --html timeline.html",
         },
         {
+            CommandSpec{
+                "tas", CommandGroup::LevelPlay,
+                "Build a portable input editor from native TAS samples",
+                "btk view tas <capture> -o movie.html",
+                {opt_out("New HTML file", "FILE")},
+                {"btk view tas take-01 -o take-01.html"},
+                {}, cmd_tas_editor,
+            },
             CommandSpec{
                 "preview", CommandGroup::LevelPlay,
                 "Render review previews (panorama, overview, optional 4-way isometric)",

@@ -26,6 +26,8 @@ struct ModelBaseline {
 struct VisualResult {
     std::string status, json;
 };
+void write_tas_editor(const std::filesystem::path& capture, const std::filesystem::path& html,
+                      const std::string& movie);
 double changed_fraction(const Canvas& a, const Canvas& b, const Region& region);
 VisualResult compare_captures(const std::filesystem::path& reference, const std::filesystem::path& current,
                               const std::optional<std::filesystem::path>& regions = {},
