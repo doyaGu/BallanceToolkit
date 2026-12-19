@@ -1,4 +1,5 @@
 #include "scene_rooms.hpp"
+#include "btk/core/bridge.hpp"
 #include "btk/core/shadow.hpp"
 #include "btk/game/catalog.hpp"
 #include "btk/kit/joints.hpp"
@@ -187,6 +188,7 @@ struct Writer {
         }
         return entry(meshes, file);
     }
+    std::map<std::string, P> centers;
     void shape(std::string name, P at, core::MeshBuilder shape, const std::string& purpose,
                std::string preset = "stone_floor") {
         require(shape.face_count() && shape.vertex_count() <= core::kMaxMeshVertices,
@@ -197,8 +199,10 @@ struct Writer {
             if (purpose == "moving_deck") std::erase(membership, "Phys_Floors");
             if (purpose == "barrier") std::erase(membership, "Shadow");
         }
+        centers[name] = at;
+        if (purpose == "dynamic" || purpose == "rolling_weight") membership.clear();
         object(name, at, membership);
-        role(name, purpose);
+        role(name, purpose == "dynamic" ? "barrier" : purpose);
         if (purpose == "deck" || purpose == "moving_deck")
             yyjson_mut_arr_add_strcpy(d, ensure(checks, "receivers", true), name.c_str());
         for (auto& face : core::extract_faces(shape))
@@ -402,6 +406,89 @@ struct Builder : Writer {
             shape(name + "_guard", center, std::move(guard.mesh()), "barrier");
         }
     }
+    void machine(V def, V instance, const Frame& basis, double yaw) {
+        auto bridge = yyjson_obj_get(def, "bridge"), weight = yyjson_obj_get(def, "counterweight"),
+             lock = yyjson_obj_get(def, "lock");
+        if (!bridge && !weight && !lock) return;
+        require(yyjson_is_obj(bridge) && yyjson_is_obj(weight) && yyjson_is_obj(lock),
+                "bridge requires counterweight and lock");
+        const std::string deck = scope + identifier(text(bridge, "run"));
+        auto r = yyjson_mut_get_str(yyjson_mut_obj_get(ensure(checks, "roles"), deck.c_str()));
+        require(r && std::string_view(r) == "moving_deck" && decks.contains(deck),
+                "bridge needs a moving_deck run");
+        auto pos = [&](V v, const char* key) {
+            auto name = scope + identifier(text(v, key));
+            require(points.contains(name), "unknown mechanism port " + name);
+            return points.at(name).pose.at;
+        };
+        auto programs = ensure(root, "room_programs", true);
+        auto m = yyjson_mut_arr_add_obj(d, programs);
+        str(m, "kind", "borrow_bridge");
+        str(m, "id", scope + "Relay");
+        str(m, "deck", deck);
+        auto home = centers.at(deck);
+        vec(m, "home", home);
+        vec(m, "away", v_add(home, basis.rotate(point(bridge, "travel"))));
+        auto real = [&](const char* key, double x) { yyjson_mut_obj_add_real(d, m, key, x); };
+        real("duration_ms", number(bridge, "duration_ms", 1400));
+        auto size = point(lock, "size", {1.2, 5, 8});
+        require(std::min({size.x, size.y, size.z}) > 0, "invalid gate size");
+        auto closed = v_add(pos(lock, "at"), P{0, size.y * .5, 0});
+        auto gate = scope + "Gate";
+        kit::SculptMesh barrier;
+        barrier.add_box("Floor_Stopper_Wood", {}, v_scale(size, .5), yaw);
+        shape(gate, closed, std::move(barrier.mesh()), "dynamic");
+        str(m, "gate", gate);
+        vec(m, "closed", closed);
+        vec(m, "open", v_add(closed, basis.rotate(point(lock, "travel", {0, size.y + 1, 0}))));
+        double radius = number(weight, "radius", 1.65);
+        require(radius >= .5 && radius <= 4, "invalid counterweight radius");
+        auto spawn = v_add(pos(weight, "start"), P{0, radius + .05, 0});
+        auto body = scope + "Weight";
+        str(m, "weight", body);
+        vec(m, "spawn", spawn);
+        real("mass", number(weight, "mass", 3));
+        kit::SculptMesh ball;
+        auto vertex = [&](int i, int j) {
+            double t = std::numbers::pi * (i / 10. - .5), a = std::numbers::pi * j / 10.;
+            return v_scale(P{std::cos(t) * std::cos(a), std::sin(t), std::cos(t) * std::sin(a)}, radius);
+        };
+        for (int i = 0; i < 10; ++i)
+            for (int j = 0; j < 20; ++j) {
+                auto a = vertex(i, j), b = vertex(i, j + 1), c = vertex(i + 1, j + 1), e = vertex(i + 1, j);
+                auto mat = i == 4 || i == 5 ? "Rail" : "Floor_Wood";
+                if (i) ball.add_triangle(mat, a, b, c, c);
+                if (i != 9) ball.add_triangle(mat, a, c, e, a);
+            }
+        shape(body, spawn, std::move(ball.mesh()), "rolling_weight");
+        auto balls = yyjson_obj_get(instance, "weight_balls");
+        if (!balls) balls = yyjson_obj_get(weight, "balls");
+        if (balls)
+            yyjson_mut_obj_add_val(d, m, "balls", yyjson_val_mut_copy(d, balls));
+        else {
+            auto a = ensure(m, "balls", true);
+            for (auto b : {"Wood", "Paper", "Stone"})
+                yyjson_mut_arr_add_str(d, a, b);
+        }
+        auto marker = [&](const char* key, P at, const char* material) {
+            auto name = scope + key;
+            str(m, key, name);
+            kit::SculptMesh pad;
+            pad.add_ring_prism(material, .015, .048, 1.2, 2.2, 24);
+            shape(name, at, std::move(pad.mesh()), "decoration");
+        };
+        marker("key", pos(lock, "key"), "Floor_Top_Checkpoint");
+        marker("socket", pos(weight, "socket"), "Floor_Trafo_Stone");
+        marker("reset", pos(bridge, "reset"), "Rail");
+        marker("recall", pos(bridge, "recall"), "Floor_Top_Checkpoint");
+        real("seat_radius", std::hypot(radius, number(weight, "tolerance", 2.15)));
+        real("reach", number(bridge, "reach", 3.7));
+        double bound = 0;
+        for (auto& tri : decks.at(deck).top)
+            for (auto p : tri.points)
+                bound = std::max(bound, v_dist(home, p));
+        real("keep_out", bound + 2.1);
+    }
     void expand(V src) {
         auto types = yyjson_obj_get(src, "room_types");
         auto rooms = yyjson_obj_get(src, "rooms");
@@ -437,6 +524,8 @@ struct Builder : Writer {
                                 std::to_string(j);
                         run(spec);
                     });
+                    field = "/rooms/" + std::to_string(index) + " -> /room_types/" + type;
+                    machine(def, instance, basis, yaw * 180 / std::numbers::pi);
                     if (auto crossings = yyjson_obj_get(def, "overpasses"))
                         each(crossings, [&](V x, size_t) {
                             overpass(scope + text(x, "upper"), scope + text(x, "lower"));

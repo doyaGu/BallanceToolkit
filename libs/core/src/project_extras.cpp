@@ -1,4 +1,5 @@
 #include "btk/core/embedded_assets.hpp"
+#include "btk/core/bridge.hpp"
 #include "btk/core/json_util.hpp"
 #include "btk/core/nmo.hpp"
 #include "btk/core/project.hpp"
@@ -653,7 +654,10 @@ void attach_scripts_file(
                 throw std::invalid_argument("duplicate script_name '" + sname + "' in scripts.json");
             }
             const std::string kind(json_str(entry, "kind").value_or(""));
-            if (kind == "latch") {
+            if (kind == "borrow_bridge") {
+                auto p = BridgeProgram::parse(entry);
+                mesh_targets.insert({p.deck,p.gate,p.weight});
+            } else if (kind == "latch") {
                 const auto sched = parse_latch_schedule(entry);
                 for (const auto& mv : sched.moves) {
                     if (mv.solid == "before" || mv.solid == "after") {
@@ -880,6 +884,188 @@ void attach_scripts_file(
         const std::string kind(json_str(spec, "kind").value_or(""));
         const std::string sname = default_script_name(spec);
 
+        if (kind == "borrow_bridge") {
+            auto p = BridgeProgram::parse(spec);
+            using S = BridgeState;
+            using T = BridgeTest;
+            using Pin = HandleRef;
+            using Pins = std::vector<Pin>;
+            auto graph = add_graph(dispatcher_id, p.id);
+            set_script_activity(graph);
+            auto initial = add_io(graph, "input", "Start", true);
+            auto input = [](int n, std::string key = "In") -> Pin { return {n, "input:" + key, 0}; };
+            auto output = [](int n, std::string key = "Out") -> Pin { return {n, "output:" + key, 0}; };
+            auto bind = [&](int n, const std::string& target) {
+                set_val({n, "target", 0},
+                        "object:" + std::to_string(resolve_script_target(by_name, target, "bridge")));
+            };
+            auto join = [&](const Pins& src, Pin dest, int delay = 0) {
+                for (auto& pin : src)
+                    link(graph, pin, dest, delay);
+            };
+            auto event = [&](Pins src, const std::string& key) {
+                std::string obj = "object:" + std::to_string(dispatcher_id);
+                int send = add_node(graph, g_send_msg, p.event(key), {{"Dest", obj}});
+                set_val({send, "target", 0}, obj);
+                set_val({send, "input_param:Message", 0}, p.event(key), true);
+                join(src, input(send));
+                return output(send);
+            };
+            auto place = [&](Pin src, const std::string& target, Vec3d pos) {
+                int n = add_node(graph, g_set_pos, "Seat " + target, {{"Position", format_vec3(pos)}});
+                bind(n, target);
+                link(graph, src, input(n));
+                return output(n);
+            };
+            auto physics = [&](Pin src, const std::string& target, bool on) {
+                bool dynamic = target == p.weight;
+                int node = add_node(graph, g_physicalize, (on ? "Bind " : "Release ") + target,
+                                    {{"Fixed ?", dynamic ? "FALSE" : "TRUE"},
+                                     {"Friction", "0.65"},
+                                     {"Elasticity", "0.0"},
+                                     {"Mass", dynamic ? format_f4(p.mass) : "150"},
+                                     {"Start Frozen", "FALSE"},
+                                     {"Enable Collision", "TRUE"},
+                                     {"Automatic Calculate Mass Center", "TRUE"},
+                                     {"Linear Speed Dampening", "0.1"},
+                                     {"Rot Speed Dampening", "0.15"},
+                                     {"Collision Surface", target + "_Surface"},
+                                     {"Convex", "object:" + std::to_string(meshes_by_obj.at(target))}});
+                bind(node, target);
+                link(graph, src, input(node, on ? "Physicalize" : "Unphysicalize"));
+                return output(node, on ? "Out1" : "Out2");
+            };
+            auto reset_weight = [&](Pin src) {
+                auto free = physics(src, p.weight, false);
+                return physics(place(free, p.weight, p.spawn), p.weight, true);
+            };
+            auto travel = [&](Pin src, bool returning) {
+                auto release = physics(physics(src, p.deck, false), p.gate, false);
+                int timer = add_node(graph, g_lin_prog, "Travel time",
+                                     {{"Time", format_f4(p.duration_ms)}, {"A", "0"}, {"B", "1"}});
+                set_bool_val({timer, "local_param:Time Based", 0}, true);
+                link(graph, release, input(timer));
+                auto tick = output(timer, "Loop Out"), done = output(timer);
+                auto move = [&](const std::string& name, Vec3d a, Vec3d b) {
+                    if (returning) std::swap(a, b);
+                    int tween = add_node(graph, g_interp_vec, "Travel " + name,
+                                         {{"A", format_vec3(a)}, {"B", format_vec3(b)}});
+                    wire({timer, "output_param:Progression", 0}, {tween, "input_param:Value", 0});
+                    link(graph, tick, input(tween));
+                    int set = add_node(graph, g_set_pos, "Move " + name);
+                    bind(set, name);
+                    wire({tween, "output_param:C", 0}, {set, "input_param:Position", 0});
+                    link(graph, output(tween), input(set));
+                    tick = output(set);
+                    done = place(done, name, b);
+                };
+                move(p.deck, p.home, p.away);
+                move(p.gate, p.closed, p.open);
+                link(graph, tick, input(timer, "Loop In"), 1);
+                done = physics(physics(done, p.deck, true), p.gate, true);
+                if (returning) done = reset_weight(done);
+                return event({done}, returning ? "Home" : "Docked");
+            };
+
+            // Each polling state reads the current player. Inactive balls keep
+            // stale positions in a level and must never press a switch.
+            auto current = by_name_op(graph, "CurrentLevel", t_array);
+            std::map<S, int> entries;
+            const auto& rules = bridge_rules();
+            for (size_t i = 0; i < rules.size(); ++i) {
+                int read = add_node(graph, g_get_cell, "ActiveBall " + std::to_string(i),
+                                    {{"Row Index", "0"}, {"Column Index", "1"}});
+                // Get Cell defaults to an integer. CurrentLevel[0,1] stores a CK3dEntity.
+                auto type = yyjson_mut_obj(pdoc.get());
+                yyjson_mut_obj_add_str(pdoc.get(), type, "op", "set_parameter_type");
+                add_ref_fields(pdoc.get(), type, "parameter", {read, "output_param:Cell Value", 0});
+                yyjson_mut_obj_add_strcpy(pdoc.get(), type, "type_guid", t_entity.c_str());
+                push_op(type);
+                wire(current, {read, "target", 0});
+                entries[static_cast<S>(i)] = read;
+            }
+            auto first = initial;
+            for (auto& [target, at] : std::array<std::pair<std::string, Vec3d>, 3>{
+                     {{p.deck, p.home}, {p.gate, p.closed}, {p.weight, p.spawn}}}) {
+                first = physics(place(physics(first, target, false), target, at), target, true);
+            }
+            link(graph, first, input(entries.at(S::home)), 2);
+            for (auto [state, read] : entries) {
+                Pin player{read, "output_param:Cell Value", 0};
+                Pins pending{output(read, "Found")};
+                auto sense = [&](Pins src, Pin actor, const std::string& target, double radius) {
+                    int test = add_node(graph, g_proximity, "Sense " + target,
+                                        {{"Object B", "object:" + std::to_string(resolve_script_target(
+                                                                      by_name, target, "sensor"))},
+                                         {"Distance", format_num_clean(radius)},
+                                         {"Barycenter", "FALSE"}});
+                    if (actor.op_idx < 0)
+                        set_val({test, "input_param:Object A", 0},
+                                "object:" + std::to_string(actor.numeric_id));
+                    else
+                        wire(actor, {test, "input_param:Object A", 0});
+                    join(src, input(test));
+                    return std::pair{Pins{output(test, "In Range"), output(test, "Enter Range")},
+                                     Pins{output(test, "Out Range"), output(test, "Exit Range")}};
+                };
+                for (auto rule : rules.at(static_cast<size_t>(state))) {
+                    std::string target = rule.test == T::key      ? p.key
+                                         : rule.test == T::recall ? p.recall
+                                         : rule.test == T::reset  ? p.reset
+                                         : rule.test == T::load   ? p.socket
+                                                                  : p.deck;
+                    auto [hit, miss] = sense(pending, player, target,
+                                             rule.test == T::clear  ? p.keep_out
+                                             : rule.test == T::load ? p.reach + 2.5
+                                                                    : p.reach);
+                    if (rule.test == T::clear) std::swap(hit, miss);
+                    if (rule.test == T::load) {
+                        auto [seat, absent] =
+                            sense(hit, Pin{-1, "", by_name.at(p.weight)}, p.socket, p.seat_radius);
+                        miss.insert(miss.end(), absent.begin(), absent.end());
+                        hit.clear();
+                        auto active = add_op(graph, lookup_op_guid(rules_doc.root(), "Get Name"),
+                                             t_string, "Active ball name", player);
+                        for (auto& ball : p.balls) {
+                            auto match = add_op(graph, op_equal, t_bool, "Is " + ball, active,
+                                                add_local(graph, t_string, "Required ball", "Ball_" + ball));
+                            int sw = add_node(graph, g_bin_switch, "Allow " + ball);
+                            wire(match, {sw, "input_param:Condition", 0});
+                            join(seat, input(sw));
+                            hit.push_back(output(sw, "True"));
+                            seat = {output(sw, "False")};
+                        }
+                        miss.push_back(seat.front());
+                    }
+                    auto next = event(hit, rule.event);
+                    if (rule.test == T::clear) next = travel(next, state == S::returning);
+                    if (rule.test == T::reset && rule.next == S::home) next = reset_weight(next);
+                    link(graph, next, input(entries.at(rule.next)), rule.test == T::reset ? 15 : 1);
+                    pending = miss;
+                }
+                join(pending, input(read), 1);
+            }
+
+            // A separate owner cancels any running timer before restarting the
+            // graph. Merely moving the deck home would leave the old loop live.
+            auto ctrl = add_graph(dispatcher_id, p.id + "_Lifecycle");
+            set_script_activity(ctrl);
+            auto start = add_io(ctrl, "input", "Start", true);
+            auto gp = by_name_op(ctrl, "All_Gameplay", t_beobj);
+            auto ref = by_name_op(ctrl, p.id, t_script);
+            int death = add_node(ctrl, g_wait_msg, "Wait Ball Off");
+            set_val({death, "input_param:Message", 0}, "Ball Off", true);
+            wire(gp, {death, "target", 0});
+            int stop = add_node(ctrl, g_deact_script, "Cancel motion");
+            int restart = add_node(ctrl, g_act_script, "Reset relay", {{"Reset ?", "TRUE"}});
+            wire(ref, {stop, "input_param:Script", 0});
+            wire(ref, {restart, "input_param:Script", 0});
+            link(ctrl, start, input(death));
+            link(ctrl, output(death), input(stop));
+            link(ctrl, output(stop), input(restart), 1);
+            link(ctrl, output(restart), input(death), 1);
+            continue;
+        }
         if (kind == "physics_elevator") {
             yyjson_val* defaults = yyjson_obj_get(rules_doc.root(), "physics_elevator_defaults");
             yyjson_val* lifecycle = yyjson_obj_get(defaults, "lifecycle");

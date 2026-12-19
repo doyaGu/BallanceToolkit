@@ -2,6 +2,7 @@
 #include "btk/route/layout.hpp"
 #include "btk/extract/surfaces.hpp"
 #include "btk/core/project.hpp"
+#include "btk/core/bridge.hpp"
 #include <chrono>
 
 namespace {
@@ -74,4 +75,34 @@ TEST_CASE("Room rail ports feed named sweeps and connectors under a rotated plac
     CHECK(report.joints == 32);
     CHECK_THROWS(w.build(
         R"({"ports":{"a":{"balls":["Stone"]},"b":{"at":[10,0,0],"balls":["Paper"]}},"runs":[{"id":"x","from":"a","to":"b"}]})"));
+}
+
+namespace {
+constexpr auto relay = R"({
+ "ports":{"near":{},"far":{"along":1},"s":{"at":[-14,0,0]},"p":{"at":[-9,0,0]},
+ "k":{"at":[-10,0,10]},"r":{"at":[-15,0,-10]},"call":{"at":[10,0,0],"along":1},"gate":{"at":[15,0,0],"along":1}},
+ "runs":[{"from":"near","to":"far","id":"Bridge","role":"moving_deck"}],
+ "bridge":{"run":"Bridge","travel":[0,0,12],"reset":"r","recall":"call"},
+ "counterweight":{"start":"s","socket":"p","balls":["Wood","Stone"]},
+ "lock":{"at":"gate","key":"k"}})";
+}
+TEST_CASE("Native relays bind their own objects, state, ball filters and events", "[room-component]") {
+    Workshop w;
+    w.build(relay, R"([{"type":"unit","id":"X","span":16},{"type":"unit","id":"Y","yaw":90,
+                    "at":[80,15,20],"span":24,"weight_balls":["Stone"]}])");
+    auto doc = btk::core::JsonDoc::parse_file(w.out / "scripts.json");
+    auto list = yyjson_obj_get(doc.root(), "scripts");
+    REQUIRE(yyjson_arr_size(list) == 2);
+    using namespace btk::core;
+    auto x = BridgeProgram::parse(yyjson_arr_get(list, 0));
+    auto y = BridgeProgram::parse(yyjson_arr_get(list, 1));
+    CHECK(x.deck == "X_Bridge");
+    CHECK(x.balls.size() == 2);
+    CHECK(y.balls == std::vector<std::string>{"Stone"});
+    CHECK(v_dist(y.home, {80, 15, 8}) < 1e-5);
+    CHECK(v_dist(y.away, {92, 15, 8}) < 1e-5);
+    CHECK(x.event("Reset") != y.event("Reset"));
+    CHECK(w.audit().status == "passed");
+    CHECK_THROWS(w.build(relay, R"([{"type":"unit","id":"X","weight_balls":["Rubber"]}])"));
+    CHECK_THROWS(w.build(relay, R"([{"type":"unit","id":"X"},{"type":"unit","id":"X"}])"));
 }

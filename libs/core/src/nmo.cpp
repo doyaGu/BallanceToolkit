@@ -127,7 +127,7 @@ std::vector<NmoObjectSummary> Nmo::object_list(const std::filesystem::path& path
             NmoObjectSummary s;
             s.id = static_cast<uint32_t>(json_int(item, "id").value_or(0));
             s.class_id = static_cast<uint32_t>(json_int(item, "class_id").value_or(0));
-            s.class_name = std::string(json_str(item, "class").value_or(""));
+            s.class_name = std::string(json_str(item, "class_name").value_or(json_str(item, "class").value_or("")));
             s.name = std::string(json_str(item, "name").value_or(""));
             out.push_back(std::move(s));
         }

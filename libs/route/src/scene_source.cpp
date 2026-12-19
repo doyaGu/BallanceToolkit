@@ -1,6 +1,7 @@
 #include "layout_internal.hpp"
 #include "scene_tracks.hpp"
 #include "scene_rooms.hpp"
+#include "btk/core/bridge.hpp"
 #include "scene_graphs.hpp"
 #include "scene_evidence.hpp"
 #include "scene_transaction.hpp"
@@ -293,6 +294,31 @@ BuildRouteResult build_scene(yyjson_val* source, const fs::path& file_path, std:
             yyjson_val* graph;
             yyjson_arr_foreach(yyjson_obj_get(graphs.root(), "scripts"), i, n, graph)
                 physical_targets(graph, {}, targets, unresolved);
+        }
+        if (auto programs = yyjson_obj_get(source, "room_programs")) {
+            core::JsonMutDoc native;
+            auto data = yyjson_mut_obj(native.get());
+            yyjson_mut_doc_set_root(native.get(), data);
+            yyjson_mut_obj_add_val(native.get(), data, "scripts", yyjson_val_mut_copy(native.get(), programs));
+            yyjson_val* entry;
+            yyjson_arr_foreach(programs, i, n, entry) {
+                auto p = core::BridgeProgram::parse(entry);
+                targets.insert({p.deck, p.gate, p.weight});
+            }
+            core::write_text_atomic(stage / "scripts.json", native.dump(YYJSON_WRITE_PRETTY));
+            if (yyjson_arr_size(yyjson_obj_get(source, "graphs"))) {
+                result.warnings.push_back("Handwritten graph effects are not simulated; see scene_checks.json extension_effects");
+                auto effects = yyjson_obj_get(source, "extension_effects");
+                if (effects && !yyjson_is_arr(effects)) throw std::invalid_argument("expected extension_effects array");
+                auto list = yyjson_mut_obj_add_arr(doc.get(), sc, "extension_effects");
+                for (size_t idx=0; idx<yyjson_arr_size(yyjson_obj_get(source,"graphs")); ++idx) {
+                    auto item = yyjson_mut_arr_add_obj(doc.get(),list);
+                    yyjson_mut_obj_add_uint(doc.get(),item,"graph",idx);
+                    auto scope = yyjson_arr_get(effects,idx);
+                    if (yyjson_arr_size(scope)) yyjson_mut_obj_add_val(doc.get(),item,"affects",yyjson_val_mut_copy(doc.get(),scope));
+                    else yyjson_mut_obj_add_str(doc.get(),item,"affects","unknown: entire scene");
+                }
+            }
         }
         auto bindings = yyjson_mut_obj_add_arr(doc.get(), sc, "script_physics");
         for (const auto& name : targets) yyjson_mut_arr_add_strcpy(doc.get(), bindings, name.c_str());

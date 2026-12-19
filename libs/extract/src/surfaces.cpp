@@ -452,7 +452,7 @@ SurfaceReport inspect_surfaces(
     std::map<std::string, std::string> roles;
     if (auto raw = yyjson_obj_get(spec_obj, "roles")) {
         if (!yyjson_is_obj(raw)) throw std::invalid_argument("surface_checks.roles must map object names to roles");
-        const std::set<std::string> allowed{"deck", "moving_deck", "rail", "barrier", "hidden_collider", "decoration"};
+        const std::set<std::string> allowed{"deck", "moving_deck", "rail", "barrier", "rolling_weight", "hidden_collider", "decoration"};
         size_t i, n;
         yyjson_val *key, *value;
         yyjson_obj_foreach(raw, i, n, key, value) {
