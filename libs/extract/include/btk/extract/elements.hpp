@@ -52,8 +52,9 @@ std::map<std::string, std::string> export_elements(
     RetailLevels& levels,
     const std::filesystem::path& out_dir);
 
-/// Returns resource names whose embedded `resource_catalog.json` spec changed since extraction.
-std::vector<std::string> stale_resources(const std::filesystem::path& folder);
+/// Verify catalog coverage, exported meshes and, when supplied, retail sources.
+std::vector<std::string> stale_resources(
+    const std::filesystem::path& folder, const std::filesystem::path& game = {});
 
 /// Returns cached native elements directory for `game`, extracting atomically on first use or staleness.
 std::filesystem::path cached_elements(

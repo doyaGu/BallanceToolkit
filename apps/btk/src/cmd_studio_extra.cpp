@@ -896,13 +896,18 @@ int cmd_try(const std::vector<std::string>& raw) {
 }
 
 int cmd_elements(const std::vector<std::string>& raw) {
-    auto args = parse_args(raw, {"--json"}, {{"-o", "--out"}});
+    auto args = parse_args(raw, {"--json", "--check"}, {{"-o", "--out"}});
     const auto game = resolve_game(args);
     if (!game.has_value()) throw std::runtime_error("elements requires --game DIR");
-    auto nmo = resolve_nmo(args);
+    const bool check = args.has_flag("--check");
+    if (check && !args.has_value("--out")) throw std::runtime_error("--check requires --out DIR");
     const std::filesystem::path out_dir = args.has_value("--out")
-        ? std::filesystem::path(*args.get("--out")) : btk::extract::cached_elements(*game, nmo);
-    if (args.has_value("--out")) {
+        ? std::filesystem::path(*args.get("--out")) : btk::extract::cached_elements(*game, resolve_nmo(args));
+    std::vector<std::string> stale;
+    if (check) {
+        stale = btk::extract::stale_resources(out_dir, *game);
+    } else if (args.has_value("--out")) {
+        auto nmo = resolve_nmo(args);
         btk::extract::RetailLevels retail(*game, nmo);
         btk::extract::export_elements(retail, out_dir);
     }
@@ -912,11 +917,16 @@ int cmd_elements(const std::vector<std::string>& raw) {
         yyjson_mut_doc_set_root(jdoc.get(), r);
         auto ds = out_dir.string();
         yyjson_mut_obj_add_strcpy(jdoc.get(), r, "dir", ds.c_str());
+        if (check) {
+            auto* items = yyjson_mut_obj_add_arr(jdoc.get(), r, "stale");
+            for (const auto& item : stale) yyjson_mut_arr_add_strcpy(jdoc.get(), items, item.c_str());
+        }
         std::cout << jdoc.dump(true) << "\n";
     } else {
+        for (const auto& item : stale) std::cerr << "Stale resource: " << item << "\n";
         std::cout << out_dir.string() << "\n";
     }
-    return 0;
+    return stale.empty() ? 0 : 1;
 }
 
 int cmd_materials(const std::vector<std::string>& raw) {

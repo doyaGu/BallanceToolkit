@@ -6,6 +6,7 @@
 #include "btk/core/obj.hpp"
 #include "btk/core/project.hpp"
 #include "btk/extract/check.hpp"
+#include "btk/extract/elements.hpp"
 #include "btk/extract/motion.hpp"
 #include "btk/extract/release.hpp"
 #include "btk/extract/scene.hpp"
@@ -1033,3 +1034,14 @@ elif args[:2] == ['mesh', 'export']:
 }
 #endif
 
+
+TEST_CASE("Element cache checks require catalog coverage and never repair inputs", "[extract][elements]") {
+    TempDir tmp("cache");
+    const auto index = tmp.path / "resource_index.json";
+    write_file(index, R"({"schema_version":1,"resources":{}})");
+    const auto missing = btk::extract::stale_resources(tmp.path, tmp.path);
+    CHECK(std::find(missing.begin(), missing.end(), "FanTower") != missing.end());
+    CHECK(std::filesystem::file_size(index) == std::string_view(R"({"schema_version":1,"resources":{}})").size());
+    write_file(index, R"({"schema_version":2,"resources":{}})");
+    CHECK(btk::extract::stale_resources(tmp.path) == std::vector<std::string>{"the index"});
+}

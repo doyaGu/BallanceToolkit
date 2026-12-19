@@ -226,6 +226,7 @@ std::map<std::string, std::string> export_elements(
     } } cleanup{scratch};
     yyjson_mut_val* res_obj = yyjson_mut_obj(idx_doc.get());
 
+    std::map<std::string, std::string> source_hashes;
     if (auto cat_txt = btk::core::load_asset_text("data/resource_catalog.json"); cat_txt.has_value()) {
         auto cdoc = btk::core::JsonDoc::parse(*cat_txt);
         yyjson_val* resources = yyjson_obj_get(cdoc.root(), "resources");
@@ -239,6 +240,7 @@ std::map<std::string, std::string> export_elements(
                 yyjson_mut_val* rec = yyjson_mut_obj(idx_doc.get());
                 yyjson_mut_obj_add_strcpy(idx_doc.get(), rec, "description_sha256", desc_sha.c_str());
 
+                std::set<std::string> sources;
                 yyjson_mut_val* assets_map = yyjson_mut_obj(idx_doc.get());
                 if (yyjson_val* parts = yyjson_obj_get(rv, "parts"); parts && yyjson_is_arr(parts)) {
                     std::size_t pi = 0, pm = 0;
@@ -247,6 +249,7 @@ std::map<std::string, std::string> export_elements(
                         std::string pname(btk::core::json_str(pv, "name").value_or(""));
                         yyjson_val* ext = yyjson_obj_get(pv, "extract");
                         if (!ext || !yyjson_is_obj(ext)) continue;
+                        if (auto path = btk::core::json_str(ext, "file")) sources.emplace(*path);
                         const auto method = btk::core::json_str(ext, "method").value_or("");
                         if (method == "contained-faces" || method == "clip-and-close" ||
                             method == "chain" || method == "decoration") {
@@ -288,6 +291,15 @@ std::map<std::string, std::string> export_elements(
                         }
                     }
                 }
+                auto* source_map = yyjson_mut_obj(idx_doc.get());
+                for (const auto& rel : sources) {
+                    if (!std::filesystem::is_regular_file(levels.game() / rel)) continue;
+                    auto& hash = source_hashes[rel];
+                    if (hash.empty()) hash = btk::core::sha256_file(levels.game() / rel);
+                    yyjson_mut_obj_add(source_map, yyjson_mut_strcpy(idx_doc.get(), rel.c_str()),
+                                       yyjson_mut_strcpy(idx_doc.get(), hash.c_str()));
+                }
+                yyjson_mut_obj_add_val(idx_doc.get(), rec, "sources", source_map);
                 yyjson_mut_obj_add_val(idx_doc.get(), rec, "assets", assets_map);
                 yyjson_mut_obj_add(res_obj, yyjson_mut_strcpy(idx_doc.get(), rname.c_str()), rec);
             }
@@ -313,11 +325,13 @@ std::map<std::string, std::string> export_elements(
     return found;
 }
 
-std::vector<std::string> stale_resources(const std::filesystem::path& folder) {
+std::vector<std::string> stale_resources(
+    const std::filesystem::path& folder, const std::filesystem::path& game) {
     const auto idx_path = folder / "resource_index.json";
     if (!std::filesystem::is_regular_file(idx_path)) return {"the index"};
     try {
         auto idoc = btk::core::JsonDoc::parse(read_file_str(idx_path));
+        if (btk::core::json_int(idoc.root(), "schema_version") != 1) return {"the index"};
         yyjson_val* recs = yyjson_obj_get(idoc.root(), "resources");
         if (!recs || !yyjson_is_obj(recs)) return {"the index"};
 
@@ -328,18 +342,32 @@ std::vector<std::string> stale_resources(const std::filesystem::path& folder) {
         if (!described || !yyjson_is_obj(described)) return {};
 
         std::vector<std::string> stale;
+        std::map<std::string, std::string> hashes;
         std::size_t i = 0, m = 0;
         yyjson_val* k = nullptr;
-        yyjson_val* v = nullptr;
-        yyjson_obj_foreach(recs, i, m, k, v) {
+        yyjson_val* spec = nullptr;
+        yyjson_obj_foreach(described, i, m, k, spec) {
             std::string name(yyjson_get_str(k), yyjson_get_len(k));
-            yyjson_val* spec = yyjson_obj_getn(described, name.data(), name.size());
-            if (!spec) continue;
+            auto* v = yyjson_obj_getn(recs, name.data(), name.size());
+            if (!yyjson_is_obj(v)) {
+                stale.push_back(name);
+                continue;
+            }
             size_t pi, pn;
             yyjson_val* part;
             bool missing = false;
             yyjson_arr_foreach(yyjson_obj_get(spec, "parts"), pi, pn, part) {
                 const auto file = std::string(btk::core::json_str(part, "name").value()) + ".obj";
+                if (!game.empty()) {
+                    const std::string rel(btk::core::json_str(yyjson_obj_get(part, "extract"), "file").value());
+                    auto& hash = hashes[rel];
+                    if (hash.empty() && std::filesystem::is_regular_file(game / rel))
+                        hash = btk::core::sha256_file(game / rel);
+                    if (hash.empty() || btk::core::json_str(yyjson_obj_get(v, "sources"), rel.c_str()) != hash) {
+                        missing = true;
+                        break;
+                    }
+                }
                 auto expected = btk::core::json_str(yyjson_obj_get(v, "assets"), file.c_str());
                 if (!expected || !std::filesystem::is_regular_file(folder/file) ||
                     btk::core::sha256_file(folder/file) != *expected) {
@@ -366,7 +394,7 @@ std::filesystem::path cached_elements(
     const auto folder = game_elements_cache_dir(game);
     std::vector<std::string> stale;
     if (std::filesystem::is_regular_file(folder / "resource_index.json")) {
-        stale = stale_resources(folder);
+        stale = stale_resources(folder, game);
         if (stale.empty()) return folder;
     }
     RetailLevels levels(game, nmo);
@@ -391,8 +419,8 @@ std::filesystem::path cached_elements(
     auto retired = folder.parent_path() / (staging.filename().string() + "-old");
     try {
         (void)export_elements(levels, staging);
-        if (!std::filesystem::is_regular_file(staging / "resource_index.json")) {
-            throw std::runtime_error("export_elements wrote no resource_index.json");
+        if (auto missing = stale_resources(staging, game); !missing.empty()) {
+            throw std::runtime_error("incomplete element export: " + missing.front());
         }
         std::error_code ec;
         if (std::filesystem::exists(folder, ec)) {
