@@ -2,6 +2,8 @@
 #include "btk/view/client.hpp"
 #include "btk/core/embedded_assets.hpp"
 #include <fstream>
+#include <set>
+#include <sstream>
 #include "btk/core/project.hpp"
 #include "btk/core/json_util.hpp"
 #include <algorithm>
@@ -96,6 +98,171 @@ Screen project(const ClientFrame& f, core::Vec3d point, int w, int h) {
 }
 core::Vec3d center(const core::Mat4d& m) { return {m[12], m[13], m[14]}; }
 } // namespace
+
+VisualResult shadow_pixels(const fs::path& normal, const fs::path& control,
+                           const std::string& receiver_report) {
+    auto on = load(normal), off = load(control);
+    auto report = core::JsonDoc::parse(receiver_report),
+         subject = core::JsonDoc::parse_file(normal / "playback.json"),
+         baseline = core::JsonDoc::parse_file(control / "playback.json");
+    auto s = subject.root(), b = baseline.root(), r = report.root();
+    auto rows = yyjson_obj_get(r, "frames");
+    auto ticks = core::json_int(r, "logical").value_or(-1);
+    if (ticks <= 0 || core::json_int(r, "rendered") != ticks || on.frames.size() != size_t(ticks) ||
+        off.frames.size() != size_t(ticks) || yyjson_arr_size(rows) != size_t(ticks) ||
+        on.digest != off.digest || core::json_str(r, "map_sha256") != on.digest ||
+        core::json_str(s, "map_sha256") != on.digest)
+        throw std::invalid_argument("need two complete matching captures");
+    if (core::json_str(s, "shadow_control").value_or("normal") != "normal" ||
+        core::json_str(b, "shadow_control") != "disabled")
+        throw std::invalid_argument("expected a normal subject and a --shadow-off control");
+    for (auto meta : {s, b}) {
+        if (core::json_str(meta, "platform") != "Ballanced + BML+" ||
+            core::json_str(meta, "playback") != "keys" ||
+            core::json_str(meta, "render_schedule") != "normal" ||
+            core::json_bool(meta, "inputs_match") != true || core::json_int(meta, "observed") != ticks ||
+            core::json_int(meta, "rendered") != ticks || core::json_int(meta, "captured_frames") != ticks ||
+            core::json_int(meta, "last") != on.frames.rbegin()->first)
+            throw std::invalid_argument("expected normal full-rate pure key captures");
+    }
+    for (auto key : {"map_sha256", "player_sha256", "loader_sha256", "base_sha256", "tape_sha256"}) {
+        auto id = core::json_str(s, key);
+        if (!id || id != core::json_str(b, key))
+            throw std::invalid_argument(std::string("control mismatch: ") + key);
+    }
+    if (core::json_int(s, "level_number") != core::json_int(b, "level_number") ||
+        core::sha256_file(normal / "movie.json") != core::sha256_file(control / "movie.json"))
+        throw std::invalid_argument("different level or recorded inputs");
+    std::ifstream log(control / "replay.log");
+    std::map<int, std::set<std::string>> disabled;
+    std::string line;
+    constexpr std::string_view tag = "[ToolkitProbe] shadow-off ";
+    while (std::getline(log, line)) {
+        auto p = line.find(tag);
+        if (p == line.npos) continue;
+        std::istringstream in(line.substr(p + tag.size()));
+        int n;
+        if (in >> n) {
+            std::string name;
+            std::getline(in >> std::ws, name);
+            if (name.ends_with('\r')) name.pop_back();
+            disabled[n].insert(name);
+        }
+    }
+    if (disabled.empty()) throw std::invalid_argument("no recorded shadow suppression");
+    core::JsonMutDoc result;
+    auto d = result.get();
+    auto root = yyjson_mut_obj(d);
+    yyjson_mut_doc_set_root(d, root);
+    auto frames = yyjson_mut_obj_add_arr(d, root, "frames");
+    auto intervals = yyjson_mut_obj_add_arr(d, root, "intervals");
+    yyjson_mut_obj_add_strcpy(d, root, "map_sha256", on.digest.c_str());
+    yyjson_mut_obj_add_strcpy(d, root, "tape_sha256", core::json_str(s, "tape_sha256")->data());
+    yyjson_mut_obj_add_str(
+        d, root, "criterion",
+        "mean RGB darkening > 15 in at least 40 pixels, peak >= 25, at most 5% reverse changes");
+    int passed = 0, failed = 0, review = 0, exempt = 0, previous = -1;
+    std::string last;
+    yyjson_mut_val* end = nullptr;
+    size_t i, n;
+    yyjson_val* row;
+    yyjson_arr_foreach(rows, i, n, row) {
+        int tick = integer(yyjson_obj_get(row, "frame"));
+        if (tick != on.frames.begin()->first + int(i) || !on.frames.contains(tick) ||
+            !off.frames.contains(tick))
+            throw std::invalid_argument("non-contiguous frames");
+        auto& f = on.frames.at(tick);
+        auto& g = off.frames.at(tick);
+        auto name = "frame-" + std::to_string(tick) + ".png";
+        if (core::sha256_file(control / name) != off.hashes.at(tick) ||
+            core::sha256_file(normal / name) != on.hashes.at(tick))
+            throw std::invalid_argument("changed image " + name);
+        auto o = yyjson_mut_arr_add_obj(d, frames);
+        yyjson_mut_obj_add_int(d, o, "frame", tick);
+        auto kind = core::json_str(row, "kind").value();
+        for (auto key : {"kind", "surface", "receiver", "material", "support"})
+            if (auto value = core::json_str(row, key)) yyjson_mut_obj_add_strcpy(d, o, key, value->data());
+        auto verdict = [&](const std::string& reason) {
+            yyjson_mut_obj_add_strcpy(d, o, "result", reason.c_str());
+            if (reason == "passed") {
+                ++passed;
+                return;
+            }
+            if (reason == "absent")
+                ++failed;
+            else if (reason == "exempt")
+                ++exempt;
+            else
+                ++review;
+            if (previous + 1 != tick || last != reason) {
+                auto rec = yyjson_mut_arr_add_obj(d, intervals);
+                yyjson_mut_obj_add_strcpy(d, rec, "result", reason.c_str());
+                yyjson_mut_obj_add_int(d, rec, "first", tick);
+                end = yyjson_mut_int(d, tick);
+                yyjson_mut_obj_add_val(d, rec, "last", end);
+            } else
+                yyjson_mut_set_sint(end, tick);
+            last = reason;
+            previous = tick;
+        };
+        if (f.view != g.view || f.projection != g.projection || f.ball != g.ball ||
+            f.material != g.material || f.bodies != g.bodies) {
+            verdict("misaligned");
+            continue;
+        }
+        auto a = Canvas::read_png(normal / name), c = Canvas::read_png(control / name);
+        int w = a.width(), h = a.height();
+        if (w != int(c.width()) || h != int(c.height()))
+            throw std::invalid_argument("different image dimensions");
+        auto ground = center(f.ball);
+        ground.y =
+            core::json_num(row, "receiver_y").value_or(core::json_num(row, "y").value_or(ground.y - 2.));
+        auto patch = project(f, ground, w, h);
+        if (patch.r < 2 || patch.r > w * .25 || patch.x < patch.r || patch.y < patch.r ||
+            patch.x >= w - patch.r || patch.y >= h - patch.r) {
+            verdict("out_of_view");
+            continue;
+        }
+        // The projected radius is for a two-unit ball. Reject changes outside its footprint
+        // and count only the direction in which a multiplicative shadow darkens the floor.
+        double radius = 1.4 * patch.r;
+        int count = 0, reverse = 0, peak = 0;
+        for (int y = std::max(0, int(patch.y - radius)); y < std::min(h, int(patch.y + radius + 1)); ++y)
+            for (int x = std::max(0, int(patch.x - radius)); x < std::min(w, int(patch.x + radius + 1));
+                 ++x) {
+                if (std::hypot(x + .5 - patch.x, y + .5 - patch.y) > radius) continue;
+                int delta = 0;
+                for (int j = 0; j < 3; ++j) {
+                    size_t idx = 4 * (size_t(y) * w + x) + j;
+                    delta += int(c.pixels()[idx]) - int(a.pixels()[idx]);
+                }
+                if (delta > 45) ++count;
+                if (delta < -45) ++reverse;
+                peak = std::max(peak, delta);
+            }
+        yyjson_mut_obj_add_int(d, o, "darkened", count);
+        yyjson_mut_obj_add_int(d, o, "reverse", reverse);
+        yyjson_mut_obj_add_real(d, o, "peak", peak / 3.);
+        auto receiver = core::json_str(row, "receiver");
+        if (kind == "airborne" || kind == "rail" || kind == "finish")
+            verdict("exempt");
+        else if (!receiver || !disabled[tick].contains(std::string(*receiver)))
+            verdict("unconfirmed_control");
+        else if (reverse * 20 > count)
+            verdict("contaminated");
+        else if (kind != "receiver" && kind != "overlay")
+            verdict("uncertain_surface");
+        else
+            verdict(count >= 40 && peak >= 75 ? "passed" : "absent");
+    }
+    yyjson_mut_obj_add_int(d, root, "passed", passed);
+    yyjson_mut_obj_add_int(d, root, "failed", failed);
+    yyjson_mut_obj_add_int(d, root, "review", review);
+    yyjson_mut_obj_add_int(d, root, "exempt", exempt);
+    std::string status = failed ? "failed" : review || !passed ? "review" : "passed";
+    yyjson_mut_obj_add_strcpy(d, root, "status", status.c_str());
+    return {status, result.dump(YYJSON_WRITE_PRETTY)};
+}
 
 void write_tas_editor(const fs::path& capture, const fs::path& html, const std::string& movie) {
     if (fs::exists(html) || html.extension() != ".html")

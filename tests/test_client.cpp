@@ -59,6 +59,31 @@ TEST_CASE("Capture comparison fails a missing player patch and rejects stale pix
     write(current, false);
     CHECK(compare_captures(ref, current).status == "passed");
     write(current, true);
+    { // Require aligned darkening and explicit suppression for native controls.
+        using btk::core::write_text_atomic;
+        for (auto dir : {ref, current}) {
+            write_text_atomic(dir / "movie.json", "{}");
+            write_text_atomic(dir / "playback.json",
+                R"({"platform":"Ballanced + BML+","playback":"keys","render_schedule":"normal","level_number":2,)"
+                R"("inputs_match":true,"observed":1,"last":1,"rendered":1,"captured_frames":1,)"
+                R"("map_sha256":"level","player_sha256":"p","loader_sha256":"l","base_sha256":"b",)"
+                R"("tape_sha256":"t","shadow_control":")" + std::string(dir == ref ? "disabled" : "normal") + R"("})");
+        }
+        const auto check = [&] {
+            return shadow_pixels(current, ref, R"({"map_sha256":"level","logical":1,"rendered":1,
+                "frames":[{"frame":1,"kind":"receiver","receiver":"Floor","receiver_y":0}]})");
+        };
+        CHECK_THROWS(check());
+        write_text_atomic(ref / "replay.log", "[ToolkitProbe] shadow-off 1 Floor\n");
+        CHECK(check().status == "passed");
+        write(current, false);
+        CHECK(check().status == "failed");
+        write(current, true);
+        write_text_atomic(ref / "replay.log", "[ToolkitProbe] shadow-off 1 Other\n");
+        CHECK(check().status == "review");
+        write_text_atomic(current / "movie.json", "changed");
+        CHECK_THROWS(check());
+    }
     auto page = root / "comparison.html";
     auto regions = root / "regions.json";
     btk::core::write_text_atomic(regions, R"([{"frame":1,"name":"</script>","rect":[0,0,20,20],"limit":0.2}])");

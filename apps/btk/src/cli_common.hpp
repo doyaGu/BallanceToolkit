@@ -151,6 +151,7 @@ int cmd_readability(const std::vector<std::string>& raw);
 int cmd_verify_stability(const std::vector<std::string>& raw);
 int cmd_verify_receivers(const std::vector<std::string>& raw);
 int cmd_verify_branches(const std::vector<std::string>& raw);
+int cmd_verify_shadow_pixels(const std::vector<std::string>& raw);
 int cmd_verify_rooms(const std::vector<std::string>& raw);
 int cmd_verify_physics(const std::vector<std::string>& raw);
 int cmd_verify_scenarios(const std::vector<std::string>& raw);

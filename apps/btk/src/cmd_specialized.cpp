@@ -19,6 +19,7 @@
 #include "btk/verify/specialized.hpp"
 #include "btk/verify/traces.hpp"
 #include "btk/view/sheet.hpp"
+#include "btk/view/visual.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -628,6 +629,17 @@ int cmd_verify_branches(const std::vector<std::string>& raw) {
     for (auto& path : args.get_all("--capture"))
         evidence.push_back(btk::verify::verify_receivers(scene, digest, path).json);
     auto report = btk::verify::branch_coverage(checks.root(), plan.root(), evidence);
+    std::cout << (args.has_flag("--json") ? report.json : report.status) << "\n";
+    return report.status == "passed" ? 0 : report.status == "failed" ? 1 : 3;
+}
+
+int cmd_verify_shadow_pixels(const std::vector<std::string>& raw) {
+    auto args = parse_args(raw, {"--json"});
+    auto level = args.require_positional(0, "level.nmo");
+    auto normal = args.require_positional(1, "normal");
+    auto coverage = btk::verify::verify_receivers(btk::extract::load_scene(level, resolve_nmo(args), true),
+                                                 btk::core::sha256_file(level), normal);
+    auto report = btk::view::shadow_pixels(normal, args.require_value("--control"), coverage.json);
     std::cout << (args.has_flag("--json") ? report.json : report.status) << "\n";
     return report.status == "passed" ? 0 : report.status == "failed" ? 1 : 3;
 }

@@ -627,6 +627,14 @@ std::vector<CommandSpec> build_command_tree() {
                 {}, cmd_verify_branches,
             },
             CommandSpec{
+                "shadow-pixels", CommandGroup::CheckVerify,
+                "Measure native shadow darkening on aligned full-frame replays",
+                "btk verify shadow-pixels <level.nmo> <normal> --control DIR [options]",
+                {val("--control", "DIR", "Matched --shadow-off capture"), opt_nmo(), opt_json()},
+                {"btk verify shadow-pixels level.nmo on --control off --json"},
+                {}, cmd_verify_shadow_pixels,
+            },
+            CommandSpec{
                 "rooms", CommandGroup::CheckVerify,
                 "Probe reusable mechanisms with timed IVP placements and export surface layers",
                 "btk verify rooms <project_dir> <suite.json> -o <out_dir> [options]",
