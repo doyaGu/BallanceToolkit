@@ -13,8 +13,9 @@
 #include <algorithm>
 #include <array>
 #include <cctype>
-#include <charconv>
 #include <cmath>
+#include <cstdio>
+#include <cstdlib>
 #include <fstream>
 #include <iomanip>
 #include <map>
@@ -922,10 +923,15 @@ void rule_meshes_and_shadow_geometry(CheckContext& ctx) {
         auto mesh = bridge->mesh_view(ctx.level, obj.current_mesh);
         if (!mesh || mesh->indices.empty() || mesh->vertices.size() / 8 < mesh->vertex_count) return result;
         auto quantize = [](float v) {
+            // Both conversions use the same numeric locale. Floating-point
+            // charconv is unavailable on the macOS 11 deployment target.
             char buf[48];
-            const auto end = std::to_chars(buf, buf + sizeof(buf), v, std::chars_format::general, 6);
-            double value = 0;
-            if (end.ec != std::errc{} || std::from_chars(buf, end.ptr, value).ec != std::errc{})
+            const int n = std::snprintf(buf, sizeof(buf), "%.6g", static_cast<double>(v));
+            if (n <= 0 || static_cast<std::size_t>(n) >= sizeof(buf))
+                throw std::runtime_error("invalid shadow vertex");
+            char* end = nullptr;
+            const double value = std::strtod(buf, &end);
+            if (end != buf + n)
                 throw std::runtime_error("invalid shadow vertex");
             return value;
         };
