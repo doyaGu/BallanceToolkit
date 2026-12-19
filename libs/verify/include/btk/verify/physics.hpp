@@ -34,10 +34,11 @@ struct Passage {
 Passage measure_passage(const std::vector<TraceRow>& rows, const std::string& ball, core::Vec3d entry,
                         core::Vec3d exit, double radius, int stall_frames);
 struct Approach {
-    double frame, gap;
+    double frame, gap, error = 0;
 };
 std::optional<Approach> closest_approach(std::istream& csv, const std::string& a, const std::string& b,
-                                         int first, int last, double radii);
+                                         int first, int last, double radii,
+                                         std::optional<core::Vec3d> half_box = std::nullopt);
 Playback read_playback(std::istream& log);
 PhysicsReport run_physics(const std::filesystem::path& level, const std::filesystem::path& suite,
                           const std::filesystem::path& out, const core::Nmo& nmo,

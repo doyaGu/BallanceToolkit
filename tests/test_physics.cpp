@@ -1,5 +1,6 @@
 #include <catch2/catch_test_macros.hpp>
 #include "btk/verify/physics.hpp"
+#include <cmath>
 #include <sstream>
 
 TEST_CASE("Read native signal order and distinguish recipients", "[physics]") {
@@ -67,4 +68,28 @@ TEST_CASE("Shortcut witnesses stop at the requested gameplay event", "[physics]"
     CHECK(second.target == 340);
     CHECK(observe_guard(trace, "gate", "CP", 3).prerequisite == -1);
     CHECK(observe_guard(trace, "gate", "CP", 4).target == -1);
+}
+
+TEST_CASE("Moving box catches a rotating blade between two clear poses", "[physics]") {
+    using btk::core::Vec3d;
+    auto sweep = [](std::string axes) {
+        std::istringstream csv("frame,id,name,m0,...\n"
+                               "10,1,\"ball\",1,0,0,0,0,1,0,0,0,0,1,0,2,0,2,1\n"
+                               "10,2,\"blade\",1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1\n"
+                               "11,2,\"blade\"," +
+                               axes +
+                               ",0,0,0,1\n"
+                               "11,1,\"ball\",1,0,0,0,0,1,0,0,0,0,1,0,2,0,2,1\n");
+        return btk::verify::closest_approach(csv, "ball", "blade", 10, 11, 0.5, Vec3d{4, 0.1, 0.1});
+    };
+    auto hit = sweep("0,0,1,0,0,1,0,0,-1,0,0,0");
+    REQUIRE(hit);
+    CHECK(std::abs(hit->frame - 10.5) < 0.002);
+    CHECK(hit->gap < -0.59);
+    CHECK(hit->error <= 0.005);
+    auto clear = sweep("0,0,-1,0,0,1,0,0,1,0,0,0");
+    REQUIRE(clear);
+    CHECK(clear->gap > 1.39);
+    CHECK_FALSE(sweep("2,0,0,0,0,1,0,0,0,0,1,0"));
+    CHECK_FALSE(sweep("-1,0,0,0,0,1,0,0,0,0,-1,0"));
 }

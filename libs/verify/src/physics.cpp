@@ -8,6 +8,8 @@
 #include <charconv>
 #include <fstream>
 #include <map>
+#include <array>
+#include <limits>
 #include <regex>
 #include <cmath>
 #include <sstream>
@@ -71,10 +73,68 @@ Passage measure_passage(const std::vector<TraceRow>& rows, const std::string& ba
     return result;
 }
 
+namespace {
+using Axes = std::array<core::Vec3d, 3>;
+
+bool rigid(Axes& axes) {
+    for (auto& axis : axes)
+        if (std::abs(v_len(axis) - 1.) > 0.001) return false;
+    auto x = v_unit(axes[0]);
+    auto z = v_unit(v_cross(x, axes[1]));
+    auto y = v_cross(z, x);
+    if (v_dist(z, axes[2]) > 0.001 || v_dist(y, axes[1]) > 0.001) return false;
+    axes = {x, y, z};
+    return true;
+}
+
+// The translation is linear and the basis follows the shortest rigid turn.
+// Every point on the box moves at most |delta| + angle * corner_radius
+// per frame relative to the ball. Bound the gap missed between samples.
+std::optional<Approach> sweep_box(core::Vec3d p, core::Vec3d q, const Axes& from, const Axes& to,
+                                  core::Vec3d half, double radius, int frame) {
+    core::Vec3d axis{};
+    double trace = 0;
+    for (size_t i = 0; i < 3; ++i) {
+        axis = v_add(axis, v_cross(from[i], to[i]));
+        trace += v_dot(from[i], to[i]);
+    }
+    double angle = std::atan2(v_len(axis), trace - 1.);
+    if (angle > 3.14159) return {}; // Ambiguous half turn.
+    axis = v_unit(axis);
+    double travel = v_dist(p, q) + angle * v_len(half);
+    if (!std::isfinite(travel) || travel > 40) return {};
+    int steps = std::max(1, int(std::ceil(travel / 0.01)));
+    Approach best{0, std::numeric_limits<double>::infinity(), travel / (2 * steps)};
+    for (int i = 0; i <= steps; ++i) {
+        double t = double(i) / steps;
+        // Rotate the relative point backwards into the first box frame.
+        auto r = v_lerp(p, q, t);
+        double c = std::cos(t * angle), s = std::sin(t * angle);
+        r = v_add(v_add(v_scale(r, c), v_scale(v_cross(axis, r), -s)),
+                  v_scale(axis, (1 - c) * v_dot(axis, r)));
+        double x = std::abs(v_dot(r, from[0])) - half.x;
+        double y = std::abs(v_dot(r, from[1])) - half.y;
+        double z = std::abs(v_dot(r, from[2])) - half.z;
+        double gap = std::hypot(std::max(x, 0.), std::max(y, 0.), std::max(z, 0.)) +
+                     std::min(0., std::max({x, y, z})) - radius;
+        if (gap < best.gap) {
+            best.frame = frame + t;
+            best.gap = gap;
+        }
+    }
+    return best;
+}
+} // namespace
+
 // Sweep the relative center trajectory. IVP poses are sampled after each step,
 // so a crossing between two non-overlapping endpoint samples still counts.
 std::optional<Approach> closest_approach(std::istream& csv, const std::string& a, const std::string& b,
-                                         int first, int last, double radii) {
+                                         int first, int last, double radii,
+                                         std::optional<core::Vec3d> half_box) {
+    if (half_box && std::min({half_box->x, half_box->y, half_box->z}) <= 0)
+        throw std::invalid_argument("expected positive box half extents");
+    Axes axes{}, last_axes{};
+    double error = 0;
     if (a == b || first < 0 || last <= first || radii <= 0) throw std::invalid_argument("invalid sweep");
     std::string line;
     int frame = first;
@@ -107,17 +167,29 @@ std::optional<Approach> closest_approach(std::istream& csv, const std::string& a
         double m[16];
         for (auto& value : m)
             if (!(row >> sep >> value) || sep != ',' || !std::isfinite(value)) return {};
+        if (k == 1 && half_box) {
+            for (size_t i = 0; i < 3; ++i)
+                axes[i] = {m[4 * i], m[4 * i + 1], m[4 * i + 2]};
+            if (!rigid(axes)) return {};
+        }
         centers[k] = core::Vec3d{m[12], m[13], m[14]};
         if (!centers[0] || !centers[1]) continue;
         auto p = v_sub(*centers[0], *centers[1]);
-        if (previous) {
+        if (previous && half_box) {
+            auto hit = sweep_box(*previous, p, last_axes, axes, *half_box, radii, frame - 1);
+            if (!hit) return {};
+            error = std::max(error, hit->error);
+            if (!best || hit->gap < best->gap) best = hit;
+        } else if (previous) {
             double t = closest_fraction(*previous, p);
             double gap = v_len(v_lerp(*previous, p, t)) - radii;
             if (!best || gap < best->gap) best = Approach{frame - 1 + t, gap};
         }
+        last_axes = axes;
         previous = p;
     }
     if (frame != last || !centers[0] || !centers[1]) return {};
+    if (best) best->error = error;
     return best;
 }
 
@@ -266,23 +338,33 @@ double scalar(Val* obj, const char* key) {
         throw std::runtime_error(std::string("expected number: ") + key);
     return yyjson_get_num(v);
 }
+core::Vec3d vector3(Val* obj, const char* key);
 void clearance(Checks& checks, Val* rule, const fs::path& folder, int frames) {
-    fields(rule, {"a", "b", "first", "last", "radius_a", "radius_b", "min_gap", "max_gap"});
+    fields(rule, {"a", "b", "first", "last", "radius_a", "radius_b", "half_box_b", "min_gap", "max_gap"});
     int first = number(rule, "first", 0, frames), last = number(rule, "last", first + 1, frames);
-    double ra = scalar(rule, "radius_a"), rb = scalar(rule, "radius_b"), minimum = scalar(rule, "min_gap");
+    std::optional<core::Vec3d> box;
+    if (yyjson_obj_get(rule, "half_box_b")) box = vector3(rule, "half_box_b");
+    if (box && yyjson_obj_get(rule, "radius_b")) throw std::invalid_argument("choose one body B shape");
+    double ra = scalar(rule, "radius_a"), rb = box ? 0. : scalar(rule, "radius_b"),
+           minimum = scalar(rule, "min_gap");
     bool contact = yyjson_obj_get(rule, "max_gap");
     double maximum = contact ? scalar(rule, "max_gap") : minimum;
-    if (ra <= 0 || rb <= 0 || maximum < minimum) throw std::runtime_error("invalid clearance range");
+    if (ra <= 0 || (!box && rb <= 0) || maximum < minimum)
+        throw std::runtime_error("invalid clearance range");
     std::ifstream log(folder / "physics.csv");
-    auto result = closest_approach(log, required(rule, "a"), required(rule, "b"), first, last, ra + rb);
-    auto o = checks.add("swept_spheres", rule);
+    auto result =
+        closest_approach(log, required(rule, "a"), required(rule, "b"), first, last, ra + rb, box);
+    auto o = checks.add(box ? "swept_box" : "swept_spheres", rule);
     if (!result) return checks.finish(o, "inconclusive", "missing, ambiguous or discontinuous body poses");
     yyjson_mut_obj_add_real(checks.doc, o, "closest_frame", result->frame);
     yyjson_mut_obj_add_real(checks.doc, o, "gap", result->gap);
+    yyjson_mut_obj_add_real(checks.doc, o, "gap_error_bound", result->error);
     if (result->gap < minimum)
         checks.finish(o, "failed", "insufficient clearance");
-    else if (contact && result->gap > maximum)
+    else if (contact && result->gap - result->error > maximum)
         checks.finish(o, "failed", "bodies never close enough");
+    else if (result->gap - result->error < minimum || (contact && result->gap > maximum))
+        checks.finish(o, "inconclusive", "threshold within interpolation error");
     else
         checks.finish(o, "passed", "closest distance in range");
 }
