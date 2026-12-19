@@ -354,7 +354,7 @@ int cmd_visual(const std::vector<std::string> &raw) {
 }
 
 int cmd_client(const std::vector<std::string> &raw) {
-    auto args = parse_args(raw, {"--original", "--direct", "--control", "--review", "--fast", "--json"});
+    auto args = parse_args(raw, {"--original", "--direct", "--control", "--review", "--fast", "--shadow-off", "--json"});
     if (args.has_value("--playback"))
         throw std::invalid_argument("only TAS arrow input is supported, use --replay MOVIE");
     auto replay = args.get("--replay");
@@ -369,6 +369,9 @@ int cmd_client(const std::vector<std::string> &raw) {
         (guide && (!replay || record || args.has_value("--sync") || args.has_value("--park-at") ||
                    args.has_value("--edit") || args.has_value("--baseline"))))
         throw std::invalid_argument("use --guide DIR --rerecord-from FRAME with an unedited --replay movie");
+    bool shadow_off = args.has_flag("--shadow-off");
+    if (shadow_off && (!replay || record || guide || args.has_value("--park-at") || args.has_flag("--fast")))
+        throw std::invalid_argument("--shadow-off needs a normal pure input replay");
     int park = args.get_int("--park-at", 0);
     if (args.has_value("--park-at") && (!replay || record || park < 1 || args.has_value("--sync")))
         throw std::invalid_argument("--park-at requires a standalone native input movie");
@@ -431,6 +434,14 @@ int cmd_client(const std::vector<std::string> &raw) {
             throw std::invalid_argument("--replay needs a single native run and --capture");
         tape = verify::prepare_playback(*replay, sha256_file(level), args.get_int("--until", 0),
                                         args.get_all("--edit"), record);
+        if (shadow_off) {
+            if (tape->sparse) throw std::invalid_argument("sparse replay cannot be a shadow control");
+            auto token = std::string("/* shadow control */");
+            probe.replace(probe.find(token), token.size(), R"(if (mat !is null && BML::CK::GetName(mat) == "TT_SimpleShadow Material") {
+                            mesh.SetChannelDestBlend(k, VXBLEND_ONE);
+                            ctx.Log().Info("shadow-off " + sample + " " + BML::CK::GetName(obj));
+                        })");
+        }
         if (auto sync = args.get("--sync")) {
             auto source = fs::path(*sync);
             auto ref = verify::prepare_playback(source / "movie.json", tape->map_digest);
@@ -580,6 +591,7 @@ int cmd_client(const std::vector<std::string> &raw) {
         auto start = std::chrono::steady_clock::now();
         if (tape) {
             core::write_text_atomic(binary.parent_path() / "Toolkit.bin", tape->tape);
+            field(d, obj, "shadow_control", shadow_off ? "disabled" : "normal");
             field(d, obj, "render_schedule", tape->sparse ? "sparse" : "normal");
             if (guide) {
                 core::write_text_atomic(binary.parent_path() / "ToolkitGuide.bin", verify::recording_targets(*tape, *guide));

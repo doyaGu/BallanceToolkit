@@ -141,6 +141,7 @@ class ToolkitProbe {
                     ++receivers;
                     for (int k = 0; k < mesh.GetChannelCount(); ++k) {
                         CKMaterial@ mat = mesh.GetChannelMaterial(k);
+                        /* shadow control */
                         if (mat !is null) ctx.Log().Info("receiver " + sample + " " + BML::CK::GetName(obj) + " " + BML::CK::GetName(mat));
                     }
                 }

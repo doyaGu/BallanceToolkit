@@ -738,6 +738,7 @@ std::vector<CommandSpec> build_command_tree() {
                     val("--guide", "PATH", "Capture or XZ targets for assisted rerecording (+X forward, +Z left)"),
                     val("--rerecord-from", "FRAME", "First input to correct using --guide (not a replay verdict)"),
                     val("--park-at", "FRAME", "Keep the native game live at this tick until btk tas resume DIR"),
+                    flag("--shadow-off", "Neutralize only TT_SimpleShadow blending for a native control capture"),
                     flag("--fast", "Run all TAS ticks with sparse rendering (verify sync separately)"),
                     val("--record", "N", "Record N native arrow ticks after BallNav activation"),
                     val("--until", "FRAME", "End on this tick (extends native movies with released keys)"),

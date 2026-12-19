@@ -154,6 +154,8 @@ NativeReport verify_receivers(const std::vector<extract::SceneObject>& scene, co
                 core::json_str(obj, "map_sha256") == digest &&
                 core::json_str(manifest.root(), "map_sha256") == digest,
             "wrong game or level");
+    require(core::json_str(obj, "shadow_control").value_or("normal") == "normal",
+            "a shadow-off control cannot prove receiver coverage");
     auto movie = prepare_playback(dir / "movie.json", digest);
     Events events(dir / "replay.log");
     Report r;

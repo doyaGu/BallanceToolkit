@@ -16,6 +16,8 @@ NativeReport verify_stability(const fs::path& captures) {
         try {
             auto data = core::JsonDoc::parse_file(dir / "playback.json");
             auto obj = data.root();
+            require(core::json_str(obj, "shadow_control").value_or("normal") == "normal",
+                    "shadow-off control is not a normal run");
             auto mode = std::string(core::json_str(obj, "playback").value_or("unknown"));
             r.str(out, "mode", mode);
             auto digest = std::string(core::json_str(obj, "map_sha256").value_or(""));
