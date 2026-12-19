@@ -619,6 +619,14 @@ std::vector<CommandSpec> build_command_tree() {
                 {}, cmd_verify_receivers,
             },
             CommandSpec{
+                "branches", CommandGroup::CheckVerify,
+                "Prove ordered passage endpoints and mesh contacts in pure native replays",
+                "btk verify branches <level.nmo> <checks.json> <branches.json> --capture DIR [options]",
+                {val("--capture", "DIR", "Normal all-frame replay (repeatable)"), opt_nmo(), opt_json()},
+                {"btk verify branches level.nmo scene_checks.json branches.json --capture east --capture west --json"},
+                {}, cmd_verify_branches,
+            },
+            CommandSpec{
                 "rooms", CommandGroup::CheckVerify,
                 "Probe reusable mechanisms with timed IVP placements and export surface layers",
                 "btk verify rooms <project_dir> <suite.json> -o <out_dir> [options]",

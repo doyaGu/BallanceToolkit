@@ -161,6 +161,8 @@ NativeReport verify_receivers(const std::vector<extract::SceneObject>& scene, co
     Report r;
     auto mode = std::string(core::json_str(obj, "playback").value_or("unknown"));
     r.str(r.root, "mode", mode);
+    r.str(r.root, "tape_sha256", core::sha256_text(movie.tape));
+    yyjson_mut_obj_add_bool(r.d, r.root, "inputs_match", core::json_bool(obj, "inputs_match").value_or(false));
     if (mode == "keys")
         require(core::json_str(obj, "tape_sha256") == core::sha256_text(movie.tape), "changed input movie");
     r.str(r.root, "map_sha256", digest);

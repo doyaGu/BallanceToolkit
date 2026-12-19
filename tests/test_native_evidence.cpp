@@ -141,3 +141,33 @@ TEST_CASE("Receiver checks require the top face, channel and matching screenshot
         CHECK(check().json.find("airborne") != std::string::npos);
     }
 }
+
+TEST_CASE("Native branch witnesses expand logical passages into directed grounded port contacts",
+          "[native-evidence]") {
+    auto checks = btk::core::JsonDoc::parse(
+        R"({"journey":{"progression":{"edges":[{"id":"go","from":"a","to":"b"},{"id":"join","from":"b","to":"c"}]}},"surface_checks":{"ports":{"a":{"at":[0,0,0]},"b":{"at":[6,0,0]},"c":{"at":[12,0,0]}}}})");
+    auto plan = btk::core::JsonDoc::parse(R"({"route":["go","join"],"cross":["Road","Dock"]})");
+    auto run = [](int a, int b, int c) {
+        std::string s =
+            R"({"mode":"keys","inputs_match":true,"map_sha256":"map","tape_sha256":"tape","logical":3,"rendered":3,"captured":3,"frames":[)";
+        int f = 0;
+        for (int x : {a, b, c}) {
+            if (f) s += ",";
+            ++f;
+            s += R"({"frame":)" + std::to_string(f) + R"(,"kind":"receiver","surface":")" +
+                 (f == 3 ? "Dock" : "Road") + R"(","ball":"Ball_Wood","position":[)" + std::to_string(x) +
+                 ",2,0]}";
+        }
+        return s + "]}";
+    };
+    auto verify = [&](std::vector<std::string> rows) {
+        return btk::verify::branch_coverage(checks.root(), plan.root(), rows);
+    };
+    CHECK(verify({run(0, 6, 12)}).status == "passed");
+    CHECK(verify({run(12, 6, 0)}).status == "review");
+    CHECK(verify({run(0, 3, 12)}).status == "review");
+    CHECK(verify({run(0, 6, 7), run(6, 7, 12)}).status == "review");
+    auto altered = run(0, 6, 12);
+    altered.replace(altered.find("keys"), 4, "assisted");
+    CHECK_THROWS(verify({altered}));
+}
