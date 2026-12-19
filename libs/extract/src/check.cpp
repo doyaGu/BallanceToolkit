@@ -13,6 +13,7 @@
 #include <algorithm>
 #include <array>
 #include <cctype>
+#include <charconv>
 #include <cmath>
 #include <fstream>
 #include <iomanip>
@@ -907,6 +908,42 @@ void rule_meshes_and_shadow_geometry(CheckContext& ctx) {
         ctx.report.add("warning", "invalid_entity_matrix", "invalid world matrix on: " + join_sample(bad_matrices));
     }
 
+    // Match the six significant digits of nmo object export used by published
+    // geometry exemptions. Never attach a digest to an ambiguous object name.
+    std::map<std::string, LevelCheckReport::ShadowObject> proofs;
+    auto proof = [&](const std::string& name) {
+        auto [it, inserted] = proofs.try_emplace(name, LevelCheckReport::ShadowObject{name, {}, {}});
+        auto& result = it->second;
+        auto ids = ctx.name_to_ids.find(name);
+        if (!inserted || ids == ctx.name_to_ids.end() || ids->second.size() != 1) return result;
+        const auto& obj = ctx.entities_by_id.at(ids->second.front());
+        auto bridge = ctx.nmo.native_bridge();
+        if (!bridge || !obj.current_mesh || !obj.has_valid_matrix) return result;
+        auto mesh = bridge->mesh_view(ctx.level, obj.current_mesh);
+        if (!mesh || mesh->indices.empty() || mesh->vertices.size() / 8 < mesh->vertex_count) return result;
+        auto quantize = [](float v) {
+            char buf[48];
+            const auto end = std::to_chars(buf, buf + sizeof(buf), v, std::chars_format::general, 6);
+            double value = 0;
+            if (end.ec != std::errc{} || std::from_chars(buf, end.ptr, value).ec != std::errc{})
+                throw std::runtime_error("invalid shadow vertex");
+            return value;
+        };
+        const auto& m = obj.matrix;
+        std::vector<btk::core::Vec3d> local, world;
+        for (std::size_t i = 0; i < mesh->vertex_count; ++i) {
+            const float* v = mesh->vertices.data() + i * 8;
+            const double x = quantize(v[0]), y = quantize(v[1]), z = quantize(v[2]);
+            local.push_back({x, y, z});
+            world.push_back({x*m[0] + y*m[4] + z*m[8] + m[12],
+                             x*m[1] + y*m[5] + z*m[9] + m[13],
+                             x*m[2] + y*m[6] + z*m[10] + m[14]});
+        }
+        const std::vector<uint32_t> indices(mesh->indices.begin(), mesh->indices.end());
+        result.mesh_sha256 = btk::core::geometry_digest(local, indices);
+        result.world_sha256 = btk::core::geometry_digest(world, indices);
+        return result;
+    };
     auto scene = load_scene(ctx.level, ctx.nmo, true);
     struct ShEnt {
         const SceneObject* obj = nullptr;
@@ -935,6 +972,7 @@ void rule_meshes_and_shadow_geometry(CheckContext& ctx) {
         if (idx.up_tris.empty()) continue;
         if (btk::core::has_intra_vertical_overlap(idx)) {
             intra_overlaps.push_back(obj.name);
+            ctx.report.overlaps.push_back(proof(obj.name));
         }
         sh_ents.push_back(ShEnt{&obj, std::move(idx), obj.packed.bbox_min.y, obj.packed.bbox_max.y});
     }
@@ -997,6 +1035,7 @@ void rule_meshes_and_shadow_geometry(CheckContext& ctx) {
                 }
             }
             if (bleeds) {
+                ctx.report.bleeds.push_back({proof(hi.obj->name), proof(lo.obj->name)});
                 bleed_pairs.push_back(hi.obj->name + " over " + lo.obj->name);
             }
         }
@@ -1294,6 +1333,27 @@ std::string LevelCheckReport::to_json(const std::filesystem::path& level, bool p
         yyjson_mut_obj_add_strcpy(doc.get(), fo, "severity", f.severity.c_str());
         yyjson_mut_obj_add_strcpy(doc.get(), fo, "code", f.code.c_str());
         yyjson_mut_obj_add_strcpy(doc.get(), fo, "message", f.message.c_str());
+        if (f.code == "shadow_vertical_overlap" && !overlaps.empty()) {
+            auto* details = yyjson_mut_obj_add_arr(doc.get(), fo, "object_details");
+            for (const auto& obj : overlaps) {
+                auto* item = yyjson_mut_arr_add_obj(doc.get(), details);
+                yyjson_mut_obj_add_strcpy(doc.get(), item, "name", obj.name.c_str());
+                yyjson_mut_obj_add_strcpy(doc.get(), item, "mesh_sha256", obj.mesh_sha256.c_str());
+                yyjson_mut_obj_add_strcpy(doc.get(), item, "world_sha256", obj.world_sha256.c_str());
+            }
+        }
+        if (f.code == "shadow_aabb_bleed" && !bleeds.empty()) {
+            auto* details = yyjson_mut_obj_add_arr(doc.get(), fo, "pair_details");
+            for (const auto& [upper, lower] : bleeds) {
+                auto* item = yyjson_mut_arr_add_obj(doc.get(), details);
+                yyjson_mut_obj_add_strcpy(doc.get(), item, "upper", upper.name.c_str());
+                yyjson_mut_obj_add_strcpy(doc.get(), item, "lower", lower.name.c_str());
+                yyjson_mut_obj_add_strcpy(doc.get(), item, "upper_mesh_sha256", upper.mesh_sha256.c_str());
+                yyjson_mut_obj_add_strcpy(doc.get(), item, "lower_mesh_sha256", lower.mesh_sha256.c_str());
+                yyjson_mut_obj_add_strcpy(doc.get(), item, "upper_world_sha256", upper.world_sha256.c_str());
+                yyjson_mut_obj_add_strcpy(doc.get(), item, "lower_world_sha256", lower.world_sha256.c_str());
+            }
+        }
         yyjson_mut_arr_append(arr, fo);
     }
     yyjson_mut_obj_add_val(doc.get(), root, "findings", arr);

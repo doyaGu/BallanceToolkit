@@ -11,6 +11,14 @@ namespace btk::extract {
 
 struct LevelCheckReport {
     std::vector<btk::core::CheckFinding> items;
+    struct ShadowObject {
+        std::string name;
+        std::string mesh_sha256;
+        std::string world_sha256;
+    };
+    struct ShadowPair { ShadowObject upper, lower; };
+    std::vector<ShadowObject> overlaps;
+    std::vector<ShadowPair> bleeds;
 
     void add(std::string severity, std::string code, std::string message) {
         items.push_back(btk::core::CheckFinding{std::move(severity), std::move(code), std::move(message)});

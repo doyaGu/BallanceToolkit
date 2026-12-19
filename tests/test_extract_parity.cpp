@@ -1045,3 +1045,17 @@ TEST_CASE("Element cache checks require catalog coverage and never repair inputs
     write_file(index, R"({"schema_version":2,"resources":{}})");
     CHECK(btk::extract::stale_resources(tmp.path) == std::vector<std::string>{"the index"});
 }
+
+TEST_CASE("Shadow reports retain every receiver and ordered pair behind sampled messages", "[extract]") {
+    btk::extract::LevelCheckReport rep;
+    rep.add("warning", "shadow_vertical_overlap", "sample");
+    rep.add("warning", "shadow_aabb_bleed", "sample");
+    rep.overlaps = {{"a","ma","wa"}, {"b","mb","wb"}};
+    rep.bleeds.push_back({rep.overlaps[1], rep.overlaps[0]});
+    auto doc = btk::core::JsonDoc::parse(rep.to_json("sample.nmo"));
+    auto* items = yyjson_obj_get(doc.root(), "findings");
+    CHECK(yyjson_arr_size(yyjson_obj_get(yyjson_arr_get(items, 0), "object_details")) == 2);
+    auto* pair = yyjson_arr_get(yyjson_obj_get(yyjson_arr_get(items, 1), "pair_details"), 0);
+    CHECK(btk::core::json_str(pair, "upper_world_sha256") == "wb");
+    CHECK(btk::core::json_str(pair, "lower_world_sha256") == "wa");
+}
