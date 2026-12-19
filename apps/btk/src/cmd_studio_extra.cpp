@@ -1,3 +1,4 @@
+#include "btk/runtime/harness.hpp"
 #include "btk/verify/specialized.hpp"
 #include <sstream>
 #include <iomanip>
@@ -895,6 +896,22 @@ int cmd_try(const std::vector<std::string>& raw) {
                   << " (falls=" << res.falls.size() << ", stalls=" << res.stalls.size() << ")\n";
     }
     return res.finished_frame.has_value() ? 0 : 1;
+}
+
+int cmd_harness(const std::vector<std::string>& raw) {
+    auto args = parse_args(raw, {"--json"});
+    const auto path = btk::runtime::ensure_harness(
+        resolve_nmo(args), args.get_int("--sector", 1), args.get_or("--ball", "Wood"));
+    if (args.has_flag("--json")) {
+        btk::core::JsonMutDoc doc;
+        auto* root = yyjson_mut_obj(doc.get());
+        yyjson_mut_doc_set_root(doc.get(), root);
+        yyjson_mut_obj_add_strcpy(doc.get(), root, "path", path.string().c_str());
+        std::cout << doc.dump(true) << "\n";
+    } else {
+        std::cout << path.string() << "\n";
+    }
+    return 0;
 }
 
 int cmd_elements(const std::vector<std::string>& raw) {

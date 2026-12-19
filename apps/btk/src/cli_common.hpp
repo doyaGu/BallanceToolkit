@@ -160,6 +160,7 @@ int cmd_edit(const std::vector<std::string>& raw);
 int cmd_install(const std::vector<std::string>& raw);
 int cmd_try(const std::vector<std::string>& raw);
 int cmd_client(const std::vector<std::string>& raw);
+int cmd_harness(const std::vector<std::string>& raw);
 int cmd_elements(const std::vector<std::string>& raw);
 int cmd_materials(const std::vector<std::string>& raw);
 int cmd_resources(const std::vector<std::string>& raw);

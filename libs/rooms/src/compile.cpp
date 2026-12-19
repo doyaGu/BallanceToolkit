@@ -2250,6 +2250,8 @@ CompileBoardResult compile_board(
 
     prune_unused_floor_materials_doc(root, out_dir, gcat.floor_materials);
 
+    res.solids_checked = all_solids.size();
+    res.balloon_approach = {gx, gt.cy, gz};
     res.manifest_path = out_dir / "manifest.json";
     res.semantics_path = out_dir / "gameplay_semantics.json";
     {

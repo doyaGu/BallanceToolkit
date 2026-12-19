@@ -17,6 +17,7 @@
 #include "btk/plan/archetypes.hpp"
 #include "btk/plan/compiler.hpp"
 #include "btk/rooms/catalog.hpp"
+#include "btk/rooms/compile.hpp"
 #include "btk/route/layout.hpp"
 #include "btk/route/progression.hpp"
 #include "btk/route/schema.hpp"
@@ -206,9 +207,24 @@ int cmd_plan(const std::vector<std::string>& raw) {
 int cmd_build(const std::vector<std::string>& raw) {
     auto args = parse_args(
         raw,
-        {"--json", "--incremental", "--strict", "--no-optimize"},
+        {"--json", "--incremental", "--strict", "--no-optimize", "--board", "--semantics-only"},
         {{"-o", "--out"}});
     const std::filesystem::path route_path = args.require_positional(0, "route.json");
+    std::optional<btk::rooms::BoardSpec> board;
+    if (args.has_flag("--board")) {
+        if (args.has_flag("--incremental")) throw std::invalid_argument("--board does not support --incremental");
+        auto source = btk::core::JsonDoc::parse_file(route_path);
+        board = btk::rooms::parse_board_spec(source.root());
+        if (board->tiles.empty()) throw std::invalid_argument("--board requires tiles");
+        if (auto name = args.get("--name")) board->name = *name;
+    }
+    if (args.has_flag("--semantics-only")) {
+        if (!board || args.has_value("--out") || args.has_value("--pack")) {
+            throw std::invalid_argument("--semantics-only requires --board without --out or --pack");
+        }
+        std::cout << btk::rooms::derive_board_semantics_json(*board) << "\n";
+        return 0;
+    }
     const std::filesystem::path out_dir = args.require_value("--out");
 
     btk::route::BuildRouteOptions opts;
@@ -220,7 +236,17 @@ int cmd_build(const std::vector<std::string>& raw) {
     }
     opts.incremental = args.has_flag("--incremental");
 
-    auto res = btk::route::build_route_file(route_path, out_dir, opts);
+    btk::route::BuildRouteResult res;
+    std::optional<btk::rooms::CompileBoardResult> compiled;
+    if (board) {
+        compiled = btk::rooms::compile_board(*board, out_dir, opts.elements_dir);
+        res.manifest_path = compiled->manifest_path;
+        res.object_count = compiled->object_count;
+        res.sector_count = board->checkpoints.size() + 1;
+        res.warnings = compiled->warnings;
+    } else {
+        res = btk::route::build_route_file(route_path, out_dir, opts);
+    }
     std::optional<std::size_t> packed_bytes;
     auto pack_out = args.get("--pack");
     if (pack_out.has_value()) {
@@ -243,6 +269,12 @@ int cmd_build(const std::vector<std::string>& raw) {
         yyjson_mut_obj_add_uint(doc.get(), root, "sectors", res.sector_count);
         yyjson_mut_obj_add_uint(doc.get(), root, "objects", res.object_count);
         add_string_array(doc.get(), root, "warnings", res.warnings);
+        if (compiled) {
+            yyjson_mut_obj_add_uint(doc.get(), root, "solids_checked", compiled->solids_checked);
+            auto* approach = yyjson_mut_arr(doc.get());
+            for (double pos : compiled->balloon_approach) yyjson_mut_arr_add_real(doc.get(), approach, pos);
+            yyjson_mut_obj_add_val(doc.get(), root, "balloon", approach);
+        }
         if (packed_bytes.has_value()) {
             yyjson_mut_val* p = yyjson_mut_obj(doc.get());
             yyjson_mut_obj_add_strcpy(doc.get(), p, "output", pack_out->c_str());

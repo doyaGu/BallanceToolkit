@@ -338,3 +338,19 @@ TEST_CASE("Phase 7 CLI studio commands: new, pieces, check, view, plan return, e
 
     std::filesystem::remove_all(tmp);
 }
+
+TEST_CASE("Board CLI derives semantics independently of game assets", "[phase7][cli]") {
+    const auto tmp = make_temp_dir("board");
+    const auto path = (tmp / "board.json").string();
+    std::ofstream(path) << R"({"tiles":[{"id":"A","stopper_sides":["+x"]},{"id":"B","cx":10}],
+        "links":[{"u":"A","v":"B","direction":"+x"}],"start_tile":"A","goal_tile":"B"})";
+    auto result = run_cli({"build", path, "--board", "--semantics-only", "--json"});
+    INFO(result.stderr_text);
+    REQUIRE(result.exit_code == 0);
+    auto doc = btk::core::JsonDoc::parse(result.stdout_text);
+    REQUIRE(yyjson_arr_size(yyjson_obj_get(doc.root(), "stoppers")) == 1);
+    REQUIRE(run_cli({"build", path, "--semantics-only"}).exit_code != 0);
+    REQUIRE(run_cli({"build", path, "--board", "--semantics-only", "--pack", path}).exit_code != 0);
+    REQUIRE(run_cli({"build", path, "--board", "--incremental", "-o", tmp.string()}).exit_code != 0);
+    std::filesystem::remove_all(tmp);
+}

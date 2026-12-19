@@ -74,12 +74,14 @@ std::vector<CommandSpec> build_command_tree() {
 
     cmds.push_back(CommandSpec{
         "build", CommandGroup::Authoring,
-        "Compile a route or editable scene into a Virtools level project folder",
-        "btk build <route.json|scene.json> -o <out_dir> [options]",
+        "Compile a route, puzzle board or editable scene into a Virtools level project folder",
+        "btk build <route.json|scene.json|board.json> -o <out_dir> [options]",
         {
             opt_out("Output project directory", "DIR"),
             val("--name", "NAME", "Override level name"),
             val("--elements", "DIR", "Extracted retail element meshes directory"),
+            flag("--board", "Compile a GridBoard specification"),
+            flag("--semantics-only", "Print --board gameplay semantics without creating a project"),
             flag("--incremental", "Reuse unchanged sectors and archive previous build"),
             val("--pack", "FILE", "Also pack the built project to a release .nmo"),
             val("--compress", "N", "NMO compression level (0-9)", "", "9"),
@@ -89,6 +91,7 @@ std::vector<CommandSpec> build_command_tree() {
         },
         {
             "btk build route.json -o build/project",
+            "btk build board.json --board --semantics-only",
             "btk build scene.json -o build/scene --pack build/level.nmo",
             "btk build route.json -o build/project --incremental --pack build/level.nmo",
         },
@@ -648,7 +651,7 @@ std::vector<CommandSpec> build_command_tree() {
     cmds.push_back(CommandSpec{
         "extract", CommandGroup::ExtractMeta,
         "Extract meshes, materials, resources, and motion envelopes from retail Ballance",
-        "btk extract <elements|materials|resources|motions> [options]",
+        "btk extract <elements|harness|materials|resources|motions> [options]",
         {},
         {
             "btk extract elements --game /path/to/Ballance",
@@ -664,6 +667,15 @@ std::vector<CommandSpec> build_command_tree() {
                  flag("--check", "Check --out against game sources and catalog without writing"), opt_nmo(), opt_game(), opt_json()},
                 {"btk extract elements --json"},
                 {}, cmd_elements,
+            },
+            CommandSpec{
+                "harness", CommandGroup::ExtractMeta,
+                "Prepare the cached IVP level harness and print its path",
+                "btk extract harness [options]",
+                {val("--sector", "N", "Starting sector", "", "1"),
+                 val("--ball", "KIND", "Starting ball", "", "Wood"), opt_nmo(), opt_json()},
+                {"btk extract harness --json"},
+                {}, cmd_harness,
             },
             CommandSpec{
                 "materials", CommandGroup::ExtractMeta,

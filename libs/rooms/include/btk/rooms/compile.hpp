@@ -3,6 +3,7 @@
 #include "btk/core/json_util.hpp"
 #include "btk/rooms/primitives.hpp"
 
+#include <array>
 #include <filesystem>
 #include <map>
 #include <optional>
@@ -147,6 +148,8 @@ struct CompileBoardResult {
     std::size_t floor_chunks = 0;
     std::size_t wall_chunks = 0;
     std::size_t stopper_chunks = 0;
+    std::size_t solids_checked = 0;
+    std::array<double, 3> balloon_approach{};
     std::vector<std::string> warnings;
 };
 
