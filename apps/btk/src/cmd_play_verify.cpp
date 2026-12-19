@@ -378,7 +378,7 @@ int cmd_solve(const std::vector<std::string>& raw) {
     }
     if (hunt) {
         const auto input = args.get_or("--audit", *constraints);
-        auto result = hunt_skips(cfg, sol.level_nmo, input, args.get("--forbid"), *hunt, doc.get(), root);
+        auto result = hunt_skips(args, cfg, sol.level_nmo, input, args.get("--forbid"), *hunt, doc.get(), root);
         yyjson_mut_obj_add_strcpy(doc.get(), root, "free_route_status", result.c_str());
         review = review || result != "matched";
     }

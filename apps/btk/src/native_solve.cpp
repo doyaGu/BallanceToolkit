@@ -150,7 +150,7 @@ bool native_solve(const ParsedArgs& args, const autoplay::SolverConfig& cfg, con
 } // namespace btk::cli
 
 namespace btk::cli {
-std::string hunt_skips(const autoplay::SolverConfig& cfg, const fs::path& level,
+std::string hunt_skips(const ParsedArgs& args, const autoplay::SolverConfig& cfg, const fs::path& level,
                        const std::string& required, const std::optional<std::string>& forbidden,
                        const fs::path& folder, yyjson_mut_doc* doc, yyjson_mut_val* root) {
     if (!fs::create_directories(folder)) throw std::invalid_argument("free solve directory must be new");
@@ -179,6 +179,14 @@ std::string hunt_skips(const autoplay::SolverConfig& cfg, const fs::path& level,
                                   (folder / "trace.csv").string(),
                                   "--json"};
     if (forbidden) call.insert(call.end(), {"--forbid", *forbidden});
+    // Test the free tape itself. Guidance would generate new inputs and
+    // could erase the bypass we are trying to reproduce.
+    const bool native = args.has_value("--native-capture");
+    if (native) {
+        call.insert(call.end(), {"--native-capture", (folder / "native").string(),
+                                 "--ballanced", args.require_value("--ballanced"),
+                                 "--native-runs", args.get_or("--native-runs", "1")});
+    }
     auto res = core::run_process(call);
     if (res.stdout_text.empty()) throw std::runtime_error("free solve: " + res.stderr_text);
     auto json = core::JsonDoc::parse(res.stdout_text);
@@ -186,9 +194,27 @@ std::string hunt_skips(const autoplay::SolverConfig& cfg, const fs::path& level,
     auto out = yyjson_mut_obj_add_obj(doc, root, "free_route");
     yyjson_mut_obj_add_strcpy(doc, out, "directory", folder.string().c_str());
     yyjson_mut_obj_add_str(doc, out, "runtime", "libnmo");
-    yyjson_mut_obj_add_str(doc, out, "native_status", "not_tested");
     auto r = json.root();
-    if ((res.exit_code != 0 && res.exit_code != 3) || core::json_bool(r, "level_finished") != true ||
+    const char* verdict = native ? "inconclusive" : "not_tested";
+    if (auto evidence = yyjson_obj_get(r, "native"); native && evidence) {
+        yyjson_mut_obj_add_val(doc, out, "native", yyjson_val_mut_copy(doc, evidence));
+        auto runs = yyjson_obj_get(evidence, "runs");
+        bool matched = core::json_bool(r, "native_verified") == true && yyjson_arr_size(runs) > 0;
+        size_t i, count;
+        yyjson_val* run;
+        yyjson_arr_foreach(runs, i, count, run) {
+            auto check = yyjson_obj_get(run, "audit");
+            auto status = check ? core::json_str(check, "status").value_or("inconclusive") : "inconclusive";
+            if (core::json_bool(run, "verified") == true && status == "counterexample")
+                verdict = "counterexample";
+            if (status != "matched" || core::json_int(run, "first_motion_difference").value_or(0) != 0)
+                matched = false;
+        }
+        if (matched) verdict = "matched";
+    }
+    yyjson_mut_obj_add_str(doc, out, "native_status", verdict);
+    // A native failure must not discard a separately verified simulation.
+    if ((res.exit_code != 0 && res.exit_code != 3 && !(native && res.exit_code == 1)) || core::json_bool(r, "level_finished") != true ||
         core::json_bool(r, "arrows_verified") != true || core::json_bool(r, "replay_ok") != true ||
         core::json_int(r, "replay_deaths") != 0)
         return "inconclusive";
@@ -198,6 +224,7 @@ std::string hunt_skips(const autoplay::SolverConfig& cfg, const fs::path& level,
     auto audit = yyjson_obj_get(r, "ivp_audit");
     if (!audit) return "inconclusive";
     yyjson_mut_obj_add_val(doc, out, "ivp_audit", yyjson_val_mut_copy(doc, audit));
+    if (native && std::string_view(verdict) != "matched") return verdict;
     return std::string(core::json_str(audit, "status").value_or("inconclusive"));
 }
 } // namespace btk::cli

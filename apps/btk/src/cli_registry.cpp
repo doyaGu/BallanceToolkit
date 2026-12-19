@@ -938,7 +938,7 @@ std::vector<CommandSpec> build_command_tree() {
                     val("--sector-beam", "N", "Cross-sector beam width", "", "1"),
                     val("--audit", "FILE", "Check ordered constraints on a finished route without steering towards them"),
                     val("--forbid", "FILE", "Flag any visited target from a second constraints file"),
-                    val("--hunt-skips", "DIR", "Also solve freely against --constraints and save a replayable counterexample"),
+                    val("--hunt-skips", "DIR", "Audit a free solve and replay its exact keys too when --native-capture is set"),
                     val("--movie-out", "FILE", "Export a btk.tas.v1 movie after a fresh arrows-only IVP replay"),
                     flag("--native-rerecord", "Adapt the simulated trajectory to Ballanced, then independently replay the resulting keys"),
                     val("--native-runs", "N", "Require 1 to 10 independent key replays, compare motion and retain every attempt"),
