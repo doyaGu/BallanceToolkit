@@ -109,4 +109,19 @@ TEST_CASE("core::jsonlines, core::project, extract::check rules, materials, and 
     CHECK(srep.status == "review");
     REQUIRE(srep.findings.size() == 1);
     CHECK(srep.findings[0].kind == "missing_receiver");
+
+    auto deck = floor;
+    deck.name = "Deck";
+    deck.groups.push_back("Shadow");
+    auto hidden = floor;
+    hidden.name = "Collision";
+    hidden.visible = false;
+    auto spec = btk::core::JsonDoc::parse(R"({"receivers":["Deck","Deck"]})");
+    auto partial = btk::extract::inspect_surfaces({deck, hidden, floor}, spec.root());
+    CHECK(partial.receivers == 2);
+    REQUIRE(partial.findings.size() == 1);
+    CHECK(partial.findings.front().object == floor.name);
+    CHECK(partial.findings.front().severity == "warning");
+    floor.groups.push_back("Shadow");
+    CHECK(btk::extract::inspect_surfaces({deck, hidden, floor}, spec.root()).findings.empty());
 }

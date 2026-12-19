@@ -420,15 +420,15 @@ SurfaceReport inspect_surfaces(
             if (it == objects.end()) {
                 throw std::invalid_argument("Unknown or ambiguous receiver '" + name + "'");
             }
-            explicit_receivers.insert(name);
-            receivers.push_back(it->second);
+            if (explicit_receivers.insert(name).second) receivers.push_back(it->second);
         }
-    } else {
-        for (const auto& obj : scene) {
-            if (obj.visible && has_group(obj, "Phys_Floors") && is_walking_surface(obj)) {
-                receivers.push_back(&obj);
-            }
-        }
+    }
+    // Declared receivers are mandatory. A partial list must not hide other
+    // visible roads, especially after importing a scene with custom floors.
+    for (const auto& obj : scene) {
+        if (obj.visible && !explicit_receivers.contains(obj.name) && has_group(obj, "Phys_Floors") &&
+            is_walking_surface(obj))
+            receivers.push_back(&obj);
     }
     if (props_arr && yyjson_is_arr(props_arr)) {
         std::size_t pi = 0, pm = 0;
