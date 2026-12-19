@@ -336,7 +336,7 @@ int cmd_visual(const std::vector<std::string> &raw) {
 }
 
 int cmd_client(const std::vector<std::string> &raw) {
-    auto args = parse_args(raw, {"--original", "--direct", "--control", "--review", "--json"});
+    auto args = parse_args(raw, {"--original", "--direct", "--control", "--review", "--fast", "--json"});
     if (args.has_value("--playback"))
         throw std::invalid_argument("only TAS arrow input is supported, use --replay MOVIE");
     auto replay = args.get("--replay");
@@ -345,6 +345,7 @@ int cmd_client(const std::vector<std::string> &raw) {
         if (replay || record < 2) throw std::invalid_argument("use either --record N or --replay");
         replay = "";
     }
+    if (args.has_flag("--fast") && (!replay || record)) throw std::invalid_argument("--fast requires --replay");
     if (!replay && (args.has_value("--until") || args.has_value("--edit") || args.has_value("--sync")))
         throw std::invalid_argument("TAS options require --replay");
     const int seconds = args.get_int("--seconds", replay ? 1800 : 25);
@@ -442,6 +443,18 @@ int cmd_client(const std::vector<std::string> &raw) {
             watched += "Observe(ctx, engine, tag, \"" + samples.bodies[i] + "\", " + std::to_string(i) + ");\n";
         probe.replace(probe.find("// watched objects"), 18, watched);
         if (tape) {
+            if (args.has_flag("--fast")) {
+                std::string render;
+                for (int frame : samples.frames)
+                    render += " || nextFrame == " + std::to_string(frame) +
+                              " || nextFrame == " + std::to_string(frame - 1);
+                // The Player checks its render limit before the next Process. Schedule a
+                // warm-up before each requested backbuffer without skipping any logic tick.
+                probe.insert(probe.find("        ++ticks;"),
+                    "        tm.SetFrameRateLimit(0.0001f); tm.SetBehavioralRateLimit(100000);\n"
+                    "        tm.ChangeLimitOptions((nextFrame % 120 == 0" + render +
+                    ") ? CK_FRAMERATE_FREE : CK_FRAMERATE_LIMIT, CK_BEHRATE_LIMIT);\n");
+            }
             std::string motion;
             for (auto& name : samples.bodies)
                 if (name != "Ball_Wood" && name != "Ball_Paper" && name != "Ball_Stone")
@@ -514,6 +527,7 @@ int cmd_client(const std::vector<std::string> &raw) {
         auto start = std::chrono::steady_clock::now();
         if (tape) {
             core::write_text_atomic(binary.parent_path() / "Toolkit.bin", tape->tape);
+            field(d, obj, "render_schedule", args.has_flag("--fast") ? "sparse" : "normal");
             field(d, obj, "playback", record ? "record" : "keys");
             field(d, obj, "tape_sha256", core::sha256_text(tape->tape));
         }

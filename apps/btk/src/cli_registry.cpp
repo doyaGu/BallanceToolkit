@@ -698,6 +698,7 @@ std::vector<CommandSpec> build_command_tree() {
                 {
                     val("--baseline", "DIR", "Automatically compare a new capture against a reference"),
                     val("--replay", "RUN", "Replay a TAS input movie or import a verified IVP run directory"),
+                    flag("--fast", "Run all TAS ticks with sparse rendering (verify sync separately)"),
                     val("--record", "N", "Record N native arrow ticks after BallNav activation"),
                     val("--until", "FRAME", "End on this tick (extends native movies with released keys)"),
                     val("--edit", "FROM-TO:MASK", "Replace arrow ticks (U=1 D=2 L=4 R=8, repeatable)"),
