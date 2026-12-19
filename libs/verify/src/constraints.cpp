@@ -186,6 +186,11 @@ Visits scan_visits(const Objectives& goals, const std::filesystem::path& motion,
     Visits result;
     result.frames.resize(goals.size());
     result.observed.resize(goals.size());
+    result.first_match.resize(goals.size());
+    result.wrong_ball.resize(goals.size());
+    result.samples.resize(goals.size());
+    result.ordered_after_gap.resize(goals.size());
+    std::vector<std::vector<int>> hits(goals.size());
     if (goals.empty()) return result;
     std::set<std::string> watched;
     for (auto& goal : goals)
@@ -205,8 +210,20 @@ Visits scan_visits(const Objectives& goals, const std::filesystem::path& motion,
             g.body_id.reset();
             if (g.sector != sector) continue;
 
-            if (g.box_name ? names[*g.box_name] == 1 : !st.ball.empty()) result.observed[i] = true;
-            if (i == next && (g.box_name || !st.ball.empty()) && autoplay::subgoal_satisfied(g, st, 0)) {
+            if (g.box_name ? !names.contains(*g.box_name) : st.ball.empty()) continue;
+            if (g.required_ball && st.ball.empty()) continue;
+            result.observed[i] = true;
+            ++result.samples[i];
+            bool correct_ball = !g.required_ball || g.required_ball == st.ball;
+            g.required_ball.reset();
+            if (!autoplay::subgoal_satisfied(g, st, 0)) continue;
+            if (!correct_ball) {
+                if (!result.wrong_ball[i]) result.wrong_ball[i] = frame;
+                continue;
+            }
+            hits[i].push_back(frame);
+            if (!result.first_match[i]) result.first_match[i] = frame;
+            if (i == next) {
                 result.frames[i] = frame;
                 ++next;
             }
@@ -247,6 +264,70 @@ Visits scan_visits(const Objectives& goals, const std::filesystem::path& motion,
         }
     }
     accept();
+    // A missing early visit must not turn all later, correctly reached goals into skips.
+    int previous = first;
+    for (size_t i = 0; i < hits.size(); ++i) {
+        auto match = std::lower_bound(hits[i].begin(), hits[i].end(), previous);
+        if (match != hits[i].end()) result.ordered_after_gap[i] = previous = *match;
+    }
     return result;
+}
+} // namespace btk::verify
+
+namespace btk::verify {
+std::string audit_visits(const RouteAudit& plan, const std::filesystem::path& motion, int first, int last,
+                         const std::vector<int>& ticks, yyjson_mut_doc* d, yyjson_mut_val* report) {
+    auto goals = plan.required;
+    goals.insert(goals.end(), plan.forbidden.begin(), plan.forbidden.end());
+    auto visits = scan_visits(goals, motion, first, last, ticks);
+    auto checks = yyjson_mut_obj_add_arr(d, report, "checks");
+    int issues = 0, missing = 0;
+    for (size_t i = 0; i < goals.size(); ++i) {
+        auto& g = goals[i];
+        bool forbidden = i >= plan.required.size();
+        if (forbidden && !g.label.empty())
+            throw std::invalid_argument("forbidden entries must be individual targets");
+        auto row = yyjson_mut_arr_add_obj(d, checks);
+        yyjson_mut_obj_add_strcpy(d, row, "id", g.subgoal_id.c_str());
+        yyjson_mut_obj_add_int(d, row, "sector", g.sector);
+        yyjson_mut_obj_add_int(d, row, "samples", visits.samples[i]);
+        if (g.box_name) yyjson_mut_obj_add_strcpy(d, row, "body", g.box_name->c_str());
+        if (g.required_ball) yyjson_mut_obj_add_strcpy(d, row, "ball", g.required_ball->c_str());
+        if (!g.label.empty()) yyjson_mut_obj_add_strcpy(d, row, "branch", g.label.c_str());
+        int frame = forbidden ? visits.first_match[i] : visits.ordered_after_gap[i];
+        auto start = g.sector == 1                       ? first
+                     : g.sector <= int(ticks.size()) + 1 ? ticks[g.sector - 2] + 1
+                                                         : last + 1;
+        auto end = g.sector <= int(ticks.size()) ? ticks[g.sector - 1] : last;
+        const char* status = "ok";
+        if (!visits.observed[i] || (!frame && g.box_name && visits.samples[i] < end - start + 1)) {
+            ++missing;
+            status = "unobserved";
+        } else if (forbidden && frame) {
+            ++issues;
+            status = "forbidden_visit";
+        } else if (!forbidden && !frame) {
+            ++issues;
+            if (visits.first_match[i]) {
+                status = "out_of_order";
+                frame = visits.first_match[i];
+            } else if (visits.wrong_ball[i]) {
+                status = "wrong_ball";
+                frame = visits.wrong_ball[i];
+            } else if (g.box_name)
+                status = "mechanism_bypass";
+            else if (!g.label.empty())
+                status = "branch_skip";
+            else
+                status = "waypoint_skip";
+        }
+        yyjson_mut_obj_add_str(d, row, "result", status);
+        if (frame) yyjson_mut_obj_add_int(d, row, "frame", frame);
+    }
+    yyjson_mut_obj_add_int(d, report, "violations", issues);
+    yyjson_mut_obj_add_int(d, report, "unobserved", missing);
+    const char* outcome = issues ? "counterexample" : missing ? "inconclusive" : "matched";
+    yyjson_mut_obj_add_str(d, report, "status", outcome);
+    return outcome;
 }
 } // namespace btk::verify

@@ -114,3 +114,42 @@ TEST_CASE("Native acceptance needs sector-local visits and observed body matrice
     CHECK_THROWS(btk::verify::scan_visits(goals, path, 1, 3, {1}));
     CHECK_THROWS(btk::verify::native_checkpoints(path, 1));
 }
+
+TEST_CASE(
+    "Route audits distinguish bypasses, missing telemetry, order, wrong material and forbidden visits",
+    "[constraints]") {
+    Fixture f;
+    using namespace btk;
+    verify::RouteAudit plan;
+    plan.required = f.parse(
+        R"({"goals":[{"sector":1,"at":[0,2,0]},{"sector":1,"body":"Gate","at":[0,8,0]},{"sector":1,"at":[8,2,0],"ball":"Stone"},{"sector":1,"at":[16,2,0]},{"sector":1,"at":[0,2,0]}]})");
+    plan.forbidden = f.parse(R"({"goals":[{"sector":1,"at":[8,2,0]}]})");
+    auto path = f.root / "log.csv";
+    std::string rows = "frame,id,name,m0,...\n";
+    for (int i = 1; i <= 3; ++i) {
+        auto prefix = std::to_string(i);
+        rows +=
+            prefix + ",1,\"Ball_Wood\",1,0,0,0,0,1,0,0,0,0,1,0," + std::to_string((i - 1) * 8) + ",2,0,1\n";
+        rows += prefix + ",2,\"Gate\",1,0,0,0,0,1,0,0,0,0,1,0,0,2,0,1\n";
+    }
+    core::write_text_atomic(path, rows);
+    auto audit = [&](const std::string& expected) {
+        core::JsonMutDoc d;
+        auto root = yyjson_mut_obj(d.get());
+        yyjson_mut_doc_set_root(d.get(), root);
+        CHECK(verify::audit_visits(plan, path, 1, 3, {}, d.get(), root) == expected);
+        return d.dump();
+    };
+    auto json = core::JsonDoc::parse(audit("counterexample"));
+    auto checks = yyjson_obj_get(json.root(), "checks");
+    size_t n = 0;
+    for (auto label : {"ok", "mechanism_bypass", "wrong_ball", "ok", "out_of_order", "forbidden_visit"}) {
+        CHECK(core::json_str(yyjson_arr_get(checks, n++), "result") == label);
+    }
+    plan.required.resize(2);
+    plan.required[1].box_name = "Unknown";
+    plan.forbidden.clear();
+    CHECK(audit("inconclusive").find("unobserved") != std::string::npos);
+    plan.required.resize(1);
+    audit("matched");
+}

@@ -199,6 +199,14 @@ int cmd_solve(const std::vector<std::string>& raw) {
     if ((physics || args.has_value("--route-out")) && args.has_flag("--no-replay"))
         throw std::invalid_argument("route and trace exports require replay");
     std::set<std::filesystem::path> outputs;
+    auto hunt = args.get("--hunt-skips");
+    const bool audit_requested = args.has_value("--audit") || args.has_value("--forbid") || hunt;
+    if (audit_requested && (args.has_flag("--benchmark") || args.has_flag("--no-replay") ||
+                            args.get_int("--sector",1) != 1 || args.has_value("--last") || args.has_value("--ball")))
+        throw std::invalid_argument("route audit needs a full independent replay from the original start");
+    if (hunt && (!args.has_value("--constraints") || std::filesystem::exists(*hunt)))
+        throw std::invalid_argument("--hunt-skips requires --constraints and a new output directory");
+    if (audit_requested) physics = std::filesystem::absolute(cfg.work / "verified-physics.csv");
     auto movie = args.get("--movie-out");
     auto native = args.get("--native-capture");
     if (movie && (args.has_flag("--no-replay") || args.has_flag("--benchmark") ||
@@ -211,12 +219,14 @@ int cmd_solve(const std::vector<std::string>& raw) {
     if (native.has_value() != args.has_value("--ballanced") ||
         (native && (!movie || args.has_value("--last"))))
         throw std::invalid_argument("use --native-capture with --movie-out, --ballanced and a full solve");
-    for (auto key : {"--route-out", "--trace-csv", "--out", "--movie-out", "--native-capture"}) {
+    for (auto key : {"--route-out", "--trace-csv", "--out", "--movie-out", "--native-capture", "--hunt-skips"}) {
         if (auto path = args.get(key)) {
             auto p = std::filesystem::weakly_canonical(std::filesystem::absolute(*path));
             auto rel = p.lexically_relative(std::filesystem::weakly_canonical(*game));
             if ((!rel.empty() && *rel.begin() != "..") || p == std::filesystem::weakly_canonical(level.path) ||
                 (args.has_value("--constraints") && p == std::filesystem::weakly_canonical(args.require_value("--constraints"))) ||
+                (args.has_value("--audit") && p == std::filesystem::weakly_canonical(args.require_value("--audit"))) ||
+                (args.has_value("--forbid") && p == std::filesystem::weakly_canonical(args.require_value("--forbid"))) ||
                 !outputs.insert(p).second) throw std::invalid_argument("output overlaps the game, source or another output");
         }
     }
@@ -252,7 +262,7 @@ int cmd_solve(const std::vector<std::string>& raw) {
     if (constraints && (args.has_flag("--no-replay") || cfg.nmo.fork_control))
         throw std::invalid_argument("constraints require pool and independent replay");
     const bool bounded = constraints || args.has_value("--budget") || args.has_value("--step-frames") ||
-                         args.has_value("--max-frames") || (!level.official_level && !args.has_value("--tries") &&
+                         args.has_value("--max-frames") || (!audit_requested && !level.official_level && !args.has_value("--tries") &&
                          !args.has_value("--last") && !args.has_flag("--quick") && opts.seeds == 1 && cfg.sector_beam == 1);
     BoundedOptions limits{args.get_int("--budget", constraints ? 2400 : 240), args.get_int("--max-frames", 3600),
                           args.get_int("--step-frames", 20)};
@@ -263,6 +273,16 @@ int cmd_solve(const std::vector<std::string>& raw) {
     if (constraints)
         limits.goals = verify::read_constraints(*constraints, core::sha256_file(solver.level_path()), solver.scene());
     auto requested = limits.goals;
+    verify::RouteAudit audit;
+    if (auto file = args.get("--audit"))
+        audit.required = verify::read_constraints(*file, core::sha256_file(solver.level_path()), solver.scene());
+    else if (hunt) audit.required = requested;
+    if (auto file = args.get("--forbid")) {
+        audit.forbidden = verify::read_constraints(*file, core::sha256_file(solver.level_path()), solver.scene());
+        for (const auto& g : audit.forbidden)
+            if (!g.label.empty()) throw std::invalid_argument("--forbid accepts individual targets only");
+    }
+    std::vector<int> checkpoint_ticks;
     auto sol = bounded ? solve_bounded(solver, cfg, opts, limits, level.path) : solver.solve(opts);
     const auto t1 = std::chrono::steady_clock::now();
 
@@ -283,7 +303,15 @@ int cmd_solve(const std::vector<std::string>& raw) {
             opening = states.front().frame;
             checkpoint_count = rep.checkpoints;
         } else {
-            rep = solver.replay(sol, opts.first, constraints ? &states : nullptr, physics);
+            rep = solver.replay(sol, opts.first, constraints || audit_requested ? &states : nullptr, physics);
+        }
+        if (audit_requested) {
+            opening = states.front().frame;
+            for (const auto& state : states) {
+                if (state.checkpoints == int(checkpoint_ticks.size())+1) checkpoint_ticks.push_back(state.frame);
+                if (state.checkpoints != int(checkpoint_ticks.size()))
+                    throw std::runtime_error("missing replay checkpoint boundary");
+            }
         }
         const auto r1 = std::chrono::steady_clock::now();
         replay_ms = std::chrono::duration<double, std::milli>(r1 - r0).count();
@@ -334,13 +362,24 @@ int cmd_solve(const std::vector<std::string>& raw) {
         yyjson_mut_obj_add_strcpy(doc.get(), root, "movie", movie->c_str());
         yyjson_mut_obj_add_bool(doc.get(), root, "arrows_verified", true);
     }
+    bool review = false;
+    if (replay_ok && audit_requested) {
+        auto report = yyjson_mut_obj_add_obj(doc.get(), root, "ivp_audit");
+        review = verify::audit_visits(audit,*physics,opening,replay_frame,checkpoint_ticks,doc.get(),report) != "matched";
+    }
     if (native && replay_ok) {
-        passed = native_solve(args, cfg, sol, requested, opening, checkpoint_count, doc.get(), root);
+        passed = native_solve(args, cfg, sol, requested, opening, checkpoint_count, doc.get(), root, audit, review);
         yyjson_mut_obj_add_bool(doc.get(), root, "native_verified", passed);
+    }
+    if (hunt) {
+        const auto input = args.get_or("--audit", *constraints);
+        auto result = hunt_skips(cfg, sol.level_nmo, input, args.get("--forbid"), *hunt, doc.get(), root);
+        yyjson_mut_obj_add_strcpy(doc.get(), root, "free_route_status", result.c_str());
+        review = review || result != "matched";
     }
     yyjson_mut_obj_add_bool(doc.get(), root, "sector_completed", completed);
     yyjson_mut_obj_add_bool(doc.get(), root, "level_finished", sol.finished);
-    yyjson_mut_obj_add_str(doc.get(), root, "status", passed ? "passed" : "failed");
+    yyjson_mut_obj_add_str(doc.get(), root, "status", !passed ? "failed" : review ? "review" : "passed");
     if (replay_ok && args.has_value("--trace-csv")) {
         auto csv = args.require_value("--trace-csv");
         auto count = btk::verify::extract_ball_trace_csv(*physics, csv, btk::runtime::steer_from(opts.first));
@@ -404,10 +443,11 @@ int cmd_solve(const std::vector<std::string>& raw) {
             std::cout << " replay=" << (replay_ok ? "OK" : "DIFF")
                       << " (deaths=" << replay_deaths << ", " << replay_ms << "ms)";
         }
+        if (audit_requested) std::cout << " audit=" << (review ? "REVIEW" : replay_ok ? "MATCHED" : "UNVERIFIED");
         if (native) std::cout << " Ballanced=" << (passed ? "PASS" : "UNVERIFIED");
         std::cout << "\n";
     }
-    return passed ? 0 : 1;
+    return !passed ? 1 : review ? 3 : 0;
 }
 
 int cmd_refine(const std::vector<std::string>& raw) {

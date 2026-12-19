@@ -42,7 +42,7 @@ void targets(const fs::path& folder, const fs::path& physics, const verify::Clie
 } // namespace
 bool native_solve(const ParsedArgs& args, const autoplay::SolverConfig& cfg, const autoplay::Solution& sol,
                   const verify::Objectives& goals, int opening, int checkpoints, yyjson_mut_doc* doc,
-                  yyjson_mut_val* root) {
+                  yyjson_mut_val* root, const verify::RouteAudit& audit, bool& review) {
     auto folder = fs::absolute(args.require_value("--native-capture"));
     auto movie = fs::absolute(args.require_value("--movie-out"));
     auto level = fs::absolute(sol.level_nmo);
@@ -66,8 +66,9 @@ bool native_solve(const ParsedArgs& args, const autoplay::SolverConfig& cfg, con
             call.insert(call.end(), {"--guide", (folder / "targets.json").string(), "--rerecord-from", "2",
                                      "--frames", "1"});
         std::set<std::string> watch;
-        for (auto& g : goals)
-            if (g.box_name) watch.insert(*g.box_name);
+        for (auto* group : {&goals, &audit.required, &audit.forbidden})
+            for (const auto& g : *group)
+                if (g.box_name) watch.insert(*g.box_name);
         for (auto& name : watch)
             call.insert(call.end(), {"--watch", name});
         auto res = core::run_process(call);
@@ -100,6 +101,12 @@ bool native_solve(const ParsedArgs& args, const autoplay::SolverConfig& cfg, con
             yyjson_mut_obj_add_strcpy(doc, entry, "id", goals[i].subgoal_id.c_str());
             yyjson_mut_obj_add_int(doc, entry, "frame", visits.frames[i]);
         }
+        if (!audit.empty()) {
+            auto checks = yyjson_mut_obj_add_obj(doc, report, "audit");
+            if (verify::audit_visits(audit, dir / "motion.csv", 1, expected.last, ticks, doc, checks) !=
+                "matched")
+                review = true;
+        }
         return visits.complete();
     };
     if (args.has_flag("--native-rerecord")) {
@@ -108,5 +115,56 @@ bool native_solve(const ParsedArgs& args, const autoplay::SolverConfig& cfg, con
         movie = folder / "record/movie.json";
     }
     return run(movie, false);
+}
+} // namespace btk::cli
+
+namespace btk::cli {
+std::string hunt_skips(const autoplay::SolverConfig& cfg, const fs::path& level,
+                       const std::string& required, const std::optional<std::string>& forbidden,
+                       const fs::path& folder, yyjson_mut_doc* doc, yyjson_mut_val* root) {
+    if (!fs::create_directories(folder)) throw std::invalid_argument("free solve directory must be new");
+    // Start a separate sector search without forcing the required route. Keep its
+    // own map-bound, independently verified inputs even if a policy check fails.
+    std::vector<std::string> call{cli_executable,
+                                  "tas",
+                                  "solve",
+                                  fs::absolute(level).string(),
+                                  "--quick",
+                                  "--workers",
+                                  std::to_string(cfg.workers),
+                                  "--nmo",
+                                  cfg.nmo.executable(),
+                                  "--game",
+                                  cfg.game.string(),
+                                  "--work",
+                                  (folder / "work").string(),
+                                  "--audit",
+                                  required,
+                                  "--route-out",
+                                  (folder / "route.json").string(),
+                                  "--movie-out",
+                                  (folder / "movie.json").string(),
+                                  "--trace-csv",
+                                  (folder / "trace.csv").string(),
+                                  "--json"};
+    if (forbidden) call.insert(call.end(), {"--forbid", *forbidden});
+    auto res = core::run_process(call);
+    if (res.stdout_text.empty()) throw std::runtime_error("free solve: " + res.stderr_text);
+    auto json = core::JsonDoc::parse(res.stdout_text);
+    core::write_text_atomic(folder / "summary.json", res.stdout_text);
+    auto out = yyjson_mut_obj_add_obj(doc, root, "free_route");
+    yyjson_mut_obj_add_strcpy(doc, out, "directory", folder.string().c_str());
+    auto r = json.root();
+    if ((res.exit_code != 0 && res.exit_code != 3) || core::json_bool(r, "level_finished") != true ||
+        core::json_bool(r, "arrows_verified") != true || core::json_bool(r, "replay_ok") != true ||
+        core::json_int(r, "replay_deaths") != 0)
+        return "inconclusive";
+    auto tape = verify::prepare_playback(folder / "movie.json", core::sha256_file(level));
+    yyjson_mut_obj_add_int(doc, out, "ticks", tape.last);
+    yyjson_mut_obj_add_strcpy(doc, out, "tape_sha256", core::sha256_text(tape.tape).c_str());
+    auto audit = yyjson_obj_get(r, "ivp_audit");
+    if (!audit) return "inconclusive";
+    yyjson_mut_obj_add_val(doc, out, "ivp_audit", yyjson_val_mut_copy(doc, audit));
+    return std::string(core::json_str(audit, "status").value_or("inconclusive"));
 }
 } // namespace btk::cli
