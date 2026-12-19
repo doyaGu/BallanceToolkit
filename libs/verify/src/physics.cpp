@@ -24,6 +24,52 @@ double closest_fraction(core::Vec3d p, core::Vec3d q) {
 }
 } // namespace
 
+Passage measure_passage(const std::vector<TraceRow>& rows, const std::string& ball, core::Vec3d entry,
+                        core::Vec3d exit, double radius, int stall_frames) {
+    if (radius <= 0 || v_dist(entry, exit) <= 2 * radius || stall_frames < 2)
+        throw std::invalid_argument("invalid passage");
+    Passage result;
+    const TraceRow* prev = nullptr;
+    core::Vec3d anchor{};
+    int stalled = 0;
+    for (const auto& row : rows) {
+        if (row.object_name != "Ball_" + ball || row.object_id <= 0 || !std::isfinite(v_len(row.pos)) ||
+            (prev && (row.object_id != prev->object_id || row.frame != prev->frame + 1)))
+            return result;
+        auto start = prev ? prev->pos : row.pos;
+        auto closest = [&](core::Vec3d center) {
+            return closest_fraction(v_sub(start, center), v_sub(row.pos, center));
+        };
+        double t = closest(entry), u = closest(exit);
+        bool entered = result.entry >= 0;
+        if (!entered && v_dist(v_lerp(start, row.pos, t), entry) <= radius) result.entry = row.frame;
+        if (result.entry >= 0) {
+            if ((entered || u > t) && v_dist(v_lerp(start, row.pos, u), exit) <= radius) {
+                result.exit = row.frame;
+                result.outcome = "pass";
+                return result;
+            }
+            // Original camera: up is +X, right is -Z. A fall or idle input
+            // does not establish a block, even if the exit was never visited.
+            int k = row.keymask;
+            core::Vec3d push{double((k & 1) - ((k >> 1) & 1)), 0., double(((k >> 2) & 1) - ((k >> 3) & 1))};
+            auto delta = v_sub(exit, row.pos);
+            if (v_dot(push, delta) <= 0 || v_dist(row.pos, entry) > v_dist(entry, exit) + radius)
+                stalled = 0;
+            else {
+                if (!stalled || v_dist(anchor, row.pos) > 0.25) {
+                    anchor = row.pos;
+                    stalled = 0;
+                }
+                result.pushing = std::max(result.pushing, ++stalled);
+            }
+        }
+        prev = &row;
+    }
+    if (stalled >= stall_frames) result.outcome = "blocked";
+    return result;
+}
+
 // Sweep the relative center trajectory. IVP poses are sampled after each step,
 // so a crossing between two non-overlapping endpoint samples still counts.
 std::optional<Approach> closest_approach(std::istream& csv, const std::string& a, const std::string& b,
@@ -224,6 +270,47 @@ void clearance(Checks& checks, Val* rule, const fs::path& folder, int frames) {
         checks.finish(o, "passed", "closest distance in range");
 }
 
+core::Vec3d vector3(Val* obj, const char* key) {
+    auto a = items(obj, key);
+    if (a.size() != 3 || !std::all_of(a.begin(), a.end(), [](auto v) { return yyjson_is_num(v); }))
+        throw std::runtime_error("expected XYZ coordinates");
+    return {yyjson_get_num(a[0]), yyjson_get_num(a[1]), yyjson_get_num(a[2])};
+}
+std::vector<std::string> materials(Val* gate) {
+    if (!gate) return {"Wood"};
+    fields(gate, {"entry", "exit", "radius", "expect", "stall_frames"});
+    auto expect = yyjson_obj_get(gate, "expect");
+    fields(expect, {"Wood", "Stone", "Paper"});
+    std::vector<std::string> balls;
+    for (auto ball : {"Wood", "Stone", "Paper"})
+        if (yyjson_obj_get(expect, ball)) {
+            auto outcome = required(expect, ball);
+            if (outcome != "blocked" && outcome != "pass")
+                throw std::runtime_error("expected pass or blocked");
+            balls.emplace_back(ball);
+        }
+    if (balls.empty()) throw std::runtime_error("specify passage expectations");
+    return balls;
+}
+void passage(Checks& checks, Val* gate, const std::string& ball, const fs::path& folder, int frames) {
+    auto want = required(yyjson_obj_get(gate, "expect"), ball.c_str());
+    int stall = yyjson_obj_get(gate, "stall_frames") ? number(gate, "stall_frames", 2, frames) : 60;
+    auto rows = read_trace_csv(folder / "steer.csv");
+    auto p = measure_passage(rows, ball, vector3(gate, "entry"), vector3(gate, "exit"),
+                             scalar(gate, "radius"), stall);
+    if (p.outcome == "blocked" && rows.back().frame < frames - 1) p.outcome = "inconclusive";
+    auto o = checks.add("passage", gate);
+    put(checks.doc, o, "observed", p.outcome);
+    yyjson_mut_obj_add_int(checks.doc, o, "entry_frame", p.entry);
+    yyjson_mut_obj_add_int(checks.doc, o, "exit_frame", p.exit);
+    yyjson_mut_obj_add_int(checks.doc, o, "stall_frames", p.pushing);
+    if (p.outcome == "inconclusive")
+        checks.finish(o, "inconclusive", "no continuous crossing or sustained block");
+    else
+        checks.finish(o, p.outcome == want ? "passed" : "failed",
+                      "expected " + want + ", observed " + p.outcome);
+}
+
 std::string steering(Val* points) {
     if (!yyjson_arr_size(points)) throw std::runtime_error("expected steering points");
     size_t i, n;
@@ -235,10 +322,10 @@ std::string steering(Val* points) {
     return format_steer_points_json(points) + "@276";
 }
 Playback replay(const fs::path& folder, const fs::path& level, const core::Nmo& nmo, const fs::path& game,
-                int frames, const std::string& keys, const std::string& steer) {
+                int frames, const std::string& ball, const std::string& keys, const std::string& steer) {
     fs::create_directories(folder);
     fs::copy_file(level, folder / "Level_01.NMO", fs::copy_options::overwrite_existing);
-    auto harness = runtime::ensure_harness(nmo, 1, "Wood");
+    auto harness = runtime::ensure_harness(nmo, 1, ball);
     std::vector<std::string> cmd = {nmo.executable(),
                                     "behavior",
                                     "run",
@@ -290,13 +377,14 @@ PhysicsReport run_physics(const fs::path& level, const fs::path& suite, const fs
     std::string status = "passed";
     std::set<std::string> ids;
     for (auto c : cases) {
-        fields(c, {"id", "frames", "keys", "points", "points_file", "timing", "clearance"});
+        fields(c, {"id", "frames", "keys", "points", "points_file", "timing", "clearance", "passage"});
         auto id = required(c, "id");
         if (!ids.insert(id).second) throw std::runtime_error("duplicate case: " + id);
         int frames = number(c, "frames", 1, 1000000);
         auto times = items(c, "timing");
         auto gaps = items(c, "clearance");
-        if (times.empty() && gaps.empty()) throw std::runtime_error("case needs checks");
+        auto gate = yyjson_obj_get(c, "passage");
+        if (times.empty() && gaps.empty() && !gate) throw std::runtime_error("case needs checks");
         auto points = yyjson_obj_get(c, "points");
         if (int(points != nullptr) + int(yyjson_obj_get(c, "keys") != nullptr) +
                 int(yyjson_obj_get(c, "points_file") != nullptr) !=
@@ -318,20 +406,25 @@ PhysicsReport run_physics(const fs::path& level, const fs::path& suite, const fs
                         R"(((Up|Down|Left|Right)@[0-9]+(-[0-9]+)?)(,(Up|Down|Left|Right)@[0-9]+(-[0-9]+)?)*)")))
                 throw std::runtime_error("expected directional keys");
         }
-        auto folder = fs::absolute(out) / ("run-" + std::to_string(yyjson_mut_arr_size(runs) + 1));
-        auto trace = replay(folder, level, nmo, game, frames, keys, steer);
-        auto run = yyjson_mut_arr_add_obj(doc, runs);
-        put(doc, run, "id", id);
-        put(doc, run, "directory", folder.filename().string());
-        put(doc, run, keys.empty() ? "steer" : "keys", keys.empty() ? steer : keys);
-        yyjson_mut_obj_add_int(doc, run, "frames", trace.frames);
-        Checks checks{doc, yyjson_mut_obj_add_arr(doc, run, "checks")};
-        for (auto r : times)
-            timing(checks, r, trace, frames);
-        for (auto r : gaps)
-            clearance(checks, r, folder, frames);
-        put(doc, run, "status", checks.status);
-        if (status == "passed" || checks.status == "failed") status = checks.status;
+        if (gate && !points) throw std::runtime_error("passage requires steering points");
+        for (const auto& ball : materials(gate)) {
+            auto folder = fs::absolute(out) / ("run-" + std::to_string(yyjson_mut_arr_size(runs) + 1));
+            auto trace = replay(folder, level, nmo, game, frames, ball, keys, steer);
+            auto run = yyjson_mut_arr_add_obj(doc, runs);
+            put(doc, run, "id", id);
+            put(doc, run, "ball", ball);
+            put(doc, run, "directory", folder.filename().string());
+            put(doc, run, keys.empty() ? "steer" : "keys", keys.empty() ? steer : keys);
+            yyjson_mut_obj_add_int(doc, run, "frames", trace.frames);
+            Checks checks{doc, yyjson_mut_obj_add_arr(doc, run, "checks")};
+            for (auto r : times)
+                timing(checks, r, trace, frames);
+            for (auto r : gaps)
+                clearance(checks, r, folder, frames);
+            if (gate) passage(checks, gate, ball, folder, frames);
+            put(doc, run, "status", checks.status);
+            if (status == "passed" || checks.status == "failed") status = checks.status;
+        }
     }
     put(doc, root, "status", status);
     PhysicsReport result{status, report.dump(YYJSON_WRITE_PRETTY), out / "physics.json"};

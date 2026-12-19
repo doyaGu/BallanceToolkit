@@ -1,6 +1,7 @@
 #pragma once
 #include "btk/core/nmo.hpp"
 #include "btk/core/types.hpp"
+#include "btk/verify/traces.hpp"
 #include <filesystem>
 #include <optional>
 #include <istream>
@@ -21,6 +22,12 @@ struct PhysicsReport {
     std::filesystem::path path;
 };
 
+struct Passage {
+    std::string outcome = "inconclusive";
+    int entry = -1, exit = -1, pushing = 0;
+};
+Passage measure_passage(const std::vector<TraceRow>& rows, const std::string& ball, core::Vec3d entry,
+                        core::Vec3d exit, double radius, int stall_frames);
 struct Approach {
     double frame, gap;
 };

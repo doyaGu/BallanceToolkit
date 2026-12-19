@@ -32,3 +32,21 @@ TEST_CASE("Relative sweep catches tunneling and rejects incomplete poses", "[phy
     CHECK_FALSE(sweep(rows + pose(11, 3, "B", -3)));
     CHECK_FALSE(sweep(rows + pose(11, 2, "B", -3) + pose(11, 2, "B", -3)));
 }
+
+TEST_CASE("Passages require continuous named ball and positive evidence of obstruction", "[physics]") {
+    using namespace btk::verify;
+    std::vector<TraceRow> rows = {{1, {-3, 0, 0}, 1, "Ball_Wood", "U", 1},
+                                  {2, {0, 0, 0}, 1, "Ball_Wood", "U", 1},
+                                  {3, {0, 0, 0}, 1, "Ball_Wood", "U", 1}};
+    auto check = [&]() { return measure_passage(rows, "Wood", {0, 0, 0}, {8, 0, 0}, 1, 2).outcome; };
+    CHECK(check() == "blocked");
+    rows.back().keymask = 2;
+    CHECK(check() == "inconclusive");
+    rows.back().pos.x = 10;
+    CHECK(check() == "pass");
+    rows.back().object_name = "Ball_Stone";
+    CHECK(check() == "inconclusive");
+    rows.back().object_name = "Ball_Wood";
+    rows.back().frame = 5;
+    CHECK(check() == "inconclusive");
+}
