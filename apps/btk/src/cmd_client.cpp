@@ -276,7 +276,7 @@ std::string observe(Doc &d, Val *obj) {
 int cmd_visual(const std::vector<std::string> &raw) {
     auto args = parse_args(raw, {"--json"}, {{"-o", "--out"}});
     auto r = view::compare_captures(args.require_value("--baseline"), args.require_positional(0, "capture"),
-                                    args.get("--regions"), args.get("--out"));
+                                    args.get("--regions"), args.get("--out"), args.get("--html"));
     std::cout << (args.has_flag("--json") ? r.json : r.status) << "\n";
     return r.status == "passed" ? 0 : r.status == "failed" ? 1 : 3;
 }

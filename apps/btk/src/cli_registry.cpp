@@ -657,6 +657,7 @@ std::vector<CommandSpec> build_command_tree() {
                 "btk verify visual <capture_dir> --baseline <reference_dir> [options]",
                 {val("--baseline", "DIR", "Reference capture"),
                  val("--regions", "JSON", "Array of {frame,name,rect:[x,y,width,height],limit}"),
+                 val("--html", "FILE", "Portable comparison including all images (requires --out)"),
                  opt_out("Difference heatmaps and report", "DIR"), opt_json()},
                 {"btk verify visual current --baseline reference -o diff --json"},
                 {}, cmd_visual,

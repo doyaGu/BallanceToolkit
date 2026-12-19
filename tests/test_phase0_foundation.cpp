@@ -36,7 +36,8 @@ TEST_CASE("All 11 architectural layers link and identify themselves", "[phase0][
 
 TEST_CASE("Embedded JSON specs and catalogs parse cleanly with yyjson", "[phase0][assets]") {
     const auto all = btk::core::embedded_assets();
-    REQUIRE(all.size() == 20);
+    REQUIRE(all.size() == 21);
+    REQUIRE(btk::core::find_embedded_asset("web/visual.html").has_value());
 
     std::size_t json_count = 0;
     for (const auto& entry : all) {

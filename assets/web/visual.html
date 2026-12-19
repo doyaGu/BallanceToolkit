@@ -1,0 +1,59 @@
+<!doctype html><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Ballanced · Visual comparison</title>
+<style>
+:root{color-scheme:dark;font:16px/1.5 system-ui;background:#101721;color:#e5ebf2}
+body{max-width:1700px;margin:auto;padding:3vw}
+h1{font-size:clamp(24px,3vw,44px);line-height:1.2;margin:0 0 12px}
+p,figcaption,footer{color:#acbacb}nav{display:flex;gap:10px;flex-wrap:wrap}
+button{cursor:pointer;border:1px solid #445567;background:#192534;padding:10px 16px;border-radius:8px;font:inherit}
+button[aria-pressed=true]{outline:2px solid currentColor;background:#24354a}
+.passed{color:#5addbb}.failed{color:#ff927d}.review{color:#fdca75}
+main{display:grid;gap:14px;grid-template-columns:repeat(3,1fr);margin:24px 0}
+figure{margin:0}img{display:block;width:100%;border-radius:6px;margin-top:8px;cursor:zoom-in}
+main.large{grid-template-columns:1fr}main.large img{cursor:zoom-out}
+output{display:block;font-variant-numeric:tabular-nums}footer{overflow-wrap:anywhere;font:13px/1.7 monospace}
+@media(max-width:800px){main{grid-template-columns:1fr}}
+</style>
+<h1>Ballanced · Visual comparison</h1>
+<p>Each button selects a recorded frame. Select an image to expand the comparison.</p>
+<nav></nav>
+<main>
+<figure><figcaption>Reference</figcaption></figure>
+<figure><figcaption>Candidate</figcaption></figure>
+<figure><figcaption>Changes · RGB channel difference above 40</figcaption></figure>
+</main>
+<output></output>
+<p>Region values show changed pixels against the allowed fraction. A shadow band measures image changes below the player. Review the images to identify the cause.</p>
+<footer></footer>
+<script>
+addEventListener('DOMContentLoaded',()=>{
+ const data=JSON.parse(document.getElementById('report').textContent);
+ const get=s=>document.querySelector(s), pages=document.querySelectorAll('template');
+ const pct=x=>(x*100).toFixed(2)+'%';
+ const text=(tag,parent,value,cls='')=>{
+   const node=document.createElement(tag);
+   node.textContent=value;node.className=cls;parent.append(node);return node
+ };
+ const tabs=data.frames.map((f,i)=>{
+   const button=text('button',get('nav'),f.frame+' · '+f.status,f.status);
+   button.onclick=()=>{
+     for(const t of tabs)t.setAttribute('aria-pressed',String(t===button));
+     document.querySelectorAll('figure').forEach((box,k)=>{
+       box.querySelector('img')?.remove();
+       const img=pages[i].content.children[k].cloneNode(true);
+       img.alt=box.firstChild.textContent+' at frame '+f.frame;box.append(img);
+     });
+     const out=get('output');out.replaceChildren();
+     text('div',out,'Camera drift   '+f.camera_drift_px.toFixed(3)+' px');
+     for(const b of f.bodies)text('div',out,b.name+' · displacement '+b.displacement.toFixed(4)+' u · axis change '+b.axis_delta.toFixed(4));
+     for(const r of f.regions)text('div',out,r.name+'   '+pct(r.fraction)+' / '+pct(r.limit),r.fraction>r.limit?'failed':'passed');
+   };
+   return button
+ });
+ get('main').onclick=e=>{if(e.target.tagName==='IMG')get('main').classList.toggle('large')};
+ text('div',get('footer'),'Reference map   '+data.reference_map);
+ text('div',get('footer'),'Candidate map   '+data.candidate_map);
+ tabs[Math.max(0,data.frames.findIndex(f=>f.status!=='passed'))].click();
+});
+</script>

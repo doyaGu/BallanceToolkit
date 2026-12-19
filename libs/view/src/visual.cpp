@@ -1,5 +1,7 @@
 #include "btk/view/visual.hpp"
 #include "btk/view/client.hpp"
+#include "btk/core/embedded_assets.hpp"
+#include <fstream>
 #include "btk/core/project.hpp"
 #include "btk/core/json_util.hpp"
 #include <algorithm>
@@ -63,6 +65,25 @@ Capture load(const fs::path& path) {
     if (c.frames.empty()) throw std::invalid_argument("empty capture");
     return c;
 }
+void embed_png(std::string& page, const fs::path& file) {
+    static constexpr char alphabet[] =
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    std::ifstream in(file, std::ios::binary);
+    if (!in) throw std::runtime_error("cannot open " + file.string());
+    page += R"(<img src="data:image/png;base64,)";
+    unsigned char data[3];
+    while (in.read(reinterpret_cast<char*>(data), 3) || in.gcount()) {
+        const auto n = in.gcount();
+        const unsigned bits = (unsigned(data[0]) << 16) | (n > 1 ? unsigned(data[1]) << 8 : 0)
+                              | (n > 2 ? data[2] : 0);
+        page += alphabet[bits >> 18];
+        page += alphabet[(bits >> 12) & 63];
+        page += n > 1 ? alphabet[(bits >> 6) & 63] : '=';
+        page += n > 2 ? alphabet[bits & 63] : '=';
+    }
+    if (!in.eof()) throw std::runtime_error("cannot read " + file.string());
+    page += R"(">)";
+}
 struct Screen {
     double x, y, r;
 };
@@ -89,7 +110,10 @@ double changed_fraction(const Canvas& a, const Canvas& b, const Region& r) {
 }
 
 VisualResult compare_captures(const fs::path& reference, const fs::path& current,
-                              const std::optional<fs::path>& regions, const std::optional<fs::path>& out) {
+                              const std::optional<fs::path>& regions, const std::optional<fs::path>& out,
+                              const std::optional<fs::path>& html) {
+    if (html && (!out || fs::exists(*html) || html->extension() != ".html"))
+        throw std::invalid_argument("visual HTML needs --out and an unused .html file");
     if (fs::equivalent(reference, current)) throw std::invalid_argument("expected two distinct captures");
     auto base = load(reference), test = load(current);
     if (base.frames.size() != test.frames.size()) throw std::invalid_argument("different sample counts");
@@ -208,6 +232,24 @@ VisualResult compare_captures(const fs::path& reference, const fs::path& current
     yyjson_mut_obj_add_strcpy(d, root, "status", overall.c_str());
     VisualResult result{overall, json.dump(YYJSON_WRITE_PRETTY)};
     if (out) core::write_text_atomic(*out / "visual.json", result.json);
+    if (html) {
+        auto page = core::load_asset_text("web/visual.html").value();
+        for (const auto& [frame, unused] : base.frames) {
+            auto file = "frame-" + std::to_string(frame) + ".png";
+            page += "<template>";
+            embed_png(page, reference / file);
+            embed_png(page, current / file);
+            embed_png(page, *out / ("diff-" + file));
+            page += "</template>";
+        }
+        page += R"(<script id="report" type="application/json">)";
+        for (char ch : result.json) {
+            if (ch == '<') page += "\\u003c";
+            else page += ch;
+        }
+        page += "</script>";
+        core::write_text_atomic(*html, page);
+    }
     return result;
 }
 } // namespace btk::view

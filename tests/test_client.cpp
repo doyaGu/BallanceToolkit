@@ -2,6 +2,7 @@
 #include "btk/view/visual.hpp"
 #include "btk/core/project.hpp"
 #include <chrono>
+#include <fstream>
 #include "btk/view/client.hpp"
 using namespace btk::view;
 TEST_CASE("Client evidence requires matched frames, matrices and successful readback", "[client]") {
@@ -57,7 +58,16 @@ TEST_CASE("Capture comparison fails a missing player patch and rejects stale pix
     write(current, false);
     CHECK(compare_captures(ref, current).status == "passed");
     write(current, true);
-    CHECK(compare_captures(ref, current).status == "failed");
+    auto page = root / "comparison.html";
+    auto regions = root / "regions.json";
+    btk::core::write_text_atomic(regions, R"([{"frame":1,"name":"</script>","rect":[0,0,20,20],"limit":0.2}])");
+    CHECK_THROWS(compare_captures(ref, current, regions, {}, page));
+    CHECK(compare_captures(ref, current, regions, root / "diff", page).status == "failed");
+    std::ifstream input(page);
+    std::string html((std::istreambuf_iterator<char>(input)), {});
+    CHECK(html.find("data:image/png;base64,iVBOR") != std::string::npos);
+    CHECK(html.find(R"(\u003c/script>)") != std::string::npos);
+    CHECK_THROWS(compare_captures(ref, current, regions, root / "diff", page));
     btk::core::write_text_atomic(current / "frame-1.png", "invalid");
     CHECK_THROWS(compare_captures(ref, current));
     fs::remove_all(root);
