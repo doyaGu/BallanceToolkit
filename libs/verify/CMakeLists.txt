@@ -11,6 +11,7 @@ add_library(btk_verify ${BTK_LIB_TYPE}
     src/specialized.cpp
     src/suites.cpp
     src/tolerance.cpp
+    src/tempo.cpp
     src/traces.cpp
 )
 add_library(btk::verify ALIAS btk_verify)

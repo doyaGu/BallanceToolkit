@@ -117,6 +117,7 @@ std::vector<TraceRow> read_trace_csv(const std::filesystem::path& csv_path) {
         if (cols.size() < need) continue;
         try {
             TraceRow r;
+            r.has_input = col_k >= 0 || arrows[0] >= 0;
             r.frame = std::stoi(cols[static_cast<std::size_t>(col_f)]);
             r.pos.x = std::stod(cols[static_cast<std::size_t>(col_x)]);
             r.pos.y = std::stod(cols[static_cast<std::size_t>(col_y)]);
@@ -158,6 +159,10 @@ std::string PacingReport::to_json(bool pretty) const {
     auto d = doc.get();
     yyjson_mut_obj_add_real(d,root,"frame_ms",frame_ms);
     yyjson_mut_obj_add_uint(d,root,"events",events);
+    if (!tempo_json.empty()) {
+        auto tempo = btk::core::JsonDoc::parse(tempo_json);
+        yyjson_mut_obj_add_val(d, root, "tempo", yyjson_val_mut_copy(d,tempo.root()));
+    }
     if (!space_json.empty()) {
         auto space = btk::core::JsonDoc::parse(space_json);
         yyjson_mut_obj_add_val(d,root,"space",yyjson_val_mut_copy(d,space.root()));
@@ -228,6 +233,7 @@ PacingReport inspect_trace(const std::filesystem::path& steer_csv, const PacingO
         if (rows[i].frame < 0 || (i && rows[i].frame<=rows[i-1].frame)) throw std::invalid_argument("unordered steer trace");
 
     rep.space_json = analyze_space(rows, opts);
+    rep.tempo_json = analyze_tempo(rows, opts);
     const double dt = opts.frame_ms / 1000.0;
     rep.start_frame = rows.front().frame;
     rep.end_frame = rows.back().frame;
@@ -249,7 +255,6 @@ PacingReport inspect_trace(const std::filesystem::path& steer_csv, const PacingO
     for (std::size_t i = 1; i < rows.size(); ++i) {
         const auto& prev = rows[i - 1];
         const auto& cur = rows[i];
-        if (cur.keys != prev.keys) ++rep.input_changes;
         const int df = cur.frame - prev.frame;
         if (df != 1 || cur.object_name != prev.object_name) {
             if (df != 1) ++rep.trace_gaps;
@@ -261,9 +266,16 @@ PacingReport inspect_trace(const std::filesystem::path& steer_csv, const PacingO
             continue;
         }
         const double step = std::hypot(cur.pos.x - prev.pos.x, cur.pos.y - prev.pos.y, cur.pos.z - prev.pos.z);
+        if (step > 10) {
+            flush_span(prev.frame);
+            cur_kind.clear();
+            span_dist = 0;
+            continue;
+        }
+        if (cur.has_input && prev.has_input && cur.keys != prev.keys) ++rep.input_changes;
         rep.continuous_distance += step;
         const double speed = step / std::max(1e-6, dt);
-        const std::string kind = (speed < 0.5) ? "stationary" : (cur.keys.empty() ? "coasting" : "held");
+        const std::string kind = (speed < 0.5) ? "stationary" : (!cur.has_input ? "moving" : (cur.keys.empty() ? "coasting" : "held"));
         if (kind == cur_kind && (kind != "held" || cur.keys == cur_keys)) {
             span_dist += step;
         } else {

@@ -23,10 +23,15 @@ output{display:block;font:15px/1.7 ui-monospace,monospace;white-space:pre-wrap;m
 <nav><strong>● Player</strong><em id="reference"></em><select id="axis" aria-label="Projection"><option value="0,2">Top · XZ</option><option value="0,1">Side · XY</option><option value="2,1">Front · ZY</option></select></nav>
 <canvas width="1200" height="680" id="scene"></canvas>
 <input type="range" id="cursor" aria-label="Trace sample" value="0">
+<div id="pace" hidden>
+ <small>10 s windows · <strong>turns</strong> · <em>signals</em> · grey shows time without input. Select a window to jump.</small>
+ <canvas id="rhythm" width="1200" height="158" aria-label="Rhythm by window"></canvas>
+ <p id="metrics"></p>
+</div>
 <output id="status"></output>
 <nav><button id="prev">−1</button><button id="play">Play</button><button id="next">+1</button><select id="rate" aria-label="Playback speed"><option value="1">1×</option><option value="5">5×</option><option value="30">30×</option></select><button id="jump" hidden>First divergence</button></nav>
 </article>
-<aside><h2>Jump to a frame</h2><nav><button id="signals">Events</button><button id="segments">Long stretches</button><button id="space">Space</button><button id="camera" hidden>Camera</button></nav><p id="legend"></p><div id="list"></div></aside></main>
+<aside><h2>Jump to a frame</h2><nav><button id="signals">Events</button><button id="segments">Long stretches</button><button id="tempo">Rhythm</button><button id="space">Space</button><button id="camera" hidden>Camera</button></nav><p id="legend"></p><div id="list"></div></aside></main>
 <p>Time is based on sampled frames. Gaps are skipped. A long hold can be deliberate. Positions show the recorded trajectories, not the game camera.</p>
 <script>
 const {rows,other,events,report,tracks}=/*DATA*/;
@@ -75,6 +80,35 @@ function jumpList(legend,entries){
  if(!entries.length)get('list').textContent='No matching entries';
  for(const [frame,label] of entries){let b=document.createElement('button');b.textContent=frame+'    '+label;b.onclick=()=>seek(frame);get('list').append(b)}
 }
+const tempo=report.tempo;
+if(tempo.windows?.length){
+ get('pace').hidden=false;
+ const chart=get('rhythm'),g=chart.getContext('2d'),bins=tempo.windows;
+ const duration=rows[last][0]-rows[0][0]+1;
+ const left=f=>1200*(f-rows[0][0])/duration;
+ const width=Math.max(1,1200*10000/report.frame_ms/duration);
+ const scale=120/bins.reduce((m,b)=>Math.max(m,b.turns,b.signals),1);
+ for(const b of bins){
+  const x=left(b.start);
+  g.fillStyle='#526477';g.fillRect(x,154,width-1,-(b.no_input_s||0)*13);
+  g.fillStyle='#fbb967';g.fillRect(x,132,width*.42,-b.signals*scale);
+ }
+ g.beginPath();g.strokeStyle='#59dcc0';g.lineWidth=3;
+ let previousTime=-Infinity;
+ for(const b of bins){
+  const x=left(b.start)+width*.5,y=132-b.turns*scale;
+  if((b.start-previousTime)*report.frame_ms>11000)g.moveTo(x,y);else g.lineTo(x,y);
+  previousTime=b.start;
+ }
+ g.stroke();
+ chart.onclick=event=>seek(rows[0][0]+Math.floor(duration*event.offsetX/chart.clientWidth));
+ get('metrics').textContent='Longest straight '+tempo.longest_straight_s.toFixed(1)+' s'+
+ (tempo.no_input_s==null?' · Inputs unrecorded':' · No input '+tempo.no_input_s.toFixed(1)+' s')+
+ (tempo.annotated_decisions_per_min==null?'':' · Marked decisions/min '+tempo.annotated_decisions_per_min.toFixed(2))+
+ (tempo.references?' · Reference P90 '+tempo.reference_straight_p90_s.toFixed(1)+' s over '+tempo.references.length+' traces':'');
+}
+get('tempo').onclick=()=>jumpList('Straight stretches, repeated inputs, material changes and tagged events',
+ (tempo.markers||[]).map(m=>[m.start,m.kind+' '+m.label+(m.seconds?' · '+m.seconds.toFixed(1)+' s':'')]));
 get('space').onclick=()=>{
  const s=report.space;
  const entries=s.areas.flatMap(a=>a.visits.map((v,i)=>[v.frame,a.name+' · '+a.role+' · visit '+(i+1)+' · '+v.ball+(v.since?' · '+v.since:'')]));

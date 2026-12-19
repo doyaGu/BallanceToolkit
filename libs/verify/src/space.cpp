@@ -72,7 +72,7 @@ std::string analyze_space(const std::vector<TraceRow>& rows, const PacingOptions
         if (i) {
             auto& prev = rows[i - 1];
             double step = v_dist(p, prev.pos);
-            if (row.frame != prev.frame + 1 || step > 10)
+            if ((row.frame != prev.frame + 1 && !nearby_change(prev, row)) || step > 10)
                 ++chain;
             else
                 distance += step;

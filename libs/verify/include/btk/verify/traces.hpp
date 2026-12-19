@@ -22,6 +22,7 @@ struct TraceRow {
     std::string object_name;
     std::string keys;
     int keymask = 0;
+    bool has_input = true;
 };
 
 /// Reads `steer.csv` (or 18-col trace CSV) into ordered `TraceRow` samples.
@@ -57,12 +58,17 @@ struct PacingOptions {
     std::optional<std::filesystem::path> html_out;
     double cell_size = 10.0;
     std::vector<TraceArea> areas;
+    std::optional<std::filesystem::path> beats;
+    std::vector<std::filesystem::path> references;
 };
+
+bool nearby_change(const TraceRow& prev, const TraceRow& next);
+std::string analyze_tempo(const std::vector<TraceRow>& rows, const PacingOptions& opts);
 
 std::string analyze_space(const std::vector<TraceRow>& rows, const PacingOptions& opts);
 
 struct PacingReport {
-    std::string space_json;
+    std::string space_json, tempo_json;
     double frame_ms = 16.667;
     std::size_t events = 0;
     bool compared = false;

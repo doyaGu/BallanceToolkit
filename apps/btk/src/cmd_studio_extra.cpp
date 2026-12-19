@@ -350,6 +350,8 @@ int cmd_trace(const std::vector<std::string>& raw) {
     btk::verify::PacingOptions opts;
     if (auto cmp = args.get("--compare")) opts.compare_csv = *cmp;
     if (auto h = args.get("--html")) opts.html_out = *h;
+    if (auto beats = args.get("--beats")) opts.beats = *beats;
+    for (auto &ref : args.get_all("--reference")) opts.references.emplace_back(ref);
     opts.cell_size = args.get_double("--cell-size", 10);
     if (auto areas = args.get("--areas")) opts.areas = btk::verify::read_trace_areas(*areas);
     opts.minimum_seconds = args.get_double("--minimum", 4.0);
