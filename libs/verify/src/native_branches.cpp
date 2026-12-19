@@ -34,6 +34,7 @@ struct Path {
     void replay(V frames, int run) {
         if (capture) return;
         hits.clear();
+        bool left_start = false;
         size_t i, n;
         V f;
         yyjson_arr_foreach(frames, i, n, f) {
@@ -59,13 +60,17 @@ struct Path {
             };
             Hit h{int(core::json_int(f, "frame").value()), surface, 0,
                   std::string(core::json_str(f, "ball").value())};
+            // On a loop, prove this visit from its own latest departure, not an
+            // earlier pass through the same junction on the opposite branch.
+            bool at_start = match(stops.front()) <= 2.;
+            if (hits.size() < stops.size() && at_start && left_start) hits.clear();
+            left_start = !at_start;
             if (!hits.empty() && match(stops[hits.size() - 1]) <= 2.) {
                 h.distance = match(stops[hits.size() - 1]);
                 if (h.distance < hits.back().distance) hits.back() = h;
                 continue;
             }
             if (hits.size() == stops.size()) break;
-            if (hits.size() > 1 && match(stops.front()) <= 2.) hits.clear();
             h.distance = match(stops[hits.size()]);
             if (h.distance <= 2.) hits.push_back(h);
         }
