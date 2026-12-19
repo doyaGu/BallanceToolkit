@@ -208,9 +208,12 @@ Playback read_playback(std::istream& log) {
         auto end = line.find("\" to ", start);
         if (end == std::string::npos) continue;
         int frame = 0;
-        auto [p, ec] = std::from_chars(line.data() + 1, line.data() + start, frame);
+        auto first = line.find_first_not_of(' ', 1);
+        if (first >= start) continue;
+        auto [p, ec] = std::from_chars(line.data() + first, line.data() + start, frame);
         if (ec != std::errc{} || *p != ']') continue;
         auto target = line.substr(end + 5);
+        if (target.ends_with('\r')) target.pop_back();
         target.resize(std::min(target.size(), target.rfind('#')));
         trace.signals.push_back({frame, line.substr(start, end - start), target});
     }
@@ -594,6 +597,10 @@ void shortcut(Checks& checks, Val* rule, const Playback& trace, int frames, cons
 
 PhysicsReport run_physics(const fs::path& level, const fs::path& suite, const fs::path& out,
                           const core::Nmo& nmo, const fs::path& game) {
+    auto destination = fs::absolute(out) / "physics.json";
+    if (fs::exists(destination) &&
+        (fs::equivalent(destination, suite) || fs::equivalent(destination, level)))
+        throw std::invalid_argument("report would overwrite physics input");
     auto input = core::JsonDoc::parse_file(suite);
     fields(input.root(), {"version", "cases"});
     number(input.root(), "version", 1, 1);
@@ -604,10 +611,14 @@ PhysicsReport run_physics(const fs::path& level, const fs::path& suite, const fs
     auto root = yyjson_mut_obj(doc);
     yyjson_mut_doc_set_root(doc, root);
     auto digest = core::sha256_file(level);
+    yyjson_mut_obj_add_uint(doc, root, "version", 1);
+    yyjson_mut_obj_add_uint(doc, root, "seed", 1);
+    yyjson_mut_obj_add_real(doc, root, "delta_ms", 16.667);
     put(doc, root, "level_sha256", digest);
     put(doc, root, "suite_sha256", core::sha256_file(suite));
     auto runs = yyjson_mut_obj_add_arr(doc, root, "runs");
     std::string status = "passed";
+    size_t next_run = 1;
     std::set<std::string> ids;
     for (auto c : cases) {
         fields(c, {"id", "frames", "keys", "recording", "points", "points_file", "timing", "clearance",
@@ -661,7 +672,12 @@ PhysicsReport run_physics(const fs::path& level, const fs::path& suite, const fs
         if (gate && !points) throw std::runtime_error("passage requires steering points");
         auto splices = splice_routes(guard, points);
         for (const auto& ball : materials(gate)) {
-            auto folder = fs::absolute(out) / ("run-" + std::to_string(yyjson_mut_arr_size(runs) + 1));
+            // Never consume a stale CSV or overwrite logs referenced by a previous report.
+            fs::create_directories(out);
+            fs::path folder;
+            do {
+                folder = fs::absolute(out) / ("run-" + std::to_string(next_run++));
+            } while (!fs::create_directory(folder));
             GuardHit baseline;
             auto trial = [&](const fs::path& path, const std::string& input, const Splice* splice) {
                 auto trace =
@@ -699,6 +715,11 @@ PhysicsReport run_physics(const fs::path& level, const fs::path& suite, const fs
                         clearance(checks, r, folder, frames);
                     if (gate) passage(checks, gate, ball, folder, frames);
                 }
+                if (trace.frames != frames && checks.status == "passed") {
+                    auto issue = yyjson_mut_arr_add_obj(doc, checks.array);
+                    put(doc, issue, "type", "playback");
+                    checks.finish(issue, "inconclusive", "native frame count mismatch");
+                }
                 put(doc, run, "status", checks.status);
                 if (status == "passed" || checks.status == "failed") status = checks.status;
             };
@@ -709,7 +730,7 @@ PhysicsReport run_physics(const fs::path& level, const fs::path& suite, const fs
         }
     }
     put(doc, root, "status", status);
-    PhysicsReport result{status, report.dump(YYJSON_WRITE_PRETTY), out / "physics.json"};
+    PhysicsReport result{status, report.dump(YYJSON_WRITE_PRETTY), destination};
     core::write_text_atomic(result.path, result.json);
     return result;
 }
