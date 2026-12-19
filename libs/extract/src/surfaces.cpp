@@ -87,7 +87,9 @@ std::vector<std::string> parse_names(yyjson_val* val) {
 }
 
 std::optional<Vec3d> parse_vec3(yyjson_val* v) {
-    if (!v || !yyjson_is_arr(v) || yyjson_arr_size(v) < 3) return std::nullopt;
+    if (!v || !yyjson_is_arr(v) || yyjson_arr_size(v) != 3) return std::nullopt;
+    for (std::size_t i = 0; i < 3; ++i)
+        if (!yyjson_is_num(yyjson_arr_get(v, i))) return std::nullopt;
     return Vec3d{
         yyjson_get_num(yyjson_arr_get(v, 0)),
         yyjson_get_num(yyjson_arr_get(v, 1)),
@@ -209,10 +211,22 @@ SurfaceReport inspect_surfaces(
         throw std::invalid_argument("Joint tolerance must be positive and <= 0.1");
     }
 
+    for (auto key : {"joints", "sweeps"}) {
+        if (auto* list = yyjson_obj_get(spec_obj, key); list && !yyjson_is_arr(list))
+            throw std::invalid_argument(std::string("surface_checks.") + key + " must be an array");
+    }
+    auto valid_names = [&](yyjson_val* value, const std::vector<std::string>& names) {
+        if (names.empty() || (yyjson_is_arr(value) && names.size() != yyjson_arr_size(value))) return false;
+        return std::all_of(names.begin(), names.end(), [&](const auto& name) {
+            auto it = objects.find(name);
+            return it != objects.end() && !it->second->packed.empty();
+        });
+    };
+
     // 1. Sweeps
     if (spec_obj && yyjson_is_obj(spec_obj)) {
         if (yyjson_val* sweeps = yyjson_obj_get(spec_obj, "sweeps"); sweeps && yyjson_is_arr(sweeps)) {
-            rep.sweeps = yyjson_arr_size(sweeps);
+            rep.declared_sweeps = yyjson_arr_size(sweeps);
             std::size_t si = 0, sm = 0;
             yyjson_val* sv = nullptr;
             yyjson_arr_foreach(sweeps, si, sm, sv) {
@@ -220,16 +234,26 @@ SurfaceReport inspect_surfaces(
                 auto to = parse_vec3(yyjson_obj_get(sv, "to"));
                 double gap = btk::core::json_num(sv, "clearance").value_or(0.0);
                 auto it = objects.find(target);
-                if (it == objects.end() || !to.has_value() || it->second->packed.empty()) continue;
+                auto* avoid_list = yyjson_obj_get(sv, "avoid");
+                const auto avoids = parse_names(avoid_list);
+                auto* clearance = yyjson_obj_get(sv, "clearance");
+                if (it == objects.end() || !to || it->second->packed.empty() ||
+                    !valid_names(avoid_list, avoids) || std::find(avoids.begin(), avoids.end(), target) != avoids.end() ||
+                    (clearance && !yyjson_is_num(clearance)) || gap < 0) {
+                    rep.findings.push_back({"invalid_sweep", "error", target,
+                        "sweeps[" + std::to_string(si) + "] requires a unique moving mesh, destination, "
+                        "nonnegative clearance and known obstacle meshes"});
+                    continue;
+                }
+                ++rep.sweeps;
                 const auto* moving = it->second;
                 const std::array<double, 6> hull = {
                     moving->packed.bbox_min.x, moving->packed.bbox_max.x,
                     moving->packed.bbox_min.y, moving->packed.bbox_max.y,
                     moving->packed.bbox_min.z, moving->packed.bbox_max.z,
                 };
-                for (const auto& avoid : parse_names(yyjson_obj_get(sv, "avoid"))) {
+                for (const auto& avoid : avoids) {
                     auto oit = objects.find(avoid);
-                    if (oit == objects.end() || avoid == target || oit->second->packed.empty()) continue;
                     const auto* obs = oit->second;
                     const std::array<double, 6> ob = {
                         obs->packed.bbox_min.x, obs->packed.bbox_max.x,
@@ -254,17 +278,12 @@ SurfaceReport inspect_surfaces(
     // 2. Joints
     if (spec_obj && yyjson_is_obj(spec_obj)) {
         if (yyjson_val* joints = yyjson_obj_get(spec_obj, "joints"); joints && yyjson_is_arr(joints)) {
-            rep.joints = yyjson_arr_size(joints);
+            rep.declared_joints = yyjson_arr_size(joints);
             std::size_t ji = 0, jm = 0;
             yyjson_val* jv = nullptr;
             yyjson_arr_foreach(joints, ji, jm, jv) {
                 auto st = parse_vec3(yyjson_obj_get(jv, "start"));
                 auto en = parse_vec3(yyjson_obj_get(jv, "end"));
-                if (!st.has_value() || !en.has_value()) continue;
-                const double len = btk::core::v_dist(*st, *en);
-                if (len <= eps) continue;
-                const Vec3d unit = btk::core::v_scale(btk::core::v_sub(*en, *st), 1.0 / len);
-
                 struct Span { int sign; double lo; double hi; };
                 std::array<std::vector<Span>, 2> spans;
                 std::array<std::vector<std::string>, 2> sides = {
@@ -272,6 +291,27 @@ SurfaceReport inspect_surfaces(
                     parse_names(yyjson_obj_get(jv, "right")),
                 };
                 yyjson_val* pos_map = yyjson_obj_get(jv, "positions");
+                bool valid_positions = !pos_map || yyjson_is_obj(pos_map);
+                if (yyjson_is_obj(pos_map)) {
+                    std::size_t pi, pn;
+                    yyjson_val *pk, *pv;
+                    yyjson_obj_foreach(pos_map, pi, pn, pk, pv) {
+                        const std::string key(yyjson_get_str(pk), yyjson_get_len(pk));
+                        if (!objects.contains(key) || !parse_vec3(pv)) valid_positions = false;
+                    }
+                }
+                if (!st || !en || btk::core::v_dist(*st, *en) <= eps || !valid_positions ||
+                    !valid_names(yyjson_obj_get(jv, "left"), sides[0]) ||
+                    !valid_names(yyjson_obj_get(jv, "right"), sides[1])) {
+                    rep.findings.push_back({"invalid_joint", "error",
+                        std::string(btk::core::json_str(jv, "id").value_or("")),
+                        "joints[" + std::to_string(ji) + "] requires a nonzero segment, valid positions "
+                        "and known meshes on both sides"});
+                    continue;
+                }
+                ++rep.joints;
+                const double len = btk::core::v_dist(*st, *en);
+                const Vec3d unit = btk::core::v_scale(btk::core::v_sub(*en, *st), 1.0 / len);
                 for (int sidx = 0; sidx < 2; ++sidx) {
                     for (const auto& name : sides[static_cast<std::size_t>(sidx)]) {
                         auto oit = objects.find(name);
@@ -549,6 +589,16 @@ std::string SurfaceReport::to_json(bool pretty) const {
     yyjson_mut_val* root = yyjson_mut_obj(doc.get());
     yyjson_mut_doc_set_root(doc.get(), root);
     yyjson_mut_obj_add_strcpy(doc.get(), root, "status", status.c_str());
+    auto* coverage = yyjson_mut_obj_add_obj(doc.get(), root, "coverage");
+    auto add = [&](const char* key, std::size_t declared, std::size_t checked) {
+        auto* part = yyjson_mut_obj_add_obj(doc.get(), coverage, key);
+        yyjson_mut_obj_add_uint(doc.get(), part, "declared", declared);
+        yyjson_mut_obj_add_uint(doc.get(), part, "checked", checked);
+        yyjson_mut_obj_add_str(doc.get(), part, "status",
+            !declared ? "unchecked" : checked < declared ? "incomplete" : "checked");
+    };
+    add("joints", declared_joints, joints);
+    add("sweeps", declared_sweeps, sweeps);
     yyjson_mut_obj_add_uint(doc.get(), root, "joints", joints);
     yyjson_mut_obj_add_uint(doc.get(), root, "sweeps", sweeps);
     yyjson_mut_obj_add_uint(doc.get(), root, "receivers", receivers);

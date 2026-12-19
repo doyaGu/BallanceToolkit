@@ -1060,6 +1060,9 @@ VerificationReport verify_level(
         layout.emplace(btk::route::layout_route(route_doc->root()));
     }
 
+    const auto scene_checks = level_nmo / "scene_checks.json";
+    if (is_dir && !route_doc && std::filesystem::is_regular_file(scene_checks))
+        route_doc.emplace(btk::core::JsonDoc::parse_file(scene_checks));
     yyjson_val* surface_checks_val = route_doc ? yyjson_obj_get(route_doc->root(), "surface_checks") : nullptr;
     yyjson_val* props_val = route_doc ? yyjson_obj_get(route_doc->root(), "props") : nullptr;
     const auto surf_rep = btk::extract::inspect_surfaces(scene, surface_checks_val, props_val);
@@ -1074,6 +1077,14 @@ VerificationReport verify_level(
             std::to_string(surf_rep.findings.size()) + " findings",
         });
     }
+
+    auto coverage_gate = [&](const char* id, std::size_t declared, std::size_t checked) {
+        rep.gates.push_back({id, !declared ? "skipped" : checked < declared ? "failed" : "passed",
+            !declared ? "Unchecked: no constraints supplied" :
+            std::to_string(checked) + "/" + std::to_string(declared) + " declared constraints checked"});
+    };
+    coverage_gate("joint_coverage", surf_rep.declared_joints, surf_rep.joints);
+    coverage_gate("sweep_coverage", surf_rep.declared_sweeps, surf_rep.sweeps);
 
     bool design_failed = false;
     bool mech_template_mismatch = false;

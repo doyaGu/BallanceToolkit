@@ -151,6 +151,14 @@ BuildRouteResult build_scene(yyjson_val* source, const fs::path& root,
         }
     }
     if (needed.size() != yyjson_obj_size(meshes)) throw std::invalid_argument("unreferenced scene meshes");
+    if (auto* checks = yyjson_obj_get(source, "surface_checks")) {
+        if (!yyjson_is_obj(checks)) throw std::invalid_argument("expected surface_checks object");
+        btk::core::JsonMutDoc doc;
+        auto* value = yyjson_mut_obj(doc.get());
+        yyjson_mut_doc_set_root(doc.get(), value);
+        yyjson_mut_obj_add_val(doc.get(), value, "surface_checks", yyjson_val_mut_copy(doc.get(), checks));
+        btk::core::write_text_atomic(stage / "scene_checks.json", doc.dump(true));
+    }
     if (auto* scripts = yyjson_obj_get(source, "graphs")) {
         if (!yyjson_is_arr(scripts)) throw std::invalid_argument("expected graph paths");
         btk::core::JsonMutDoc doc;

@@ -310,7 +310,9 @@ int cmd_audit(const std::vector<std::string>& raw) {
     auto args = parse_args(raw, {"--json"});
     const std::filesystem::path src = args.require_positional(0, "source");
     const bool logic = src.extension() == ".json" && std::filesystem::is_regular_file(src);
-    auto path = args.get_or("--route", (logic ? src : src / "route.json").string());
+    const auto snapshot = std::filesystem::is_regular_file(src / "scene_checks.json")
+        ? src / "scene_checks.json" : src / "route.json";
+    auto path = args.get_or("--route", (logic ? src : snapshot).string());
     auto route = args.has_value("--route") || std::filesystem::is_regular_file(path)
         ? btk::core::JsonDoc::parse_file(path) : btk::core::JsonDoc::parse("{}");
     if (!yyjson_is_obj(route.root())) throw std::invalid_argument("Expected a route JSON object");

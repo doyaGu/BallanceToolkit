@@ -39,7 +39,8 @@ inline uint32_t rotr32(uint32_t x, uint32_t n) noexcept {
     return (x >> n) | (x << (32u - n));
 }
 
-constexpr std::array<std::string_view, 20> kSideFiles = {
+constexpr std::array<std::string_view, 21> kSideFiles = {
+    "scene_checks.json",
     "route.json",
     "route_points.json",
     "route_sectors.json",

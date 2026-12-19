@@ -4,8 +4,6 @@
 #include "btk/extract/scene.hpp"
 #include "btk/extract/surfaces.hpp"
 
-#include <fstream>
-#include <sstream>
 
 namespace btk::extract {
 
@@ -22,35 +20,26 @@ btk::core::PackReleaseResult pack_release(
     if (opts.check) {
         popts.checker = [folder](const std::filesystem::path& staged, const btk::core::Nmo& runner) {
             auto rep = check_level(staged, runner);
-            const auto snap = folder / std::string(btk::core::kRouteSnapshotFile);
+            auto snap = folder / std::string(btk::core::kRouteSnapshotFile);
+            if (!std::filesystem::is_regular_file(snap)) snap = folder / "scene_checks.json";
             if (std::filesystem::is_regular_file(snap)) {
-                std::ifstream in(snap, std::ios::binary);
-                std::ostringstream oss;
-                oss << in.rdbuf();
-                try {
-                    auto rdoc = btk::core::JsonDoc::parse(oss.str());
-                    yyjson_val* root = rdoc.root();
-                    yyjson_val* props = root ? yyjson_obj_get(root, "props") : nullptr;
-                    yyjson_val* sc = root ? yyjson_obj_get(root, "surface_checks") : nullptr;
-                    bool has_shadow_prop = false;
-                    if (props && yyjson_is_arr(props)) {
-                        std::size_t i = 0, m = 0;
-                        yyjson_val* pv = nullptr;
-                        yyjson_arr_foreach(props, i, m, pv) {
-                            auto sh = btk::core::json_str(pv, "shadow").value_or("");
-                            if (sh == "deck" || sh == "layered") has_shadow_prop = true;
-                        }
+                auto rdoc = btk::core::JsonDoc::parse_file(snap);
+                auto* props = yyjson_obj_get(rdoc.root(), "props");
+                auto* sc = yyjson_obj_get(rdoc.root(), "surface_checks");
+                bool has_shadow_prop = false;
+                std::size_t i, n;
+                yyjson_val* pv;
+                yyjson_arr_foreach(props, i, n, pv) {
+                    auto sh = btk::core::json_str(pv, "shadow").value_or("");
+                    if (sh == "deck" || sh == "layered") has_shadow_prop = true;
+                }
+                if (sc || has_shadow_prop) {
+                    auto scene = load_scene(staged, runner, true);
+                    auto fallback = btk::core::JsonDoc::parse(R"({"receivers":[]})");
+                    auto srep = inspect_surfaces(scene, sc ? sc : fallback.root(), props);
+                    for (const auto& f : srep.findings) {
+                        rep.add(f.severity, f.kind, "Packed surface check (" + f.object + "): " + f.detail);
                     }
-                    if (sc || has_shadow_prop) {
-                        auto scene = load_scene(staged, runner, true);
-                        auto fallback_sc = btk::core::JsonDoc::parse(R"({"receivers":[]})");
-                        yyjson_val* eff_sc = (sc && yyjson_is_obj(sc)) ? sc : fallback_sc.root();
-                        auto srep = inspect_surfaces(scene, eff_sc, props);
-                        for (const auto& f : srep.findings) {
-                            rep.add(f.severity, f.kind, "Packed surface check (" + f.object + "): " + f.detail);
-                        }
-                    }
-                } catch (...) {
                 }
             }
             return rep.to_summary();

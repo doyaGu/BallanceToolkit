@@ -1059,3 +1059,32 @@ TEST_CASE("Shadow reports retain every receiver and ordered pair behind sampled 
     CHECK(btk::core::json_str(pair, "upper_world_sha256") == "wb");
     CHECK(btk::core::json_str(pair, "lower_world_sha256") == "wa");
 }
+
+TEST_CASE("Surface coverage counts only constraints that ran", "[extract][surfaces]") {
+    btk::extract::SceneObject a;
+    a.name = "a";
+    a.packed = btk::core::pack_triangles({
+        btk::core::Triangle{"Floor_Top", {{{0, 0, 0}, {0, 0, 2}, {2, 0, 0}}}, {}, {}}
+    });
+    auto b = a;
+    b.name = "b";
+    b.packed = btk::core::pack_triangles({
+        btk::core::Triangle{"Floor_Top", {{{0, 0, 2}, {0, 0, 0}, {-2, 0, 0}}}, {}, {}}
+    });
+    auto empty = btk::extract::inspect_surfaces({a,b});
+    auto doc = btk::core::JsonDoc::parse(empty.to_json());
+    auto* coverage = yyjson_obj_get(doc.root(), "coverage");
+    CHECK(btk::core::json_str(yyjson_obj_get(coverage, "joints"), "status") == "unchecked");
+    auto spec = btk::core::JsonDoc::parse(R"({
+        "joints":[{"left":"a","right":"b","start":[0,0,0],"end":[0,0,2]},
+                  {"left":"a","right":"b","start":[0,0,0],"end":[0,0,0]}],
+        "sweeps":[{"target":"a","to":[0,1,0],"avoid":"missing"},
+                  {"target":"b","to":[0,0,"bad"],"avoid":"a"}]})");
+    auto rep = btk::extract::inspect_surfaces({a,b}, spec.root());
+    CHECK(rep.status == "failed");
+    CHECK(rep.declared_joints == 2);
+    CHECK(rep.joints == 1);
+    CHECK(rep.declared_sweeps == 2);
+    CHECK(rep.sweeps == 0);
+    CHECK(rep.findings.size() == 3);
+}

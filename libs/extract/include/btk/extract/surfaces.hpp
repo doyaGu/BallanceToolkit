@@ -18,6 +18,8 @@ struct SurfaceFinding {
 
 struct SurfaceReport {
     std::string status = "passed"; // "passed" | "review" | "failed"
+    std::size_t declared_joints = 0;
+    std::size_t declared_sweeps = 0;
     std::size_t joints = 0;
     std::size_t sweeps = 0;
     std::size_t receivers = 0;
