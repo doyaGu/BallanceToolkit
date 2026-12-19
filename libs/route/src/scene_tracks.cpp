@@ -135,9 +135,21 @@ Track read_sweep(yyjson_val* spec) {
                origin.z + dz * s.fwd - dx * s.right, dx * s.dx + dz * s.dz,
                dz * s.dx - dx * s.dz, bank.at(s.u), gauge.at(s.u), radius.at(s.u)};
         const auto w = width.at(s.u), d = depth.at(s.u);
-        if (w < 0.001 || d < 0.001 || r.radius < 0.001 || (track.kind == "rail" && r.gauge <= 2*r.radius))
+        if (w < 0.001 || d < 0.001 || r.radius < 0.001 || (track.kind == "rail" && r.gauge <= 2 * r.radius + 1e-6))
             throw std::invalid_argument("invalid sweep dimensions or intersecting rails");
         track.cuts.push_back({r, s.distance, s.slope, w, d});
+    }
+    auto& first = track.cuts.front();
+    auto& last = track.cuts.back();
+    if (v_dist(centre(first.ring), centre(last.ring)) < 1e-6) {
+        auto same = [](double a, double b) { return std::abs(a - b) < 1e-6; };
+        if (!same(first.ring.dx,last.ring.dx) || !same(first.ring.dz,last.ring.dz) ||
+            !same(first.slope,last.slope) || !same(first.ring.bank,last.ring.bank) ||
+            !same(first.width,last.width) || !same(first.depth,last.depth) ||
+            !same(first.ring.gauge,last.ring.gauge) || !same(first.ring.radius,last.ring.radius))
+            throw std::invalid_argument("closed sweep requires matching end frames and dimensions");
+        last.ring = first.ring;
+        track.cap_start = track.cap_end = false;
     }
     return track;
 }
@@ -169,7 +181,8 @@ void loft(core::MeshBuilder& mesh, const Track& track) {
                 const auto edge = v_sub(row[j], row[i]);
                 const auto out = v_scale(v_cross(edge, {r.dx, 0, r.dz}), area > 0 ? 1 : -1);
                 const double u = perimeter[i]/5, w = perimeter[i+1]/5;
-                const double a = last.length/5, b = s.length/5;
+                const double a = last.length * track.repeat_scale / kit::kFloorRepeat;
+                const double b = s.length * track.repeat_scale / kit::kFloorRepeat;
                 mesh.add_quad(track.material, out, {prev[i], {u,a}, {}}, {prev[j], {w,a}, {}},
                               {row[j], {w,b}, {}}, {row[i], {u,b}, {}});
             }

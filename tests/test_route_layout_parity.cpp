@@ -587,15 +587,16 @@ TEST_CASE("Editable scenes resolve pinned faces, author meshes and ordered graph
         CHECK(graphs.find("Second") != std::string::npos);
         CHECK_THROWS(btk::route::build_route_file(src, out, opts));
         CHECK(read_text(out / "script_graphs.json") == graphs);
-        return;
     }
-    SECTION("changed element") { write_text(elem / "pad.obj", "changed"); }
-    SECTION("duplicate faces") { recipe("[1,1]"); }
-    SECTION("unknown face") { recipe("[200]"); }
-    SECTION("outside source") { recipe("[1]", "../elements/pad.obj"); }
-    SECTION("duplicate symbol") { write_text(root / "gate.json", R"({"sym":"lift"})"); }
-    CHECK_THROWS(btk::route::build_route_file(src, out, opts));
-    CHECK_FALSE(std::filesystem::exists(out));
+    SECTION("invalid input leaves the project unpublished") {
+        SECTION("changed element") { write_text(elem / "pad.obj", "changed"); }
+        SECTION("duplicate faces") { recipe("[1,1]"); }
+        SECTION("unknown face") { recipe("[200]"); }
+        SECTION("outside source") { recipe("[1]", "../elements/pad.obj"); }
+        SECTION("duplicate symbol") { write_text(root / "gate.json", R"({"sym":"lift"})"); }
+        CHECK_THROWS(btk::route::build_route_file(src, out, opts));
+        CHECK_FALSE(std::filesystem::exists(out));
+    }
 }
 
 namespace {
@@ -630,7 +631,6 @@ TEST_CASE("Scene sweeps build tapered concave solids and playable tracks", "[rou
         }
         CHECK(std::abs(volume - 60) < 1e-6);
         CHECK(highest == 8);
-        return;
     }
     SECTION("banked floor, rail and beam") {
         build_tracks(tmp, {
@@ -641,21 +641,22 @@ TEST_CASE("Scene sweeps build tapered concave solids and playable tracks", "[rou
         CHECK(btk::core::read_obj(out / "road.obj").size() > 12);
         CHECK(btk::core::read_obj(out / "rail.obj").size() == 64);
         CHECK(btk::core::read_obj(out / "beam.obj").size() == 32);
-        return;
     }
-    SECTION("crossed outline") {
-        CHECK_THROWS(build_tracks(tmp, {{"x", R"({"sweep":{"kind":"loft","section":[[0,0],[1,1],[0,1],[1,0]],
-            "segments":[{"line":[3,0,0]}]}})"}}));
+    SECTION("invalid input leaves the project unpublished") {
+        SECTION("crossed outline") {
+            CHECK_THROWS(build_tracks(tmp, {{"x", R"({"sweep":{"kind":"loft","section":[[0,0],[1,1],[0,1],[1,0]],
+                "segments":[{"line":[3,0,0]}]}})"}}));
+        }
+        SECTION("inside of curve turns backwards") {
+            CHECK_THROWS(build_tracks(tmp, {{"x", R"({"sweep":{"kind":"floor","width":10,
+                "segments":[{"arc":{"angle":90,"radius":3}}]}})"}}));
+        }
+        SECTION("tubes touch midway") {
+            CHECK_THROWS(build_tracks(tmp, {{"x", R"({"sweep":{"kind":"rail","gauge":[[0,4],[0.37,0.7],[1,4]],
+                "segments":[{"line":[3,0,0]}]}})"}}));
+        }
+        CHECK_FALSE(std::filesystem::exists(out));
     }
-    SECTION("inside of curve turns backwards") {
-        CHECK_THROWS(build_tracks(tmp, {{"x", R"({"sweep":{"kind":"floor","width":10,
-            "segments":[{"arc":{"angle":90,"radius":3}}]}})"}}));
-    }
-    SECTION("tubes touch midway") {
-        CHECK_THROWS(build_tracks(tmp, {{"x", R"({"sweep":{"kind":"rail","gauge":[[0,4],[0.37,0.7],[1,4]],
-            "segments":[{"line":[3,0,0]}]}})"}}));
-    }
-    CHECK_FALSE(std::filesystem::exists(out));
 }
 
 TEST_CASE("Scene connectors weld transformed rail ports without internal caps", "[route][scene][connect]") {
@@ -695,22 +696,23 @@ TEST_CASE("Scene connectors weld transformed rail ports without internal caps", 
             }
             CHECK(matches == 48);
         }
-        return;
     }
-    SECTION("grade cannot reach target") {
-        CHECK_THROWS(scene(R"({"from":"a.obj","to":"b.obj","max_grade":0.01})"));
+    SECTION("invalid input leaves the project unpublished") {
+        SECTION("grade cannot reach target") {
+            CHECK_THROWS(scene(R"({"from":"a.obj","to":"b.obj","max_grade":0.01})"));
+        }
+        SECTION("absent target") {
+            CHECK_THROWS(scene(R"({"from":"a.obj","to":"other.obj"})"));
+        }
+        SECTION("two links using one end") {
+            CHECK_THROWS(build_tracks(tmp, {
+                {"a", R"({"sweep":{"kind":"floor","segments":[{"line":[5,0,0]}]}})"},
+                {"b", R"({"sweep":{"kind":"floor","origin":[20,0,0],"segments":[{"line":[10,0,0]}]}})"},
+                {"c", R"({"connect":{"from":"a.obj","to":"b.obj"}})"},
+                {"d", R"({"connect":{"from":"a.obj","to":"b.obj"}})"}}));
+        }
+        CHECK_FALSE(std::filesystem::exists(out));
     }
-    SECTION("absent target") {
-        CHECK_THROWS(scene(R"({"from":"a.obj","to":"other.obj"})"));
-    }
-    SECTION("two links using one end") {
-        CHECK_THROWS(build_tracks(tmp, {
-            {"a", R"({"sweep":{"kind":"floor","segments":[{"line":[5,0,0]}]}})"},
-            {"b", R"({"sweep":{"kind":"floor","origin":[20,0,0],"segments":[{"line":[10,0,0]}]}})"},
-            {"c", R"({"connect":{"from":"a.obj","to":"b.obj"}})"},
-            {"d", R"({"connect":{"from":"a.obj","to":"b.obj"}})"}}));
-    }
-    CHECK_FALSE(std::filesystem::exists(out));
 }
 
 TEST_CASE("Connected paving keeps its texture phase and imports only used stock materials", "[route][scene][paving]") {
@@ -793,13 +795,35 @@ TEST_CASE("Graph instances scope links and bind typed mechanism inputs", "[route
         CHECK(btk::core::json_str(link,"to") == "west_in");
         CHECK(btk::core::json_int(link,"delay") == 7);
         CHECK(read_text(out / "script_graphs.json").find("west_point") != std::string::npos);
-        return;
     }
-    SECTION("bad target") { CHECK_THROWS(make(R"({"side":"North","height":1,"wait":7})")); }
-    SECTION("bad delay") { CHECK_THROWS(make(R"({"side":"West","height":1,"wait":-1})")); }
-    SECTION("missing parameter") { CHECK_THROWS(make(R"({"side":"West","wait":1})")); }
-    SECTION("unused parameter") { CHECK_THROWS(make(R"({"side":"West","height":1,"wait":1,"waitt":2})")); }
-    SECTION("cross-instance alias") { CHECK_THROWS(make(valid,"east")); }
-    SECTION("wrong direction") { CHECK_THROWS(make(valid,"west","start")); }
-    CHECK_FALSE(std::filesystem::exists(out));
+    SECTION("invalid input leaves the project unpublished") {
+        SECTION("bad target") { CHECK_THROWS(make(R"({"side":"North","height":1,"wait":7})")); }
+        SECTION("bad delay") { CHECK_THROWS(make(R"({"side":"West","height":1,"wait":-1})")); }
+        SECTION("missing parameter") { CHECK_THROWS(make(R"({"side":"West","wait":1})")); }
+        SECTION("unused parameter") { CHECK_THROWS(make(R"({"side":"West","height":1,"wait":1,"waitt":2})")); }
+        SECTION("cross-instance alias") { CHECK_THROWS(make(valid,"east")); }
+        SECTION("wrong direction") { CHECK_THROWS(make(valid,"west","start")); }
+        CHECK_FALSE(std::filesystem::exists(out));
+    }
+}
+
+TEST_CASE("Closed scene sweeps weld their ends without coincident caps", "[route][scene][closed]") {
+    TempDirGuard tmp("closed");
+    SECTION("inconsistent end section") {
+        CHECK_THROWS(build_tracks(tmp, {{"ring", R"({"sweep":{"kind":"rail","gauge":[[0,3.8],[1,4]],
+            "segments":[{"arc":{"radius":10,"angle":360}}]}})"}}));
+    }
+    SECTION("closed profile") {
+        build_tracks(tmp, {{"ring", R"({"sweep":{"kind":"loft","section":[[-1,0],[0,1],[1,0]],
+            "segments":[{"arc":{"radius":10,"angle":360}}]}})"}});
+        auto mesh = btk::core::read_obj(tmp.path / "out/ring.obj");
+        double max_v = 0;
+        for (const auto& tri : mesh) {
+            const auto& p = tri.points;
+            CHECK_FALSE((p[0].x == 0 && p[1].x == 0 && p[2].x == 0));
+            REQUIRE(tri.uvs);
+            for (auto uv : *tri.uvs) max_v = std::max(max_v, uv.y);
+        }
+        CHECK(max_v == 13);
+    }
 }
