@@ -18,6 +18,7 @@ struct SceneObject {
     btk::core::Vec3d at{};
     bool visible = true;
     btk::core::PackedGeometry packed;
+    core::Mat4d bind = core::kIdentityMat4d;
 
     std::size_t triangle_count() const noexcept { return packed.triangle_count(); }
 

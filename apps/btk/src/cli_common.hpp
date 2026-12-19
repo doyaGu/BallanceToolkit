@@ -161,6 +161,7 @@ int cmd_textures(const std::vector<std::string>& raw);
 int cmd_edit(const std::vector<std::string>& raw);
 int cmd_install(const std::vector<std::string>& raw);
 int cmd_try(const std::vector<std::string>& raw);
+int cmd_penetration(const std::vector<std::string>& raw);
 int cmd_models(const std::vector<std::string>& raw);
 int cmd_visual(const std::vector<std::string>& raw);
 int cmd_client(const std::vector<std::string>& raw);

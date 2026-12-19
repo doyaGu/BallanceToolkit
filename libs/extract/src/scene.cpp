@@ -587,6 +587,7 @@ std::vector<SceneObject> load_level_cli_fallback(
         obj.name = info.name;
         obj.groups = info.groups;
         obj.visible = info.visible;
+        obj.bind = info.matrix;
         obj.at = {info.matrix[12], info.matrix[13], info.matrix[14]};
         if (info.mesh_id.has_value()) {
             if (auto it = mesh_tris.find(*info.mesh_id); it != mesh_tris.end() && !it->second.empty()) {
@@ -637,6 +638,7 @@ std::vector<SceneObject> load_level(
         obj.name = ent.name;
         obj.groups = ent.groups;
         obj.visible = ent.visible;
+        for (size_t i = 0; i < 16; ++i) obj.bind[i] = ent.world_matrix[i];
         obj.at = {
             static_cast<double>(ent.world_matrix[12]),
             static_cast<double>(ent.world_matrix[13]),

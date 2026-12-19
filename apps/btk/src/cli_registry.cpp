@@ -516,7 +516,7 @@ std::vector<CommandSpec> build_command_tree() {
     cmds.push_back(CommandSpec{
         "verify", CommandGroup::CheckVerify,
         "Run physics and runtime verification gates, fuzzers, and specialized suites",
-        "btk verify <level|1..13> [options]\n  btk verify <shadow|physics|fuzz|scenarios|shortcuts|tolerance|motion|pool|models|visual|client> ...",
+        "btk verify <level|1..13> [options]\n  btk verify <shadow|physics|fuzz|scenarios|shortcuts|tolerance|motion|pool|penetration|models|visual|client> ...",
         {
             OptionSpec{"--play", "", "FRAMES", "Also run live headless play or autoplay solve", "", true},
             val("--sector", "N", "Starting sector", "", "1"),
@@ -650,6 +650,17 @@ std::vector<CommandSpec> build_command_tree() {
                 },
                 {"btk verify pool --level 2 --sector 1 -o pool_report.json"},
                 {}, cmd_verify_pool_search,
+            },
+            CommandSpec{
+                "penetration", CommandGroup::CheckVerify,
+                "Sweep the player against recorded moving meshes from TAS or IVP",
+                "btk verify penetration <level.nmo> --run DIR [options]",
+                {val("--run", "DIR", "Native TAS or IVP run with motion.csv or physics.csv"),
+                 val("--body", "NAME", "Restrict to an expected mechanism (repeatable)"),
+                 val("--radius", "N", "Player radius"), val("--allowance", "N", "Allowed surface penetration"),
+                 opt_nmo(),opt_json()},
+                {"btk verify penetration level.nmo --run capture --body Bridge --json"},
+                {}, cmd_penetration,
             },
             CommandSpec{
                 "models", CommandGroup::CheckVerify,

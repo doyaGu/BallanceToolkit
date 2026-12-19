@@ -421,3 +421,41 @@ TEST_CASE("Model checks distinguish planar panels from new holes, missing pieces
     for(size_t i=0;i<pieces.size();++i)pieces[i].name="Gate_"+std::to_string(i);
     CHECK(inspect_models(pieces).json.find("incomplete_instance")!=std::string::npos);
 }
+
+TEST_CASE("Recorded mechanism sweeps cover between-tick translation, rotation and missing observations", "[models]") {
+    using btk::verify::inspect_penetration;
+    auto slab = make_quad_object("Lift", {}, -4, 4, 10, -4, 4);
+    slab.bind[13] = 10;
+    auto dir = std::filesystem::temp_directory_path() / "btk_test_mechanism_sweep";
+    std::filesystem::create_directories(dir);
+    auto path = dir / "motion.csv";
+    auto run = [&](int y0, int y1, int last = 2, bool rotate = false, int id = 2) {
+        std::ofstream out(path);
+        out << "frame,id,name,m0,m1,m2,m3,m4,m5,m6,m7,m8,m9,m10,m11,m12,m13,m14,m15\n";
+        for (int f : {1, last}) {
+            out << f << ",1,\"Ball_Wood\",1,0,0,0,0,1,0,0,0,0,1,0,3,0,0,1\n";
+            double c = rotate ? .5 : 1., s = rotate ? (f == 1 ? -.8660254 : .8660254) : 0.;
+            out << f << "," << (f == 1 ? 2 : id) << ",\"Lift\"," << c << ',' << s << ",0,0,"
+                << -s << ',' << c << ",0,0,0,0,1,0,0," << (f == 1 ? y0 : y1) << ",0,1\n";
+        }
+        out.close();
+        return inspect_penetration({slab}, path, {"Lift"});
+    };
+    std::ofstream(dir / "replay.log") << "[ToolkitProbe] physicalize 0 2 true true Lift\n";
+    CHECK(run(-4, -2).status == "passed");
+    CHECK(run(-40, -35).status == "review");
+    CHECK(run(-2, -2).status == "review");
+    auto swept = run(-4, 4);
+    CHECK(swept.status == "failed");
+    CHECK(swept.json.find("1.5") != std::string::npos);
+    CHECK(run(0, 0, 2, true).failures == 1);
+    CHECK(run(-4, 4, 3).status == "unavailable");
+    CHECK(run(-4, 4, 2, false, 3).status == "unavailable");
+    CHECK(inspect_penetration({slab}, path, {"Absent"}).status == "unavailable");
+    CHECK_THROWS(inspect_penetration({slab}, path, {}, 2., 2.));
+    std::ofstream(dir / "replay.log") << "[ToolkitProbe] physicalize 0 3 true true Lift\n";
+    CHECK(run(-4, -2).status == "review");
+    slab.bind[0] = 2;
+    CHECK(run(-4, 4).status == "unavailable");
+    std::filesystem::remove_all(dir);
+}

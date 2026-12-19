@@ -277,6 +277,26 @@ std::string observe(Doc &d, Val *obj) {
 }
 } // namespace
 
+int cmd_penetration(const std::vector<std::string> &raw) {
+    auto args = parse_args(raw, {"--json"});
+    const auto level = args.require_positional(0, "level");
+    fs::path run(args.require_value("--run"));
+    bool native = fs::exists(run / "playback.json");
+    auto meta = core::JsonDoc::parse_file(run / (native ? "playback.json" : "result.json"));
+    if (core::json_str(meta.root(), "map_sha256") != sha256_file(level))
+        throw std::invalid_argument("motion and level differ");
+    if (native && core::json_str(meta.root(), "playback") != "keys" &&
+        core::json_str(meta.root(), "playback") != "record")
+        throw std::invalid_argument("pose playback cannot establish physical contact");
+    auto report = verify::inspect_penetration(extract::load_scene(level, resolve_nmo(args), true),
+                                    run / (native ? "motion.csv" : "physics.csv"), args.get_all("--body"),
+                                    args.get_double("--radius", 2.), args.get_double("--allowance", .2));
+    if (args.has_flag("--json")) std::cout << report.json << "\n";
+    else std::cout << report.status << " · " << report.scanned << " intervals, "
+                   << report.failures << " penetrations, " << report.suspects << " for review\n";
+    return report.status == "passed" ? 0 : report.status == "failed" ? 1 : 3;
+}
+
 int cmd_models(const std::vector<std::string> &raw) {
     auto args = parse_args(raw, {"--json"});
     const auto nmo = resolve_nmo(args);
