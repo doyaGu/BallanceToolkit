@@ -4,6 +4,8 @@
 #include "btk/runtime/harness.hpp"
 #include "btk/verify/suites.hpp"
 #include "btk/verify/playback.hpp"
+#include "btk/verify/models.hpp"
+#include "btk/extract/scene.hpp"
 #include "btk/view/client.hpp"
 #include "btk/view/visual.hpp"
 #include "cli_common.hpp"
@@ -274,6 +276,19 @@ std::string observe(Doc &d, Val *obj) {
     return status;
 }
 } // namespace
+
+int cmd_models(const std::vector<std::string> &raw) {
+    auto args = parse_args(raw, {"--json"});
+    const auto nmo = resolve_nmo(args);
+    auto scene = extract::load_scene(args.require_positional(0, "level"), nmo);
+    std::optional<std::vector<extract::SceneObject>> reference;
+    if (auto path = args.get("--reference")) reference = extract::load_scene(*path, nmo);
+    auto report = verify::inspect_models(scene, reference ? &*reference : nullptr);
+    if (args.has_flag("--json")) std::cout << report.json << "\n";
+    else std::cout << report.status << " · " << report.scanned << " meshes, " << report.failures
+                   << " failures, " << report.suspects << " for review\n";
+    return report.status == "passed" ? 0 : report.status == "failed" ? 1 : 3;
+}
 
 int cmd_visual(const std::vector<std::string> &raw) {
     auto args = parse_args(raw, {"--json"}, {{"-o", "--out"}});

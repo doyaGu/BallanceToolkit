@@ -3,6 +3,7 @@ add_library(btk_verify ${BTK_LIB_TYPE}
     src/compare.cpp
     src/geometry.cpp
     src/layer.cpp
+    src/models.cpp
     src/physics.cpp
     src/playback.cpp
     src/report.cpp

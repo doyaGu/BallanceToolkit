@@ -4,6 +4,7 @@
 #include "btk/verify/camera_occlusion.hpp"
 #include "btk/verify/compare.hpp"
 #include "btk/verify/geometry.hpp"
+#include "btk/verify/models.hpp"
 #include "btk/verify/shadow_render.hpp"
 #include "btk/verify/suites.hpp"
 #include "btk/verify/traces.hpp"
@@ -382,4 +383,41 @@ TEST_CASE("Overlooks need an early, unblocked stock view of a lower entrance", "
     CHECK(report.to_json().find("Lower") != std::string::npos);
     auto roof = make_quad_object("Roof", {}, -50, 50, 7, -50, 50);
     CHECK(analyze_camera_occlusion_4way({floor, roof}, {sample}, opts).overlooks.empty());
+}
+
+TEST_CASE("Model checks distinguish planar panels from new holes, missing pieces and lost UVs", "[models]") {
+    using namespace btk::verify;
+    using btk::core::Vec3d;
+    auto panel = make_quad_object("Panel", {}, 0, 2, 0, 0, 2);
+    auto& g = panel.packed;
+    g.uvs = {0,0, 1,0, 1,1, 0,0, 1,1, 0,1};
+    CHECK(inspect_models({panel}).status == "passed");
+    std::vector original{panel};
+    g.uvs.assign(12,0);
+    CHECK(inspect_models({panel},&original).json.find("lost_uv_mapping") != std::string::npos);
+    auto missing = inspect_models({},&original);
+    CHECK(missing.status == "failed");
+    CHECK(missing.json.find("missing_or_hidden") != std::string::npos);
+    Vec3d a{0,0,0}, b{1,0,0}, c{0,1,0}, d{0,0,1};
+    std::vector<btk::core::Triangle> faces;
+    for(auto t : {std::array{a,b,c},std::array{a,d,b},std::array{b,d,c},std::array{c,d,a}}) {
+        btk::core::Triangle tri;
+        tri.points=t;
+        faces.push_back(tri);
+    }
+    original[0].packed=btk::core::pack_triangles(faces);
+    CHECK(inspect_models(original,&original).status == "passed");
+    faces.pop_back();
+    g=btk::core::pack_triangles(faces);
+    auto hole=inspect_models({panel},&original);
+    CHECK(hole.status=="failed");
+    CHECK(hole.json.find("opened_solid")!=std::string::npos);
+    CHECK(hole.json.find("lost_surface")!=std::string::npos);
+    auto ambiguous=inspect_models({panel,panel},&original);
+    CHECK(ambiguous.status=="unavailable");
+    CHECK(ambiguous.json.find("ambiguous_name")!=std::string::npos);
+    std::vector<btk::extract::SceneObject> pieces(5,original.front());
+    pieces.back()=panel;
+    for(size_t i=0;i<pieces.size();++i)pieces[i].name="Gate_"+std::to_string(i);
+    CHECK(inspect_models(pieces).json.find("incomplete_instance")!=std::string::npos);
 }

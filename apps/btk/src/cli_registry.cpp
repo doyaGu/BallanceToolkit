@@ -516,7 +516,7 @@ std::vector<CommandSpec> build_command_tree() {
     cmds.push_back(CommandSpec{
         "verify", CommandGroup::CheckVerify,
         "Run physics and runtime verification gates, fuzzers, and specialized suites",
-        "btk verify <level|1..13> [options]\n  btk verify <shadow|physics|fuzz|scenarios|shortcuts|tolerance|motion|pool|visual|client> ...",
+        "btk verify <level|1..13> [options]\n  btk verify <shadow|physics|fuzz|scenarios|shortcuts|tolerance|motion|pool|models|visual|client> ...",
         {
             OptionSpec{"--play", "", "FRAMES", "Also run live headless play or autoplay solve", "", true},
             val("--sector", "N", "Starting sector", "", "1"),
@@ -650,6 +650,15 @@ std::vector<CommandSpec> build_command_tree() {
                 },
                 {"btk verify pool --level 2 --sector 1 -o pool_report.json"},
                 {}, cmd_verify_pool_search,
+            },
+            CommandSpec{
+                "models", CommandGroup::CheckVerify,
+                "Inspect visible geometry, topology and UVs, optionally against a known-good level",
+                "btk verify models <level.nmo> [options]",
+                {val("--reference", "NMO", "Approved level for named surface and visibility comparisons"),
+                 opt_nmo(), opt_json()},
+                {"btk verify models candidate.nmo --reference accepted.nmo --json"},
+                {}, cmd_models,
             },
             CommandSpec{
                 "visual", CommandGroup::CheckVerify,
