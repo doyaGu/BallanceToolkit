@@ -4,6 +4,7 @@
 #include "btk/runtime/harness.hpp"
 #include "btk/verify/suites.hpp"
 #include "btk/view/client.hpp"
+#include "btk/view/visual.hpp"
 #include "cli_common.hpp"
 
 #include <algorithm>
@@ -272,6 +273,14 @@ std::string observe(Doc &d, Val *obj) {
 }
 } // namespace
 
+int cmd_visual(const std::vector<std::string> &raw) {
+    auto args = parse_args(raw, {"--json"}, {{"-o", "--out"}});
+    auto r = view::compare_captures(args.require_value("--baseline"), args.require_positional(0, "capture"),
+                                    args.get("--regions"), args.get("--out"));
+    std::cout << (args.has_flag("--json") ? r.json : r.status) << "\n";
+    return r.status == "passed" ? 0 : r.status == "failed" ? 1 : 3;
+}
+
 int cmd_client(const std::vector<std::string> &raw) {
     auto args = parse_args(raw, {"--original", "--direct", "--control", "--review", "--json"});
     const int seconds = args.get_int("--seconds", 25);
@@ -317,6 +326,7 @@ int cmd_client(const std::vector<std::string> &raw) {
 #endif
     if (native && args.has_flag("--direct")) throw std::invalid_argument("--direct is for Windows Player only");
     const auto capture = args.get("--capture");
+    if (!capture && args.has_value("--baseline")) throw std::invalid_argument("--baseline needs --capture");
     if (!capture && (args.has_value("--frames") || args.has_value("--watch")))
         throw std::invalid_argument("--frames and --watch require --capture");
     std::string probe;
@@ -327,7 +337,7 @@ int cmd_client(const std::vector<std::string> &raw) {
             throw std::invalid_argument("--capture needs a single native Ballanced runtime");
         if (fs::exists(*capture) && (!fs::is_directory(*capture) || !fs::is_empty(*capture)))
             throw std::invalid_argument("Capture directory must be empty");
-        samples = view::client_samples(args.get("--frames").value_or("30,90,180"), args.get_all("--watch"));
+        samples = view::client_samples(args.get("--frames").value_or("270,360,450"), args.get_all("--watch"));
         std::string selected, watched;
         for (int frame : samples.frames) selected += " || sample == " + std::to_string(frame);
         probe.replace(probe.find("/* samples */"), 13, selected);
@@ -421,6 +431,11 @@ int cmd_client(const std::vector<std::string> &raw) {
                 yyjson_mut_obj_add_uint(d.get(), obj, "captured_frames", count);
                 field(d, obj, "capture", *capture);
                 if (count != samples.frames.size()) status = "failed";
+                else if (auto ref = args.get("--baseline")) {
+                    auto diff = view::compare_captures(*ref, *capture, std::nullopt, fs::path(*capture) / "diff");
+                    status = diff.status;
+                    field(d, obj, "comparison", (fs::path(*capture) / "diff/visual.json").string());
+                }
             }
         } else {
             auto *errors = yyjson_mut_obj_add_arr(d.get(), obj, "engine_errors");

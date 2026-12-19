@@ -1,4 +1,7 @@
 #include <catch2/catch_test_macros.hpp>
+#include "btk/view/visual.hpp"
+#include "btk/core/project.hpp"
+#include <chrono>
 #include "btk/view/client.hpp"
 using namespace btk::view;
 TEST_CASE("Client evidence requires matched frames, matrices and successful readback", "[client]") {
@@ -17,4 +20,45 @@ TEST_CASE("Client evidence requires matched frames, matrices and successful read
     auto rows = read_client_frames(sample, data + ok);
     REQUIRE(rows.size() == 1);
     CHECK(rows.front().bodies.at("Bridge")[14] == 4);
+}
+
+TEST_CASE("Small local visual regressions survive a global tolerance", "[client]") {
+    Canvas a(100, 100, {0, 0, 0, 255}), b = a;
+    b.pixels()[0] = 200;
+    CHECK(changed_fraction(a, b, {"whole", 0, 0, 100, 100, .01}) < .01);
+    CHECK(changed_fraction(a, b, {"tiny", 0, 0, 1, 1, .01}) == 1.);
+    CHECK_THROWS(changed_fraction(a, b, {"bad", 90, 90, 15, 15, .5}));
+}
+
+TEST_CASE("Capture comparison fails a missing player patch and rejects stale pixels", "[client]") {
+    namespace fs = std::filesystem;
+    auto root =
+        fs::temp_directory_path() /
+        ("btk-visual-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    auto ref = root / "ref", current = root / "current";
+    auto write = [&](fs::path dir, bool absent) {
+        fs::create_directories(dir);
+        Canvas image(200, 200, {20, 20, 20, 255});
+        image.pixels()[0] = 200;
+        if (!absent)
+            for (int y = 90; y < 110; ++y)
+                for (int x = 90; x < 110; ++x)
+                    image.pixels()[4 * (200 * y + x)] = 220;
+        image.write_png(dir / "frame-1.png");
+        std::string identity = "[1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1]";
+        btk::core::write_text_atomic(
+            dir / "frames.json",
+            R"({"map_sha256":"level","missing":[],"frames":[{"frame":1,"material":"Ball_Wood","bodies":{},"view":)" +
+                identity + R"(,"ball":)" + identity +
+                R"(,"projection":[0.05,0,0,0,0,0.05,0,0,0,0,1,0,0,0,0,1],"sha256":")" +
+                btk::core::sha256_file(dir / "frame-1.png") + R"("}]})");
+    };
+    write(ref, false);
+    write(current, false);
+    CHECK(compare_captures(ref, current).status == "passed");
+    write(current, true);
+    CHECK(compare_captures(ref, current).status == "failed");
+    btk::core::write_text_atomic(current / "frame-1.png", "invalid");
+    CHECK_THROWS(compare_captures(ref, current));
+    fs::remove_all(root);
 }

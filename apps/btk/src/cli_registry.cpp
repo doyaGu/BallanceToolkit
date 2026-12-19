@@ -511,7 +511,7 @@ std::vector<CommandSpec> build_command_tree() {
     cmds.push_back(CommandSpec{
         "verify", CommandGroup::CheckVerify,
         "Run physics and runtime verification gates, fuzzers, and specialized suites",
-        "btk verify <level|1..13> [options]\n  btk verify <shadow|physics|fuzz|scenarios|shortcuts|tolerance|motion|pool|client> ...",
+        "btk verify <level|1..13> [options]\n  btk verify <shadow|physics|fuzz|scenarios|shortcuts|tolerance|motion|pool|visual|client> ...",
         {
             OptionSpec{"--play", "", "FRAMES", "Also run live headless play or autoplay solve", "", true},
             val("--sector", "N", "Starting sector", "", "1"),
@@ -646,12 +646,23 @@ std::vector<CommandSpec> build_command_tree() {
                 {}, cmd_verify_pool_search,
             },
             CommandSpec{
+                "visual", CommandGroup::CheckVerify,
+                "Compare two local native captures with ball, shadow and optional image regions",
+                "btk verify visual <capture_dir> --baseline <reference_dir> [options]",
+                {val("--baseline", "DIR", "Reference capture"),
+                 val("--regions", "JSON", "Array of {frame,name,rect:[x,y,width,height],limit}"),
+                 opt_out("Difference heatmaps and report", "DIR"), opt_json()},
+                {"btk verify visual current --baseline reference -o diff --json"},
+                {}, cmd_visual,
+            },
+            CommandSpec{
                 "client", CommandGroup::CheckVerify,
                 "Run a real game client (Ballanced or Wine) smoke check on a level",
                 "btk verify client <level|1..13> [options]",
                 {
+                    val("--baseline", "DIR", "Automatically compare a new capture against a reference"),
                     val("--capture", "DIR", "Save native frames and poses to an empty directory"),
-                    val("--frames", "LIST", "Render frames after control activation", "", "30,90,180"),
+                    val("--frames", "LIST", "Render frames after control activation", "", "270,360,450"),
                     val("--watch", "NAME", "Observe a uniquely named 3D object (repeatable)"),
                     val("--ballanced", "DIR", "Native Ballanced runtime directory"),
                     val("--wine", "PATH", "Wine executable for retail Windows Player.exe"),
