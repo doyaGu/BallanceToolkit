@@ -756,3 +756,50 @@ TEST_CASE("Connected paving keeps its texture phase and imports only used stock 
         }
     }
 }
+
+TEST_CASE("Graph instances scope links and bind typed mechanism inputs", "[route][scene][instances]") {
+    TempDirGuard tmp("graph");
+    auto src = tmp.path / "scene.json";
+    auto out = tmp.path / "out";
+    auto make = [&](std::string bindings, std::string id = "west", std::string target = "in") {
+        write_text(tmp.path / "gate.json", R"({"kind":"graph","sym":"gate","name":"${side} gate",
+            "inputs":[{"sym":"start"}],"local_parameters":[
+                {"sym":"point","vec3":[1,{"$bind":"height"},3]},
+                {"sym":"door","object":{"class":"CK3dObject","name":"${side}Door"}},
+                {"sym":"pulse","message":"Open_${side}"}],
+            "sub_behaviors":[{"kind":"bb","sym":"open","inputs":[{"sym":"in"}],
+                "in_parameters":[{"sym":"dest","source":"point"}]}],
+            "links":[{"from":"start","to":")" + target + R"(","delay":{"$bind":"wait"}}]})");
+        write_text(src, R"({"format":"btk.scene.v1","manifest":{"scenes":[{"objects":[
+            {"name":"EastDoor"},{"name":"WestDoor"}]}]},"meshes":{},"graphs":[
+            {"template":"gate.json","id":"east","bindings":{"side":"East","height":2,"wait":0}},
+            {"template":"gate.json","id":")" + id + R"(","bindings":)" + bindings + "}]}");
+        btk::route::build_route_file(src, out);
+    };
+    const std::string valid = R"({"side":"West","height":0.5,"wait":7})";
+    SECTION("independent bindings with preserved order") {
+        make(valid);
+        auto doc = btk::core::JsonDoc::parse_file(out / "script_graphs.json");
+        auto* scripts = yyjson_obj_get(doc.root(), "scripts");
+        REQUIRE(yyjson_arr_size(scripts) == 2);
+        auto* w = yyjson_arr_get(scripts, 1);
+        CHECK(btk::core::json_str(w,"sym") == "west_gate");
+        auto* locals = yyjson_obj_get(w, "local_parameters");
+        CHECK(btk::core::json_str(yyjson_arr_get(locals,2),"message") == "Open_West");
+        auto* pt = yyjson_obj_get(yyjson_arr_get(locals,0),"vec3");
+        CHECK(yyjson_get_num(yyjson_arr_get(pt,1)) == 0.5);
+        auto* link = yyjson_arr_get(yyjson_obj_get(w,"links"),0);
+        CHECK(btk::core::json_str(link,"from") == "west_start");
+        CHECK(btk::core::json_str(link,"to") == "west_in");
+        CHECK(btk::core::json_int(link,"delay") == 7);
+        CHECK(read_text(out / "script_graphs.json").find("west_point") != std::string::npos);
+        return;
+    }
+    SECTION("bad target") { CHECK_THROWS(make(R"({"side":"North","height":1,"wait":7})")); }
+    SECTION("bad delay") { CHECK_THROWS(make(R"({"side":"West","height":1,"wait":-1})")); }
+    SECTION("missing parameter") { CHECK_THROWS(make(R"({"side":"West","wait":1})")); }
+    SECTION("unused parameter") { CHECK_THROWS(make(R"({"side":"West","height":1,"wait":1,"waitt":2})")); }
+    SECTION("cross-instance alias") { CHECK_THROWS(make(valid,"east")); }
+    SECTION("wrong direction") { CHECK_THROWS(make(valid,"west","start")); }
+    CHECK_FALSE(std::filesystem::exists(out));
+}

@@ -1,5 +1,6 @@
 #include "layout_internal.hpp"
 #include "scene_tracks.hpp"
+#include "scene_graphs.hpp"
 
 #include "btk/core/geometry.hpp"
 #include "btk/core/embedded_assets.hpp"
@@ -193,16 +194,26 @@ BuildRouteResult build_scene(yyjson_val* source, const fs::path& root,
         yyjson_mut_doc_set_root(doc.get(), graph_root);
         yyjson_mut_obj_add_int(doc.get(), graph_root, "schema_version", 1);
         auto* arr = yyjson_mut_obj_add_arr(doc.get(), graph_root, "scripts");
-        std::set<std::string> symbols;
+        std::set<std::string> symbols, instances;
         yyjson_val* path;
         yyjson_arr_foreach(scripts, i, n, path) {
-            if (!yyjson_is_str(path)) throw std::invalid_argument("invalid graph path");
-            const std::string rel(yyjson_get_str(path), yyjson_get_len(path));
+            const bool instance = yyjson_is_obj(path);
+            auto* file = instance ? yyjson_obj_get(path, "template") : path;
+            if (!yyjson_is_str(file)) throw std::invalid_argument("expected graph path or template");
+            const std::string rel(yyjson_get_str(file), yyjson_get_len(file));
             auto graph = btk::core::JsonDoc::parse_file(input_path(root, rel));
-            const auto sym = btk::core::json_str(graph.root(), "sym").value_or("");
-            if (sym.empty() || !symbols.emplace(sym).second)
-                throw std::invalid_argument("missing or duplicate graph symbol: " + rel);
-            yyjson_mut_arr_append(arr, yyjson_val_mut_copy(doc.get(), graph.root()));
+            try {
+                if (instance && !instances.emplace(core::json_str(path, "id").value_or("")).second)
+                    throw std::invalid_argument("duplicate graph instance id");
+                auto* script = instance ? instantiate_graph(doc.get(), graph.root(), path, scenes)
+                                        : yyjson_val_mut_copy(doc.get(), graph.root());
+                const auto* sym = yyjson_mut_get_str(yyjson_mut_obj_get(script, "sym"));
+                if (!sym || !*sym || !symbols.emplace(sym).second)
+                    throw std::invalid_argument("missing or duplicate graph symbol");
+                yyjson_mut_arr_append(arr, script);
+            } catch (const std::exception& e) {
+                throw std::invalid_argument("graphs[" + std::to_string(i) + "] " + rel + ": " + e.what());
+            }
         }
         btk::core::write_text_atomic(stage / "script_graphs.json", doc.dump(true));
     }
