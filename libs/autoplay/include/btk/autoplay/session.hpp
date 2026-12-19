@@ -14,6 +14,9 @@ class TasSession {
     int first() const { return first_; }
     const std::string& keys() const { return *live_.keys; }
     void step(int frames, int mask);
+    // Retain the best safe path through an ordered beam of legal direction masks.
+    // Return the number of simulated edges. Failures leave the live branch unchanged.
+    int search(core::Vec3d target, int hold, int depth, int width);
     void save(const std::string& name);
     void load(const std::string& name);
     void drop(const std::string& name);

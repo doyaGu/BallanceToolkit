@@ -843,7 +843,7 @@ std::vector<CommandSpec> build_command_tree() {
         {
             CommandSpec{
                 "session", CommandGroup::Tas,
-                "Keep live IVP snapshots. Read step N MASK, save SLOT, load SLOT, drop SLOT, export FILE or quit from stdin",
+                "Keep live IVP snapshots. Read step N MASK, save SLOT, load SLOT, drop SLOT, search X Y Z HOLD DEPTH WIDTH, export FILE or quit from stdin",
                 "btk tas session <level> [--script FILE] [-w N]",
                 {opt_workers("1"), val("--script", "FILE", "Read session commands from file"), opt_nmo(), opt_game()},
                 {"btk tas session 1 --script inputs.txt"},

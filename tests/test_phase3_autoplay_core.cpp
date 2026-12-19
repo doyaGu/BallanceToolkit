@@ -439,6 +439,27 @@ TEST_CASE("Checkpoint siblings retain independent replies through pruning", "[ph
         session.step(12, 2);
         CHECK(v_dist(next, session.state().at) == 0);
     }
+    SECTION("TAS search selects the same input branch with one and two workers") {
+        std::string retained;
+        for (int workers : {1, 2}) {
+            auto root = PoolSim::start(btk::core::Nmo(std::string(cli)), game, level, work, 1, "Wood", workers);
+            TasSession session(root);
+            session.step(75, 0);
+            session.save("start");
+            auto origin = session.state().at;
+            auto goal = origin;
+            goal.x += 10;
+            CHECK_THROWS(session.search(goal, 10, 3, 0));
+            CHECK(session.search(goal, 10, 3, 3) == 63);
+            CHECK(v_dist(goal, session.state().at) < 10);
+            if (workers == 1) retained = session.keys();
+            CHECK(session.keys() == retained);
+            session.load("start");
+            CHECK(v_dist(origin, session.state().at) == 0);
+            session.search(goal, 10, 3, 3);
+            CHECK(session.keys() == retained);
+        }
+    }
     SECTION("Probe refills preserve request order and leave the parent unchanged") {
         auto root = PoolSim::start(btk::core::Nmo(std::string(cli)), game, level, work, 1, "Wood", 2);
         auto pool = root->pool();

@@ -55,6 +55,11 @@ int cmd_tas_session(const std::vector<std::string>& raw) {
                 int frames, mask;
                 fields(in, frames, mask);
                 session.step(frames, mask);
+            } else if (op == "search") {
+                core::Vec3d target{};
+                int hold, depth, width;
+                fields(in, target.x, target.y, target.z, hold, depth, width);
+                session.search(target, hold, depth, width);
             } else if (op == "save" || op == "load" || op == "drop") {
                 fields(in, name);
                 if (op == "save")
