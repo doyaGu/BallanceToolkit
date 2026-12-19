@@ -14,6 +14,37 @@ namespace btk::verify {
 
 namespace {
 
+// Retail Virtools names can contain single-byte Western characters. Keep
+// valid UTF-8 intact, decoding individual legacy bytes only for presentation.
+std::string display_name(std::string_view name) {
+    std::string result;
+    for (std::size_t i = 0; i < name.size();) {
+        const auto c = static_cast<unsigned char>(name[i]);
+        if (c < 0x80) {
+            result.push_back(name[i++]);
+            continue;
+        }
+        const std::size_t width = c < 0xc2 ? 0 : c < 0xe0 ? 2 : c < 0xf0 ? 3 : c < 0xf5 ? 4 : 0;
+        bool valid = width && i + width <= name.size();
+        for (std::size_t j = 1; valid && j < width; ++j)
+            valid = (name[i+j] & 0xc0) == 0x80;
+        if (valid) {
+            const auto b = static_cast<unsigned char>(name[i+1]);
+            valid = !(c == 0xe0 && b < 0xa0) && !(c == 0xed && b >= 0xa0) &&
+                    !(c == 0xf0 && b < 0x90) && !(c == 0xf4 && b >= 0x90);
+        }
+        if (valid) {
+            result.append(name.substr(i, width));
+            i += width;
+        } else {
+            result.push_back(static_cast<char>(0xc0 | (c >> 6)));
+            result.push_back(static_cast<char>(0x80 | (c & 0x3f)));
+            ++i;
+        }
+    }
+    return result;
+}
+
 bool ray_aabb_hit(
     btk::core::Vec3d orig,
     btk::core::Vec3d inv_dir,
@@ -132,7 +163,7 @@ CameraOcclusionReport analyze_camera_occlusion(
     double max_occluded_fraction) {
     CameraOcclusionReport rep;
     rep.total_samples = samples.size();
-    if (samples.empty()) return rep;
+    if (samples.empty()) { rep.status = "unavailable"; return rep; }
 
     std::vector<TriRef> tris;
     for (const auto& obj : scene) {
@@ -203,7 +234,7 @@ CameraOcclusionReport analyze_camera_occlusion(
         if (hit_name != nullptr) {
             ++rep.occluded_samples;
             rep.hits.push_back(OcclusionHit{
-                static_cast<int>(si), s.frame, *hit_name, best_t, dist});
+                static_cast<int>(si), s.frame, display_name(*hit_name), best_t, dist});
         }
     }
 
@@ -217,6 +248,7 @@ std::string CameraOcclusionReport::to_json(bool pretty) const {
     yyjson_mut_val* root = yyjson_mut_obj(doc.get());
     yyjson_mut_doc_set_root(doc.get(), root);
     yyjson_mut_obj_add_strcpy(doc.get(), root, "status", status.c_str());
+    yyjson_mut_obj_add_str(doc.get(), root, "evidence", estimated_camera ? "static_offset" : "supplied_rays");
     yyjson_mut_obj_add_uint(doc.get(), root, "total_samples", total_samples);
     yyjson_mut_obj_add_uint(doc.get(), root, "occluded_samples", occluded_samples);
     yyjson_mut_obj_add_real(doc.get(), root, "occluded_fraction", occluded_fraction);
@@ -333,7 +365,11 @@ CameraOcclusion4WayReport analyze_camera_occlusion_4way(
     CameraOcclusion4WayReport rep;
     const auto samples = input_samples.empty() ? extract_camera_samples(scene, opts.sample_step) : input_samples;
     rep.samples_tested = samples.size();
-    if (samples.empty()) return rep;
+    rep.ordered_path = !input_samples.empty();
+    if (samples.empty()) {
+        rep.status = "unavailable";
+        return rep;
+    }
 
     struct TriF {
         float ax, ay, az;
@@ -648,22 +684,35 @@ CameraOcclusion4WayReport analyze_camera_occlusion_4way(
         }
     }
 
-    // Chain continuity: forced switches + exact DP min_switches
+    for (auto& f : rep.all_findings) {
+        f.label = display_name(f.label);
+        f.primary_occluder = display_name(f.primary_occluder);
+    }
+    // Triangle order is not a path. Only ordered, contiguous samples can
+    // establish a camera transition. A blind point also breaks the chain.
+    auto connected = [&](std::size_t i) {
+        return rep.ordered_path && i > 0 && samples[i].chain_id == samples[i - 1].chain_id &&
+               clear_masks[i - 1] && clear_masks[i] &&
+               btk::core::v_dist(samples[i].position, samples[i - 1].position) <= opts.max_chain_gap;
+    };
     for (std::size_t i = 1; i < samples.size(); ++i) {
-        if (samples[i].chain_id != samples[i - 1].chain_id) continue;
-        const double d = btk::core::v_dist(samples[i].position, samples[i - 1].position);
-        if (d <= opts.max_chain_gap && clear_masks[i - 1] != 0 && clear_masks[i] != 0 &&
-            (clear_masks[i - 1] & clear_masks[i]) == 0) {
+        if (!connected(i)) continue;
+        ++rep.transitions_tested;
+        if ((clear_masks[i - 1] & clear_masks[i]) == 0) {
             ++rep.forced_switches;
             rep.all_findings.push_back(CameraHotspot{
-                "forced_switch", samples[i].position, samples[i].label,
-                per_sample[i].primary_occ, 1.0, per_sample[i].blocked_dirs});
+                "forced_switch", samples[i].position, display_name(samples[i].label),
+                display_name(per_sample[i].primary_occ), 1.0, per_sample[i].blocked_dirs});
         }
     }
 
     std::array<int, 4> dp{0, 0, 0, 0};
     constexpr int kInf = 1000000000;
     for (std::size_t i = 0; i < samples.size(); ++i) {
+        if (!connected(i)) {
+            rep.min_switches += *std::min_element(dp.begin(), dp.end());
+            dp.fill(0);
+        }
         if (clear_masks[i] == 0) continue;
         std::array<int, 4> next{kInf, kInf, kInf, kInf};
         for (int d = 0; d < 4; ++d) {
@@ -674,15 +723,9 @@ CameraOcclusion4WayReport analyze_camera_occlusion_4way(
         }
         dp = next;
     }
-    const int best = *std::min_element(dp.begin(), dp.end());
-    rep.min_switches = (best < kInf) ? best : 0;
-
-    if (rep.blind_spots > 0 || rep.forced_switches > 0 ||
-        (opts.strict && (rep.occluded_samples > 0 || rep.lookahead_blocked_samples > 0))) {
-        rep.status = "failed";
-    } else if (rep.occluded_samples > 0 || rep.lookahead_blocked_samples > 0) {
-        rep.status = "review";
-    }
+    rep.min_switches += *std::min_element(dp.begin(), dp.end());
+    if (rep.occluded_samples || rep.lookahead_blocked_samples || rep.forced_switches)
+        rep.status = opts.strict ? "failed" : "review";
     return rep;
 }
 
@@ -719,6 +762,10 @@ std::string CameraOcclusion4WayReport::to_json(bool pretty) const {
     yyjson_mut_val* root = yyjson_mut_obj(doc.get());
     yyjson_mut_doc_set_root(doc.get(), root);
     yyjson_mut_obj_add_strcpy(doc.get(), root, "status", status.c_str());
+    yyjson_mut_obj_add_str(doc.get(), root, "evidence", "static_four_way");
+    yyjson_mut_obj_add_str(doc.get(), root, "sampling", ordered_path ? "path" : "scene");
+    yyjson_mut_obj_add_bool(doc.get(), root, "switches_checked", transitions_tested > 0);
+    yyjson_mut_obj_add_uint(doc.get(), root, "transitions_tested", transitions_tested);
     yyjson_mut_obj_add_uint(doc.get(), root, "samples_tested", samples_tested);
     yyjson_mut_obj_add_uint(doc.get(), root, "occluded_samples", occluded_samples);
     yyjson_mut_obj_add_uint(doc.get(), root, "blind_spots", blind_spots);

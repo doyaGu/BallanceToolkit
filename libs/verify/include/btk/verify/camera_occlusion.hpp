@@ -28,6 +28,7 @@ struct CameraOcclusionReport {
     std::size_t occluded_samples = 0;
     double occluded_fraction = 0.0;
     std::vector<OcclusionHit> hits;
+    bool estimated_camera = false;
 
     std::string to_json(bool pretty = true) const;
 };
@@ -68,7 +69,9 @@ struct CameraOcclusion4WayOptions {
 };
 
 struct CameraOcclusion4WayReport {
-    std::string status = "passed"; // "passed" | "review" | "failed"
+    std::string status = "passed"; // "passed" | "review" | "failed" | "unavailable"
+    bool ordered_path = false;
+    std::size_t transitions_tested = 0;
     std::size_t samples_tested = 0;
     std::size_t occluded_samples = 0;
     std::size_t blind_spots = 0;

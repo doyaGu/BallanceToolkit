@@ -236,7 +236,11 @@ TEST_CASE("verify::geometry, 4-way camera, shadow differential, compare changes,
     const auto cam4 = analyze_camera_occlusion_4way(
         {f1, roof},
         {TrackCameraSample{{5.0, 0.0, 5.0}, "Floor_A", "c1", std::nullopt, 0.0}});
-    CHECK(cam4.status == "failed");
+    CHECK(cam4.status == "review");
+    CameraOcclusion4WayOptions strict;
+    strict.strict = true;
+    CHECK(analyze_camera_occlusion_4way({f1, roof}, {}, strict).status == "failed");
+    CHECK(analyze_camera_occlusion_4way({}).status == "unavailable");
     CHECK(cam4.blind_spots == 1);
     const auto hps = hotspot_points(cam4, 3, 18.0);
     REQUIRE(hps.size() == 1);

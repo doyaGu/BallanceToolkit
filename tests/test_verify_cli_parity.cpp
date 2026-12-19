@@ -900,3 +900,14 @@ TEST_CASE("btk view glb on project with spatial_constraints emits DIAG_Passages"
     REQUIRE(glb_bytes.size() > 20);
     CHECK(glb_bytes.find("DIAG_Passages") != std::string::npos);
 }
+
+TEST_CASE("Static camera reports preserve UTF-8 and retail Latin names", "[verify][camera]") {
+    const auto roof = make_quad_object("A01_Gel\xe4nder", {"Phys_Floors"}, -40, 60, 10.0f, -40, 60);
+    const auto report = btk::verify::analyze_camera_occlusion_4way(
+        {roof}, {{{5,0,5}, "地面", "path", std::nullopt, 0}});
+    auto doc = btk::core::JsonDoc::parse(report.to_json());
+    auto* hit = yyjson_arr_get(yyjson_obj_get(doc.root(), "findings"), 0);
+    CHECK(btk::core::json_str(hit, "primary_occluder") == "A01_Geländer");
+    CHECK(btk::core::json_str(hit, "label") == "地面");
+    CHECK(btk::core::json_bool(doc.root(), "switches_checked") == false);
+}

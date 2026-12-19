@@ -720,11 +720,13 @@ int cmd_camera(const std::vector<std::string>& raw) {
         }
         if (samples.empty()) throw std::invalid_argument("empty camera trace");
         auto rep = btk::verify::analyze_camera_occlusion(scene, samples, margin, max_occ);
+        rep.estimated_camera = true;
+        if (!args.has_flag("--strict") && rep.status == "failed") rep.status = "review";
         if (args.has_flag("--json")) {
             std::cout << rep.to_json(true) << "\n";
         } else {
             std::cout << "camera: " << rep.status
-                      << " (" << rep.occluded_samples << "/" << rep.total_samples
+                      << " (estimated offset, " << rep.occluded_samples << "/" << rep.total_samples
                       << " occluded, " << std::fixed << std::setprecision(1)
                       << (rep.occluded_fraction * 100.0) << "%)\n";
         }
@@ -760,8 +762,7 @@ int cmd_camera(const std::vector<std::string>& raw) {
                   << " (samples=" << rep.samples_tested
                   << ", occluded=" << rep.occluded_samples
                   << ", blind_spots=" << rep.blind_spots
-                  << ", forced_switches=" << rep.forced_switches
-                  << ", min_switches=" << rep.min_switches << ")\n";
+                  << ", switches=unchecked)\n";
         for (const auto& h : hotspots) {
             std::cout << "  [" << h.kind << "] (" << h.position.x << ", "
                       << h.position.y << ", " << h.position.z << ") "

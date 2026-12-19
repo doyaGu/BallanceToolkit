@@ -1047,8 +1047,9 @@ VerificationReport verify_level(
     const auto shadow_rep = verify_shadow_geometry(scene);
     rep.gates.push_back(VerifyGateResult{
         "shadow_geometry",
-        shadow_rep.status,
-        std::to_string(shadow_rep.shadow_objects) + " shadow receivers, " +
+        shadow_rep.shadow_objects == 0 ? "unavailable" :
+            (!opts.strict && !shadow_rep.findings.empty() ? "review" : shadow_rep.status),
+        "Static overlap estimate: " + std::to_string(shadow_rep.shadow_objects) + " shadow receivers, " +
         std::to_string(shadow_rep.findings.size()) + " findings",
     });
 
@@ -1277,9 +1278,10 @@ VerificationReport verify_level(
     rep.gates.push_back(VerifyGateResult{
         "camera_occlusion",
         cam_rep.status,
-        std::to_string(cam_rep.samples_tested) + " samples, " +
+        "Static four-way estimate: " + std::to_string(cam_rep.samples_tested) + " samples, " +
         std::to_string(cam_rep.blind_spots) + " blind spots, " +
-        std::to_string(cam_rep.forced_switches) + " forced switches",
+        (cam_rep.transitions_tested ? std::to_string(cam_rep.forced_switches) + " forced switches"
+                              : "switches unchecked (no contiguous path)"),
     });
 
     auto gate_status = [&](std::string_view id) -> std::string_view {
@@ -1547,6 +1549,8 @@ std::string VerificationReport::to_json(bool pretty) const {
         yyjson_mut_obj_add_strcpy(doc.get(), go, "gate_id", g.gate_id.c_str());
         yyjson_mut_obj_add_strcpy(doc.get(), go, "status", g.status.c_str());
         yyjson_mut_obj_add_strcpy(doc.get(), go, "summary", g.summary.c_str());
+        if (g.gate_id == "camera_occlusion" || g.gate_id == "shadow_geometry")
+            yyjson_mut_obj_add_str(doc.get(), go, "evidence", "static_estimate");
         yyjson_mut_arr_append(ga, go);
     }
     yyjson_mut_obj_add_val(doc.get(), root, "gates", ga);
