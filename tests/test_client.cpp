@@ -112,3 +112,22 @@ TEST_CASE("Native playback separates key completion from visual coverage", "[cli
     CHECK_FALSE(check_playback(tape, events.substr(0,events.size()-3)).complete);
     fs::remove_all(dir);
 }
+
+TEST_CASE("Native model attribution excludes occluded surfaces and identifies a missing patch", "[client]") {
+    ClientFrame camera;
+    camera.view=camera.projection=camera.ball=btk::core::kIdentityMat4d;
+    camera.ball[14]=-1;
+    Canvas ref(100,100,{10,10,10,255}), current=ref;
+    for(int y=25;y<75;++y)for(int x=25;x<75;++x)current.pixels()[4*(100*y+x)]=200;
+    btk::extract::SceneObject front;
+    front.name="Shield";
+    front.packed.positions={-.5,-.5,.1,.5,-.5,.1,0,.5,.1};
+    auto back=front;
+    back.name="Behind";
+    for(int i:{2,5,8})back.packed.positions[i]=.5;
+    auto seen=model_pixels(ref,current,camera,{back,front});
+    REQUIRE(seen.size()==1);
+    CHECK(seen.front().name=="Shield");
+    CHECK(seen.front().visible==seen.front().changed);
+    CHECK(model_pixels(ref,ref,camera,{front})[0].changed==0);
+}

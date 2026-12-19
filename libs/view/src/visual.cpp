@@ -66,16 +66,15 @@ Capture load(const fs::path& path) {
     return c;
 }
 void embed_png(std::string& page, const fs::path& file) {
-    static constexpr char alphabet[] =
-        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    static constexpr char alphabet[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     std::ifstream in(file, std::ios::binary);
     if (!in) throw std::runtime_error("cannot open " + file.string());
     page += R"(<img src="data:image/png;base64,)";
     unsigned char data[3];
     while (in.read(reinterpret_cast<char*>(data), 3) || in.gcount()) {
         const auto n = in.gcount();
-        const unsigned bits = (unsigned(data[0]) << 16) | (n > 1 ? unsigned(data[1]) << 8 : 0)
-                              | (n > 2 ? data[2] : 0);
+        const unsigned bits =
+            (unsigned(data[0]) << 16) | (n > 1 ? unsigned(data[1]) << 8 : 0) | (n > 2 ? data[2] : 0);
         page += alphabet[bits >> 18];
         page += alphabet[(bits >> 12) & 63];
         page += n > 1 ? alphabet[(bits >> 6) & 63] : '=';
@@ -109,13 +108,88 @@ double changed_fraction(const Canvas& a, const Canvas& b, const Region& r) {
     return double(changed) / (double(r.w) * r.h);
 }
 
+// Rasterize reference surfaces into an object ID buffer. Only count interior
+// pixels, so subpixel camera jitter along a silhouette cannot dominate a thin part.
+std::vector<ModelDelta> model_pixels(const Canvas& a, const Canvas& b, const ClientFrame& camera,
+                                     const std::vector<extract::SceneObject>& scene) {
+    const int w = a.width(), h = a.height();
+    if (w != b.width() || h != b.height() || size_t(w) * h > 32000000)
+        throw std::invalid_argument("invalid model viewport");
+    std::vector<float> depth(size_t(w) * h, 2.f);
+    std::vector<int> ids(depth.size(), -1);
+    std::vector<ModelDelta> result;
+    for (auto& obj : scene) {
+        if (!obj.visible || obj.packed.empty()) continue;
+        int index = int(result.size());
+        result.push_back({obj.name});
+        auto& xyz = obj.packed.positions;
+        for (size_t i = 0; i + 8 < xyz.size(); i += 9) {
+            core::Vec3d p[3];
+            bool valid = true;
+            for (int k = 0; k < 3; ++k) {
+                auto v = xyz.data() + i + 3 * k;
+                auto eye = core::place_point(camera.view, {v[0], v[1], v[2]});
+                auto& m = camera.projection;
+                auto clip = place_point(m, eye);
+                double t = eye.x * m[3] + eye.y * m[7] + eye.z * m[11] + m[15];
+                if (!(t > 0 && clip.z >= 0 && clip.z <= t)) {
+                    valid = false;
+                    break;
+                }
+                p[k] = {w * (1 + clip.x / t) * .5, h * (1 - clip.y / t) * .5, clip.z / t};
+                if (!(v_len(p[k]) < 1e8)) {
+                    valid = false;
+                    break;
+                }
+            }
+            if (!valid) continue;
+            auto [u, v, q] = p;
+            int left = std::max(0, int(std::min({u.x, v.x, q.x}))),
+                right = std::min(w - 1, int(std::max({u.x, v.x, q.x})));
+            int top = std::max(0, int(std::min({u.y, v.y, q.y}))),
+                bottom = std::min(h - 1, int(std::max({u.y, v.y, q.y})));
+            auto edge = [](auto p, auto q, double x, double y) {
+                return (q.x - p.x) * (y - p.y) - (q.y - p.y) * (x - p.x);
+            };
+            double area = edge(u, v, q.x, q.y);
+            if (std::abs(area) < 1e-6) continue;
+            for (int y = top; y <= bottom; ++y)
+                for (int x = left; x <= right; ++x) {
+                    double l = edge(v, q, x + .5, y + .5) / area, r = edge(q, u, x + .5, y + .5) / area;
+                    if (l < 0 || r < 0 || l + r > 1) continue;
+                    float z = float(l * u.z + r * v.z + (1 - l - r) * q.z);
+                    auto at = size_t(y) * w + x;
+                    if (z < depth[at]) {
+                        depth[at] = z;
+                        ids[at] = index;
+                    }
+                }
+        }
+    }
+    auto player = project(camera, center(camera.ball), w, h);
+    for (int y = 1; y < h - 1; ++y)
+        for (int x = 1; x < w - 1; ++x) {
+            size_t i = size_t(y) * w + x;
+            int id = ids[i];
+            if (id < 0 || ids[i - 1] != id || ids[i + 1] != id || ids[i - w] != id || ids[i + w] != id)
+                continue;
+            if (std::hypot(x - player.x, y - player.y) < player.r * 2) continue;
+            ++result[id].visible;
+            if (difference(a, b, x, y) > 40) ++result[id].changed;
+        }
+    std::erase_if(result, [](const auto& d) { return d.visible < 48; });
+    return result;
+}
+
 VisualResult compare_captures(const fs::path& reference, const fs::path& current,
                               const std::optional<fs::path>& regions, const std::optional<fs::path>& out,
-                              const std::optional<fs::path>& html) {
+                              const std::optional<fs::path>& html, const ModelBaseline* models) {
     if (html && (!out || fs::exists(*html) || html->extension() != ".html"))
         throw std::invalid_argument("visual HTML needs --out and an unused .html file");
     if (fs::equivalent(reference, current)) throw std::invalid_argument("expected two distinct captures");
     auto base = load(reference), test = load(current);
+    if (models && base.digest != models->digest)
+        throw std::invalid_argument("model baseline differs from reference capture");
     if (base.frames.size() != test.frames.size()) throw std::invalid_argument("different sample counts");
     std::map<int, std::vector<Region>> extra;
     if (regions) {
@@ -225,7 +299,23 @@ VisualResult compare_captures(const fs::path& reference, const fs::path& current
                 }
             heat.write_png(*out / ("diff-" + name));
         }
-        std::string status = !aligned ? "review" : fail ? "failed" : "passed";
+        bool review = !aligned;
+        if (models) {
+            auto deltas =
+                aligned && drift <= 1 ? model_pixels(a, b, f, models->scene) : std::vector<ModelDelta>{};
+            yyjson_mut_obj_add_uint(d, o, "projected_models", deltas.size());
+            auto changes = yyjson_mut_obj_add_arr(d, o, "model_changes");
+            if (deltas.empty()) review = true;
+            for (auto& item : deltas)
+                if (item.changed > .35 * item.visible) {
+                    auto entry = yyjson_mut_arr_add_obj(d, changes);
+                    yyjson_mut_obj_add_strcpy(d, entry, "object", item.name.c_str());
+                    yyjson_mut_obj_add_int(d, entry, "interior_pixels", item.visible);
+                    yyjson_mut_obj_add_int(d, entry, "changed_pixels", item.changed);
+                    review = true;
+                }
+        }
+        std::string status = !aligned ? "review" : fail ? "failed" : review ? "review" : "passed";
         yyjson_mut_obj_add_strcpy(d, o, "status", status.c_str());
         if (overall == "passed" || status == "failed") overall = status;
     }
@@ -244,8 +334,10 @@ VisualResult compare_captures(const fs::path& reference, const fs::path& current
         }
         page += R"(<script id="report" type="application/json">)";
         for (char ch : result.json) {
-            if (ch == '<') page += "\\u003c";
-            else page += ch;
+            if (ch == '<')
+                page += "\\u003c";
+            else
+                page += ch;
         }
         page += "</script>";
         core::write_text_atomic(*html, page);

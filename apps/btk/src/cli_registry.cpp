@@ -665,6 +665,7 @@ std::vector<CommandSpec> build_command_tree() {
                 "Compare two local native captures with ball, shadow and optional image regions",
                 "btk verify visual <capture_dir> --baseline <reference_dir> [options]",
                 {val("--baseline", "DIR", "Reference capture"),
+                 val("--models", "NMO", "Attribute image changes to projected reference meshes"), opt_nmo(),
                  val("--regions", "JSON", "Array of {frame,name,rect:[x,y,width,height],limit}"),
                  val("--html", "FILE", "Portable comparison including all images (requires --out)"),
                  opt_out("Difference heatmaps and report", "DIR"), opt_json()},

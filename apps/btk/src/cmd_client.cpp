@@ -292,8 +292,12 @@ int cmd_models(const std::vector<std::string> &raw) {
 
 int cmd_visual(const std::vector<std::string> &raw) {
     auto args = parse_args(raw, {"--json"}, {{"-o", "--out"}});
+    std::optional<view::ModelBaseline> models;
+    if (auto path = args.get("--models"))
+        models.emplace(view::ModelBaseline{sha256_file(*path), extract::load_scene(*path, resolve_nmo(args))});
     auto r = view::compare_captures(args.require_value("--baseline"), args.require_positional(0, "capture"),
-                                    args.get("--regions"), args.get("--out"), args.get("--html"));
+                                    args.get("--regions"), args.get("--out"), args.get("--html"),
+                                    models ? &*models : nullptr);
     std::cout << (args.has_flag("--json") ? r.json : r.status) << "\n";
     return r.status == "passed" ? 0 : r.status == "failed" ? 1 : 3;
 }

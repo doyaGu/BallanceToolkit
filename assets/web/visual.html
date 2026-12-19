@@ -46,6 +46,8 @@ addEventListener('DOMContentLoaded',()=>{
      });
      const out=get('output');out.replaceChildren();
      text('div',out,'Camera drift   '+f.camera_drift_px.toFixed(3)+' px');
+     if(f.projected_models!=null)text('div',out,f.projected_models+' reference meshes with measurable pixels');
+     for(const m of f.model_changes||[])text('div',out,m.object+' · '+m.changed_pixels+' of '+m.interior_pixels+' projected pixels changed','review');
      for(const b of f.bodies)text('div',out,b.name+' · displacement '+b.displacement.toFixed(4)+' u · axis change '+b.axis_delta.toFixed(4));
      for(const r of f.regions)text('div',out,r.name+'   '+pct(r.fraction)+' / '+pct(r.limit),r.fraction>r.limit?'failed':'passed');
    };
