@@ -915,7 +915,14 @@ void attach_scripts_file(
                 int n = add_node(graph, g_set_pos, "Seat " + target, {{"Position", format_vec3(pos)}});
                 bind(n, target);
                 link(graph, src, input(n));
-                return output(n);
+                if (target != p.weight) return output(n);
+                // A rolled polyhedron has no stable contact at its original
+                // seat until its resting orientation is restored as well.
+                int orient = add_node(graph, g_set_ori, "Reseat counterweight",
+                                      {{"Dir", "0,0,1"}, {"Up", "0,1,0"}});
+                bind(orient, target);
+                link(graph, output(n), input(orient));
+                return output(orient);
             };
             auto physics = [&](Pin src, const std::string& target, bool on) {
                 bool dynamic = target == p.weight;

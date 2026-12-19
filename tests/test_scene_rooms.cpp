@@ -4,7 +4,10 @@
 #include "btk/core/project.hpp"
 #include "btk/core/bridge.hpp"
 #include <chrono>
+#include <set>
+#include <cmath>
 #include "btk/verify/room_trials.hpp"
+#include "btk/verify/geometry.hpp"
 #include "btk/kit/sculpt.hpp"
 
 namespace {
@@ -125,4 +128,77 @@ TEST_CASE("Continuous room sweeps catch a thin obstruction between clear endpoin
     CHECK(sweep_intersects(slab, {12, 0, 0}, wall));
     CHECK_FALSE(sweep_intersects(slab, {12, 0, 0}, box({6, -1, 0}, {10, 1, 4})));
     CHECK_THROWS(sweep_intersects({}, {1, 0, 0}, wall));
+}
+
+TEST_CASE("Wide bridge landings cover both dock positions after span and frame changes",
+          "[room-component]") {
+    Workshop w;
+    std::string spec = relay;
+    spec.insert(
+        spec.find(R"("near":)"),
+        R"("a":{"at":[-8,0,0],"width":36},"b":{"width":36},"c":{"along":1,"width":36},"d":{"along":1,"at":[8,0,0],"width":36},)");
+    spec.insert(spec.find(R"("runs":[)") + 8,
+                R"({"from":"a","to":"b","id":"A"},{"from":"c","to":"d","id":"B"},)");
+    spec.insert(spec.find(R"("travel":)"), R"("banks":["A","B"],)");
+    auto pair =
+        R"([{"type":"unit","id":"E","span":18},{"type":"unit","id":"W","yaw":90,"at":[90,-12,-10],"span":24,"weight_balls":["Stone"]}])";
+    w.build(spec, pair);
+    auto report = w.audit();
+    INFO(report.to_json());
+    CHECK(report.joints == 8);
+    CHECK(report.status == "passed");
+    spec.replace(spec.find(",12]"), 4, ",18]");
+    w.build(spec, pair);
+    CHECK(w.audit().status == "failed");
+    spec.replace(spec.find(R"("A","B")"), 7, R"("A","Z")");
+    CHECK_THROWS(w.build(spec, pair));
+}
+
+TEST_CASE("Striping follows both triangles of a sloping turn", "[room-component]") {
+    Workshop w;
+    w.build(R"({"ports":{"a":{"width":9},"b":{"at":[17,-6,-7],"forward":[1,0,-1],"width":9}},
+               "runs":[{"id":"Drop","from":"a","to":"b","marking":{"width":0.6}}]})");
+    CHECK(w.audit().status == "passed");
+    CHECK(fs::exists(w.out / "A_Drop_mark.obj"));
+}
+
+TEST_CASE("A sampled diagonal seam is distinct from an overlapping floor", "[room-component]") {
+    auto slab = [](std::string name, std::string face) {
+        btk::extract::SceneObject o;
+        o.name = name;
+        o.groups = {"Phys_Floors"};
+        o.packed = btk::core::pack_triangles(
+            btk::core::read_obj_text("v 0 0 0\nv 0 0 5\nv 5 0 5\nv 5 0 0\n" + face + "\n"));
+        return o;
+    };
+    auto a = slab("A", "f 1 2 3");
+    auto b = slab("B", "f 1 3 4");
+    CHECK(btk::verify::check_geometry({a, b}, true).findings.empty());
+    b.packed = a.packed;
+    CHECK_FALSE(btk::verify::check_geometry({a, b}, true).findings.empty());
+}
+
+TEST_CASE("Guard tube ends share the same plane on a descending corner", "[room-component]") {
+    Workshop w;
+    w.build(
+        R"({"ports":{"a":{"edge":"guard"},"b":{"at":[17,-6,-7],"edge":"guard","forward":[1,0,-1]},"c":{"at":[24,-12,-24],"forward":[0,0,-1]}},
+               "runs":[{"id":"first","from":"a","to":"b"},{"id":"second","from":"b","to":"c"}]})");
+    auto scene = btk::extract::load_scene(w.out, btk::core::Nmo("unused", false), true);
+    REQUIRE(scene.size() == 4);
+    auto report = btk::verify::check_geometry(scene, true);
+    for (auto& f : report.findings) {
+        INFO(f.what);
+        CHECK(f.kind != "overlap");
+    }
+    // Count the two cap centers and sixteen vertices in the diagonal cut.
+    for (const auto& obj : scene)
+        if (obj.name.ends_with("_guard")) {
+            std::set<std::pair<int, int>> seam;
+            auto& points = obj.packed.positions;
+            for (size_t i = 0; i < points.size(); i += 3) {
+                if (std::abs(points[i] - points[i + 2] - 24) < 1e-4)
+                    seam.emplace(std::lround(points[i] * 100), std::lround(points[i + 1] * 100));
+            }
+            CHECK(seam.size() == 18);
+        }
 }

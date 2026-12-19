@@ -394,17 +394,77 @@ struct Builder : Writer {
                 kit::build_transition(slice(l), slice(r), .1, text(marking, "material", "Floor_Wood"));
             auto faces = core::read_obj_text(ink.to_obj_text());
             faces.resize(2);
-            shape(name + "_mark", center, kit::project_marking(faces, triangles), "decoration");
+            // A skew sloping quad and its narrower stripe need not have
+            // coincident triangulations. Only project onto this run's own top.
+            double reach = .2;
+            for (auto& f : faces)
+                for (auto q : f.points)
+                    for (auto& t : deck.top)
+                        for (auto p : t.points)
+                            reach = std::max(reach, std::abs(q.y + center.y - p.y) + .01);
+            shape(name + "_mark", center, kit::project_marking(faces, triangles, .016, reach),
+                  "decoration");
         }
         auto edge = text(spec, "edge", a.edge);
         require(edge == "guard" || edge == "open", "invalid guard style");
         if (edge == "guard") {
             require(purpose == "deck", "guards need a fixed deck");
             kit::SculptMesh guard;
-            for (int i : {0, 1})
-                guard.add_cylinder("Floor_Side", v_add(l[i], {0, .45, 0}), v_add(r[i], {0, .45, 0}), .45);
+            // Cut both tubes on the port planes. Independent cylinders end
+            // perpendicular to each run, leaving wedges at a bend or grade.
+            auto ring = [](P foot, const Frame& frame, int k) {
+                double angle = k * (std::numbers::pi / 4);
+                return v_add(foot, v_add(v_scale(frame.up, .45 * (1 + std::sin(angle))),
+                                         v_scale(frame.right, .45 * std::cos(angle))));
+            };
+            for (int i : {0, 1}) {
+                auto u = v_add(l[i], v_scale(a.pose.up, .45)), v = v_add(r[i], v_scale(b.pose.up, .45));
+                for (int k = 0; k < 8; ++k) {
+                    auto x = ring(l[i], a.pose, k), y = ring(l[i], a.pose, k + 1),
+                         p = ring(r[i], b.pose, k), q = ring(r[i], b.pose, k + 1);
+                    guard.add_quad("Floor_Side", x, y, q, p, v_add(v_sub(x, u), v_sub(p, v)));
+                    guard.add_triangle("Floor_Side", u, x, y, v_sub(u, v));
+                    guard.add_triangle("Floor_Side", v, p, q, v_sub(v, u));
+                }
+            }
             shape(name + "_guard", center, std::move(guard.mesh()), "barrier");
         }
+    }
+    // A broad landing can span several disjoint docks. Test only the
+    // actual deck rims, in world coordinates at both ends of travel.
+    void docks(V banks, const std::string& deck, P home, P travel) {
+        require(yyjson_arr_size(banks) == 2, "bridge banks must name the entry and exit landings");
+        int found = 0;
+        for (const auto& [id, uses] : ends)
+            for (const auto& end : uses) {
+                if (end.object != deck) continue;
+                ++found;
+                auto s = yyjson_arr_get(banks, end.start ? 0 : 1);
+                require(yyjson_is_str(s), "expected bank name");
+                auto bank = scope + identifier(yyjson_get_str(s));
+                require(decks.contains(bank) && bank != deck, "unknown landing " + bank);
+                auto role = yyjson_mut_get_str(yyjson_mut_obj_get(ensure(checks, "roles"), bank.c_str()));
+                require(role && std::string_view(role) == "deck", "landing requires a fixed deck");
+                auto rim = points.at(id).ends();
+                for (bool away : {false, true}) {
+                    auto delta = away ? travel : P{};
+                    auto j = yyjson_mut_arr_add_obj(d, ensure(checks, "joints", true));
+                    str(j, "id", deck + "/" + bank + (away ? "/away" : "/home"));
+                    str(j, "left", bank);
+                    str(j, "right", deck);
+                    vec(j, "start", v_add(v_lerp(rim[0], rim[1], end.lo), delta));
+                    vec(j, "end", v_add(v_lerp(rim[0], rim[1], end.hi), delta));
+                    if (away) {
+                        auto pos = yyjson_mut_obj_add_obj(d, j, "positions");
+                        auto a = yyjson_mut_arr(d);
+                        yyjson_mut_obj_add(pos, yyjson_mut_strcpy(d, deck.c_str()), a);
+                        auto target = v_add(home, delta);
+                        for (double x : {target.x, target.y, target.z})
+                            yyjson_mut_arr_add_real(d, a, x);
+                    }
+                }
+            }
+        require(found == 2, "expected two bridge rims");
     }
     void machine(V def, V instance, const Frame& basis, double yaw) {
         auto bridge = yyjson_obj_get(def, "bridge"), weight = yyjson_obj_get(def, "counterweight"),
@@ -428,7 +488,9 @@ struct Builder : Writer {
         str(m, "deck", deck);
         auto home = centers.at(deck);
         vec(m, "home", home);
-        vec(m, "away", v_add(home, basis.rotate(point(bridge, "travel"))));
+        auto travel = basis.rotate(point(bridge, "travel"));
+        vec(m, "away", v_add(home, travel));
+        if (auto banks = yyjson_obj_get(bridge, "banks")) docks(banks, deck, home, travel);
         auto real = [&](const char* key, double x) { yyjson_mut_obj_add_real(d, m, key, x); };
         real("duration_ms", number(bridge, "duration_ms", 1400));
         auto size = point(lock, "size", {1.2, 5, 8});

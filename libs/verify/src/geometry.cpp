@@ -3,6 +3,7 @@
 #include "btk/core/embedded_assets.hpp"
 #include "btk/core/json_util.hpp"
 #include "btk/core/project.hpp"
+#include "btk/core/shadow.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -139,8 +140,11 @@ GeometryReport check_geometry(const std::vector<btk::extract::SceneObject>& scen
         std::string obj;
     };
     std::map<std::pair<int64_t, int64_t>, std::vector<UprightEdge>> wall_cols;
-    // Rasterized upward floor tops: (ix, iz) -> list of (y, obj_name)
-    std::map<std::pair<int64_t, int64_t>, std::vector<std::pair<double, std::string>>> tops;
+    // Keep the face reference: two objects can own the exact same cell
+    // centre on a diagonal seam without sharing any floor area.
+    struct Sample { double y; const std::string* name; std::size_t face; };
+    std::vector<btk::core::ShadowTri3> faces;
+    std::map<std::pair<int64_t, int64_t>, std::vector<Sample>> tops;
     int64_t min_ix = std::numeric_limits<int64_t>::max(), max_ix = std::numeric_limits<int64_t>::min();
     int64_t min_iz = std::numeric_limits<int64_t>::max(), max_iz = std::numeric_limits<int64_t>::min();
 
@@ -194,6 +198,7 @@ GeometryReport check_geometry(const std::vector<btk::extract::SceneObject>& scen
                 const double denom = (b.z - c.z) * (a.x - c.x) + (c.x - b.x) * (a.z - c.z);
                 if (std::abs(denom) <= 1e-12) continue;
                 const double inv = 1.0 / denom;
+                faces.push_back({a, b, c});
                 for (int64_t ix = ix0; ix <= ix1; ++ix) {
                     const double px = (static_cast<double>(ix) + 0.5) * kCell;
                     for (int64_t iz = iz0; iz <= iz1; ++iz) {
@@ -203,17 +208,9 @@ GeometryReport check_geometry(const std::vector<btk::extract::SceneObject>& scen
                         const double l3 = 1.0 - l1 - l2;
                         if (l1 >= -1e-5 && l2 >= -1e-5 && l3 >= -1e-5) {
                             const double py = l1 * a.y + l2 * b.y + l3 * c.y;
-                            auto& cell_v = tops[{ix, iz}];
-                            // Keep at most one height per object within 0.05u
-                            bool dup = false;
-                            for (const auto& [ey, enm] : cell_v) {
-                                if (enm == obj.name && std::abs(ey - py) < 0.05) { dup = true; break; }
-                            }
-                            if (!dup) {
-                                cell_v.emplace_back(py, obj.name);
-                                min_ix = std::min(min_ix, ix); max_ix = std::max(max_ix, ix);
-                                min_iz = std::min(min_iz, iz); max_iz = std::max(max_iz, iz);
-                            }
+                            tops[{ix, iz}].push_back({py, &obj.name, faces.size() - 1});
+                            min_ix = std::min(min_ix, ix); max_ix = std::max(max_ix, ix);
+                            min_iz = std::min(min_iz, iz); max_iz = std::max(max_iz, iz);
                         }
                     }
                 }
@@ -286,14 +283,17 @@ GeometryReport check_geometry(const std::vector<btk::extract::SceneObject>& scen
         if (list.size() < 2) continue;
         for (std::size_t i = 0; i < list.size(); ++i) {
             for (std::size_t j = i + 1; j < list.size(); ++j) {
-                if (list[i].second == list[j].second) continue;
-                if (std::abs(list[i].first - list[j].first) < kOverlap) {
-                    auto pair = std::minmax(list[i].second, list[j].second);
+                if (*list[i].name == *list[j].name) continue;
+                if (std::abs(list[i].y - list[j].y) < kOverlap) {
+                    auto pair = std::minmax(*list[i].name, *list[j].name);
+                    if (reported_pairs.contains(pair)) continue;
+                    auto poly = btk::core::xz_tri_intersection(faces[list[i].face], faces[list[j].face]);
+                    if (btk::core::xz_poly_area(poly) <= 1e-8) continue;
                     if (reported_pairs.insert(pair).second) {
                         rep.findings.push_back(GeometryFinding{
                             "overlap",
                             {(static_cast<double>(cell.first) + 0.5) * kCell,
-                             0.5 * (list[i].first + list[j].first),
+                             0.5 * (list[i].y + list[j].y),
                              (static_cast<double>(cell.second) + 0.5) * kCell},
                             pair.first + " / " + pair.second});
                     }
@@ -308,8 +308,8 @@ GeometryReport check_geometry(const std::vector<btk::extract::SceneObject>& scen
         auto cell_max_y = [&](int64_t ix, int64_t iz) -> std::optional<double> {
             auto it = tops.find({ix, iz});
             if (it == tops.end() || it->second.empty()) return std::nullopt;
-            double my = it->second[0].first;
-            for (const auto& [y, _] : it->second) my = std::max(my, y);
+            double my = it->second[0].y;
+            for (const auto& sample : it->second) my = std::max(my, sample.y);
             return my;
         };
         for (const auto& [cell, _] : tops) {

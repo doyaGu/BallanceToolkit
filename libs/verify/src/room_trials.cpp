@@ -186,6 +186,7 @@ struct Report {
 struct Trial {
     Report& report;
     const core::BridgeProgram& p;
+    const std::map<std::string, core::BridgeProgram>& relays;
     const Scene& scene;
     const Index& objects;
     const core::Nmo& nmo;
@@ -259,6 +260,14 @@ struct Trial {
         auto harness = folder / "probe.cmo";
         runtime::write_harness(harness, nmo, 1, ball, std::nullopt, probe);
         std::vector<std::string> actors = {"Ball_" + ball, p.deck, p.gate, p.weight};
+        std::map<std::string, P> inactive;
+        for (auto& [id, relay] : relays) {
+            if (id == p.id) continue;
+            inactive.emplace(relay.deck, relay.home);
+            inactive.emplace(relay.gate, relay.closed);
+            actors.push_back(relay.deck);
+            actors.push_back(relay.gate);
+        }
         // The Lua hook only observes positions. All placements live in the separate
         // harness and never enter the level. The bridge and gate translate rigidly.
         std::string script = "function on_frame(run)\nif run.frame>=355 then\n";
@@ -361,6 +370,9 @@ struct Trial {
                         v_dist(samples[f].at(actors.front()), samples[f - 1].at(actors.front())) > 8.)
                         cut.insert(f);
                 }
+                if (!samples[ev.frame].contains(p.weight) ||
+                    v_dist(samples[ev.frame].at(p.weight), p.spawn) > .25)
+                    fail("counterweight drift after respawn");
                 death = -1;
                 for (auto target : {p.deck, p.gate}) {
                     auto dest = target == p.deck ? p.home : p.closed;
@@ -371,6 +383,9 @@ struct Trial {
             }
             if (key == "Docked" || key == "Home") {
                 bool home = key == "Home";
+                if (home && (!samples[ev.frame].contains(p.weight) ||
+                             v_dist(samples[ev.frame].at(p.weight), p.spawn) > .25))
+                    fail("counterweight not reseated");
                 if (motion < 0 || std::abs(ev.frame - motion - p.duration_ms / 16.667) > 3)
                     fail("unexpected travel duration");
                 for (auto target : {p.deck, p.gate}) {
@@ -418,10 +433,14 @@ struct Trial {
             }
             if (result.failures) fail("ball penetration in " + path.filename().string());
         };
+        std::set<std::string> displaced;
         for (int f = origin; f < count; ++f) {
             for (auto& name : actors) {
                 need(samples[f].contains(name), "missing " + name + " at " + std::to_string(f));
                 auto v = samples[f][name];
+                if (inactive.contains(name) && v_dist(inactive.at(name), v) > .002 &&
+                    displaced.insert(name).second)
+                    fail("foreign relay moved " + name + " at frame " + std::to_string(f - origin));
                 csv << f << "," << name << "," << v.x << "," << v.y << "," << v.z << "\n";
             }
             if (cut.contains(f)) {
@@ -430,6 +449,25 @@ struct Trial {
             }
         }
         inspect(count - 1);
+        // Check physical support after settling, not just the deck transform.
+        if (auto holds = yyjson_obj_get(c, "holds")) {
+            need(yyjson_is_arr(holds), "expected holds array");
+            size_t j, m;
+            V hold;
+            yyjson_arr_foreach(holds, j, m, hold) {
+                auto lo = number(hold, "first", frames - 1), hi = number(hold, "last", frames - 1);
+                auto pos = vector(yyjson_obj_get(hold, "center"));
+                auto tol = core::json_num(hold, "tolerance").value_or(.1);
+                need(lo <= hi && tol > 0 && std::isfinite(tol), "invalid hold");
+                for (int f = lo; f <= hi; ++f) {
+                    if (v_dist(samples.at(f + origin).at(actors.front()), pos) > tol) {
+                        fail("ball left expected hold at frame " + std::to_string(f));
+                        break;
+                    }
+                }
+            }
+        }
+        yyjson_mut_obj_add_uint(d, record, "isolated_bodies", inactive.size());
         report.str(record, "ball", ball);
         report.str(record, "relay", p.id);
         yyjson_mut_obj_add_uint(d, record, "frames", frames);
@@ -512,15 +550,8 @@ PhysicsReport run_room_trials(const fs::path& project, const fs::path& suite, co
         need(ids.insert(id).second && relays.contains(key), "duplicate case or unknown relay " + key);
         auto r = yyjson_mut_arr_add_obj(report.d, records);
         report.str(r, "id", id);
-        Trial{report,
-              relays.at(key),
-              scene,
-              objects,
-              nmo,
-              fs::absolute(game),
-              run / id,
-              level,
-              yyjson_obj_get(checks, "ports")}
+        Trial{report, relays.at(key),     relays,   scene, objects,
+              nmo,    fs::absolute(game), run / id, level, yyjson_obj_get(checks, "ports")}
             .run(v, r);
     }
     std::string status = report.failed ? "failed" : report.review ? "review" : "passed";
