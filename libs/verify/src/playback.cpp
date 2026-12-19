@@ -96,6 +96,22 @@ ClientPlayback prepare_playback(const std::filesystem::path& run, const std::str
             throw std::invalid_argument("bad TAS movie or wrong level");
         out.first = int(first);
         out.last = int(last);
+        // Rendering can affect the trajectory of loose bodies, even at a fixed
+        // physics step. Preserve both cadence and warm-up ticks across exports.
+        if (auto render = yyjson_obj_get(r, "sparse_samples")) {
+            if (!yyjson_is_arr(render) || yyjson_arr_size(render) > 128)
+                throw std::invalid_argument("invalid sparse TAS samples");
+            out.sparse = true;
+            size_t index, count;
+            yyjson_val* sample;
+            yyjson_arr_foreach(render, index, count, sample) {
+                auto tick = yyjson_get_sint(sample);
+                if (!yyjson_is_int(sample) || tick < first || tick > last ||
+                    (!out.samples.empty() && tick <= out.samples.back()))
+                    throw std::invalid_argument("invalid sparse TAS frame");
+                out.samples.push_back(int(tick));
+            }
+        }
         keys.resize(last - first + 1);
         size_t i, n;
         yyjson_val* e;
@@ -121,6 +137,7 @@ ClientPlayback prepare_playback(const std::filesystem::path& run, const std::str
         if (until > out.last) out.edited = out.last + 1;
         if (until < out.last) out.full = false;
         out.last = until;
+        std::erase_if(out.samples, [&](int f) { return f > until; });
         keys.resize(out.last - out.first + 1);
     }
     for (auto& edit : edits) {
@@ -155,6 +172,11 @@ std::string input_movie(const ClientPlayback& tape, const std::string& masks) {
     yyjson_mut_obj_add_real(d, root, "frame_ms", 16.667);
     yyjson_mut_obj_add_int(d, root, "first", tape.first);
     yyjson_mut_obj_add_int(d, root, "last", tape.first + int(masks.size()) - 1);
+    if (tape.sparse) {
+        auto frames = yyjson_mut_obj_add_arr(d, root, "sparse_samples");
+        for (int sample : tape.samples)
+            if (sample < tape.first + int(masks.size())) yyjson_mut_arr_add_int(d, frames, sample);
+    }
     auto inputs = yyjson_mut_obj_add_arr(d, root, "inputs");
     for (size_t i = 0, j; i < masks.size(); i = j) {
         for (j = i + 1; j < masks.size() && masks[j] == masks[i]; ++j) {

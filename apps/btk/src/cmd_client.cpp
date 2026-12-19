@@ -459,6 +459,13 @@ int cmd_client(const std::vector<std::string> &raw) {
                 defaults += std::to_string(tape->first + i * (tape->last - tape->first) / std::max(1, count));
             }
         }
+        if (tape && !tape->samples.empty()) {
+            defaults.clear();
+            for (int frame : tape->samples) {
+                if (!defaults.empty()) defaults += ",";
+                defaults += std::to_string(frame);
+            }
+        }
         samples = view::client_samples(args.get("--frames").value_or(defaults), args.get_all("--watch"));
         if (tape && (*samples.frames.begin() < tape->first || *samples.frames.rbegin() > tape->last))
             throw std::invalid_argument("sample outside replay");
@@ -469,7 +476,9 @@ int cmd_client(const std::vector<std::string> &raw) {
             watched += "Observe(ctx, engine, tag, \"" + samples.bodies[i] + "\", " + std::to_string(i) + ");\n";
         probe.replace(probe.find("// watched objects"), 18, watched);
         if (tape) {
-            if (args.has_flag("--fast")) {
+            if (args.has_flag("--fast") || tape->sparse) {
+                tape->sparse = true;
+                tape->samples.assign(samples.frames.begin(), samples.frames.end());
                 std::string render;
                 for (int frame : samples.frames)
                     render += " || nextFrame == " + std::to_string(frame) +
@@ -553,7 +562,7 @@ int cmd_client(const std::vector<std::string> &raw) {
         auto start = std::chrono::steady_clock::now();
         if (tape) {
             core::write_text_atomic(binary.parent_path() / "Toolkit.bin", tape->tape);
-            field(d, obj, "render_schedule", args.has_flag("--fast") ? "sparse" : "normal");
+            field(d, obj, "render_schedule", tape->sparse ? "sparse" : "normal");
             field(d, obj, "playback", record ? "record" : "keys");
             field(d, obj, "tape_sha256", core::sha256_text(tape->tape));
         }
@@ -573,6 +582,7 @@ int cmd_client(const std::vector<std::string> &raw) {
                 if (!fs::is_regular_file(slot / "resume.json")) return;
                 auto branch = verify::prepare_playback(slot / "resume.json", digest);
                 if (branch.first != tape->first || branch.last != tape->last ||
+                    branch.sparse != tape->sparse || branch.samples != tape->samples ||
                     branch.tape.compare(0, 10 + park - tape->first, tape->tape, 0, 10 + park - tape->first))
                     throw std::invalid_argument("branch changes parked input history");
                 core::write_text_atomic(*opts.cwd / "ToolkitBranch.bin", branch.tape);

@@ -7,6 +7,8 @@ namespace btk::verify {
 struct ClientPlayback {
     int first = 0, last = 0, checkpoints = 0, edited = 0;
     bool recording = false, full = false;
+    bool sparse = false;
+    std::vector<int> samples;
     std::string tape, map_digest;
     std::vector<TraceRow> reference;
 };

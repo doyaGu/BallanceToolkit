@@ -121,6 +121,18 @@ TEST_CASE("TAS replays only arrow ticks, checks native finish and detects prefix
     auto path=dir/"movie.json";
     write_text_atomic(path,input_movie(tape,keys));
     CHECK(prepare_playback(path,"level").tape==tape.tape);
+    auto sparse = tape;
+    sparse.sparse = true;
+    sparse.samples = {10, 12};
+    write_text_atomic(path, input_movie(sparse, keys));
+    CHECK(prepare_playback(path, "level").samples == sparse.samples);
+    CHECK(prepare_playback(path, "level", 11).samples == std::vector<int>{10});
+    write_text_atomic(path, input_movie(sparse, keys.substr(0, 2)));
+    CHECK(prepare_playback(path, "level").samples == std::vector<int>{10});
+    sparse.samples = {11, 10};
+    write_text_atomic(path, input_movie(sparse, keys));
+    CHECK_THROWS(prepare_playback(path, "level"));
+    write_text_atomic(path, input_movie(tape, keys));
     auto branch=prepare_playback(path,"level",11,{"11-11:8"});
     CHECK(branch.edited==11);
     CHECK(branch.tape.back()==8);
