@@ -142,6 +142,7 @@ int cmd_fuzz(const std::vector<std::string>& raw);
 int cmd_preview(const std::vector<std::string>& raw);
 int cmd_export_scene(const std::vector<std::string>& raw);
 
+int cmd_tas_session(const std::vector<std::string>& raw);
 int cmd_records(const std::vector<std::string>& raw);
 int cmd_seek(const std::vector<std::string>& raw);
 int cmd_view(const std::vector<std::string>& raw);

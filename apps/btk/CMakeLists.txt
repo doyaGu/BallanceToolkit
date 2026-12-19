@@ -6,6 +6,7 @@ add_executable(btk
     src/bounded.cpp
     src/cmd_shadow.cpp
     src/cmd_client.cpp
+    src/cmd_session.cpp
     src/cmd_gallery.cpp
     src/cmd_editor.cpp
     src/cmd_build_plan.cpp

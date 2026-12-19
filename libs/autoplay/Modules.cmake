@@ -8,8 +8,8 @@ set(navigation_headers
     ballistics book graph_algo guide level_analysis modules regions search space steer terrain)
 set(navigation_layers core game extract)
 
-set(simulation_sources fork_session pool)
-set(simulation_headers actions pool)
+set(simulation_sources fork_session pool session)
+set(simulation_headers actions pool session)
 set(simulation_deps navigation)
 set(simulation_layers core runtime)
 

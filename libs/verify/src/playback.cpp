@@ -143,7 +143,8 @@ ClientPlayback prepare_playback(const std::filesystem::path& run, const std::str
 }
 
 std::string input_movie(const ClientPlayback& tape, const std::string& masks) {
-    if (masks.empty() || masks.size() > tape.tape.size() - 9 || masks.front())
+    if (masks.empty() || tape.first < 1 || tape.last < tape.first ||
+        masks.size() > size_t(tape.last - tape.first + 1) || masks.front())
         throw std::invalid_argument("invalid recorded inputs");
     core::JsonMutDoc doc;
     auto d = doc.get();

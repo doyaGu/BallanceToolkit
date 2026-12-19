@@ -9,6 +9,7 @@
 #include "btk/autoplay/regions.hpp"
 #include "btk/autoplay/rewards.hpp"
 #include "btk/autoplay/seek.hpp"
+#include "btk/autoplay/session.hpp"
 #include "btk/autoplay/space.hpp"
 #include "btk/autoplay/steer.hpp"
 #include "btk/autoplay/terrain.hpp"
@@ -394,6 +395,22 @@ TEST_CASE("Checkpoint siblings retain independent replies through pruning", "[ph
         fs::path dir;
         ~Cleanup() { std::error_code ec; fs::remove_all(dir, ec); }
     } cleanup{work};
+    SECTION("TAS saves pin a live checkpoint without replaying the input prefix") {
+        auto root = PoolSim::start(btk::core::Nmo(std::string(cli)), game, level, work, 1, "Wood", 1);
+        TasSession session(root);
+        session.step(40, 1);
+        session.save("edge");
+        CHECK(root->pool()->live_branches() == 3);
+        CHECK_THROWS(session.save("edge"));
+        CHECK_THROWS(session.step(1, 16));
+        session.step(15, 8);
+        CHECK(session.keys() == std::string(1, 0) + std::string(40, 1) + std::string(15, 8));
+        CHECK(session.state().frame == session.first() + 55);
+        CHECK(root->state().frame == session.first());
+        session.drop("edge");
+        CHECK(root->pool()->live_branches() == 2);
+        CHECK_THROWS(session.drop("edge"));
+    }
     SECTION("Probe refills preserve request order and leave the parent unchanged") {
         auto root = PoolSim::start(btk::core::Nmo(std::string(cli)), game, level, work, 1, "Wood", 2);
         auto pool = root->pool();
