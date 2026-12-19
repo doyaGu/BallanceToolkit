@@ -1,5 +1,6 @@
 #include "layout_internal.hpp"
 #include "scene_tracks.hpp"
+#include "scene_rooms.hpp"
 #include "scene_graphs.hpp"
 #include "scene_evidence.hpp"
 #include "scene_transaction.hpp"
@@ -185,6 +186,11 @@ BuildRouteResult build_scene(yyjson_val* source, const fs::path& file_path, std:
                              const fs::path& out, const BuildRouteOptions& opts) {
     const auto root = file_path.parent_path();
     SceneEvidence evidence(file_path, digest);
+    RoomParts rooms;
+    if (yyjson_obj_get(source, "rooms")) {
+        rooms = expand_rooms(source);
+        source = rooms.expanded.root();
+    }
     auto* manifest = yyjson_obj_get(source, "manifest");
     auto* scenes = yyjson_obj_get(manifest, "scenes");
     auto* meshes = yyjson_obj_get(source, "meshes");
@@ -204,7 +210,8 @@ BuildRouteResult build_scene(yyjson_val* source, const fs::path& file_path, std:
         yyjson_val* obj;
         yyjson_arr_foreach(objects, j, count, obj) {
             ++result.object_count;
-            evidence.instance(scene, obj, i, j);
+            auto it = rooms.fields.find(std::string(core::json_str(obj, "name").value_or("")));
+            evidence.instance(scene, obj, i, j, it == rooms.fields.end() ? "" : it->second);
             auto* mesh = yyjson_obj_get(obj, "mesh");
             if (auto name = btk::core::json_str(mesh, "obj")) needed.emplace(*name);
         }
@@ -220,6 +227,13 @@ BuildRouteResult build_scene(yyjson_val* source, const fs::path& file_path, std:
         if (path.has_parent_path() || path.extension() != ".obj" || name.find('\0') != std::string::npos)
             throw std::invalid_argument("invalid scene mesh name: " + name);
         auto* spec = yyjson_obj_get(meshes, name.c_str());
+        if (auto part = rooms.shapes.find(name); part != rooms.shapes.end()) {
+            auto bytes = part->second.to_obj_text();
+            auto key = core::sha256_text("room-v1:" + bytes);
+            evidence.mesh_key(name, key);
+            if (!transaction.reuse(name, key)) core::write_text_atomic(stage / name, bytes);
+            continue;
+        }
         if (yyjson_obj_get(spec, "sweep") || yyjson_obj_get(spec, "connect")) continue;
         try {
             emit_mesh(spec, root, opts, stage / path, evidence, transaction);
@@ -316,6 +330,7 @@ BuildRouteResult build_scene(yyjson_val* source, const fs::path& file_path, std:
     yyjson_mut_doc_set_root(doc.get(), yyjson_val_mut_copy(doc.get(), manifest));
     auto* compiled = yyjson_mut_doc_get_root(doc.get());
     fill_track_groups(doc.get(), compiled, tracks);
+    tracks.materials.merge(rooms.materials);
     fill_track_materials(doc.get(), compiled, std::move(tracks.materials));
     btk::core::write_text_atomic(stage / "manifest.json", doc.dump(true));
     for (const auto& name : btk::core::project_inputs(stage)) (void)input_path(stage, name);

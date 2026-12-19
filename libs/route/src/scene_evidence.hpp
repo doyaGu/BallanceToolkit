@@ -38,7 +38,7 @@ class SceneEvidence {
         add(entry, "output", output);
         return hashes.at(file);
     }
-    void instance(yyjson_val* scene, yyjson_val* object, size_t i, size_t j) {
+    void instance(yyjson_val* scene, yyjson_val* object, size_t i, size_t j, std::string field) {
         auto* entry = yyjson_mut_arr_add_obj(d, objects);
         std::string name(core::json_str(object, "name").value_or(""));
         std::string scope(core::json_str(scene, "name").value_or(""));
@@ -49,7 +49,7 @@ class SceneEvidence {
                 "duplicate scene identity, give each object a unique instance_id: " + name);
         add(entry, "id", id);
         add(entry, "name", name);
-        add(entry, "field", "/manifest/scenes/" + std::to_string(i) + "/objects/" + std::to_string(j));
+        add(entry, "field", !field.empty() ? field : "/manifest/scenes/" + std::to_string(i) + "/objects/" + std::to_string(j));
         add(entry, "mesh", std::string(core::json_str(yyjson_obj_get(object, "mesh"), "obj").value_or("")));
         add(entry, "sha256", core::canonical_json_sha256(object));
     }

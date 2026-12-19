@@ -1,0 +1,461 @@
+#include "scene_rooms.hpp"
+#include "btk/core/shadow.hpp"
+#include "btk/game/catalog.hpp"
+#include "btk/kit/joints.hpp"
+#include "btk/kit/rails.hpp"
+#include "btk/kit/sculpt.hpp"
+#include <algorithm>
+#include <cmath>
+#include <numbers>
+#include <stdexcept>
+
+namespace btk::route::detail {
+namespace {
+using V = yyjson_val*;
+using M = yyjson_mut_val*;
+using P = core::Vec3d;
+using Rim = std::array<P, 2>;
+using Names = std::set<std::string>;
+void require(bool ok, const std::string& message) {
+    if (!ok) throw std::invalid_argument("room: " + message);
+}
+std::string identifier(std::string s) {
+    require(!s.empty() && s.find_first_not_of(
+                              "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_") == s.npos,
+            "invalid id " + s);
+    return s;
+}
+std::string text(V v, const char* key, std::string def = {}) {
+    auto s = core::json_str(v, key);
+    require(s || !yyjson_obj_get(v, key), std::string("expected text for ") + key);
+    return s ? std::string(*s) : def;
+}
+double number(V v, const char* key, double def) {
+    auto x = core::json_num(v, key);
+    require((x && std::isfinite(*x)) || !yyjson_obj_get(v, key), std::string("expected number for ") + key);
+    return x.value_or(def);
+}
+P point(V v, const char* key, P fallback = {}) {
+    auto a = yyjson_obj_get(v, key);
+    if (!a) return fallback;
+    require(yyjson_arr_size(a) == 3, std::string("expected vector for ") + key);
+    auto get = [&](size_t i) {
+        auto x = yyjson_arr_get(a, i);
+        require(yyjson_is_num(x) && std::isfinite(yyjson_get_num(x)), "non-numeric vector");
+        return yyjson_get_num(x);
+    };
+    return {get(0), get(1), get(2)};
+}
+template <class F> void each(V a, F f) {
+    require(yyjson_is_arr(a), "expected array");
+    size_t i, n;
+    V v;
+    yyjson_arr_foreach(a, i, n, v) {
+        require(yyjson_is_obj(v), "expected entry object");
+        f(v, i);
+    }
+}
+struct Frame {
+    P at, forward, up, right;
+    P rotate(P v) const {
+        return v_add(v_scale(forward, v.x), v_add(v_scale(up, v.y), v_scale(right, -v.z)));
+    }
+    P world(P v) const { return v_add(at, rotate(v)); }
+};
+Frame frame(P at, P f, P u) {
+    require(v_len(f) > 1e-6 && v_len(u) > 1e-6, "empty frame");
+    f = v_unit(f);
+    auto r = v_cross(u, f);
+    require(v_len(r) > 1e-6, "parallel axes");
+    r = v_unit(r);
+    u = v_cross(f, r);
+    require(u.y > 0.05, "inverted or vertical floor");
+    return {at, f, u, r};
+}
+struct Port {
+    Frame pose;
+    double width, depth, clearance, gauge;
+    std::string section, paving, edge;
+    Names balls;
+    Rim ends() const {
+        auto side = v_scale(pose.right, width * .5);
+        return {v_sub(pose.at, side), v_add(pose.at, side)};
+    }
+};
+Port port(V spec, const Frame& room, double span) {
+    auto pos = point(spec, "at");
+    pos.x += number(spec, "along", 0) * span;
+    Port p{frame(room.world(pos), room.rotate(point(spec, "forward", {1, 0, 0})),
+                 room.rotate(point(spec, "up", {0, 1, 0}))),
+           number(spec, "width", 8),
+           number(spec, "depth", 1),
+           number(spec, "clearance", 5),
+           number(spec, "gauge", kit::kRailGauge),
+           text(spec, "section", "flat"),
+           text(spec, "paving", "stone"),
+           text(spec, "edge", "open"),
+           {}};
+    require(p.width > 0 && p.depth > 0 && p.clearance >= 4 && p.gauge > 2 * kit::kRailTube,
+            "invalid port dimensions");
+    require(p.section == "flat" || p.section == "rail", "invalid section");
+    require(p.paving == "stone" || p.paving == "wood" || p.paving == "plain", "invalid paving");
+    require(p.edge == "open" || p.edge == "guard", "invalid edge treatment");
+    const Names allowed{"Wood", "Paper", "Stone"};
+    if (auto list = yyjson_obj_get(spec, "balls")) {
+        require(yyjson_arr_size(list) > 0, "empty ball list");
+        size_t i, n;
+        V b;
+        yyjson_arr_foreach(list, i, n, b) {
+            require(yyjson_is_str(b) && allowed.contains(yyjson_get_str(b)), "unknown ball");
+            p.balls.insert(yyjson_get_str(b));
+        }
+    } else
+        p.balls = allowed;
+    return p;
+}
+struct Writer {
+    core::JsonMutDoc doc;
+    yyjson_mut_doc* d = doc.get();
+    M root, objects, meshes, checks, groups, ports, runs;
+    Names declared, names;
+    RoomParts out;
+    std::string field;
+    M ensure(M obj, const char* key, bool array = false) {
+        auto v = yyjson_mut_obj_get(obj, key);
+        if (!v) return array ? yyjson_mut_obj_add_arr(d, obj, key) : yyjson_mut_obj_add_obj(d, obj, key);
+        require(array ? yyjson_mut_is_arr(v) : yyjson_mut_is_obj(v), std::string("bad ") + key);
+        return v;
+    }
+    Writer(V src) {
+        root = yyjson_val_mut_copy(d, src);
+        yyjson_mut_doc_set_root(d, root);
+        auto manifest = ensure(root, "manifest");
+        auto scene = yyjson_mut_arr_get_first(yyjson_mut_obj_get(manifest, "scenes"));
+        require(yyjson_mut_is_obj(scene), "requires a destination scene");
+        objects = ensure(scene, "objects", true);
+        meshes = ensure(root, "meshes");
+        checks = ensure(root, "surface_checks");
+        groups = ensure(manifest, "groups", true);
+        ports = ensure(checks, "ports");
+        runs = ensure(checks, "runs", true);
+        size_t i, n;
+        M item;
+        yyjson_mut_arr_foreach(groups, i, n, item) {
+            if (auto s =
+                    yyjson_mut_get_str(yyjson_mut_is_str(item) ? item : yyjson_mut_obj_get(item, "name")))
+                declared.insert(s);
+        }
+        yyjson_mut_arr_foreach(objects, i, n,
+                               item) if (auto s = yyjson_mut_get_str(yyjson_mut_obj_get(item, "name")))
+            names.insert(s);
+    }
+    void str(M v, const char* key, const std::string& s) {
+        yyjson_mut_obj_add_strcpy(d, v, key, s.c_str());
+    }
+    void vec(M v, const char* key, P p) {
+        auto a = yyjson_mut_obj_add_arr(d, v, key);
+        for (double x : {p.x, p.y, p.z})
+            yyjson_mut_arr_add_real(d, a, x);
+    }
+    M entry(M dest, const std::string& key) {
+        require(!yyjson_mut_obj_get(dest, key.c_str()), "duplicate " + key);
+        auto v = yyjson_mut_obj(d);
+        yyjson_mut_obj_add(dest, yyjson_mut_strcpy(d, key.c_str()), v);
+        return v;
+    }
+    void role(const std::string& name, const std::string& value) {
+        auto roles = ensure(checks, "roles");
+        require(!yyjson_mut_obj_get(roles, name.c_str()), "duplicate role: " + name);
+        yyjson_mut_obj_add(roles, yyjson_mut_strcpy(d, name.c_str()), yyjson_mut_strcpy(d, value.c_str()));
+    }
+    M object(const std::string& name, P at, const std::vector<std::string>& membership,
+             bool preset = false) {
+        require(names.insert(name).second, "duplicate object: " + name);
+        auto o = yyjson_mut_arr_add_obj(d, objects);
+        str(o, "name", name);
+        str(o, "class", "CK3dObject");
+        vec(ensure(o, "transform"), "position", at);
+        auto file = name + ".obj";
+        str(ensure(o, "mesh"), "obj", file);
+        out.fields[name] = field;
+        if (!preset) {
+            auto list = yyjson_mut_obj_add_arr(d, o, "groups");
+            for (auto& g : membership) {
+                yyjson_mut_arr_add_strcpy(d, list, g.c_str());
+                if (declared.insert(g).second) str(yyjson_mut_arr_add_obj(d, groups), "name", g);
+            }
+        }
+        return entry(meshes, file);
+    }
+    void shape(std::string name, P at, core::MeshBuilder shape, const std::string& purpose,
+               std::string preset = "stone_floor") {
+        require(shape.face_count() && shape.vertex_count() <= core::kMaxMeshVertices,
+                "empty or oversized " + name);
+        std::vector<std::string> membership;
+        if (purpose != "decoration") {
+            membership = game::catalog().group_presets.at(preset);
+            if (purpose == "moving_deck") std::erase(membership, "Phys_Floors");
+            if (purpose == "barrier") std::erase(membership, "Shadow");
+        }
+        object(name, at, membership);
+        role(name, purpose);
+        if (purpose == "deck" || purpose == "moving_deck")
+            yyjson_mut_arr_add_strcpy(d, ensure(checks, "receivers", true), name.c_str());
+        for (auto& face : core::extract_faces(shape))
+            if (face.material) out.materials.insert(*face.material);
+        out.shapes.emplace(name + ".obj", std::move(shape));
+    }
+    void save_port(const std::string& id, const Port& p) {
+        auto m = entry(ports, id);
+        vec(m, "at", p.pose.at);
+        vec(m, "forward", p.pose.forward);
+        vec(m, "right", p.pose.right);
+        vec(m, "up", p.pose.up);
+        str(m, "section", p.section);
+        str(m, "paving", p.paving);
+        str(m, "edge", p.edge);
+        yyjson_mut_obj_add_real(d, m, "width", p.width);
+        yyjson_mut_obj_add_real(d, m, "depth", p.depth);
+        yyjson_mut_obj_add_real(d, m, "gauge", p.gauge);
+        yyjson_mut_obj_add_real(d, m, "clearance", p.clearance);
+        auto a = yyjson_mut_obj_add_arr(d, m, "balls");
+        for (auto& ball : p.balls)
+            yyjson_mut_arr_add_strcpy(d, a, ball.c_str());
+    }
+};
+
+struct End {
+    std::string object;
+    double lo, hi;
+    bool start;
+};
+struct Deck {
+    std::vector<core::Triangle> top;
+    double depth, clearance;
+};
+struct Builder : Writer {
+    using Writer::Writer;
+    std::map<std::string, Port> points;
+    std::map<std::string, std::vector<End>> ends;
+    std::map<std::string, Deck> decks;
+    std::string scope;
+    void joint(const std::string& id, End a, End b) {
+        double lo = std::max(a.lo, b.lo), hi = std::min(a.hi, b.hi);
+        if (lo >= hi) return;
+        require(a.start != b.start, "overlapping approaches at " + id);
+        auto rim = points.at(id).ends();
+        auto j = yyjson_mut_arr_add_obj(d, ensure(checks, "joints", true));
+        str(j, "id", a.object + "/" + b.object);
+        str(j, "left", a.object);
+        str(j, "right", b.object);
+        vec(j, "start", v_lerp(rim[0], rim[1], lo));
+        vec(j, "end", v_lerp(rim[0], rim[1], hi));
+    }
+    Rim rim(const std::string& id, const std::string& name, bool start, std::string half) {
+        require(half.empty() || half == "left" || half == "right", "expected left or right");
+        End e{name, half == "right" ? .5 : 0., half == "left" ? .5 : 1., start};
+        auto r = points.at(id).ends();
+        for (auto prev : ends[id])
+            joint(id, prev, e);
+        ends[id].push_back(e);
+        return {v_lerp(r[0], r[1], e.lo), v_lerp(r[0], r[1], e.hi)};
+    }
+    void overpass(std::string upper, std::string lower) {
+        require(decks.contains(upper) && decks.contains(lower), "overpass needs two deck runs");
+        auto& hi = decks.at(upper);
+        auto& lo = decks.at(lower);
+        bool crossed = false;
+        for (auto& u : hi.top)
+            for (auto& l : lo.top) {
+                auto overlap = core::xz_tri_intersection(u.points, l.points);
+                if (core::xz_poly_area(overlap) <= 1e-8) continue;
+                crossed = true;
+                for (auto q : overlap)
+                    require(core::tri_y_at(u.points, q.x, q.y) - hi.depth -
+                                    core::tri_y_at(l.points, q.x, q.y) >=
+                                lo.clearance - 1e-5,
+                            "insufficient clearance below " + upper);
+            }
+        require(crossed, "overpass decks do not cross");
+    }
+    void track(const std::string& name, const Port& a, const Port& b) {
+        auto delta = v_sub(b.pose.at, a.pose.at);
+        auto length = std::hypot(delta.x, delta.z);
+        require(length > 1e-5, "zero length track");
+        P f{delta.x / length, 0, delta.z / length};
+        for (auto& p : {a, b})
+            require(std::abs(v_dot(f, p.pose.right)) < 1e-5 && v_dot(p.pose.forward, f) > 0,
+                    "skew sweep endpoint, use transition");
+        auto m = object(name, {}, {}, true);
+        auto s = ensure(m, "sweep");
+        str(s, "kind", a.section == "rail" ? "rail" : "floor");
+        vec(s, "origin", a.pose.at);
+        yyjson_mut_obj_add_real(d, s, "yaw", std::atan2(-f.z, f.x) * 180 / std::numbers::pi);
+        auto seg = yyjson_mut_arr_add_obj(d, ensure(s, "segments", true));
+        vec(seg, "line", {length, 0, delta.y});
+        auto series = [&](const char* key, double x, double y) {
+            auto list = ensure(s, key, true);
+            for (int i : {0, 1}) {
+                auto row = yyjson_mut_arr_add_arr(d, list);
+                yyjson_mut_arr_add_int(d, row, i);
+                yyjson_mut_arr_add_real(d, row, i ? y : x);
+            }
+        };
+        series("bank", std::asin(std::clamp(a.pose.right.y, -1., 1.)) * 180 / std::numbers::pi,
+               std::asin(std::clamp(b.pose.right.y, -1., 1.)) * 180 / std::numbers::pi);
+        if (a.section == "rail") {
+            series("gauge", a.gauge, b.gauge);
+            role(name, "rail");
+        } else {
+            series("width", a.width, b.width);
+            series("depth", a.depth, b.depth);
+            str(s, "paving", a.paving);
+            role(name, "deck");
+        }
+    }
+    void run(V spec) {
+        auto name = scope + identifier(text(spec, "id"));
+        auto qualify = [&](std::string s) { return scope + identifier(s); };
+        auto from = qualify(text(spec, "from")), to = qualify(text(spec, "to"));
+        auto kind = text(spec, "kind", "transition");
+        if (kind == "connect") {
+            auto m = object(name, {}, {}, true);
+            auto c = ensure(m, "connect");
+            str(c, "from", from + ".obj");
+            str(c, "to", to + ".obj");
+            return;
+        }
+        require(points.contains(from) && points.contains(to), "unknown port in " + name);
+        auto& a = points.at(from);
+        auto& b = points.at(to);
+        require(a.section == b.section, "section mismatch at " + name);
+        auto record = yyjson_mut_arr_add_obj(d, runs);
+        str(record, "object", name);
+        str(record, "from", from);
+        str(record, "to", to);
+        auto balls = ensure(record, "balls", true);
+        for (auto& ball : a.balls)
+            if (b.balls.contains(ball)) yyjson_mut_arr_add_strcpy(d, balls, ball.c_str());
+        require(yyjson_mut_arr_size(balls) > 0, "incompatible ball sets at " + name);
+        if (kind == "sweep" || a.section == "rail") {
+            require(kind == "sweep" || kind == "transition", "unknown run kind");
+            require(!yyjson_obj_get(spec, "marking") && !yyjson_obj_get(spec, "from_half") &&
+                        !yyjson_obj_get(spec, "to_half") && a.edge == "open" && b.edge == "open",
+                    "use a transition for markings, splits and guards");
+            if (a.section != "rail") {
+                rim(from, name, true, {});
+                rim(to, name, false, {});
+            }
+            track(name, a, b);
+            return;
+        }
+        require(kind == "transition" && std::abs(a.depth - b.depth) < 1e-6,
+                "expected transition with matching depths");
+        auto l = rim(from, name, true, text(spec, "from_half")),
+             r = rim(to, name, false, text(spec, "to_half"));
+        auto center = v_scale(v_add(v_add(l[0], l[1]), v_add(r[0], r[1])), .25);
+        for (auto* e : {&l, &r})
+            for (auto& p : *e)
+                p = v_sub(p, center);
+        auto paving = text(spec, "paving", a.paving);
+        require(paving == "stone" || paving == "wood" || paving == "plain", "unknown paving");
+        auto top = paving == "stone"  ? "Floor_Top_Flat"
+                   : paving == "wood" ? "Floor_Wood"
+                                      : "Floor_Top_Boderless";
+        auto mesh = kit::build_transition(l, r, a.depth, top);
+        auto triangles = core::read_obj_text(mesh.to_obj_text());
+        Deck deck{{}, a.depth, std::max(a.clearance, b.clearance)};
+        for (auto tri : triangles)
+            if (tri.material == top) {
+                for (auto& pt : tri.points)
+                    pt = v_add(pt, center);
+                deck.top.push_back(tri);
+            }
+        decks[name] = deck;
+        auto purpose = text(spec, "role", "deck");
+        require(purpose == "deck" || purpose == "moving_deck" || purpose == "decoration" ||
+                    purpose == "barrier",
+                "invalid run role");
+        shape(name, center, std::move(mesh), purpose, paving == "wood" ? "wood_floor" : "stone_floor");
+        if (auto marking = yyjson_obj_get(spec, "marking")) {
+            require(yyjson_is_obj(marking) && purpose == "deck", "marking needs a fixed deck");
+            double offset = number(marking, "offset", 0), width = number(marking, "width", .35);
+            require(width > 0, "invalid stripe width");
+            auto slice = [&](Rim q) {
+                auto m = v_lerp(q[0], q[1], .5), side = v_unit(v_sub(q[1], q[0]));
+                return Rim{v_add(m, v_scale(side, offset - width * .5)),
+                           v_add(m, v_scale(side, offset + width * .5))};
+            };
+            auto ink =
+                kit::build_transition(slice(l), slice(r), .1, text(marking, "material", "Floor_Wood"));
+            auto faces = core::read_obj_text(ink.to_obj_text());
+            faces.resize(2);
+            shape(name + "_mark", center, kit::project_marking(faces, triangles), "decoration");
+        }
+        auto edge = text(spec, "edge", a.edge);
+        require(edge == "guard" || edge == "open", "invalid guard style");
+        if (edge == "guard") {
+            require(purpose == "deck", "guards need a fixed deck");
+            kit::SculptMesh guard;
+            for (int i : {0, 1})
+                guard.add_cylinder("Floor_Side", v_add(l[i], {0, .45, 0}), v_add(r[i], {0, .45, 0}), .45);
+            shape(name + "_guard", center, std::move(guard.mesh()), "barrier");
+        }
+    }
+    void expand(V src) {
+        auto types = yyjson_obj_get(src, "room_types");
+        auto rooms = yyjson_obj_get(src, "rooms");
+        Names ids;
+        for (int pass : {0, 1})
+            each(rooms, [&](V instance, size_t index) {
+                auto id = identifier(text(instance, "id"));
+                scope = id + "_";
+                auto type = identifier(text(instance, "type"));
+                auto def = yyjson_obj_get(types, type.c_str());
+                require(yyjson_is_obj(def), "unknown room type " + type);
+                field = "/rooms/" + std::to_string(index);
+                auto span = number(instance, "span", 1);
+                require(span > 0, "invalid span");
+                auto yaw = number(instance, "yaw", 0) * std::numbers::pi / 180;
+                auto basis = frame(point(instance, "at"), {std::cos(yaw), 0, -std::sin(yaw)}, {0, 1, 0});
+                if (!pass) {
+                    require(ids.insert(id).second, "duplicate room " + id);
+                    auto ports_spec = yyjson_obj_get(def, "ports");
+                    require(yyjson_is_obj(ports_spec), "missing ports");
+                    size_t i, n;
+                    V key, value;
+                    yyjson_obj_foreach(ports_spec, i, n, key, value) {
+                        auto pname = scope + identifier(yyjson_get_str(key));
+                        require(yyjson_is_obj(value), "port must be an object: " + pname);
+                        auto p = port(value, basis, span);
+                        require(points.emplace(pname, p).second, "duplicate port " + pname);
+                        save_port(pname, p);
+                    }
+                } else {
+                    each(yyjson_obj_get(def, "runs"), [&](V spec, size_t j) {
+                        field = "/rooms/" + std::to_string(index) + " -> /room_types/" + type + "/runs/" +
+                                std::to_string(j);
+                        run(spec);
+                    });
+                    if (auto crossings = yyjson_obj_get(def, "overpasses"))
+                        each(crossings, [&](V x, size_t) {
+                            overpass(scope + text(x, "upper"), scope + text(x, "lower"));
+                        });
+                }
+            });
+        scope.clear();
+        if (auto links = yyjson_obj_get(src, "room_links"))
+            each(links, [&](V link, size_t j) {
+                field = "/room_links/" + std::to_string(j);
+                run(link);
+            });
+    }
+};
+} // namespace
+RoomParts expand_rooms(V src) {
+    Builder b(src);
+    b.expand(src);
+    b.out.expanded = core::JsonDoc::parse(b.doc.dump());
+    return std::move(b.out);
+}
+} // namespace btk::route::detail

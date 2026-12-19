@@ -4,6 +4,7 @@ add_executable(btk_tests
     test_core_kit_parity.cpp
     test_route_geometry_parity.cpp
     test_route_layout_parity.cpp
+    test_scene_rooms.cpp
     test_phase2_runtime_extract.cpp
     test_verify_cli_parity.cpp
     test_phase3_autoplay_core.cpp
