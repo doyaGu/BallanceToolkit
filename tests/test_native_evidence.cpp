@@ -112,6 +112,12 @@ TEST_CASE("Receiver checks require the top face, channel and matching screenshot
         CHECK(check().status == "review");
         CHECK(check().json.find("\"overlay\"") != std::string::npos);
     }
+    SECTION("contact over a visible edge outside the centre ray") {
+        scene[0].packed.positions = {.5f,0,-1,.5f,0,1,4,0,-1};
+        auto hit = check();
+        CHECK(hit.status == "passed");
+        CHECK(hit.json.find("edge_contact") != std::string::npos);
+    }
     SECTION("hidden physics") {
         scene[0].visible = false;
         CHECK(check().json.find("no_visible_support") != std::string::npos);

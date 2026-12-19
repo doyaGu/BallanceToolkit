@@ -109,10 +109,11 @@ Contact beneath(const std::vector<SceneObject>& scene, Vec3d ball, const Poses& 
             }
             auto normal = v_cross(v_sub(f[1], f[0]), v_sub(f[2], f[0]));
             if (normal.y <= 1e-9) continue;
-            double distance = detail::face_distance(ball, f);
+            Vec3d nearest;
+            double distance = detail::face_distance(ball, f, &nearest);
             if (physical && distance <= 2.15 && v_dot(v_sub(ball, f[0]), normal) >= 0) {
                 auto& support = rail ? result.rail : result.physical;
-                if (distance < support.distance) support = {&o, i, 0, distance};
+                if (nearest.y < ball.y && distance < support.distance) support = {&o, i, nearest.y, distance};
             }
             if (!o.visible) continue;
             bool inside = true;
@@ -234,6 +235,19 @@ NativeReport verify_receivers(const std::vector<extract::SceneObject>& scene, co
         for (auto v : {ball.x, ball.y, ball.z})
             yyjson_mut_arr_add_real(r.d, xyz, v);
         auto result = beneath(scene, ball, poses, enabled, events.samples[f]);
+        // The vertical ray can miss a rim touched by the underside of the sphere.
+        // Only admit an actual visible contact, never a hidden collision proxy.
+        auto& bearing = result.physical;
+        bool rim = bearing.object && bearing.object->visible && bearing.distance >= 1.85 &&
+                   (!result.visible.object || result.visible.distance > 2.15);
+        if (rim) {
+            result.visible = bearing;
+            result.ambiguous = false;
+            if (events.samples[f].channels.contains(bearing.object->name + " TT_SimpleShadow Material"))
+                result.receiver = bearing;
+            else result.receiver = {};
+            yyjson_mut_obj_add_bool(r.d, row, "edge_contact", true);
+        }
         auto& top = result.visible;
         auto& scan = events.samples[f];
         bool channel = false;
