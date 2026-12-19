@@ -262,6 +262,11 @@ TEST_CASE("rooms: native pads, checkpoint seal checks, balloon heading, SkyLayer
         yyjson_val* fcp = find_manifest_object(root, "A02_Floor_01");
         REQUIRE(fstart != nullptr);
         REQUIRE(fcp != nullptr);
+        CHECK(find_manifest_object(root, "A01_Floor_01_Under") == nullptr);
+        CHECK(find_manifest_object(root, "A02_Floor_01_Under") == nullptr);
+        const auto fall = read_text(out_dir / "Quader01.obj");
+        CHECK(fall.find("usemtl") == std::string::npos);
+        CHECK(fall.find("f 3 4 8 7") != std::string::npos);
         CHECK(btk::core::json_str(yyjson_obj_get(fstart, "mesh"), "obj") == "Floor_Start.obj");
         CHECK(btk::core::json_str(yyjson_obj_get(fcp, "mesh"), "obj") == "Floor_Checkpoint.obj");
 

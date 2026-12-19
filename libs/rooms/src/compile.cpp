@@ -2020,7 +2020,7 @@ CompileBoardResult compile_board(
         add_obj("A01_Floor_01", pad_mesh, s_pos, stone_floor_groups, true, pad_turn);
         collect_obj_pts(pad_mesh, s_pos, pad_turn);
         if (native_present.contains("Floor_Start")) {
-            add_underside("A01_Floor_01", pad_mesh, s_pos, s_heading);
+            // Raised flame bowls must not be extruded as floating discs under native pads.
             needed_materials.insert("Floor_Top_Checkpoint");
         }
         floor_idx_by_sec[1] = 1;
@@ -2046,7 +2046,6 @@ CompileBoardResult compile_board(
         add_obj(fl_nm, cp_mesh, c_pos, stone_floor_groups, true, cp_turn);
         collect_obj_pts(cp_mesh, c_pos, cp_turn);
         if (native_present.contains("Floor_Checkpoint")) {
-            add_underside(fl_nm, cp_mesh, c_pos, c_turn);
             needed_materials.insert("Floor_Top_Checkpoint");
         }
         native_bindings.checkpoints[ct->id] = {pc_nm, pr_nm, fl_nm};
@@ -2178,7 +2177,7 @@ CompileBoardResult compile_board(
         char fbuf[64], obuf[32];
         std::snprintf(fbuf, sizeof(fbuf), "Quader%02zu.obj", fi + 1);
         std::snprintf(obuf, sizeof(obuf), "Quader%02zu", fi + 1);
-        btk::route::write_box_obj(out_dir / fbuf, fboxes[fi]);
+        btk::core::write_box(out_dir / fbuf, fboxes[fi]);
         add_obj(obuf, fbuf, {0, 0, 0}, {"DepthTestCubes"}, false);
     }
 
