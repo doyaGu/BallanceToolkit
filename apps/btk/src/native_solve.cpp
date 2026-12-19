@@ -1,5 +1,6 @@
 #include "native_solve.hpp"
 #include "btk/verify/movie.hpp"
+#include "btk/verify/native_evidence.hpp"
 #include "btk/core/process.hpp"
 #include "btk/core/project.hpp"
 #include <set>
@@ -52,8 +53,12 @@ bool native_solve(const ParsedArgs& args, const autoplay::SolverConfig& cfg, con
         throw std::invalid_argument("native evidence directory must be new");
     auto report = yyjson_mut_obj_add_obj(doc, root, "native");
     yyjson_mut_obj_add_strcpy(doc, report, "capture", folder.string().c_str());
-    auto run = [&](const fs::path& input, bool assisted) {
+    const int launches = args.get_int("--native-runs", 1);
+    yyjson_mut_obj_add_int(doc, report, "requested", launches);
+    auto run = [&](const fs::path& input, int index, yyjson_mut_val* attempt) {
+        bool assisted = index == 0;
         auto dir = folder / (assisted ? "record" : "keys");
+        if (!assisted && launches > 1) dir /= std::to_string(index);
         std::vector<std::string> call{cli_executable, "verify",
                                       "client",       level.string(),
                                       "--nmo",        cfg.nmo.executable(),
@@ -75,13 +80,19 @@ bool native_solve(const ParsedArgs& args, const autoplay::SolverConfig& cfg, con
         if (res.stdout_text.empty()) throw std::runtime_error("native player: " + res.stderr_text);
         auto result = core::JsonDoc::parse(res.stdout_text);
         auto r = result.root();
-        auto summary = yyjson_mut_obj_add_obj(doc, report, assisted ? "record" : "keys");
+        auto summary = yyjson_mut_obj_add_obj(doc, attempt, assisted ? "record" : "keys");
         for (auto key : {"last", "status", "inputs_match", "observed", "checkpoints", "native_finish",
                          "fell", "playback", "tape_sha256"}) {
             if (auto v = yyjson_obj_get(r, key))
                 yyjson_mut_obj_add_val(doc, summary, key, yyjson_val_mut_copy(doc, v));
         }
         auto expected = verify::prepare_playback(input, digest);
+        if (index > 1 && fs::exists(folder / "keys/1/motion.csv") && fs::exists(dir / "motion.csv")) {
+            int drift =
+                verify::compare_motion(folder / "keys/1/motion.csv", dir / "motion.csv", 1, expected.last);
+            yyjson_mut_obj_add_int(doc, attempt, "first_motion_difference", drift);
+            if (drift) review = true;
+        }
         if (core::json_str(r, "map_sha256") != digest ||
             core::json_str(r, "platform") != "Ballanced + BML+" ||
             core::json_str(r, "playback") != (assisted ? "assisted" : "keys") ||
@@ -95,14 +106,14 @@ bool native_solve(const ParsedArgs& args, const autoplay::SolverConfig& cfg, con
             return false;
         auto ticks = verify::native_checkpoints(dir / "replay.log", checkpoints);
         auto visits = verify::scan_visits(goals, dir / "motion.csv", 1, expected.last, ticks);
-        auto times = yyjson_mut_obj_add_arr(doc, report, "visits");
+        auto times = yyjson_mut_obj_add_arr(doc, attempt, "visits");
         for (size_t i = 0; i < goals.size(); ++i) {
             auto entry = yyjson_mut_arr_add_obj(doc, times);
             yyjson_mut_obj_add_strcpy(doc, entry, "id", goals[i].subgoal_id.c_str());
             yyjson_mut_obj_add_int(doc, entry, "frame", visits.frames[i]);
         }
         if (!audit.empty()) {
-            auto checks = yyjson_mut_obj_add_obj(doc, report, "audit");
+            auto checks = yyjson_mut_obj_add_obj(doc, attempt, "audit");
             if (verify::audit_visits(audit, dir / "motion.csv", 1, expected.last, ticks, doc, checks) !=
                 "matched")
                 review = true;
@@ -111,10 +122,26 @@ bool native_solve(const ParsedArgs& args, const autoplay::SolverConfig& cfg, con
     };
     if (args.has_flag("--native-rerecord")) {
         targets(folder, cfg.work / "verified-physics.csv", tape, opening);
-        if (!run(folder / "seed.json", true)) return false;
+        if (!run(folder / "seed.json", 0, report)) return false;
         movie = folder / "record/movie.json";
     }
-    return run(movie, false);
+    auto runs = yyjson_mut_obj_add_arr(doc, report, "runs");
+    int passed = 0;
+    for (int i = 1; i <= launches; ++i) {
+        auto attempt = yyjson_mut_arr_add_obj(doc, runs);
+        yyjson_mut_obj_add_int(doc, attempt, "launch", i);
+        bool ok = run(movie, i, attempt);
+        yyjson_mut_obj_add_bool(doc, attempt, "verified", ok);
+        if (ok) ++passed;
+    }
+    yyjson_mut_obj_add_int(doc, report, "passed", passed);
+    if (launches == 10) {
+        auto stability = verify::verify_stability(folder / "keys");
+        core::write_text_atomic(folder / "stability.json", stability.json);
+        yyjson_mut_obj_add_strcpy(doc, report, "stability", stability.status.c_str());
+        if (stability.status != "passed") review = true;
+    }
+    return passed == launches;
 }
 } // namespace btk::cli
 

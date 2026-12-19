@@ -612,6 +612,27 @@ TEST_CASE("CLI end-to-end: btk resources, check, verify, and help checks on synt
     CHECK(yyjson_arr_size(gates) >= 15);
 }
 
+TEST_CASE("Autoplay evidence refuses unverified or partial native acceptance", "[cli][constraints]") {
+    const auto tmp = make_temp_dir("cli_autoplay_evidence");
+    DirGuard guard{tmp};
+    const auto game = tmp / "game";
+    write_file(game / "3D Entities/Level/Level_01.NMO", "NMO");
+    auto reject = [&](std::vector<std::string> options, std::string_view why) {
+        std::vector<std::string> args{"tas", "solve", "1", "--game", game.string(),
+                                      "--nmo", (tmp / "missing").string()};
+        args.insert(args.end(), options.begin(), options.end());
+        auto result = run_cli(args);
+        CHECK(result.exit_code == 2);
+        CHECK((result.stderr_text + result.stdout_text).find(why) != std::string::npos);
+    };
+    reject({"--native-runs","2"}, "--native-runs");
+    reject({"--native-runs","11","--native-capture",(tmp/"runs").string()}, "--native-runs");
+    reject({"--native-rerecord"}, "rerecord needs");
+    reject({"--movie-out","inputs","--no-replay"}, "independent replay");
+    reject({"--audit","checks","--last","1"}, "full independent replay");
+    reject({"--hunt-skips",(tmp/"hunt").string()}, "--hunt-skips");
+}
+
 TEST_CASE("CLI bundled short flags and verify --play option boundary checks", "[cli][flags]") {
     const auto tmp = make_temp_dir("cli_short_flags");
     DirGuard guard{tmp};

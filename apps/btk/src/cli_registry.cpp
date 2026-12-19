@@ -941,6 +941,7 @@ std::vector<CommandSpec> build_command_tree() {
                     val("--hunt-skips", "DIR", "Also solve freely against --constraints and save a replayable counterexample"),
                     val("--movie-out", "FILE", "Export a btk.tas.v1 movie after a fresh arrows-only IVP replay"),
                     flag("--native-rerecord", "Adapt the simulated trajectory to Ballanced, then independently replay the resulting keys"),
+                    val("--native-runs", "N", "Require 1 to 10 independent key replays, compare motion and retain every attempt"),
                     val("--native-capture", "DIR", "Replay the movie in Ballanced + BML+ and require native completion"),
                     val("--ballanced", "DIR", "Ballanced runtime for --native-capture"),
                     val("--constraints", "FILE", "Ordered branch, port, XYZ, ball and body goals with independent replay"),

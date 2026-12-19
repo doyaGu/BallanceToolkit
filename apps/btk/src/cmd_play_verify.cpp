@@ -212,6 +212,9 @@ int cmd_solve(const std::vector<std::string>& raw) {
     if (movie && (args.has_flag("--no-replay") || args.has_flag("--benchmark") ||
                   args.get_int("--sector",1)!=1 || args.has_value("--ball")))
         throw std::invalid_argument("TAS export needs independent replay from the original start");
+    int launches = args.get_int("--native-runs", 1);
+    if ((!native && args.has_value("--native-runs")) || launches < 1 || launches > 10)
+        throw std::invalid_argument("--native-runs needs --native-capture and a count from 1 to 10");
     if (!native && args.has_flag("--native-rerecord")) throw std::invalid_argument("rerecord needs --native-capture");
     if (native && args.has_flag("--native-rerecord")) physics = std::filesystem::absolute(cfg.work / "verified-physics.csv");
     if (native && std::filesystem::exists(*native))
