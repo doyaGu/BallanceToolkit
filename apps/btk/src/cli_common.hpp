@@ -126,6 +126,7 @@ int cmd_catalog(const std::vector<std::string>& raw);
 int cmd_plan(const std::vector<std::string>& raw);
 int cmd_build(const std::vector<std::string>& raw);
 int cmd_pack(const std::vector<std::string>& raw);
+int cmd_puzzle(const std::vector<std::string>& raw);
 int cmd_progression(const std::vector<std::string>& raw);
 int cmd_pipeline(const std::vector<std::string>& raw);
 

@@ -5,6 +5,7 @@
 #include "btk/rooms/board.hpp"
 #include "btk/rooms/catalog.hpp"
 #include "btk/rooms/compile.hpp"
+#include "btk/rooms/solve.hpp"
 #include "btk/rooms/layer.hpp"
 #include "btk/rooms/primitives.hpp"
 #include "btk/route/layout.hpp"
@@ -719,4 +720,43 @@ TEST_CASE("route::room_slice validation, stopper push filtering, waypoints, and 
                 "tiles":[{"id":"a","gx":0,"gz":0},{"id":"b","gx":1,"gz":0}], "links":[]}} ]]
         })json");
     }
+}
+
+TEST_CASE("GridBoard searches material choices across checkpoint resets", "[rooms][puzzle]") {
+    auto doc = btk::core::JsonDoc::parse(R"({
+        "start_tile":"A","goal_tile":"G",
+        "tiles":[{"id":"A","trafo":"Paper"},{"id":"CP"},{"id":"G","sector":2}],
+        "links":[{"u":"A","v":"CP","sector":1},{"u":"CP","v":"G","kind":"paper_lift","sector":2}],
+        "checkpoints":[{"tile":"CP","sector_before":1,"sector_after":2}]
+    })");
+    auto b = btk::rooms::parse_board_spec(doc.root());
+    auto r = solve_board(b);
+    REQUIRE(r.status == "solved");
+    REQUIRE(r.actions.size() == 3);
+    CHECK(r.exit_ball == "Paper");
+    CHECK(solve_board(b, 1).status == "inconclusive");
+    b.tiles.at("A").trafo.reset();
+    CHECK(solve_board(b).status == "unreachable");
+}
+
+TEST_CASE("GridBoard consumes the requested cargo and honors push clearance", "[rooms][puzzle]") {
+    auto doc = btk::core::JsonDoc::parse(R"({
+        "start_tile":"A","goal_tile":"G",
+        "tiles":[{"id":"A"},{"id":"B"},{"id":"C"},{"id":"D"},{"id":"G"}],
+        "links":[{"u":"A","v":"G","kind":"switch_bridge","latch_id":"L","switch_room":"A"}],
+        "switches":[{"room":"A","id":"pad","latch_id":"L","needs_free_ball_kind":"Stone","free_ball_room":"C"}],
+        "free_balls":[{"id":"F","kind":"Stone","start_room":"B"}],
+        "free_ball_pushes":[{"pusher_room":"A","from_room":"B","to_room":"C","player_follows":false,
+                             "clear_rooms":["D"]}]
+    })");
+    auto b = btk::rooms::parse_board_spec(doc.root());
+    auto r = solve_board(b);
+    REQUIRE(r.status == "solved");
+    REQUIRE(r.actions.size() == 3);
+    CHECK(r.actions[1] == "SWITCH pad with F");
+    b.box_starts.push_back("D");
+    CHECK(solve_board(b).status == "unreachable");
+    b.box_starts.clear();
+    b.free_balls[0].kind = "Paper";
+    CHECK(solve_board(b).status == "unreachable");
 }

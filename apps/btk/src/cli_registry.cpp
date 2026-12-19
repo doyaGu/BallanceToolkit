@@ -437,7 +437,7 @@ std::vector<CommandSpec> build_command_tree() {
     cmds.push_back(CommandSpec{
         "check", CommandGroup::CheckVerify,
         "Run fast static checks on a level, route, progression, camera, or evidence",
-        "btk check <level|1..13> [options]\n  btk check <audit|progression|camera|evidence> ...",
+        "btk check <level|1..13> [options]\n  btk check <audit|puzzle|progression|camera|evidence> ...",
         {
             flag("--strict", "Fail on warnings as well as errors"),
             opt_nmo(), opt_game(), opt_json(),
@@ -458,6 +458,14 @@ std::vector<CommandSpec> build_command_tree() {
                 },
                 {"btk check audit build/project --json"},
                 {}, cmd_audit,
+            },
+            CommandSpec{
+                "puzzle", CommandGroup::CheckVerify,
+                "Find a shortest zero-death GridBoard solution with sector resets",
+                "btk check puzzle <board.json> [options]",
+                {val("--limit", "N", "Maximum distinct states", "", "300000"), opt_json()},
+                {"btk check puzzle board.json --json"},
+                {}, cmd_puzzle,
             },
             CommandSpec{
                 "progression", CommandGroup::CheckVerify,

@@ -77,6 +77,7 @@ struct PushRule {
     std::optional<std::string> requires_pit;
     bool player_follows = true;
     std::vector<std::string> blocked_by;
+    std::vector<std::string> clear_rooms{};
 };
 
 struct SwitchSpec {
@@ -86,6 +87,7 @@ struct SwitchSpec {
     std::vector<std::string> player_balls{"Wood", "Stone"};
     std::optional<std::string> needs_free_ball_kind;
     std::optional<std::string> free_ball_room;
+    std::optional<std::string> requires_latch{}, requires_pit{};
 };
 
 struct CheckpointSpec {

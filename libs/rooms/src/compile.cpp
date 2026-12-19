@@ -656,6 +656,8 @@ std::string derive_board_semantics_json_impl(
         yyjson_mut_obj_add_strcpy(doc.get(), swo, "latch_id", sw.latch_id.c_str());
         yyjson_mut_obj_add_strcpy(doc.get(), swo, "room", sw.room.c_str());
         add_str_arr(swo, "player_balls", sw.player_balls);
+        if (sw.requires_latch) yyjson_mut_obj_add_strcpy(doc.get(), swo, "requires_latch", sw.requires_latch->c_str());
+        if (sw.requires_pit) yyjson_mut_obj_add_strcpy(doc.get(), swo, "requires_pit", sw.requires_pit->c_str());
         if (sw.needs_free_ball_kind) yyjson_mut_obj_add_strcpy(doc.get(), swo, "needs_free_ball_kind", sw.needs_free_ball_kind->c_str());
         else yyjson_mut_obj_add_null(doc.get(), swo, "needs_free_ball_kind");
         if (sw.free_ball_room) yyjson_mut_obj_add_strcpy(doc.get(), swo, "free_ball_room", sw.free_ball_room->c_str());
@@ -707,6 +709,7 @@ std::string derive_board_semantics_json_impl(
             if (pr.requires_pit) yyjson_mut_obj_add_strcpy(doc.get(), po, "requires_pit", pr.requires_pit->c_str());
             else yyjson_mut_obj_add_null(doc.get(), po, "requires_pit");
             yyjson_mut_obj_add_bool(doc.get(), po, "player_follows", pr.player_follows);
+            if (!pr.clear_rooms.empty()) add_str_arr(po, "clear_rooms", pr.clear_rooms);
             if (with_blk) add_str_arr(po, "blocked_by", pr.blocked_by);
             yyjson_mut_arr_append(arr, po);
         }
@@ -998,6 +1001,8 @@ BoardSpec parse_board_spec(yyjson_val* root) {
             }
             if (auto nk = btk::core::json_str(sv, "needs_free_ball_kind")) sw.needs_free_ball_kind = std::string(*nk);
             if (auto fbr = btk::core::json_str(sv, "free_ball_room")) sw.free_ball_room = std::string(*fbr);
+            if (auto v = btk::core::json_str(sv, "requires_latch")) sw.requires_latch = std::string(*v);
+            if (auto v = btk::core::json_str(sv, "requires_pit")) sw.requires_pit = std::string(*v);
             auto existing = std::find_if(b.switches.begin(), b.switches.end(), [&](const SwitchSpec& prev) {
                 return !sw.latch_id.empty() && prev.latch_id == sw.latch_id;
             });
@@ -1019,6 +1024,7 @@ BoardSpec parse_board_spec(yyjson_val* root) {
                 }
                 if (auto rl = btk::core::json_str(pv, "requires_latch")) pr.requires_latch = std::string(*rl);
                 if (auto rp = btk::core::json_str(pv, "requires_pit")) pr.requires_pit = std::string(*rp);
+                pr.clear_rooms = read_str_vec(yyjson_obj_get(pv, "clear_rooms"));
                 pr.player_follows = btk::core::json_bool(pv, "player_follows").value_or(true);
                 dst.push_back(std::move(pr));
             }

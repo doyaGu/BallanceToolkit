@@ -18,6 +18,7 @@
 #include "btk/plan/compiler.hpp"
 #include "btk/rooms/catalog.hpp"
 #include "btk/rooms/compile.hpp"
+#include "btk/rooms/solve.hpp"
 #include "btk/route/layout.hpp"
 #include "btk/route/progression.hpp"
 #include "btk/route/schema.hpp"
@@ -325,6 +326,18 @@ int cmd_pack(const std::vector<std::string>& raw) {
         std::cout << ")\n";
     }
     return 0;
+}
+
+int cmd_puzzle(const std::vector<std::string>& raw) {
+    auto args = parse_args(raw, {"--json"});
+    const auto input = core::JsonDoc::parse_file(args.require_positional(0, "board.json"));
+    auto result = rooms::solve_board(rooms::parse_board_spec(input.root()), args.get_int("--limit", 300000));
+    if (args.has_flag("--json")) std::cout << result.to_json() << "\n";
+    else {
+        std::cout << result.status << " (" << result.states << " states)\n";
+        for (const auto& action : result.actions) std::cout << action << "\n";
+    }
+    return result.status == "solved" ? 0 : result.status == "unreachable" ? 1 : 3;
 }
 
 int cmd_progression(const std::vector<std::string>& raw) {
