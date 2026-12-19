@@ -61,6 +61,10 @@ TEST_CASE("Room ports share skew rims, split widths and check grade separation",
     CHECK(report.joints == 2);
     CHECK(report.receivers == 4);
     CHECK(w.build(layout).reused_meshes == 6);
+    btk::route::BuildRouteOptions opts;
+    opts.incremental = true;
+    opts.scene_reuse_from = w.out;
+    CHECK(btk::route::build_route_file(w.file, w.root / "draft", opts).reused_meshes == 6);
     auto pos = layout.find("-8");
     layout.replace(pos, 2, "-1");
     layout.replace(layout.find("-8"), 2, "-1");
@@ -201,4 +205,18 @@ TEST_CASE("Guard tube ends share the same plane on a descending corner", "[room-
             }
             CHECK(seam.size() == 18);
         }
+}
+
+TEST_CASE("Local trials skip only cases explicitly scoped away from edited rooms", "[room-component]") {
+    using namespace btk::verify;
+    auto plan =
+        btk::core::JsonDoc::parse(R"({"dependencies":{"move":["A"],"cross":["A","B"],"always":["*"]}})");
+    TrialScope changed{"", std::set<std::string>{"B"}};
+    CHECK_FALSE(trial_selected(plan.root(), "move", changed));
+    for (auto id : {"cross", "always", "unknown"})
+        CHECK(trial_selected(plan.root(), id, changed));
+    changed.changed->insert("*");
+    CHECK(trial_selected(plan.root(), "move", changed));
+    changed.only = "move";
+    CHECK_FALSE(trial_selected(plan.root(), "cross", changed));
 }

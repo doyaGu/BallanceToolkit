@@ -602,7 +602,8 @@ int cmd_verify_rooms(const std::vector<std::string>& raw) {
     if (!game) throw std::runtime_error("verify rooms requires --game or $BALLANCE");
     const auto report = btk::verify::run_room_trials(
         args.require_positional(0, "project_dir"), args.require_positional(1, "suite.json"),
-        args.require_value("--out"), resolve_nmo(args), *game);
+        args.require_value("--out"), resolve_nmo(args), *game,
+        {args.get("--case").value_or(""),std::nullopt});
     if (args.has_flag("--json")) std::cout << report.json << "\n";
     else std::cout << report.status << "  " << report.path.string() << "\n";
     return report.status == "passed" ? 0 : report.status == "failed" ? 1 : 3;

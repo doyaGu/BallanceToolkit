@@ -392,6 +392,8 @@ struct BuildRouteOptions {
     bool incremental = false;
     // A workspace draft may live apart from its immutable input assets.
     std::optional<std::filesystem::path> scene_asset_root;
+    // Alternate, immutable generation for draft-to-draft mesh reuse.
+    std::optional<std::filesystem::path> scene_reuse_from;
     bool fail_on_proximity_hazard = false;
     // Scene packs are validated inside the build transaction before either output is replaced.
     std::optional<std::filesystem::path> scene_package;

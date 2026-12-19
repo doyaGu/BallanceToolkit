@@ -188,6 +188,8 @@ std::vector<CommandSpec> build_command_tree() {
         {
             val("--port", "PORT", "HTTP server port"),
             flag("--open", "Open editor in your browser"),
+            val("--suite", "JSON", "Room trials with optional case-to-room dependencies"),
+            val("--issues", "JSON", "Jump to findings in a previous rooms.json"),
             val("--elements", "DIR", "Extracted retail element meshes directory"),
             opt_nmo(), opt_game(),
         },
@@ -604,9 +606,9 @@ std::vector<CommandSpec> build_command_tree() {
                 "rooms", CommandGroup::CheckVerify,
                 "Probe reusable mechanisms with timed IVP placements and export surface layers",
                 "btk verify rooms <project_dir> <suite.json> -o <out_dir> [options]",
-                {opt_out("Output report directory", "DIR"),opt_nmo(),opt_game(),opt_json()},
+                {opt_out("Output report directory", "DIR"),val("--case","ID","Reproduce one named trial"),opt_nmo(),opt_game(),opt_json()},
                 {"btk verify rooms build/project trials.json -o out/trials",
-                 R"(Case fields: id, relay, ball, frames, steps [{frame, at, offset, velocity}], expect, forbid. Frames relative to the first probe placement. Use a port name, object name or world XYZ for at.)"},
+                 R"(Case fields: id, relay, ball, frames, steps [{frame, at, offset, velocity}], expect, forbid. Frames relative to the first probe placement. Use a port name, object name or world XYZ for at. Optional suite dependencies map case IDs to arrays of room IDs. Unspecified cases always run.)"},
                 {}, cmd_verify_rooms,
             },
             CommandSpec{

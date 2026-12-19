@@ -81,6 +81,10 @@ SceneTransaction::SceneTransaction(const BuildRouteOptions& options, BuildRouteR
             throw std::invalid_argument("in-project package must be a top-level NMO file");
     }
     prior = verify_previous();
+    if (opts.scene_reuse_from) {
+        seed = core::JsonDoc::parse_file(*opts.scene_reuse_from / core::kBuildRecordFile);
+        if (!intact(seed.root())) throw std::invalid_argument("invalid editor reuse record");
+    }
     stage = scratch(out.parent_path());
 }
 
@@ -121,12 +125,13 @@ SceneTransaction::~SceneTransaction() {
     if (!pack_dir.empty()) fs::remove_all(pack_dir, ec);
 }
 bool SceneTransaction::reuse(const std::string& name, const std::string& key) {
-    auto root = prior.root();
+    auto root = opts.scene_reuse_from ? seed.root() : prior.root();
     auto keys = yyjson_obj_get(yyjson_obj_get(root, "scene"), "mesh_keys");
     auto expected = core::json_str(yyjson_obj_get(root, "files"), name.c_str());
+    const auto& base = opts.scene_reuse_from ? *opts.scene_reuse_from : out;
     if (opts.incremental && expected && core::json_str(root, "toolkit_version") == core::kToolkitVersion &&
-        core::json_str(keys, name.c_str()) == key && fs::is_regular_file(out / name)) {
-        fs::copy_file(out / name, stage / name);
+        core::json_str(keys, name.c_str()) == key && fs::is_regular_file(base / name)) {
+        fs::copy_file(base / name, stage / name);
         if (core::sha256_file(stage / name) != expected)
             throw std::runtime_error("mesh changed during reuse: " + name);
         ++result.reused_meshes;

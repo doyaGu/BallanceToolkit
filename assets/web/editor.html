@@ -30,6 +30,10 @@
 </div>
 <textarea id="code" spellcheck="false" aria-label="Route JSON"></textarea>
 <div class="row line"><button id="reset">Reset</button><button id="preview">Preview</button><button id="apply" class="primary grow">Apply</button></div>
+<div id="trials" hidden>
+<h2>Room trials</h2><div class="row"><button id="affected">Run affected</button><button id="allCases">Run all</button></div>
+<div id="scopeNote" class="hint"></div><div id="issues"></div>
+</div>
 <div id="warnings" class="hint warning"></div>
 <h2>Local play</h2>
 <div class="row"><select id="ball"><option>Wood</option><option>Stone</option><option>Paper</option></select><button id="start">Sector</button><button id="spawn">At pin</button></div>
@@ -197,6 +201,32 @@ function select(s,i,all=false){
  if(!mode)$('info').textContent='Sector '+(sector+1);
  pins();
 }
+function findings(list){
+ $('issues').replaceChildren();
+ for(const issue of list||[]){
+   const row=document.createElement('p'),b=document.createElement('button');
+   b.textContent=issue.object||'Scene';b.title=issue.field||'';
+   const item=state.instances.find(x=>issue.id?x.id===issue.id:x.name===issue.object);
+   b.disabled=!item;
+   b.onclick=task(async()=>{if(mode)await scene();$('filter').value='';inspectObject(item.name,true)});
+   row.append(b,document.createTextNode(' '+issue.reason+' '));
+   if(issue.case&&state.suite){
+     const run=document.createElement('button');
+     run.textContent='Replay '+issue.case+' · '+issue.frames+' frames';
+     run.onclick=task(()=>trials({case:issue.case}));row.append(run);
+   }
+   $('issues').append(row);
+ }
+}
+async function trials(params){
+ if(mode)throw Error('Apply the draft and switch to Current first');
+ notify('Checking the current scene…');
+ const result=await api('trials',params);
+ if(!params.case)findings(result.issues);
+ $('scopeNote').textContent=result.status+' · '+result.cases.length+' run · '+result.skipped_cases.length+' skipped';
+ notify($('scopeNote').textContent,result.status==='failed');
+}
+on('affected',()=>trials({}));on('allCases',()=>trials({all:true}));
 function refresh(value){
  state=value;
  if(state.instances){
@@ -206,11 +236,15 @@ function refresh(value){
    $('scope').hidden=false;$('save').textContent='Save scene';
    document.querySelector('h1 span').textContent='/ Scene editor';
    $('spawn').disabled=true;
+   $('trials').hidden=!state.suite&&!state.issues?.length;
+   $('affected').hidden=$('allCases').hidden=!state.suite;
+   $('scopeNote').textContent=state.changed.includes('*')?'Full validation pending':'Changed · '+(state.changed.join(', ')||'none');
+   findings(state.issues);
  }
  $('name').textContent=state.source.split('/').pop();$('name').title=state.source;
  $('saved').textContent=state.saved?'Saved':'Draft';
  $('undo').disabled=!state.undo_count;$('redo').disabled=!state.redo_count;$('before').disabled=!state.before_available;
- $('stats').textContent=state.sectors+' sectors · '+state.triangles.toLocaleString()+' triangles';
+ $('stats').textContent=state.sectors+' sectors · '+state.triangles.toLocaleString()+' triangles'+(state.instances?' · '+state.compile_ms.toFixed(0)+' ms compile · '+state.reused+' reused':'');
  $('warnings').textContent=state.warnings.join(' · ');
  select(sector,index,whole);
 }

@@ -511,8 +511,9 @@ struct Trial {
                 if (core::json_int(row, "intervals") != end - first ||
                     core::json_bool(row, "near_threshold").value_or(false))
                     report.review = true;
+                if (core::json_str(row, "status") == "failed")
+                    fail("ball penetration in " + std::string(core::json_str(row, "name").value()));
             }
-            if (result.failures) fail("ball penetration in " + path.filename().string());
         };
         std::set<std::string> displaced;
         for (int f = origin; f < count; ++f) {
@@ -557,8 +558,18 @@ struct Trial {
 };
 } // namespace
 
+bool trial_selected(V suite, std::string_view id, const TrialScope& scope) {
+    if (!scope.only.empty()) return id == scope.only;
+    if (!scope.changed || scope.changed->contains("*")) return true;
+    auto deps = yyjson_obj_get(yyjson_obj_get(suite, "dependencies"), std::string(id).c_str());
+    if (!yyjson_arr_size(deps)) return true;
+    for (auto& dependency : labels(deps))
+        if (dependency == "*" || scope.changed->contains(dependency)) return true;
+    return false;
+}
+
 PhysicsReport run_room_trials(const fs::path& project, const fs::path& suite, const fs::path& out,
-                              const core::Nmo& nmo, const fs::path& game) {
+                              const core::Nmo& nmo, const fs::path& game, const TrialScope& scope) {
     auto evidence = core::inspect_project(project);
     need(evidence.status == "passed", "rebuild project before probing");
     auto setup = core::JsonDoc::parse_file(project / "scene_checks.json");
@@ -615,6 +626,26 @@ PhysicsReport run_room_trials(const fs::path& project, const fs::path& suite, co
         yyjson_mut_obj_add_val(report.d, report.root, "extension_effects",
                                yyjson_val_mut_copy(report.d, yyjson_obj_get(checks, "extension_effects")));
     }
+    // A selection never suppresses global surface or swept-volume checks.
+    auto inventory = core::JsonDoc::parse_file(project / core::kBuildRecordFile);
+    std::map<std::string, V> origin;
+    yyjson_arr_foreach(yyjson_obj_get(yyjson_obj_get(inventory.root(), "scene"), "instances"), i, n, v)
+        origin[std::string(core::json_str(v, "name").value_or(""))] = v;
+    struct Issue {
+        std::string object, reason, trial;
+        int frames;
+    };
+    std::map<std::pair<std::string, std::string>, Issue> shortest;
+    auto link = [&](std::string object, std::string why, std::string trial = "", int frames = 0) {
+        auto k = std::pair{object, why};
+        if (!shortest.contains(k) || shortest.at(k).frames > frames)
+            shortest[k] = {object, why, trial, frames};
+    };
+    for (auto& f : surfaces.findings) {
+        auto name = f.object;
+        if (!origin.contains(name)) name = name.substr(0, name.find('/'));
+        link(name, f.kind + " " + f.detail);
+    }
     auto conflicts = yyjson_mut_obj_add_arr(report.d, report.root, "sweep_conflicts");
     for (const auto& [id, p] : relays) {
         for (auto& name : {p.deck, p.gate}) {
@@ -631,21 +662,63 @@ PhysicsReport run_room_trials(const fs::path& project, const fs::path& suite, co
                 if (sweep_intersects(moving, relative, o)) {
                     report.failed = true;
                     report.append(conflicts, name + " / " + o.name);
+                    link(name, "sweep intersects " + o.name);
                 }
             }
         }
     }
     auto records = yyjson_mut_obj_add_arr(report.d, report.root, "cases");
+    auto skipped = yyjson_mut_obj_add_arr(report.d, report.root, "skipped_cases");
     std::set<std::string> ids;
     yyjson_arr_foreach(cases, i, n, v) {
         auto key = label(v, "relay"), id = label(v, "id");
         need(ids.insert(id).second && relays.contains(key), "duplicate case or unknown relay " + key);
+        if (!trial_selected(tests.root(), id, scope)) {
+            report.append(skipped, id);
+            continue;
+        }
         auto r = yyjson_mut_arr_add_obj(report.d, records);
         report.str(r, "id", id);
         Trial{report, relays.at(key),     relays,   scene, objects,
               nmo,    fs::absolute(game), run / id, level, yyjson_obj_get(checks, "ports")}
             .run(v, r);
+        auto& relay = relays.at(key);
+        size_t j, m;
+        M error;
+        yyjson_mut_arr_foreach(yyjson_mut_obj_get(r, "errors"), j, m, error) {
+            std::string why = yyjson_mut_get_str(error);
+            auto object = why.find("weight") != why.npos || why.find("Weight") != why.npos ? relay.weight
+                                                                                           : relay.deck;
+            if (why.starts_with("ball penetration in ")) object = why.substr(20);
+            link(object, why, id, number(v, "frames", 10000));
+        }
+        if (yyjson_mut_arr_size(yyjson_mut_obj_get(r, "errors"))) {
+            core::JsonMutDoc mini;
+            auto o = yyjson_mut_obj(mini.get());
+            yyjson_mut_doc_set_root(mini.get(), o);
+            yyjson_mut_arr_append(yyjson_mut_obj_add_arr(mini.get(), o, "cases"),
+                                  yyjson_val_mut_copy(mini.get(), v));
+            core::write_text_atomic(run / id / "reproduce.json", mini.dump(YYJSON_WRITE_PRETTY));
+        }
     }
+    need(scope.only.empty() || ids.contains(scope.only), "unknown case " + scope.only);
+    auto issues = yyjson_mut_obj_add_arr(report.d, report.root, "issues");
+    for (auto& [_, issue] : shortest) {
+        auto o = yyjson_mut_arr_add_obj(report.d, issues);
+        report.str(o, "object", issue.object);
+        report.str(o, "reason", issue.reason);
+        if (origin.contains(issue.object)) {
+            auto src = origin.at(issue.object);
+            for (auto key : {"id", "field"})
+                report.str(o, key, std::string(core::json_str(src, key).value_or("")));
+        }
+        if (!issue.trial.empty()) {
+            report.str(o, "case", issue.trial);
+            report.str(o, "reproduce", issue.trial + "/reproduce.json");
+            yyjson_mut_obj_add_int(report.d, o, "frames", issue.frames);
+        }
+    }
+    yyjson_mut_obj_add_bool(report.d, report.root, "partial", yyjson_mut_arr_size(skipped) > 0);
     std::string status = report.failed ? "failed" : report.review ? "review" : "passed";
     report.str(report.root, "status", status);
     auto json = report.doc.dump(YYJSON_WRITE_PRETTY);

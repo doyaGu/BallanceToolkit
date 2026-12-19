@@ -7,7 +7,7 @@ class SceneTransaction {
     const BuildRouteOptions& opts;
     BuildRouteResult& result;
     std::filesystem::path out, source, stage, pack_dir, package;
-    core::JsonDoc prior;
+    core::JsonDoc prior, seed;
     bool inside = false;
     core::JsonDoc verify_previous() const;
 

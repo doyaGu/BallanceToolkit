@@ -7,7 +7,10 @@
 #include "btk/route/layout.hpp"
 #include "btk/runtime/harness.hpp"
 #include "btk/view/web3d.hpp"
+#include "btk/verify/room_trials.hpp"
 #include "cli_common.hpp"
+#include <chrono>
+#include <set>
 #include <httplib.h>
 #include <iostream>
 #include <mutex>
@@ -43,6 +46,27 @@ void add_json(yyjson_mut_doc *d, yyjson_mut_val *obj, const char *key, const std
     auto doc = JsonDoc::parse(text);
     yyjson_mut_obj_add_val(d, obj, key, yyjson_val_mut_copy(d, doc.root()));
 }
+using Signatures = std::map<std::string,std::string>;
+// A room hash covers its instance and shared template. Inputs outside the
+// room model invalidate all trials, including dependency file changes.
+Signatures signatures(yyjson_val* src,yyjson_val* inventory) {
+    Signatures out;
+    size_t i,n;
+    yyjson_val *k,*v;
+    yyjson_obj_foreach(src,i,n,k,v) {
+        std::string key=yyjson_get_str(k);
+        if(key!="rooms"&&key!="room_types")out["*"]+=key+canonical_json_sha256(v);
+    }
+    yyjson_arr_foreach(yyjson_obj_get(inventory,"dependencies"),i,n,v) {
+        if(json_str(v,"kind")!="scene")out["*"]+=canonical_json_sha256(v);
+    }
+    yyjson_arr_foreach(yyjson_obj_get(src,"rooms"),i,n,v) {
+        auto id=std::string(json_str(v,"id").value());
+        auto type=std::string(json_str(v,"type").value());
+        out[id]=canonical_json_sha256(v)+canonical_json_sha256(yyjson_obj_get(yyjson_obj_get(src,"room_types"),type.c_str()));
+    }
+    return out;
+}
 struct Generation {
     std::string text;
     fs::path folder;
@@ -51,6 +75,9 @@ struct Generation {
     std::map<std::string, btk::route::NamedLocation> poses;
     size_t sectors = 0;
     std::string instances, checks;
+    Signatures dependencies;
+    double compile_ms = 0;
+    size_t reused = 0;
 };
 struct Session {
     fs::path source, workspace, cache;
@@ -63,6 +90,9 @@ struct Session {
     std::map<int, std::shared_ptr<Sim>> saves;
     int next_node = 1;
     bool is_scene = false;
+    std::optional<std::string> suite, issues;
+    Signatures verified;
+    std::string suite_hash;
     Session(const ParsedArgs &args)
         : source(fs::canonical(args.require_positional(0, "route"))),
           workspace(fs::absolute(args.require_positional(1, "workspace"))), game(resolve_game(args)),
@@ -91,6 +121,11 @@ struct Session {
                 throw std::invalid_argument("workspace belongs to a different source or source changed");
             text = dump(yyjson_obj_get(saved.root(), "route"));
         }
+        suite=args.get("--suite");
+        if(auto file=args.get("--issues")){
+            auto report=JsonDoc::parse_file(*file);
+            issues=dump(yyjson_obj_get(report.root(),"issues"));
+        }
         current = build(text);
         revision = identifier();
     }
@@ -106,6 +141,7 @@ struct Session {
         next_node = 1;
     }
     Generation build(const std::string &text) {
+        const auto start=std::chrono::steady_clock::now();
         Generation g;
         auto route = JsonDoc::parse(text);
         if ((json_str(route.root(), "format") == "btk.scene.v1") != is_scene)
@@ -119,10 +155,15 @@ struct Session {
         btk::route::BuildRouteResult res;
         if (is_scene) {
             opts.scene_asset_root = source.parent_path();
+            if (!current.folder.empty()) {
+                opts.scene_reuse_from=current.folder;
+                opts.incremental=true;
+            }
             auto draft = fs::path(g.folder.string() + ".json");
             write_text_atomic(draft, text);
             res = btk::route::build_route_file(draft, g.folder, opts);
             auto record = JsonDoc::parse_file(g.folder / "build_info.json");
+            g.dependencies=signatures(route.root(),yyjson_obj_get(record.root(),"scene"));
             g.instances = dump(yyjson_obj_get(yyjson_obj_get(record.root(),"scene"),"instances"));
             g.checks = read_text_file(g.folder / "scene_checks.json");
         } else {
@@ -130,6 +171,8 @@ struct Session {
             g.poses = std::move(layout.entry_poses);
             res = btk::route::build_route_doc(route.root(), g.folder, opts);
         }
+        g.compile_ms=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-start).count();
+        g.reused=res.reused_meshes;
         g.sectors = res.sector_count;
         g.warnings = std::move(res.warnings);
         auto scene = btk::extract::load_scene(g.folder, nmo, true);
@@ -199,6 +242,42 @@ struct Session {
         }
         g = {};
     }
+    std::set<std::string> changes(const Generation& g) const {
+        std::set<std::string> changed;
+        for (auto& [name,digest]:g.dependencies)
+            if (!verified.contains(name)||verified.at(name)!=digest) changed.insert(name);
+        for (auto& [name,digest]:verified)
+            if (!g.dependencies.contains(name)) changed.insert("*");
+        return changed;
+    }
+    std::string trials(yyjson_val* request) {
+        if(!game||!is_scene||!suite)throw std::invalid_argument("scene trials require --suite and --game");
+        verify::TrialScope selection;
+        selection.only=std::string(json_str(request,"case").value_or(""));
+        auto hash=sha256_file(*suite);
+        if (selection.only.empty() && !verified.empty() && suite_hash==hash && !yyjson_is_true(yyjson_obj_get(request,"all")))
+            selection.changed=changes(current);
+        if (selection.changed) {
+            auto plan=JsonDoc::parse_file(*suite);
+            size_t i,n,j,m;
+            yyjson_val *key,*names,*name;
+            yyjson_obj_foreach(yyjson_obj_get(plan.root(),"dependencies"),i,n,key,names)
+                yyjson_arr_foreach(names,j,m,name)
+                    if(!yyjson_is_str(name)||!current.dependencies.contains(yyjson_get_str(name)))
+                        selection.changed->insert("*");
+        }
+        auto result=verify::run_room_trials(current.folder,*suite,workspace/"trial-reports",nmo,*game,selection);
+        auto report=JsonDoc::parse(result.json);
+        if(selection.only.empty()){
+            issues=dump(yyjson_obj_get(report.root(),"issues"));
+            // A failing partial rerun must not erase unresolved earlier failures.
+            if(result.status=="passed"){
+                verified=current.dependencies;
+                suite_hash=hash;
+            }
+        }
+        return result.json;
+    }
     std::string state(const Generation &g) {
         JsonMutDoc doc;
         auto d = doc.get();
@@ -216,6 +295,12 @@ struct Session {
         yyjson_mut_obj_add_uint(d, o, "triangles", g.scene.triangle_count);
         add_json(d, o, "route", g.text);
         if (is_scene) {
+            yyjson_mut_obj_add_bool(d,o,"suite",suite.has_value());
+            if(issues)add_json(d,o,"issues",*issues);
+            yyjson_mut_obj_add_real(d,o,"compile_ms",g.compile_ms);
+            yyjson_mut_obj_add_uint(d,o,"reused",g.reused);
+            auto changed=yyjson_mut_obj_add_arr(d,o,"changed");
+            for(auto& id:changes(g))yyjson_mut_arr_add_strcpy(d,changed,id.c_str());
             add_json(d,o,"instances",g.instances);
             add_json(d,o,"checks",g.checks);
             if (fs::is_regular_file(g.folder/"scripts.json"))
@@ -386,8 +471,13 @@ int cmd_editor(const std::vector<std::string> &raw) {
                     }
                     return res.set_content(it->second, "image/png");
                 }
-                if (path == "/level.nmo")
-                    return res.set_content(read_text_file(s.packed()), "application/octet-stream");
+                if (path == "/level.nmo") {
+                    auto start=std::chrono::steady_clock::now();
+                    auto file=s.packed();
+                    auto elapsed=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-start);
+                    res.set_header("Server-Timing","pack;dur="+std::to_string(elapsed.count()));
+                    return res.set_content(read_text_file(file), "application/octet-stream");
+                }
             } else {
                 auto request = JsonDoc::parse(req.body);
                 auto root = request.root();
@@ -395,6 +485,7 @@ int cmd_editor(const std::vector<std::string> &raw) {
                     res.status = 409;
                     return json(R"({"error":"Revision changed. Reload before editing."})");
                 }
+                if (path == "/trials") return json(s.trials(root));
                 if (path == "/local-play")
                     return json(s.local_play(root));
                 if (path == "/preview" || path == "/apply" || path == "/save" || path == "/edit") {
