@@ -116,6 +116,24 @@ fs::path stage_native(const fs::path &root, const fs::path &runtime, const fs::p
     for (auto tree : {"BuildingBlocks", "Managers", "Plugins", "RenderEngines", "ModLoader/Fonts", "Bin/data"})
         stage_tree(runtime, root, tree);
     stage_tree(runtime, root, "Bin", {".so", ".dylib", ".dll"});
+#ifndef _WIN32
+    // Keep version aliases local to the staged tree and preserve library identity.
+    for (const auto *tree : {"Bin", "RenderEngines"}) {
+        const auto source = fs::canonical(runtime / tree);
+        for (const auto &file : fs::directory_iterator(source)) {
+            if (!file.is_symlink()) continue;
+            const auto name = file.path().filename();
+            if (name.extension() != ".dylib" && name.extension() != ".so" &&
+                name.string().find(".so.") == std::string::npos) continue;
+            std::error_code ec;
+            auto target = fs::canonical(file.path(), ec);
+            if (ec || target.parent_path() != source) continue;
+            const auto local = root / tree / target.filename();
+            if (fs::is_regular_file(local))
+                fs::create_symlink(target.filename(), root / tree / name);
+        }
+    }
+#endif
     int managers = 0;
     for (const auto &file : fs::directory_iterator(root / "Managers")) {
         auto ext = lower(file.path().extension().string());
@@ -331,6 +349,11 @@ int cmd_client(const std::vector<std::string> &raw) {
         field(d, obj, "base_sha256", sha256_file(dir / "base.cmo"));
         field(d, obj, "nmo_validation", "passed");
         if (native) {
+            for (const auto &manager : fs::directory_iterator(dir / "Managers")) {
+                if (manager.path().filename().string().find("BMLPlus.") != std::string::npos &&
+                    manager.is_regular_file())
+                    field(d, obj, "loader_sha256", sha256_file(manager.path()));
+            }
             field(d, obj, "probe_sha256", sha256_file(dir / "ModLoader/Mods/ToolkitProbe.mod.as"));
             yyjson_mut_obj_add_int(d.get(), obj, "level_number", 2);
         }
