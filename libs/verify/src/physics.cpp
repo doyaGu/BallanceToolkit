@@ -144,6 +144,22 @@ Playback read_playback(std::istream& log) {
     return trace;
 }
 
+GuardHit observe_guard(const Playback& trace, const std::string& before, const std::string& target,
+                       int occurrence) {
+    if (occurrence < 1 || before == target) throw std::invalid_argument("invalid shortcut guard");
+    GuardHit hit;
+    for (const auto& e : trace.signals) {
+        if (e.recipient == "All_Sound") continue;
+        if (e.name == "Ball Off") hit.prerequisite = -1;
+        if (e.name == before) hit.prerequisite = e.frame;
+        if (e.name == target && --occurrence == 0) {
+            hit.target = e.frame;
+            break;
+        }
+    }
+    return hit;
+}
+
 namespace {
 using Val = yyjson_val;
 void fields(Val* obj, std::initializer_list<std::string_view> keys) {
@@ -358,6 +374,68 @@ Playback replay(const fs::path& folder, const fs::path& level, const core::Nmo& 
     std::ifstream log(*opts.output_log);
     return read_playback(log);
 }
+
+struct Splice {
+    int from, to;
+    std::string steer;
+};
+std::vector<Splice> splice_routes(Val* rule, Val* points) {
+    if (!rule) return {};
+    fields(rule, {"before", "target", "occurrence", "splices", "max_gain"});
+    auto pairs = items(rule, "splices");
+    if (!points || pairs.empty() || pairs.size() > 128)
+        throw std::invalid_argument("shortcut trials need points and 1..128 splices");
+    std::vector<Splice> result;
+    std::set<std::pair<int, int>> seen;
+    for (auto pair : pairs) {
+        auto a = yyjson_arr_get(pair, 0), b = yyjson_arr_get(pair, 1);
+        if (yyjson_arr_size(pair) != 2 || !yyjson_is_uint(a) || !yyjson_is_uint(b) ||
+            yyjson_get_uint(b) >= yyjson_arr_size(points) || yyjson_get_uint(a) >= yyjson_get_uint(b) - 1 ||
+            yyjson_get_uint(b) < 2)
+            throw std::invalid_argument("expected two valid nonadjacent waypoint indices");
+        int from = static_cast<int>(yyjson_get_uint(a)), to = static_cast<int>(yyjson_get_uint(b));
+        if (!seen.emplace(from, to).second) throw std::invalid_argument("duplicate splice");
+        core::JsonMutDoc doc;
+        auto arr = yyjson_mut_arr(doc.get());
+        yyjson_mut_doc_set_root(doc.get(), arr);
+        size_t i, n;
+        Val* p;
+        yyjson_arr_foreach(points, i, n, p) if (i <= size_t(from) || i >= size_t(to))
+            yyjson_mut_arr_append(arr, yyjson_val_mut_copy(doc.get(), p));
+        auto modified = core::JsonDoc::parse(doc.dump());
+        result.push_back({from, to, steering(modified.root())});
+    }
+    return result;
+}
+void shortcut(Checks& checks, Val* rule, const Playback& trace, int frames, const GuardHit* baseline,
+              const fs::path& folder) {
+    auto before = required(rule, "before"), target = required(rule, "target");
+    int occurrence = yyjson_obj_get(rule, "occurrence") ? number(rule, "occurrence", 1, frames) : 1;
+    int max_gain = yyjson_obj_get(rule, "max_gain") ? number(rule, "max_gain", 0, frames) : frames;
+    auto hit = observe_guard(trace, before, target, occurrence);
+    auto o = checks.add("shortcut", rule);
+    yyjson_mut_obj_add_int(checks.doc, o, "prerequisite_frame", hit.prerequisite);
+    yyjson_mut_obj_add_int(checks.doc, o, "target_frame", hit.target);
+    if (trace.frames != frames || hit.target < 0)
+        return checks.finish(o, "inconclusive", "target not observed in complete replay");
+    if (hit.prerequisite < 0) return checks.finish(o, "failed", "target reached without prerequisite");
+    if (!baseline) return checks.finish(o, "passed", "baseline reached in order");
+    if (baseline->target < 0 || baseline->prerequisite < 0)
+        return checks.finish(o, "inconclusive", "invalid baseline");
+    int gain = baseline->target - hit.target;
+    yyjson_mut_obj_add_int(checks.doc, o, "frames_saved", gain);
+    if (gain > max_gain) return checks.finish(o, "failed", "arrival earlier than permitted");
+    auto original = read_trace_csv(folder.parent_path() / "steer.csv");
+    auto trial = read_trace_csv(folder / "steer.csv");
+    for (size_t i = 0; i < std::min(original.size(), trial.size()); ++i) {
+        if (original[i].frame != trial[i].frame || trial[i].frame >= hit.target) break;
+        if (original[i].keymask != trial[i].keymask) {
+            yyjson_mut_obj_add_int(checks.doc, o, "first_changed_input", trial[i].frame);
+            return checks.finish(o, "passed", "guard held for this splice");
+        }
+    }
+    checks.finish(o, "inconclusive", "no distinct input before target");
+}
 } // namespace
 
 PhysicsReport run_physics(const fs::path& level, const fs::path& suite, const fs::path& out,
@@ -377,14 +455,16 @@ PhysicsReport run_physics(const fs::path& level, const fs::path& suite, const fs
     std::string status = "passed";
     std::set<std::string> ids;
     for (auto c : cases) {
-        fields(c, {"id", "frames", "keys", "points", "points_file", "timing", "clearance", "passage"});
+        fields(c, {"id", "frames", "keys", "points", "points_file", "timing", "clearance", "passage",
+                   "shortcuts"});
         auto id = required(c, "id");
         if (!ids.insert(id).second) throw std::runtime_error("duplicate case: " + id);
         int frames = number(c, "frames", 1, 1000000);
         auto times = items(c, "timing");
         auto gaps = items(c, "clearance");
         auto gate = yyjson_obj_get(c, "passage");
-        if (times.empty() && gaps.empty() && !gate) throw std::runtime_error("case needs checks");
+        auto guard = yyjson_obj_get(c, "shortcuts");
+        if (times.empty() && gaps.empty() && !gate && !guard) throw std::runtime_error("case needs checks");
         auto points = yyjson_obj_get(c, "points");
         if (int(points != nullptr) + int(yyjson_obj_get(c, "keys") != nullptr) +
                 int(yyjson_obj_get(c, "points_file") != nullptr) !=
@@ -407,23 +487,45 @@ PhysicsReport run_physics(const fs::path& level, const fs::path& suite, const fs
                 throw std::runtime_error("expected directional keys");
         }
         if (gate && !points) throw std::runtime_error("passage requires steering points");
+        auto splices = splice_routes(guard, points);
         for (const auto& ball : materials(gate)) {
             auto folder = fs::absolute(out) / ("run-" + std::to_string(yyjson_mut_arr_size(runs) + 1));
-            auto trace = replay(folder, level, nmo, game, frames, ball, keys, steer);
-            auto run = yyjson_mut_arr_add_obj(doc, runs);
-            put(doc, run, "id", id);
-            put(doc, run, "ball", ball);
-            put(doc, run, "directory", folder.filename().string());
-            put(doc, run, keys.empty() ? "steer" : "keys", keys.empty() ? steer : keys);
-            yyjson_mut_obj_add_int(doc, run, "frames", trace.frames);
-            Checks checks{doc, yyjson_mut_obj_add_arr(doc, run, "checks")};
-            for (auto r : times)
-                timing(checks, r, trace, frames);
-            for (auto r : gaps)
-                clearance(checks, r, folder, frames);
-            if (gate) passage(checks, gate, ball, folder, frames);
-            put(doc, run, "status", checks.status);
-            if (status == "passed" || checks.status == "failed") status = checks.status;
+            GuardHit baseline;
+            auto trial = [&](const fs::path& path, const std::string& input, const Splice* splice) {
+                auto trace = replay(path, level, nmo, game, frames, ball, keys, input);
+                auto run = yyjson_mut_arr_add_obj(doc, runs);
+                put(doc, run, "id", id);
+                put(doc, run, "ball", ball);
+                put(doc, run, "directory", path.lexically_relative(fs::absolute(out)).generic_string());
+                if (splice) {
+                    yyjson_mut_obj_add_int(doc, run, "splice_from", splice->from);
+                    yyjson_mut_obj_add_int(doc, run, "splice_to", splice->to);
+                }
+                put(doc, run, keys.empty() ? "steer" : "keys", keys.empty() ? input : keys);
+                yyjson_mut_obj_add_int(doc, run, "frames", trace.frames);
+                Checks checks{doc, yyjson_mut_obj_add_arr(doc, run, "checks")};
+                if (guard) {
+                    shortcut(checks, guard, trace, frames, splice ? &baseline : nullptr, path);
+                    if (!splice && trace.frames == frames)
+                        baseline = observe_guard(
+                            trace, required(guard, "before"), required(guard, "target"),
+                            yyjson_obj_get(guard, "occurrence") ? number(guard, "occurrence", 1, frames)
+                                                                : 1);
+                }
+                if (!splice) {
+                    for (auto r : times)
+                        timing(checks, r, trace, frames);
+                    for (auto r : gaps)
+                        clearance(checks, r, folder, frames);
+                    if (gate) passage(checks, gate, ball, folder, frames);
+                }
+                put(doc, run, "status", checks.status);
+                if (status == "passed" || checks.status == "failed") status = checks.status;
+            };
+            trial(folder, steer, nullptr);
+            for (auto& splice : splices)
+                trial(folder / ("skip-" + std::to_string(splice.from) + "-" + std::to_string(splice.to)),
+                      splice.steer, &splice);
         }
     }
     put(doc, root, "status", status);

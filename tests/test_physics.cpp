@@ -50,3 +50,21 @@ TEST_CASE("Passages require continuous named ball and positive evidence of obstr
     rows.back().frame = 5;
     CHECK(check() == "inconclusive");
 }
+
+TEST_CASE("Shortcut witnesses stop at the requested gameplay event", "[physics]") {
+    using namespace btk::verify;
+    Playback trace{600,
+                   {{300, "CP", "All_Sound"},
+                    {300, "CP", "All_Gameplay"},
+                    {320, "gate", "Map"},
+                    {340, "CP", "All_Gameplay"},
+                    {380, "Ball Off", "All_Gameplay"},
+                    {400, "CP", "All_Gameplay"},
+                    {500, "gate", "Map"}}};
+    CHECK(observe_guard(trace, "gate", "CP", 1).prerequisite == -1);
+    auto second = observe_guard(trace, "gate", "CP", 2);
+    CHECK(second.prerequisite == 320);
+    CHECK(second.target == 340);
+    CHECK(observe_guard(trace, "gate", "CP", 3).prerequisite == -1);
+    CHECK(observe_guard(trace, "gate", "CP", 4).target == -1);
+}

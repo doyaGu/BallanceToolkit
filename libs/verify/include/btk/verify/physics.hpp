@@ -17,6 +17,11 @@ struct Playback {
     int frames = 0;
     std::vector<Signal> signals;
 };
+struct GuardHit {
+    int prerequisite = -1, target = -1;
+};
+GuardHit observe_guard(const Playback& trace, const std::string& before, const std::string& target,
+                       int occurrence);
 struct PhysicsReport {
     std::string status, json;
     std::filesystem::path path;
