@@ -477,11 +477,18 @@ int cmd_client(const std::vector<std::string> &raw) {
                 defaults += std::to_string(frame);
             }
         }
-        samples = view::client_samples(args.get("--frames").value_or(defaults), args.get_all("--watch"));
+        const bool all = args.get("--frames") == "all";
+        if (all && (!tape || args.has_flag("--fast") || tape->sparse))
+            throw std::invalid_argument("--frames all requires normal native replay");
+        samples = view::client_samples(all ? std::to_string(tape->first) : args.get("--frames").value_or(defaults),
+                                       args.get_all("--watch"));
+        if (all)
+            for (int f = tape->first + 1; f <= tape->last; ++f) samples.frames.insert(f);
         if (tape && (*samples.frames.begin() < tape->first || *samples.frames.rbegin() > tape->last))
             throw std::invalid_argument("sample outside replay");
         std::string selected, watched;
-        for (int frame : samples.frames) selected += " || sample == " + std::to_string(frame);
+        if (all) selected = " || true";
+        else for (int frame : samples.frames) selected += " || sample == " + std::to_string(frame);
         probe.replace(probe.find("/* samples */"), 13, selected);
         for (size_t i = 0; i < samples.bodies.size(); ++i)
             watched += "Observe(ctx, engine, tag, \"" + samples.bodies[i] + "\", " + std::to_string(i) + ");\n";

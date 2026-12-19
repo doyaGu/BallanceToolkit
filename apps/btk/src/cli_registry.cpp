@@ -736,7 +736,7 @@ std::vector<CommandSpec> build_command_tree() {
                     val("--edit", "FROM-TO:MASK", "Replace arrow ticks (U=1 D=2 L=4 R=8, repeatable)"),
                     val("--sync", "DIR", "Require exact native trajectory agreement before the first edit"),
                     val("--capture", "DIR", "Save native frames and poses to an empty directory"),
-                    val("--frames", "LIST", "Render frames after activation, or source frames with --replay", "", "270,360,450"),
+                    val("--frames", "LIST", "Frame list or all for every normal --replay tick (one image per frame)", "", "270,360,450"),
                     val("--watch", "NAME", "Observe a uniquely named 3D object (repeatable)"),
                     val("--ballanced", "DIR", "Native Ballanced runtime directory"),
                     val("--wine", "PATH", "Wine executable for retail Windows Player.exe"),
