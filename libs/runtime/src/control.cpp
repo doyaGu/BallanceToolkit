@@ -543,7 +543,8 @@ ControlReplayResult replay_control_commands(
     std::string_view ball,
     bool enable_bodies,
     const std::optional<std::filesystem::path>& physics_log,
-    std::vector<State>* states_out) {
+    std::vector<State>* states_out,
+    const std::optional<std::filesystem::path>& steer_log) {
     static std::atomic<uint64_t> counter{0};
     const auto work = std::filesystem::temp_directory_path() /
         ("btk-replay-" + std::to_string(
@@ -561,6 +562,7 @@ ControlReplayResult replay_control_commands(
     lopts.region = false;
     lopts.pool = 0;
     lopts.trace = physics_log;
+    lopts.steer_log = steer_log;
 
     auto proc = launch_control(nmo, game, level_nmo, work, lopts);
     ControlReplayResult res;

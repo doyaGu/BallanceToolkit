@@ -1,0 +1,112 @@
+#include "native_solve.hpp"
+#include "btk/verify/movie.hpp"
+#include "btk/core/process.hpp"
+#include "btk/core/project.hpp"
+#include <set>
+#include <algorithm>
+
+namespace btk::cli {
+namespace fs = std::filesystem;
+namespace {
+void targets(const fs::path& folder, const fs::path& physics, const verify::ClientPlayback& tape,
+             int opening) {
+    auto trace = folder / "player.csv";
+    verify::extract_ball_trace_csv(physics, trace, opening);
+    auto poses = verify::read_trace_csv(trace);
+    if (poses.empty() || poses.front().frame != opening || poses.back().frame != opening + tape.last - 1)
+        throw std::runtime_error("incomplete autoplay trajectory");
+    core::JsonMutDoc target;
+    auto d = target.get();
+    auto root = yyjson_mut_obj(d);
+    yyjson_mut_doc_set_root(d, root);
+    yyjson_mut_obj_add_str(d, root, "format", "btk.tas.targets.v1");
+    yyjson_mut_obj_add_strcpy(d, root, "map_sha256", tape.map_digest.c_str());
+    yyjson_mut_obj_add_int(d, root, "first", 1);
+    auto points = yyjson_mut_obj_add_arr(d, root, "xz");
+    // Hold the previous centre while no player body exists during a transformation.
+    size_t idx = 0;
+    auto end = tape.last + 30;
+    for (int f = 0; f < end; ++f) {
+        while (idx + 1 < poses.size() && poses[idx + 1].frame <= f + opening)
+            ++idx;
+        auto p = yyjson_mut_arr_add_arr(d, points);
+        yyjson_mut_arr_add_real(d, p, poses[idx].pos.x);
+        yyjson_mut_arr_add_real(d, p, poses[idx].pos.z);
+    }
+    core::write_text_atomic(folder / "targets.json", target.dump());
+    auto padded = tape;
+    padded.last = end;
+    core::write_text_atomic(folder / "seed.json",
+                            verify::input_movie(padded, tape.tape.substr(9) + std::string(30, 0)));
+}
+} // namespace
+bool native_solve(const ParsedArgs& args, const autoplay::SolverConfig& cfg, const autoplay::Solution& sol,
+                  const verify::Objectives& goals, int opening, int checkpoints, yyjson_mut_doc* doc,
+                  yyjson_mut_val* root) {
+    auto folder = fs::absolute(args.require_value("--native-capture"));
+    auto movie = fs::absolute(args.require_value("--movie-out"));
+    auto level = fs::absolute(sol.level_nmo);
+    auto digest = core::sha256_file(level);
+    auto tape = verify::prepare_playback(movie, digest);
+    if (!fs::create_directories(folder))
+        throw std::invalid_argument("native evidence directory must be new");
+    auto report = yyjson_mut_obj_add_obj(doc, root, "native");
+    yyjson_mut_obj_add_strcpy(doc, report, "capture", folder.string().c_str());
+    auto run = [&](const fs::path& input, bool assisted) {
+        auto dir = folder / (assisted ? "record" : "keys");
+        std::vector<std::string> call{cli_executable, "verify",
+                                      "client",       level.string(),
+                                      "--nmo",        cfg.nmo.executable(),
+                                      "--game",       cfg.game.string(),
+                                      "--ballanced",  args.require_value("--ballanced"),
+                                      "--capture",    dir.string(),
+                                      "--replay",     input.string(),
+                                      "--json"};
+        if (assisted)
+            call.insert(call.end(), {"--guide", (folder / "targets.json").string(), "--rerecord-from", "2",
+                                     "--frames", "1"});
+        std::set<std::string> watch;
+        for (auto& g : goals)
+            if (g.box_name) watch.insert(*g.box_name);
+        for (auto& name : watch)
+            call.insert(call.end(), {"--watch", name});
+        auto res = core::run_process(call);
+        if (res.stdout_text.empty()) throw std::runtime_error("native player: " + res.stderr_text);
+        auto result = core::JsonDoc::parse(res.stdout_text);
+        auto r = result.root();
+        auto summary = yyjson_mut_obj_add_obj(doc, report, assisted ? "record" : "keys");
+        for (auto key : {"last", "status", "inputs_match", "observed", "checkpoints", "native_finish",
+                         "fell", "playback", "tape_sha256"}) {
+            if (auto v = yyjson_obj_get(r, key))
+                yyjson_mut_obj_add_val(doc, summary, key, yyjson_val_mut_copy(doc, v));
+        }
+        auto expected = verify::prepare_playback(input, digest);
+        if (core::json_str(r, "map_sha256") != digest ||
+            core::json_str(r, "platform") != "Ballanced + BML+" ||
+            core::json_str(r, "playback") != (assisted ? "assisted" : "keys") ||
+            core::json_bool(r, "fell") != false || core::json_int(r, "last") != expected.last ||
+            core::json_int(r, "observed") != expected.last ||
+            core::json_int(r, "checkpoints") != checkpoints || core::json_bool(r, "native_finish") != true)
+            return false;
+        if (assisted) return res.exit_code == 3 && fs::exists(dir / "movie.json");
+        if (res.exit_code != 0 || core::json_bool(r, "inputs_match") != true ||
+            core::json_str(r, "tape_sha256") != core::sha256_text(expected.tape))
+            return false;
+        auto ticks = verify::native_checkpoints(dir / "replay.log", checkpoints);
+        auto visits = verify::scan_visits(goals, dir / "motion.csv", 1, expected.last, ticks);
+        auto times = yyjson_mut_obj_add_arr(doc, report, "visits");
+        for (size_t i = 0; i < goals.size(); ++i) {
+            auto entry = yyjson_mut_arr_add_obj(doc, times);
+            yyjson_mut_obj_add_strcpy(doc, entry, "id", goals[i].subgoal_id.c_str());
+            yyjson_mut_obj_add_int(doc, entry, "frame", visits.frames[i]);
+        }
+        return visits.complete();
+    };
+    if (args.has_flag("--native-rerecord")) {
+        targets(folder, cfg.work / "verified-physics.csv", tape, opening);
+        if (!run(folder / "seed.json", true)) return false;
+        movie = folder / "record/movie.json";
+    }
+    return run(movie, false);
+}
+} // namespace btk::cli

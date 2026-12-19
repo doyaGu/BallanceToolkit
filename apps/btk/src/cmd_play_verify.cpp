@@ -2,7 +2,9 @@
 #include "btk/core/project.hpp"
 #include "btk/verify/traces.hpp"
 #include "bounded.hpp"
+#include "native_solve.hpp"
 #include "btk/verify/constraints.hpp"
+#include "btk/verify/movie.hpp"
 #include "cli_common.hpp"
 
 #include "btk/autoplay/level_analysis.hpp"
@@ -178,7 +180,7 @@ std::map<std::string, btk::view::CameraPovDirDetail> pov_details_for(
 int cmd_solve(const std::vector<std::string>& raw) {
     auto args = parse_args(
         raw,
-        {"--benchmark", "--quick", "--json", "--quiet", "--on", "--no-race", "--no-shorten", "--no-sure", "--no-replay"},
+        {"--native-rerecord", "--benchmark", "--quick", "--json", "--quiet", "--on", "--no-race", "--no-shorten", "--no-sure", "--no-replay"},
         {{"-o", "--out"}, {"-w", "--workers"}, {"-q", "--quiet"}});
     const auto game = std::optional<std::filesystem::path>(require_game(args, "tas solve"));
     if (args.positionals.size() + args.has_value("--level") != 1) throw std::invalid_argument("solve requires SOURCE or --level N");
@@ -197,7 +199,19 @@ int cmd_solve(const std::vector<std::string>& raw) {
     if ((physics || args.has_value("--route-out")) && args.has_flag("--no-replay"))
         throw std::invalid_argument("route and trace exports require replay");
     std::set<std::filesystem::path> outputs;
-    for (auto key : {"--route-out", "--trace-csv", "--out"}) {
+    auto movie = args.get("--movie-out");
+    auto native = args.get("--native-capture");
+    if (movie && (args.has_flag("--no-replay") || args.has_flag("--benchmark") ||
+                  args.get_int("--sector",1)!=1 || args.has_value("--ball")))
+        throw std::invalid_argument("TAS export needs independent replay from the original start");
+    if (!native && args.has_flag("--native-rerecord")) throw std::invalid_argument("rerecord needs --native-capture");
+    if (native && args.has_flag("--native-rerecord")) physics = std::filesystem::absolute(cfg.work / "verified-physics.csv");
+    if (native && std::filesystem::exists(*native))
+        throw std::invalid_argument("native evidence directory must be new");
+    if (native.has_value() != args.has_value("--ballanced") ||
+        (native && (!movie || args.has_value("--last"))))
+        throw std::invalid_argument("use --native-capture with --movie-out, --ballanced and a full solve");
+    for (auto key : {"--route-out", "--trace-csv", "--out", "--movie-out", "--native-capture"}) {
         if (auto path = args.get(key)) {
             auto p = std::filesystem::weakly_canonical(std::filesystem::absolute(*path));
             auto rel = p.lexically_relative(std::filesystem::weakly_canonical(*game));
@@ -248,10 +262,13 @@ int cmd_solve(const std::vector<std::string>& raw) {
     btk::autoplay::Solver solver(cfg);
     if (constraints)
         limits.goals = verify::read_constraints(*constraints, core::sha256_file(solver.level_path()), solver.scene());
+    auto requested = limits.goals;
     auto sol = bounded ? solve_bounded(solver, cfg, opts, limits, level.path) : solver.solve(opts);
     const auto t1 = std::chrono::steady_clock::now();
 
     const bool completed = sol.finished || (opts.last && sol.missed.empty() && !sol.legs.empty() && sol.legs.back().sector == *opts.last);
+    std::string movie_json;
+    int opening = 0, checkpoint_count = 0;
     bool replay_ok = false;
     int replay_deaths = -1;
     int replay_frame = -1;
@@ -259,7 +276,15 @@ int cmd_solve(const std::vector<std::string>& raw) {
     if (!args.has_flag("--no-replay") && completed) {
         const auto r0 = std::chrono::steady_clock::now();
         std::vector<runtime::State> states;
-        auto rep = solver.replay(sol, opts.first, constraints ? &states : nullptr, physics);
+        runtime::State rep;
+        if (movie) {
+            movie_json = verify::replay_movie(cfg, sol, solver.start_ball(), physics, states);
+            rep = states.back();
+            opening = states.front().frame;
+            checkpoint_count = rep.checkpoints;
+        } else {
+            rep = solver.replay(sol, opts.first, constraints ? &states : nullptr, physics);
+        }
         const auto r1 = std::chrono::steady_clock::now();
         replay_ms = std::chrono::duration<double, std::milli>(r1 - r0).count();
         replay_ok = sol.matches_replay(rep) && rep.deaths == 0;
@@ -303,11 +328,20 @@ int cmd_solve(const std::vector<std::string>& raw) {
     }
     yyjson_mut_obj_add_val(doc.get(), root, "commands", cmds_arr);
 
-    const bool passed = completed && (args.has_flag("--no-replay") || replay_ok);
+    bool passed = completed && (args.has_flag("--no-replay") || replay_ok);
+    if (movie && replay_ok) {
+        write_text_file(*movie, movie_json);
+        yyjson_mut_obj_add_strcpy(doc.get(), root, "movie", movie->c_str());
+        yyjson_mut_obj_add_bool(doc.get(), root, "arrows_verified", true);
+    }
+    if (native && replay_ok) {
+        passed = native_solve(args, cfg, sol, requested, opening, checkpoint_count, doc.get(), root);
+        yyjson_mut_obj_add_bool(doc.get(), root, "native_verified", passed);
+    }
     yyjson_mut_obj_add_bool(doc.get(), root, "sector_completed", completed);
     yyjson_mut_obj_add_bool(doc.get(), root, "level_finished", sol.finished);
     yyjson_mut_obj_add_str(doc.get(), root, "status", passed ? "passed" : "failed");
-    if (replay_ok && physics) {
+    if (replay_ok && args.has_value("--trace-csv")) {
         auto csv = args.require_value("--trace-csv");
         auto count = btk::verify::extract_ball_trace_csv(*physics, csv, btk::runtime::steer_from(opts.first));
         yyjson_mut_obj_add_uint(doc.get(), root, "trace_rows", count);
@@ -315,7 +349,7 @@ int cmd_solve(const std::vector<std::string>& raw) {
     }
     auto witnesses = [&](auto* d, auto* obj) {
         auto* array = yyjson_mut_obj_add_arr(d, obj, "constraint_witnesses");
-        for (size_t i=0; i<limits.witnesses.size(); ++i) {
+        for (size_t i = 0; i < limits.witnesses.size(); ++i) {
             auto* row = yyjson_mut_arr_add_obj(d, array);
             const auto& g = limits.goals[i];
             yyjson_mut_obj_add_strcpy(d, row, "id", g.subgoal_id.c_str());
@@ -370,6 +404,7 @@ int cmd_solve(const std::vector<std::string>& raw) {
             std::cout << " replay=" << (replay_ok ? "OK" : "DIFF")
                       << " (deaths=" << replay_deaths << ", " << replay_ms << "ms)";
         }
+        if (native) std::cout << " Ballanced=" << (passed ? "PASS" : "UNVERIFIED");
         std::cout << "\n";
     }
     return passed ? 0 : 1;

@@ -179,6 +179,7 @@ ControlReplayResult replay_control_commands(
     std::string_view ball = "Wood",
     bool enable_bodies = true,
     const std::optional<std::filesystem::path>& physics_log = std::nullopt,
-    std::vector<State>* states_out = nullptr);
+    std::vector<State>* states_out = nullptr,
+    const std::optional<std::filesystem::path>& steer_log = std::nullopt);
 
 } // namespace btk::runtime

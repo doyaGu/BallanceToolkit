@@ -1,5 +1,6 @@
 #include <catch2/catch_test_macros.hpp>
 #include "btk/verify/constraints.hpp"
+#include "btk/verify/movie.hpp"
 #include "btk/core/project.hpp"
 #include <chrono>
 
@@ -62,4 +63,54 @@ TEST_CASE("Ordered branch, waypoint and body goals must survive fresh replay", "
     CHECK_THROWS(f.parse(R"({"goals":[{"sector":1,"at":[1,2,3],"radius":-1}]})"));
     CHECK_THROWS(f.parse(R"({"goals":[{"sector":1,"at":[1,2,3],"bal":"Wood"}]})"));
     CHECK_THROWS(f.parse(R"({"goals":[{"sector":1,"port":"bad"}]})"));
+}
+
+TEST_CASE("Autoplay movies preserve shortened steering and held arrow spans", "[constraints]") {
+    using namespace btk;
+    std::vector<runtime::State> st(4);
+    st[0].frame = 276;
+    st[1].frame = 278;
+    st[2].frame = 280;
+    st[3].frame = 282;
+    std::vector<std::string> commands{"steer 500 5 10,20", "step 2 8", "steer 20 2 1,2"};
+    std::vector<verify::TraceRow> log(3);
+    log[0].frame = 276;
+    log[0].keymask = 1;
+    log[1].frame = 277;
+    log[1].keymask = 5;
+    log[2].frame = 281;
+    log[2].keymask = 9;
+    auto recording = verify::record_commands(commands, st, log);
+    CHECK(recording.masks == std::string("\0\1\5\10\10\0\11", 7));
+    CHECK(recording.steps.at(2) == "step 2 8");
+    CHECK(recording.boundaries == std::vector<size_t>{2, 3, 5});
+    log[2].frame = 279;
+    CHECK_THROWS(verify::record_commands(commands, st, log));
+    log[2].frame = 277;
+    CHECK_THROWS(verify::record_commands(commands, st, log));
+    commands[0] = "warp 2 0";
+    CHECK_THROWS(verify::record_commands(commands, st, {}));
+}
+
+TEST_CASE("Native acceptance needs sector-local visits and observed body matrices", "[constraints]") {
+    Fixture f;
+    auto goals = f.parse(
+        R"({"goals":[{"sector":1,"at":[0,2,0]},{"sector":2,"body":"Crate","at":[3,4,5],"radius":1},{"sector":2,"at":[8,2,0],"ball":"Stone"}]})");
+    auto sample = [](int frame, int id, std::string name, std::string pos) {
+        return std::to_string(frame) + "," + std::to_string(id) + ",\"" + name +
+               "\",1,0,0,0,0,1,0,0,0,0,1,0," + pos + ",1\n";
+    };
+    auto path = f.root / "motion.csv";
+    auto row = std::string("frame,id,name,m0,...\n") + sample(1, 1, "Ball_Wood", "0,2,0") +
+               sample(1, 3, "Crate", "3,4,5") + sample(2, 2, "Ball_Stone", "8,2,0");
+    btk::core::write_text_atomic(path, row);
+    auto early = btk::verify::scan_visits(goals, path, 1, 3, {1});
+    CHECK_FALSE(early.complete());
+    CHECK_FALSE(early.observed.at(1));
+    row += sample(3, 3, "Crate", "3,4,5") + sample(3, 2, "Ball_Stone", "8,2,0");
+    btk::core::write_text_atomic(path, row);
+    CHECK(btk::verify::scan_visits(goals, path, 1, 3, {1}).frames == std::vector<int>{1, 3, 3});
+    btk::core::write_text_atomic(path, row + sample(3, 4, "Crate", "3,4,5"));
+    CHECK_THROWS(btk::verify::scan_visits(goals, path, 1, 3, {1}));
+    CHECK_THROWS(btk::verify::native_checkpoints(path, 1));
 }

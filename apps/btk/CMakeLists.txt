@@ -4,6 +4,7 @@ add_executable(btk
     src/cli_ux.cpp
     src/cli_registry.cpp
     src/bounded.cpp
+    src/native_solve.cpp
     src/cmd_shadow.cpp
     src/cmd_client.cpp
     src/cmd_session.cpp

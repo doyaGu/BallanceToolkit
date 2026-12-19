@@ -6,6 +6,7 @@ add_library(btk_verify ${BTK_LIB_TYPE}
     src/geometry.cpp
     src/layer.cpp
     src/models.cpp
+    src/movie.cpp
     src/native_branches.cpp
     src/native_evidence.cpp
     src/native_receivers.cpp

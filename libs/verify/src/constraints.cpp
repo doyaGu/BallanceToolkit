@@ -3,6 +3,9 @@
 #include <map>
 #include <set>
 #include <cmath>
+#include <fstream>
+#include <iomanip>
+#include <sstream>
 namespace btk::verify {
 namespace {
 using V = yyjson_val*;
@@ -157,5 +160,93 @@ bool check_legs(const Objectives& goals, const std::vector<size_t>& ends,
         frames.push_back(states[ends[i]].frame);
     }
     return true;
+}
+
+bool Visits::complete() const {
+    return std::all_of(frames.begin(), frames.end(), [](int f) { return f > 0; });
+}
+std::vector<int> native_checkpoints(const std::filesystem::path& log, int expected) {
+    std::ifstream file(log);
+    std::vector<int> result;
+    std::string line;
+    const std::string prefix = "[ToolkitProbe] checkpoint-tick ";
+    while (std::getline(file, line)) {
+        auto i = line.find(prefix);
+        if (i != std::string::npos) result.push_back(std::stoi(line.substr(i + prefix.size())));
+    }
+    need(int(result.size()) == expected, "checkpoint samples differ from native events");
+    return result;
+}
+Visits scan_visits(const Objectives& goals, const std::filesystem::path& motion, int first, int last,
+                   const std::vector<int>& ticks) {
+    need(first >= 1 && last >= first && std::is_sorted(ticks.begin(), ticks.end()) &&
+             std::adjacent_find(ticks.begin(), ticks.end()) == ticks.end() &&
+             (ticks.empty() || (ticks.front() >= first && ticks.back() <= last)),
+         "bad motion range");
+    Visits result;
+    result.frames.resize(goals.size());
+    result.observed.resize(goals.size());
+    if (goals.empty()) return result;
+    std::set<std::string> watched;
+    for (auto& goal : goals)
+        if (goal.box_name) watched.insert(*goal.box_name);
+    std::ifstream file(motion);
+    std::string line;
+    need(bool(std::getline(file, line)) && line.starts_with("frame,id,name,m0,"), "missing motion");
+    int frame = 0;
+    runtime::State st;
+    std::map<std::string, int> names;
+    size_t next = 0;
+    auto accept = [&] {
+        if (!frame) return;
+        int sector = 1 + int(std::lower_bound(ticks.begin(), ticks.end(), frame) - ticks.begin());
+        for (size_t i = 0; i < goals.size(); ++i) {
+            auto g = goals[i];
+            g.body_id.reset();
+            if (g.sector != sector) continue;
+
+            if (g.box_name ? names[*g.box_name] == 1 : !st.ball.empty()) result.observed[i] = true;
+            if (i == next && (g.box_name || !st.ball.empty()) && autoplay::subgoal_satisfied(g, st, 0)) {
+                result.frames[i] = frame;
+                ++next;
+            }
+        }
+    };
+    while (std::getline(file, line)) {
+        std::istringstream in(line);
+        int f, id;
+        char c;
+        std::string name;
+        need(bool(in >> f >> c) && c == ',' && bool(in >> id >> c) && c == ',' &&
+                 bool(in >> std::quoted(name)),
+             "bad matrix row");
+        if (f < first || f > last) continue;
+        bool player = name == "Ball_Wood" || name == "Ball_Paper" || name == "Ball_Stone";
+        if (!player && !watched.contains(name)) continue;
+        need(f >= frame, "unordered motion");
+        if (frame != f) {
+            accept();
+            frame = f;
+            st = {};
+            names.clear();
+            st.frame = f;
+            st.bodies_decoded = true;
+            st.bodies_cache.emplace();
+        }
+        core::Mat4d matrix;
+        for (auto& x : matrix)
+            need(bool(in >> c >> x) && c == ',' && std::isfinite(x), "invalid matrix");
+        core::Vec3d pos{matrix[12], matrix[13], matrix[14]};
+        if (player) {
+            need(st.ball.empty(), "ambiguous player");
+            st.ball = name.substr(5);
+            st.at = pos;
+        } else {
+            need(++names[name] == 1 && st.bodies_cache->emplace(id, runtime::BodyState{name, pos}).second,
+                 "ambiguous body");
+        }
+    }
+    accept();
+    return result;
 }
 } // namespace btk::verify

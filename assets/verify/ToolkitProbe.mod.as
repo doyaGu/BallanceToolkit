@@ -13,7 +13,11 @@ class ToolkitProbe {
         ctx.Events().OnUnphysicalize(BML::ObjectEventCallback(this.Detach));
         ctx.Log().Info("probe-ready");
         ctx.Events().OnPostStartMenu(BML::EventCallback(this.Menu));
+        ctx.Events().OnPreCheckpointReached(BML::EventCallback(this.Checkpoint));
         ctx.Events().OnBallNavActive(BML::EventCallback(this.Play));
+    }
+    private void Checkpoint(const BML::Context &in ctx) {
+        if (phase == 5) ctx.Log().Info("checkpoint-tick " + (sample + 1));
     }
     private void Menu(const BML::Context &in ctx) {
         if (phase == 0) phase = 1;
