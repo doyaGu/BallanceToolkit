@@ -667,6 +667,7 @@ PhysicsReport run_room_trials(const fs::path& project, const fs::path& suite, co
             }
         }
     }
+    std::map<std::string, V> failed_cases;
     auto records = yyjson_mut_obj_add_arr(report.d, report.root, "cases");
     auto skipped = yyjson_mut_obj_add_arr(report.d, report.root, "skipped_cases");
     std::set<std::string> ids;
@@ -689,10 +690,20 @@ PhysicsReport run_room_trials(const fs::path& project, const fs::path& suite, co
             std::string why = yyjson_mut_get_str(error);
             auto object = why.find("weight") != why.npos || why.find("Weight") != why.npos ? relay.weight
                                                                                            : relay.deck;
-            if (why.starts_with("ball penetration in ")) object = why.substr(20);
+            for (std::string_view prefix : {"ball penetration in ", "misaligned ", "failed to reset ",
+                                            "foreign relay moved "}) {
+                if (!why.starts_with(prefix)) continue;
+                auto name = why.substr(prefix.size());
+                if (auto pos = name.find(" at frame "); pos != name.npos) name.resize(pos);
+                if (origin.contains(name)) object = name;
+            }
+            if (why.ends_with(" Key")) object = relay.key;
+            if (why.ends_with(" Recall")) object = relay.recall;
+            if (why.ends_with(" Reset")) object = relay.reset;
             link(object, why, id, number(v, "frames", 10000));
         }
         if (yyjson_mut_arr_size(yyjson_mut_obj_get(r, "errors"))) {
+            failed_cases.emplace(id, v);
             core::JsonMutDoc mini;
             auto o = yyjson_mut_obj(mini.get());
             yyjson_mut_doc_set_root(mini.get(), o);
@@ -714,7 +725,8 @@ PhysicsReport run_room_trials(const fs::path& project, const fs::path& suite, co
         }
         if (!issue.trial.empty()) {
             report.str(o, "case", issue.trial);
-            report.str(o, "reproduce", issue.trial + "/reproduce.json");
+            report.str(o, "reproduce", (run.filename() / issue.trial / "reproduce.json").generic_string());
+            yyjson_mut_obj_add_val(report.d, o, "trial", yyjson_val_mut_copy(report.d, failed_cases.at(issue.trial)));
             yyjson_mut_obj_add_int(report.d, o, "frames", issue.frames);
         }
     }

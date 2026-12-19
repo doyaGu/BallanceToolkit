@@ -251,9 +251,24 @@ struct Session {
         return changed;
     }
     std::string trials(yyjson_val* request) {
-        if(!game||!is_scene||!suite)throw std::invalid_argument("scene trials require --suite and --game");
+        if (!game || !is_scene) throw std::invalid_argument("scene trials require a scene and --game");
         verify::TrialScope selection;
         selection.only=std::string(json_str(request,"case").value_or(""));
+        // A report carries the exact resolved trial, even after the source suite changes.
+        if (!selection.only.empty() && issues) {
+            auto list = JsonDoc::parse(*issues);
+            size_t i, n;
+            yyjson_val* issue;
+            yyjson_arr_foreach(list.root(), i, n, issue) {
+                auto trial = yyjson_obj_get(issue, "trial");
+                if (json_str(trial, "id") != selection.only) continue;
+                auto path = cache / "reproduce.json";
+                write_text_atomic(path, R"({"cases":[)" + dump(trial) + "]}");
+                return verify::run_room_trials(current.folder, path, workspace / "trial-reports", nmo,
+                                               *game, selection).json;
+            }
+        }
+        if (!suite) throw std::invalid_argument("no saved trial or --suite");
         auto hash=sha256_file(*suite);
         if (selection.only.empty() && !verified.empty() && suite_hash==hash && !yyjson_is_true(yyjson_obj_get(request,"all")))
             selection.changed=changes(current);
@@ -270,7 +285,7 @@ struct Session {
         auto report=JsonDoc::parse(result.json);
         if(selection.only.empty()){
             issues=dump(yyjson_obj_get(report.root(),"issues"));
-            // A failing partial rerun must not erase unresolved earlier failures.
+            // Advance the reuse baseline only on success.
             if(result.status=="passed"){
                 verified=current.dependencies;
                 suite_hash=hash;

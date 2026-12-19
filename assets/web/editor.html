@@ -210,7 +210,7 @@ function findings(list){
    b.disabled=!item;
    b.onclick=task(async()=>{if(mode)await scene();$('filter').value='';inspectObject(item.name,true)});
    row.append(b,document.createTextNode(' '+issue.reason+' '));
-   if(issue.case&&state.suite){
+   if(issue.case&&(issue.trial||state.suite)){
      const run=document.createElement('button');
      run.textContent='Replay '+issue.case+' · '+issue.frames+' frames';
      run.onclick=task(()=>trials({case:issue.case}));row.append(run);
