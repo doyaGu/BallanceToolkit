@@ -103,7 +103,7 @@ void emit_tube(btk::core::MeshBuilder& mesh, const RailRun& path, double side) {
             ring[i] = {btk::core::v_add(centre, btk::core::v_scale(normal, r.radius)), normal, a / 360.0};
         }
         rings.push_back(ring);
-        vs.push_back(along / kRailRepeat);
+        vs.push_back((path.distance_offset + along * path.distance_scale) / kRailRepeat);
     }
 
     emit_caps(mesh, rings, path);
@@ -114,10 +114,11 @@ void emit_tube(btk::core::MeshBuilder& mesh, const RailRun& path, double side) {
         const double vb = vs[s + 1];
         for (std::size_t i = 0; i < 8; ++i) {
             const std::size_t j = (i + 1) % 8;
+            const double next_u = j == 0 ? 1.0 : ra[j].u;
             const std::array<btk::core::MeshCorner, 4> quad = {{
                 {ra[i].point, {ra[i].u, va}, ra[i].normal},
-                {ra[j].point, {ra[j].u, va}, ra[j].normal},
-                {rb[j].point, {rb[j].u, vb}, rb[j].normal},
+                {ra[j].point, {next_u, va}, ra[j].normal},
+                {rb[j].point, {next_u, vb}, rb[j].normal},
                 {rb[i].point, {rb[i].u, vb}, rb[i].normal},
             }};
             mesh.add_triangle("Rail", *quad[0].normal, quad[0], quad[1], quad[2]);
@@ -155,7 +156,7 @@ void emit_beam(btk::core::MeshBuilder& mesh, const RailRun& path) {
             ring[i] = {btk::core::v_add({r.x, r.y, r.z}, btk::core::v_scale(normal, r.radius)), normal, a / 360.0};
         }
         rings.push_back(ring);
-        vs.push_back(along / kRailRepeat);
+        vs.push_back((path.distance_offset + along * path.distance_scale) / kRailRepeat);
     }
 
     emit_caps(mesh, rings, path);
@@ -166,10 +167,11 @@ void emit_beam(btk::core::MeshBuilder& mesh, const RailRun& path) {
         const double vb = vs[s + 1];
         for (std::size_t i = 0; i < 8; ++i) {
             const std::size_t j = (i + 1) % 8;
+            const double next_u = j == 0 ? 1.0 : ra[j].u;
             const std::array<btk::core::MeshCorner, 4> quad = {{
                 {ra[i].point, {ra[i].u, va}, ra[i].normal},
-                {ra[j].point, {ra[j].u, va}, ra[j].normal},
-                {rb[j].point, {rb[j].u, vb}, rb[j].normal},
+                {ra[j].point, {next_u, va}, ra[j].normal},
+                {rb[j].point, {next_u, vb}, rb[j].normal},
                 {rb[i].point, {rb[i].u, vb}, rb[i].normal},
             }};
             mesh.add_triangle("Rail", *quad[0].normal, quad[0], quad[1], quad[2]);

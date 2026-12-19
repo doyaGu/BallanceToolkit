@@ -33,6 +33,7 @@ struct Track {
     kit::SectionProfile section;
     kit::Polygon2D outline;
     std::string material;
+    double offset = 0, repeat_scale = 1;
     bool cap_start = true, cap_end = true;
 };
 
@@ -67,7 +68,7 @@ Track read_sweep(yyjson_val* spec) {
         throw std::invalid_argument("sweep kind must be loft, floor, rail or beam");
     std::set<std::string_view> keys{"kind","origin","yaw","segments","step","tolerance","bank"};
     if (loft) keys.insert({"section","scale_x","scale_y","material"});
-    if (floor) keys.insert({"section","width","depth"});
+    if (floor) keys.insert({"section","width","depth","paving"});
     if (track.kind == "rail") keys.insert({"gauge","radius"});
     if (track.kind == "beam") keys.insert("radius");
     std::size_t field, count;
@@ -90,6 +91,13 @@ Track read_sweep(yyjson_val* spec) {
             track.outline.push_back({coord(p, 0, 2), coord(p, 1, 2)});
         kit::validate_polygon(track.outline);
     } else if (floor) {
+        if (yyjson_obj_get(spec, "paving")) {
+            const auto style = core::json_str(spec, "paving");
+            if (style == "stone") track.material = "Floor_Top_Flat";
+            else if (style == "wood") track.material = "Floor_Wood";
+            else if (style == "plain") track.material = "Floor_Top_Boderless";
+            else throw std::invalid_argument("paving must be stone, wood or plain");
+        }
         if (yyjson_is_arr(profile)) {
             std::size_t i, n;
             yyjson_val* p;
@@ -190,12 +198,16 @@ core::MeshBuilder render(const Track& track) {
             const auto q = kit::section_points(b.ring, b.width, track.section);
             for (std::size_t j = 0; j < p.size(); ++j) check_span(p[j], q[j], a.ring, b.ring);
             kit::add_sweep(mesh, a.ring, b.ring, a.width, b.width, track.section, track.section,
-                           a.length/5, b.length/5, a.depth, k == 1 && track.cap_start,
-                           k+1 == track.cuts.size() && track.cap_end, b.depth);
+                           (track.offset + a.length * track.repeat_scale) / kit::kFloorRepeat,
+                           (track.offset + b.length * track.repeat_scale) / kit::kFloorRepeat,
+                           a.depth, k == 1 && track.cap_start,
+                           k+1 == track.cuts.size() && track.cap_end, b.depth, track.material);
         }
     } else {
         kit::Rails rails;
         auto& run = rails.runs.emplace_back();
+        run.distance_offset = track.offset;
+        run.distance_scale = track.repeat_scale;
         run.cap_start = track.cap_start;
         run.cap_end = track.cap_end;
         run.is_beam = track.kind == "beam";
@@ -284,6 +296,7 @@ Track connect(yyjson_val* spec, const Station& start, const Station& end, const 
     Track track;
     track.kind = source.kind;
     track.section = source.section;
+    track.material = source.material;
     track.cap_start = track.cap_end = false;
     for (const auto& s : samples) {
         const double u = s.u*s.u*(3-2*s.u);
@@ -298,10 +311,40 @@ Track connect(yyjson_val* spec, const Station& start, const Station& end, const 
     return track;
 }
 
+// Each port has at most one neighbour. Start at an open end, then visit
+// remaining cycles in lexical order and fit a whole number of repeats.
+void phase_tracks(std::map<std::string, Track>& tracks, const std::map<std::string, std::string>& next) {
+    std::set<std::string> seen;
+    auto flow = [&](std::string name, bool loop) {
+        std::vector<Track*> chain;
+        double length = 0;
+        while (seen.insert(name).second) {
+            auto& track = tracks.at(name);
+            track.offset = length;
+            chain.push_back(&track);
+            length += track.cuts.back().length;
+            if (!next.contains(name)) break;
+            name = next.at(name);
+        }
+        if (loop && length > 0) {
+            const double count = std::max(1., std::round(length / kit::kFloorRepeat));
+            const double scale = count * kit::kFloorRepeat / length;
+            for (auto* track : chain) {
+                track->offset *= scale;
+                track->repeat_scale = scale;
+            }
+        }
+    };
+    for (const auto& [name, track] : tracks) if (track.cap_start) flow(name, false);
+    for (const auto& [name, _] : tracks) if (!seen.contains(name)) flow(name, true);
+}
+
 } // namespace
 
-void build_scene_tracks(yyjson_val* meshes, yyjson_val* scenes, const std::filesystem::path& stage) {
+std::set<std::string> build_scene_tracks(yyjson_val* meshes, yyjson_val* scenes, const std::filesystem::path& stage) {
     std::map<std::string, Track> tracks;
+    std::map<std::string, std::string> next;
+    std::set<std::string> materials;
     std::map<std::string, yyjson_val*> joins;
     std::size_t i, n;
     yyjson_val *key, *spec;
@@ -338,6 +381,9 @@ void build_scene_tracks(yyjson_val* meshes, yyjson_val* scenes, const std::files
             if (!from.cap_end || !to.cap_start) throw std::invalid_argument("connector port already occupied");
             if (from.kind == "loft" || from.kind != to.kind || from.section != to.section)
                 throw std::invalid_argument("connector needs matching rail, beam or floor sections");
+            if (from.material != to.material) throw std::invalid_argument("connector paving mismatch");
+            next.emplace(*core::json_str(join, "from"), name);
+            next.emplace(name, *core::json_str(join, "to"));
             const auto dest = placement(scenes, name);
             auto start = relative_to(from.cuts.back(), placement(scenes, *core::json_str(join, "from")), dest);
             auto end = relative_to(to.cuts.front(), placement(scenes, *core::json_str(join, "to")), dest);
@@ -347,13 +393,18 @@ void build_scene_tracks(yyjson_val* meshes, yyjson_val* scenes, const std::files
             throw std::invalid_argument("meshes." + name + ": " + e.what());
         }
     }
+    phase_tracks(tracks, next);
     for (const auto& [name, track] : tracks) {
         try {
-            render(track).write_obj(stage / name);
+            auto mesh = render(track);
+            for (const auto& face : core::extract_faces(mesh))
+                if (face.material) materials.insert(*face.material);
+            mesh.write_obj(stage / name);
         } catch (const std::exception& e) {
             throw std::invalid_argument("meshes." + name + ": " + e.what());
         }
     }
+    return materials;
 }
 
 } // namespace btk::route::detail

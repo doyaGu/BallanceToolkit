@@ -3,9 +3,11 @@
 #include "btk/core/json_util.hpp"
 
 #include <filesystem>
+#include <set>
+#include <string>
 
 namespace btk::route::detail {
 
-void build_scene_tracks(yyjson_val* meshes, yyjson_val* scenes, const std::filesystem::path& stage);
+std::set<std::string> build_scene_tracks(yyjson_val* meshes, yyjson_val* scenes, const std::filesystem::path& stage);
 
 }

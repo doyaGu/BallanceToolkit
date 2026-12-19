@@ -171,7 +171,8 @@ void add_sweep(
     double depth,
     bool cap_start,
     bool cap_end,
-    std::optional<double> end_depth_opt) {
+    std::optional<double> end_depth_opt,
+    std::string_view flat_material) {
     if (pa.size() < 2 || pb.size() < 2) {
         return;
     }
@@ -235,7 +236,20 @@ void add_sweep(
     const bool banded = (profile || adapter) && std::max(wa, wb) > 5.0;
     const bool custom = !profile && !adapter;
 
-    if (custom) {
+    if (!flat_material.empty()) {
+        if (!is_f_a || !is_f_b) throw std::invalid_argument("paving needs a flat section");
+        // A road carries exactly one pair of edge stripes, even while tapering.
+        // Unbordered materials keep their native repeat and stay centred instead.
+        auto u = [&](double f, double width) {
+            return 0.5 + f * (flat_material == "Floor_Top_Flat" ? 1 : width / kFloorRepeat);
+        };
+        for (std::size_t i = 0; i+1 < aa.size(); ++i) {
+            const auto j = i+1;
+            mesh.add_quad(flat_material, top,
+                {aa[i], {u(pa[i].first, wa), va}, {}}, {aa[j], {u(pa[j].first, wa), va}, {}},
+                {bb[j], {u(pb[j].first, wb), vb}, {}}, {bb[i], {u(pb[i].first, wb), vb}, {}});
+        }
+    } else if (custom) {
         add_bordered_sweep(mesh, a, b, wa, wb, pa, pb, va, vb, top);
     }
     if (banded) {

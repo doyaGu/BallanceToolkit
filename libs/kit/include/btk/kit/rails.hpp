@@ -35,6 +35,8 @@ struct RailRun {
     bool is_beam = false;
     bool cap_start = true;
     bool cap_end = true;
+    double distance_offset = 0;
+    double distance_scale = 1;
 };
 
 class Rails {

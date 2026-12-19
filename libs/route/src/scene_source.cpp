@@ -2,6 +2,7 @@
 #include "scene_tracks.hpp"
 
 #include "btk/core/geometry.hpp"
+#include "btk/core/embedded_assets.hpp"
 #include "btk/core/json_util.hpp"
 #include "btk/core/obj.hpp"
 #include "btk/core/project.hpp"
@@ -99,6 +100,28 @@ void emit_mesh(yyjson_val* spec, const fs::path& root, const BuildRouteOptions& 
         btk::core::drop_derivable_normals(output);
 }
 
+void fill_track_materials(yyjson_mut_doc* doc, yyjson_mut_val* manifest, std::set<std::string> needed) {
+    if (needed.empty()) return;
+    auto* materials = yyjson_mut_obj_get(manifest, "materials");
+    if (!materials) materials = yyjson_mut_obj_add_arr(doc, manifest, "materials");
+    if (!yyjson_mut_is_arr(materials)) throw std::invalid_argument("expected manifest.materials array");
+    std::size_t i, n;
+    yyjson_mut_val* material;
+    yyjson_mut_arr_foreach(materials, i, n, material) {
+        if (auto* name = yyjson_mut_get_str(yyjson_mut_obj_get(material, "name"))) needed.erase(name);
+    }
+    if (needed.empty()) return;
+    auto data = core::load_asset_text("data/level_materials.json");
+    if (!data) throw std::runtime_error("missing stock material presets");
+    auto presets = core::JsonDoc::parse(*data);
+    yyjson_val* item;
+    yyjson_arr_foreach(yyjson_obj_get(presets.root(), "materials"), i, n, item) {
+        if (needed.erase(std::string(core::json_str(item, "name").value_or(""))))
+            yyjson_mut_arr_append(materials, yyjson_val_mut_copy(doc, item));
+    }
+    if (!needed.empty()) throw std::invalid_argument("unknown sweep material: " + *needed.begin());
+}
+
 } // namespace
 
 BuildRouteResult build_scene(yyjson_val* source, const fs::path& root,
@@ -154,7 +177,7 @@ BuildRouteResult build_scene(yyjson_val* source, const fs::path& root,
         }
     }
     if (needed.size() != yyjson_obj_size(meshes)) throw std::invalid_argument("unreferenced scene meshes");
-    build_scene_tracks(meshes, scenes, stage);
+    auto materials = build_scene_tracks(meshes, scenes, stage);
     if (auto* checks = yyjson_obj_get(source, "surface_checks")) {
         if (!yyjson_is_obj(checks)) throw std::invalid_argument("expected surface_checks object");
         btk::core::JsonMutDoc doc;
@@ -185,6 +208,7 @@ BuildRouteResult build_scene(yyjson_val* source, const fs::path& root,
     }
     btk::core::JsonMutDoc doc;
     yyjson_mut_doc_set_root(doc.get(), yyjson_val_mut_copy(doc.get(), manifest));
+    fill_track_materials(doc.get(), yyjson_mut_doc_get_root(doc.get()), std::move(materials));
     btk::core::write_text_atomic(stage / "manifest.json", doc.dump(true));
     for (const auto& name : btk::core::project_inputs(stage)) (void)input_path(stage, name);
     if (fs::exists(out)) {

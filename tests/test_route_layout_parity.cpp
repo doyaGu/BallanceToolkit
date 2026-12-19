@@ -712,3 +712,47 @@ TEST_CASE("Scene connectors weld transformed rail ports without internal caps", 
     }
     CHECK_FALSE(std::filesystem::exists(out));
 }
+
+TEST_CASE("Connected paving keeps its texture phase and imports only used stock materials", "[route][scene][paving]") {
+    TempDirGuard tmp("paving");
+    auto path = [&](std::string style) {
+        build_tracks(tmp, {
+            {"a", R"({"sweep":{"kind":"floor","paving":"stone","segments":[{"line":[7,0,0]}]}})"},
+            {"b", R"({"sweep":{"kind":"floor","paving":")" + style +
+                   R"(","width":7,"origin":[23,0,0],"segments":[{"line":[5,0,0]}]}})"},
+            {"join", R"({"connect":{"from":"a.obj","to":"b.obj"}})"}
+        });
+    };
+    SECTION("tapered deck") {
+        path("stone");
+        for (auto name : {"a.obj","join.obj","b.obj"}) {
+            auto mesh = btk::core::read_obj(tmp.path / "out" / name);
+            int top = 0;
+            for (const auto& t : mesh) {
+                if (t.material != "Floor_Top_Flat") continue;
+                ++top;
+                REQUIRE(t.uvs);
+                for (int j = 0; j < 3; ++j) {
+                    const auto uv = (*t.uvs)[j];
+                    CHECK(std::abs(uv.y - t.points[j].x / 5) < 1e-5);
+                    CHECK((uv.x == 0 || uv.x == 0.5 || uv.x == 1));
+                }
+            }
+            CHECK(top > 0);
+        }
+        auto file = read_text(tmp.path / "out/manifest.json");
+        CHECK(file.find("Floor_Top_Flat.bmp") != std::string::npos);
+        CHECK(file.find("Floor_Side.bmp") != std::string::npos);
+        CHECK(file.find("Floor_Wood") == std::string::npos);
+    }
+    SECTION("incompatible finishes") { CHECK_THROWS(path("wood")); }
+    SECTION("rail does not reverse a texture over its wrap seam") {
+        build_tracks(tmp, {{"r", R"({"sweep":{"kind":"rail","segments":[{"line":[4,0,0]}]}})"}});
+        for (const auto& t : btk::core::read_obj(tmp.path / "out/r.obj")) {
+            if (t.points[0].x == t.points[1].x && t.points[1].x == t.points[2].x) continue;
+            REQUIRE(t.uvs);
+            for (int j = 0; j < 3; ++j)
+                CHECK(std::abs((*t.uvs)[j].x - (*t.uvs)[(j+1)%3].x) <= 0.125);
+        }
+    }
+}

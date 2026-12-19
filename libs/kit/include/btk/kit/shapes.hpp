@@ -40,7 +40,8 @@ void add_sweep(
     double depth = kFloorWall,
     bool cap_start = false,
     bool cap_end = false,
-    std::optional<double> end_depth = std::nullopt);
+    std::optional<double> end_depth = std::nullopt,
+    std::string_view flat_material = {});
 
 void add_bordered_sweep(
     btk::core::MeshBuilder& mesh,
