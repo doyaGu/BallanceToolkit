@@ -283,6 +283,10 @@ BuildRouteResult build_scene(yyjson_val* source, const fs::path& file_path, std:
         btk::core::JsonMutDoc doc;
         auto* value = yyjson_mut_obj(doc.get());
         yyjson_mut_doc_set_root(doc.get(), value);
+        if (yyjson_obj_get(source,"journey")) {
+            auto model = compile_expanded_journey(source);
+            yyjson_mut_obj_add_val(doc.get(),value,"journey",yyjson_val_mut_copy(doc.get(),model.root()));
+        }
         auto* sc = checks ? yyjson_val_mut_copy(doc.get(), checks) : yyjson_mut_obj(doc.get());
         yyjson_mut_obj_add_val(doc.get(), value, "surface_checks", sc);
         for (const char* reserved : {"script_physics", "unresolved_physics", "previous_receivers"})

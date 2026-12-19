@@ -483,7 +483,7 @@ std::vector<CommandSpec> build_command_tree() {
             CommandSpec{
                 "progression", CommandGroup::CheckVerify,
                 "Analyze puzzle progression graph for reachability and softlocks",
-                "btk check progression <spec_or_route.json> [options]",
+                "btk check progression <spec.json|scene.json|project_dir> [options]",
                 {
                     val("--sectors", "N", "Expected sector count"),
                     val("--limit", "N", "Maximum state-space exploration nodes", "", "50000"),

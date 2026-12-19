@@ -7,6 +7,7 @@ add_library(btk_route ${BTK_LIB_TYPE}
     src/layout.cpp
     src/pieces.cpp
     src/progression.cpp
+    src/journey.cpp
     src/room_slice.cpp
     src/scenery.cpp
     src/scene_graphs.cpp

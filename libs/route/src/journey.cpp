@@ -1,0 +1,308 @@
+#include "btk/route/journey.hpp"
+#include "btk/route/progression.hpp"
+#include "btk/core/bridge.hpp"
+#include "scene_rooms.hpp"
+#include <map>
+#include <set>
+#include <algorithm>
+#include <stdexcept>
+namespace btk::route {
+namespace {
+using V = yyjson_val*;
+using M = yyjson_mut_val*;
+using Names = std::set<std::string>;
+const Names balls{"Paper", "Stone", "Wood"};
+void check(bool ok, const std::string& why) {
+    if (!ok) throw std::invalid_argument("journey: " + why);
+}
+V get(V v, const char* k) { return yyjson_obj_get(v, k); }
+std::string name(V v, const char* k) {
+    auto s = core::json_str(v, k);
+    check(s && !s->empty() && s->find('\0') == s->npos, std::string("expected ") + k);
+    return std::string(*s);
+}
+template <class F> void each(V a, F f) {
+    if (!a) return;
+    check(yyjson_is_arr(a), "expected array");
+    size_t i, n;
+    V v;
+    yyjson_arr_foreach(a, i, n, v) f(v);
+}
+Names names(V o, const char* k, const std::string& local = "") {
+    Names out;
+    each(get(o, k), [&](V v) {
+        check(yyjson_is_str(v) && yyjson_get_len(v) > 0, "invalid " + std::string(k));
+        std::string s = yyjson_get_str(v);
+        if (s.starts_with('.')) s = local + s;
+        check(out.insert(s).second, "duplicate " + s);
+    });
+    return out;
+}
+void merge(Names& a, const Names& b) { a.insert(b.begin(), b.end()); }
+struct Guard {
+    Names need, block;
+    void read(V v, const std::string& scope) {
+        merge(need, names(v, "needs", scope));
+        merge(block, names(v, "excludes", scope));
+        if (get(v, "balls")) allow(names(v, "balls"));
+    }
+    void allow(const Names& allowed) {
+        check(!allowed.empty(), "empty ball set");
+        for (auto& b : allowed)
+            check(balls.contains(b), "unknown ball " + b);
+        for (auto& b : balls)
+            if (!allowed.contains(b)) block.insert("ball." + b);
+    }
+};
+struct Port {
+    std::string room;
+    int sector;
+    Guard access, entry;
+};
+struct Edge {
+    std::string id, from, to;
+    Edge(std::string id, std::string from, std::string to)
+        : id(std::move(id)), from(std::move(from)), to(std::move(to)) {}
+    Guard guard;
+    Names add, remove;
+    bool optional = false;
+    std::string action, relay;
+    void ball(const std::string& b) {
+        check(balls.contains(b), "unknown ball " + b);
+        for (auto& v : balls)
+            (v == b ? add : remove).insert("ball." + v);
+    }
+};
+struct Model {
+    V scene, journey;
+    core::JsonMutDoc doc;
+    yyjson_mut_doc* d = doc.get();
+    M root = yyjson_mut_obj(d), spec = yyjson_mut_obj_add_obj(d, root, "progression"),
+      bindings = yyjson_mut_obj_add_obj(d, root, "bindings"),
+      regions = yyjson_mut_obj_add_obj(d, spec, "regions"),
+      edges = yyjson_mut_obj_add_arr(d, spec, "edges");
+    Names flags, custom, initial, used, ids;
+    std::map<std::string, Port> ports;
+    Model(V src) : scene(src), journey(get(scene, "journey")) {
+        check(yyjson_is_obj(journey), "expected scene.journey");
+        yyjson_mut_doc_set_root(d, root);
+        custom = names(journey, "flags");
+        initial = names(journey, "initial");
+        for (auto& f : initial)
+            check(custom.contains(f), "unregistered initial flag " + f);
+        for (auto& b : balls)
+            flags.insert("ball." + b);
+        auto b = get(journey, "ball") ? name(journey, "ball") : "Wood";
+        check(balls.contains(b), "unknown starting ball");
+        initial.insert("ball." + b);
+    }
+    void strings(M o, const char* k, const Names& ss) {
+        auto a = yyjson_mut_obj_add_arr(d, o, k);
+        for (auto& s : ss)
+            yyjson_mut_arr_add_strcpy(d, a, s.c_str());
+    }
+    void str(M o, const char* k, const std::string& s) { yyjson_mut_obj_add_strcpy(d, o, k, s.c_str()); }
+    void use(const std::string& id) {
+        check(ports.contains(id), "unknown logical port " + id);
+        if (used.insert(id).second)
+            yyjson_mut_obj_add(regions, yyjson_mut_strcpy(d, id.c_str()),
+                               yyjson_mut_int(d, ports.at(id).sector));
+    }
+    void add(Edge e) {
+        use(e.from);
+        use(e.to);
+        check(ids.insert(e.id).second, "duplicate operation " + e.id);
+        auto& a = ports.at(e.from);
+        auto& b = ports.at(e.to);
+        check(a.sector == b.sector, "crossing sectors requires a checkpoint: " + e.id);
+        auto arrive = [&](const Guard& g) {
+            for (auto& f : g.need)
+                if (!e.add.contains(f)) {
+                    check(!e.remove.contains(f), "arrival clears " + f);
+                    e.guard.need.insert(f);
+                }
+            for (auto& f : g.block)
+                if (!e.remove.contains(f)) {
+                    check(!e.add.contains(f), "arrival sets forbidden " + f);
+                    e.guard.block.insert(f);
+                }
+        };
+        if (e.from != e.to) {
+            arrive(b.access);
+            if (a.room != b.room) arrive(b.entry);
+        }
+        auto m = yyjson_mut_arr_add_obj(d, edges);
+        str(m, "id", e.id);
+        str(m, "from", e.from);
+        str(m, "to", e.to);
+        strings(m, "needs", e.guard.need);
+        strings(m, "excludes", e.guard.block);
+        strings(m, "set", e.add);
+        strings(m, "clear", e.remove);
+        if (e.optional) yyjson_mut_obj_add_bool(d, m, "optional", true);
+        auto record = yyjson_mut_obj(d);
+        yyjson_mut_obj_add(bindings, yyjson_mut_strcpy(d, e.id.c_str()), record);
+        str(record, "action", e.action.empty() ? "walk" : e.action);
+        if (!e.relay.empty()) str(record, "relay", e.relay);
+        str(record, "at", e.to);
+    }
+    void passage(V v, const std::string& room, bool run) {
+        check(yyjson_is_obj(v), "expected passage");
+        auto prefix = room.empty() ? "" : room + "_";
+        if (run) {
+            auto w = get(v, "walk");
+            check(!w || yyjson_is_bool(w), "walk must be boolean");
+            if (!yyjson_is_true(w)) return;
+            auto role = core::json_str(v, "role").value_or("deck");
+            check(role == "deck" || role == "moving_deck", "non traversable run");
+        }
+        Edge e{prefix + name(v, "id"), prefix + name(v, "from"), prefix + name(v, "to")};
+        e.guard.read(v, room);
+        if (run && core::json_str(v, "role") == "moving_deck") e.guard.block.insert(room + ".away");
+        e.add = names(v, "set", room);
+        e.remove = names(v, "clear", room);
+        for (auto* list : {&e.add, &e.remove})
+            for (auto& f : *list)
+                check(custom.contains(f), "cannot write " + f);
+        if (get(v, "become")) {
+            e.ball(name(v, "become"));
+            e.action = "transform";
+        }
+        if (get(v, "decision")) e.action = "choose:" + name(v, "decision");
+        check(!get(v, "both") || yyjson_is_bool(get(v, "both")), "both must be boolean");
+        add(e);
+        if (yyjson_is_true(get(v, "both"))) {
+            std::swap(e.from, e.to);
+            e.id += ".back";
+            add(e);
+        }
+    }
+    void native(V def, const std::string& id, const core::BridgeProgram& p) {
+        using S = core::BridgeState;
+        using T = core::BridgeTest;
+        auto key = id + ".key", load = id + ".loaded", away = id + ".away";
+        for (auto f : {key, load, away})
+            flags.insert(f);
+        auto bits = [&](S state) {
+            Names out;
+            if (state == S::keyed || state == S::away) out.insert(key);
+            if (state == S::loaded || state == S::away) out.insert(load);
+            if (state == S::away) out.insert(away);
+            return out;
+        };
+        // Collapse only the automatic clear-deck and travel steps. A logical
+        // operation ends at rest. The IVP trial still checks intermediate events.
+        for (auto state : {S::home, S::keyed, S::loaded, S::away}) {
+            for (auto rule : core::bridge_rules().at(static_cast<size_t>(state))) {
+                auto at = id + "_" +
+                          (rule.test == T::key ? name(get(def, "lock"), "key")
+                           : rule.test == T::load
+                               ? name(get(def, "counterweight"), "socket")
+                               : name(get(def, "bridge"), rule.test == T::reset ? "reset" : "recall"));
+                if (!used.contains(at)) continue;
+                auto next = rule.next;
+                if (next == S::armed || next == S::returning) {
+                    const auto& pending = core::bridge_rules().at(static_cast<size_t>(next));
+                    auto move = std::find_if(pending.begin(), pending.end(),
+                                             [](auto r) { return r.test == T::clear; });
+                    check(move != pending.end(), "missing automatic bridge transition");
+                    next = move->next;
+                }
+                if (next == state) continue;
+                auto before = bits(state), after = bits(next);
+                Edge e{id + "." + rule.event + "." +
+                           (state == S::home     ? "home"
+                            : state == S::keyed  ? "keyed"
+                            : state == S::loaded ? "loaded"
+                                                 : "away"),
+                       at, at};
+                e.optional = true;
+                e.action = rule.event;
+                e.relay = p.id;
+                for (auto f : {key, load, away}) {
+                    (before.contains(f) ? e.guard.need : e.guard.block).insert(f);
+                    if (before.contains(f) != after.contains(f))
+                        (after.contains(f) ? e.add : e.remove).insert(f);
+                }
+                if (rule.test == T::load) e.guard.allow(Names(p.balls.begin(), p.balls.end()));
+                add(e);
+            }
+        }
+    }
+    core::JsonDoc build() {
+        std::map<std::string, V> defs;
+        each(get(scene, "rooms"), [&](V r) {
+            auto id = name(r, "id");
+            auto def = get(get(scene, "room_types"), name(r, "type").c_str());
+            defs[id] = def;
+            auto sector = core::json_int(r, "sector").value_or(1);
+            check(sector >= 1 && sector <= 999 && (!get(r, "sector") || yyjson_is_int(get(r, "sector"))),
+                  "invalid sector");
+            Guard entry;
+            entry.read(def, id);
+            entry.read(r, id);
+            size_t i, n;
+            V k, v;
+            yyjson_obj_foreach(get(def, "ports"), i, n, k, v) {
+                Port port{id, int(sector), {}, entry};
+                port.access.read(v, id);
+                ports.emplace(id + "_" + yyjson_get_str(k), port);
+            }
+        });
+        auto start = name(journey, "start");
+        use(start);
+        str(spec, "start", start);
+        auto finish = names(journey, "finish");
+        strings(spec, "finish", finish);
+        for (auto& f : finish)
+            use(f);
+        for (auto& [id, def] : defs) {
+            each(get(def, "runs"), [&](V v) { passage(v, id, true); });
+            each(get(def, "passages"), [&](V v) { passage(v, id, false); });
+        }
+        each(get(scene, "room_links"), [&](V v) { passage(v, "", true); });
+        each(get(journey, "passages"), [&](V v) { passage(v, "", false); });
+        std::set<int> extensions;
+        each(get(journey, "extensions"), [&](V v) {
+            auto i = core::json_int(v, "graph").value_or(-1);
+            check(i >= 0 && size_t(i) < yyjson_arr_size(get(scene, "graphs")) &&
+                      extensions.insert(int(i)).second,
+                  "invalid extension index");
+            check(yyjson_arr_size(get(v, "passages")) > 0, "script needs explicit passages");
+            each(get(v, "passages"), [&](V step) {
+                check(get(step, "needs") || get(step, "excludes") || get(step, "set") || get(step, "clear"),
+                      "script needs explicit conditions");
+                passage(step, "", false);
+            });
+        });
+        check(extensions.size() == yyjson_arr_size(get(scene, "graphs")),
+              "supply journey.extensions for every custom graph");
+        each(get(scene, "room_programs"), [&](V v) {
+            auto p = core::BridgeProgram::parse(v);
+            auto id = p.id.substr(0, p.id.size() - 6);
+            native(defs.at(id), id, p);
+        });
+        for (auto& f : custom)
+            check(flags.insert(f).second, "reserved flag " + f);
+        for (auto g : {ports.at(start).access, ports.at(start).entry}) {
+            for (auto& f : g.need)
+                check(initial.contains(f), "start requires " + f);
+            for (auto& f : g.block)
+                check(flags.contains(f) && !initial.contains(f), "invalid start exclusion " + f);
+        }
+        strings(spec, "flags", flags);
+        strings(spec, "initial", initial);
+        auto out = core::JsonDoc::parse(doc.dump());
+        // Parse even unreachable guards before publishing. Limit expansion to one state.
+        (void)analyze_progression(get(out.root(), "progression"), std::nullopt, 1);
+        return out;
+    }
+};
+} // namespace
+core::JsonDoc detail::compile_expanded_journey(V scene) { return Model(scene).build(); }
+core::JsonDoc compile_journey(V scene) {
+    check(get(scene, "rooms"), "rooms required");
+    auto parts = detail::expand_rooms(scene);
+    return Model(parts.expanded.root()).build();
+}
+} // namespace btk::route

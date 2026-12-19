@@ -11,5 +11,6 @@ struct RoomParts {
     std::set<std::string> materials;
     std::map<std::string, std::string> fields;
 };
+core::JsonDoc compile_expanded_journey(yyjson_val* scene);
 RoomParts expand_rooms(yyjson_val* source);
 } // namespace btk::route::detail

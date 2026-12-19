@@ -205,8 +205,9 @@ ProgressionReport analyze_progression(
     std::vector<std::vector<Edge>> adj(region_names.size());
     std::vector<std::string> edge_names;
     std::set<std::string> edge_name_set;
+    std::vector<bool> optional;
     static const std::set<std::string_view> kAllowedEdge = {
-        "id", "from", "to", "needs", "excludes", "set", "clear", "both",
+        "id", "from", "to", "needs", "excludes", "set", "clear", "both", "optional",
     };
 
     std::size_t eidx, emax;
@@ -261,6 +262,9 @@ ProgressionReport analyze_progression(
             throw std::invalid_argument(std::string(*name_opt) + ": unknown or contradictory flags");
         }
         const int nidx = static_cast<int>(edge_names.size());
+        if (auto v = yyjson_obj_get(ev,"optional"); v && !yyjson_is_bool(v))
+            throw std::invalid_argument("optional must be boolean");
+        optional.push_back(yyjson_is_true(yyjson_obj_get(ev,"optional")));
         edge_names.emplace_back(*name_opt);
         adj[static_cast<std::size_t>(sit->second)].push_back(Edge{nidx, dit->second, need, block, add, remove});
         if (both) {
@@ -386,7 +390,7 @@ ProgressionReport analyze_progression(
     }
     std::sort(rep.unreachable_regions.begin(), rep.unreachable_regions.end());
     for (std::size_t i = 0; i < edge_names.size(); ++i) {
-        if (!edge_used[i]) rep.unreachable_edges.push_back(edge_names[i]);
+        if (!edge_used[i] && !optional[i]) rep.unreachable_edges.push_back(edge_names[i]);
     }
     std::sort(rep.unreachable_edges.begin(), rep.unreachable_edges.end());
     rep.trapped_states = static_cast<int>(traps.size());

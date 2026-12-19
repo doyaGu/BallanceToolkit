@@ -21,6 +21,7 @@
 #include "btk/rooms/solve.hpp"
 #include "btk/route/layout.hpp"
 #include "btk/route/progression.hpp"
+#include "btk/route/journey.hpp"
 #include "btk/route/schema.hpp"
 #include "btk/route/specs.hpp"
 #include "btk/verify/report.hpp"
@@ -356,8 +357,16 @@ int cmd_progression(const std::vector<std::string>& raw) {
     }
     const int limit = args.get_int("--limit", 50000);
 
-    auto doc = btk::core::JsonDoc::parse(read_text_file(spec_path));
+    auto doc = btk::core::JsonDoc::parse_file(std::filesystem::is_directory(spec_path) ?
+        spec_path / "scene_checks.json" : spec_path);
+    btk::core::JsonDoc model;
     yyjson_val* spec = doc.root();
+    if (auto journey = yyjson_obj_get(spec, "journey")) {
+        if (yyjson_obj_get(spec, "rooms")) {
+            model = btk::route::compile_journey(spec);
+            spec = model.root();
+        } else spec = journey;
+    }
     if (yyjson_val* prog = yyjson_obj_get(spec, "progression"); prog && yyjson_is_obj(prog)) {
         spec = prog;
     }
