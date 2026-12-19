@@ -15,6 +15,7 @@ class TasSession {
     const std::string& keys() const { return *live_.keys; }
     void step(int frames, int mask);
     void save(const std::string& name);
+    void load(const std::string& name);
     void drop(const std::string& name);
     size_t slots() const { return slots_.size(); }
 

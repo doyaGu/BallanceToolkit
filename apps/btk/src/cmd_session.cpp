@@ -55,10 +55,12 @@ int cmd_tas_session(const std::vector<std::string>& raw) {
                 int frames, mask;
                 fields(in, frames, mask);
                 session.step(frames, mask);
-            } else if (op == "save" || op == "drop") {
+            } else if (op == "save" || op == "load" || op == "drop") {
                 fields(in, name);
                 if (op == "save")
                     session.save(name);
+                else if (op == "load")
+                    session.load(name);
                 else
                     session.drop(name);
             } else if (op == "export") {

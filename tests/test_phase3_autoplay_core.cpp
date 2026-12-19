@@ -411,6 +411,34 @@ TEST_CASE("Checkpoint siblings retain independent replies through pruning", "[ph
         CHECK(root->pool()->live_branches() == 2);
         CHECK_THROWS(session.drop("edge"));
     }
+    SECTION("Loading a TAS slot restores its later trajectory, bodies and movie after divergent inputs") {
+        auto root = PoolSim::start(btk::core::Nmo(std::string(cli)), game, level, work, 1, "Wood", 1);
+        TasSession session(root);
+        session.step(60, 1);
+        session.save("origin");
+        session.step(40, 5);
+        auto first = session.state();
+        auto movie = session.keys();
+        session.save("left");
+        session.load("origin");
+        session.step(40, 9);
+        REQUIRE(v_dist(first.at, session.state().at) > 0.1);
+        auto right = session.keys();
+        CHECK_THROWS(session.load("missing"));
+        CHECK(session.keys() == right);
+        session.load("origin");
+        session.drop("origin");
+        session.step(40, 5);
+        CHECK(session.keys() == movie);
+        CHECK(v_dist(first.at, session.state().at) == 0);
+        CHECK(v_dist(first.velocity, session.state().velocity) == 0);
+        CHECK(first.raw_bodies == session.state().raw_bodies);
+        session.step(12, 2);
+        auto next = session.state().at;
+        session.load("left");
+        session.step(12, 2);
+        CHECK(v_dist(next, session.state().at) == 0);
+    }
     SECTION("Probe refills preserve request order and leave the parent unchanged") {
         auto root = PoolSim::start(btk::core::Nmo(std::string(cli)), game, level, work, 1, "Wood", 2);
         auto pool = root->pool();

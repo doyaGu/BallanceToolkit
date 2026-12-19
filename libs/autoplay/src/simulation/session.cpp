@@ -26,6 +26,11 @@ void TasSession::save(const std::string& name) {
     if (slots_.contains(name)) throw std::invalid_argument("slot exists, drop it before saving");
     slots_.emplace(name, live_.clone());
 }
+void TasSession::load(const std::string& name) {
+    auto it = slots_.find(name);
+    if (it == slots_.end()) throw std::invalid_argument("unknown TAS slot");
+    live_ = it->second.clone();
+}
 void TasSession::drop(const std::string& name) {
     if (!slots_.erase(name)) throw std::invalid_argument("unknown TAS slot");
 }
