@@ -698,6 +698,7 @@ std::vector<CommandSpec> build_command_tree() {
                 {
                     val("--baseline", "DIR", "Automatically compare a new capture against a reference"),
                     val("--replay", "RUN", "Replay a TAS input movie or import a verified IVP run directory"),
+                    val("--park-at", "FRAME", "Keep the native game live at this tick until btk tas resume DIR"),
                     flag("--fast", "Run all TAS ticks with sparse rendering (verify sync separately)"),
                     val("--record", "N", "Record N native arrow ticks after BallNav activation"),
                     val("--until", "FRAME", "End on this tick (extends native movies with released keys)"),
@@ -834,7 +835,7 @@ std::vector<CommandSpec> build_command_tree() {
     cmds.push_back(CommandSpec{
         "tas", CommandGroup::Tas,
         "Auto-solve levels, seek SR/HR TAS routes, refine inputs, and view records",
-        "btk tas <session|solve|seek|refine|records> [options]",
+        "btk tas <session|resume|solve|seek|refine|records> [options]",
         {},
         {
             "btk tas solve 1 -w 8",
@@ -842,6 +843,14 @@ std::vector<CommandSpec> build_command_tree() {
             "btk tas records --work out/tas",
         },
         {
+            CommandSpec{
+                "resume", CommandGroup::Tas,
+                "Resume one parked Ballanced instance with optional future arrow edits",
+                "btk tas resume <capture> [--edit FROM-TO:MASK]",
+                {val("--edit", "FROM-TO:MASK", "Replace subsequent arrow inputs (repeatable)")},
+                {"btk tas resume take --edit 501-510:1"},
+                {}, cmd_tas_resume,
+            },
             CommandSpec{
                 "session", CommandGroup::Tas,
                 "Keep live IVP snapshots. Read step N MASK, save SLOT, load SLOT, drop SLOT, search X Y Z HOLD DEPTH WIDTH, export FILE or quit from stdin",

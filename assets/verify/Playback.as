@@ -84,9 +84,60 @@
         Track(ctx,engine,"");
         // tracked bodies
         if (sample % 1000 == 0) ctx.Log().Info("replay-progress " + sample);
+        if (sample == parkAt) { Park(tm); return; }
         if (!recording && sample < lastFrame) {
             int next = int(tape.readUInt(1));
             tape.movePos(-1);
             if (!Arrows(input,next)) { done=true; ctx.Log().Error("arrow input unavailable"); }
         }
+    }
+
+    // Keep the live game parked without serializing or replacing CK/IVP objects.
+    // Render callbacks continue to service the window while logic ticks are gated.
+    int parkAt = 0;
+    bool parked = false;
+    bool firstDraw = false;
+    uint limits = 0;
+    float renderRate = 0;
+    float behaviorRate = 0;
+    private void Park(CKTimeManager@ tm) {
+        parked = true;
+        firstDraw = true;
+        limits = tm.GetLimitOptions();
+        renderRate = tm.GetFrameRateLimit();
+        behaviorRate = tm.GetBehavioralRateLimit();
+        tm.ChangeLimitOptions(CK_FRAMERATE_LIMIT, CK_BEHRATE_LIMIT);
+        tm.SetBehavioralRateLimit(0.00001f);
+        tm.SetFrameRateLimit(24);
+        file marker;
+        if (marker.open("Toolkit.parked","w") == 0) {
+            marker.writeString("ready");
+            marker.close();
+        }
+    }
+    private bool Resume(const BML::Context &in ctx) {
+        if (!parked) return false;
+        if (firstDraw) { firstDraw = false; return false; }
+        file marker;
+        if (marker.open("Toolkit.resume","r") != 0) return true;
+        marker.close();
+        CKContext@ engine;
+        BML::Engine::BorrowContext(ctx,engine);
+        if (engine is null) return true;
+        tape.close();
+        if (tape.open("ToolkitBranch.bin","r") != 0 || tape.setPos(9 + ticks) != 0) {
+            done = true; ctx.Log().Error("TAS branch unavailable"); return true;
+        }
+        int mask = int(tape.readUInt(1));
+        tape.movePos(-1);
+        if (!Arrows(Keyboard(engine),mask)) {
+            done = true; ctx.Log().Error("TAS resume input unavailable"); return true;
+        }
+        CKTimeManager@ tm = engine.GetTimeManager();
+        tm.SetFrameRateLimit(renderRate);
+        tm.SetBehavioralRateLimit(behaviorRate);
+        tm.ChangeLimitOptions(CK_FRAMERATE_LIMITS(limits & 240), CK_FRAMERATE_LIMITS(limits & 15));
+        parked = false;
+        ctx.Log().Info("resumed " + sample);
+        return true;
     }

@@ -15,6 +15,7 @@
 #include <chrono>
 #include <cstdlib>
 #include <iostream>
+#include <functional>
 #include <sstream>
 #include <thread>
 #ifdef _WIN32
@@ -194,14 +195,16 @@ fs::path stage_windows(const fs::path &root, const fs::path &game, const fs::pat
     return root / "Bin/Player.exe";
 }
 
-std::optional<int> launch(const std::vector<std::string> &cmd, btk::core::ProcessOptions opts, int seconds, bool playback = false) {
+std::optional<int> launch(const std::vector<std::string> &cmd, btk::core::ProcessOptions opts, int seconds, bool playback = false, const std::function<void()>& update = {}) {
     opts.output_log = opts.cwd.value() / "client.log";
     auto child = btk::core::PipeProcess::spawn(cmd, opts);
     child.close_stdin();
     auto until = std::chrono::steady_clock::now() + std::chrono::seconds(seconds);
     while (child.running() && std::chrono::steady_clock::now() < until &&
-           !(playback && fs::exists(*opts.cwd / "Toolkit.done")))
+           !(playback && fs::exists(*opts.cwd / "Toolkit.done"))) {
+        if (update) update();
         std::this_thread::sleep_for(50ms);
+    }
     if (!child.running()) return child.wait();
     child.kill();
     child.wait();
@@ -277,6 +280,21 @@ std::string observe(Doc &d, Val *obj) {
 }
 } // namespace
 
+int cmd_tas_resume(const std::vector<std::string> &raw) {
+    auto args = parse_args(raw, {});
+    fs::path dir(args.require_positional(0, "parked capture"));
+    auto slot = core::JsonDoc::parse_file(dir / "parked.json");
+    int frame = int(core::json_int(slot.root(), "frame").value_or(0));
+    auto digest = std::string(core::json_str(slot.root(), "map_sha256").value_or(""));
+    auto branch = verify::prepare_playback(dir / "source.json", digest, 0, args.get_all("--edit"));
+    if (frame < branch.first || frame >= branch.last || (branch.edited && branch.edited <= frame))
+        throw std::invalid_argument("resume edits must follow the parked frame");
+    if (fs::exists(dir / "resume.json") || fs::exists(dir / "playback.json"))
+        throw std::invalid_argument("parked run already consumed");
+    core::write_text_atomic(dir / "resume.json", verify::input_movie(branch, branch.tape.substr(9)));
+    return 0;
+}
+
 int cmd_tas_editor(const std::vector<std::string> &raw) {
     auto args = parse_args(raw, {}, {{"-o", "--out"}});
     fs::path dir(args.require_positional(0, "capture"));
@@ -345,6 +363,9 @@ int cmd_client(const std::vector<std::string> &raw) {
         if (replay || record < 2) throw std::invalid_argument("use either --record N or --replay");
         replay = "";
     }
+    int park = args.get_int("--park-at", 0);
+    if (args.has_value("--park-at") && (!replay || record || park < 1 || args.has_value("--sync")))
+        throw std::invalid_argument("--park-at requires a standalone native input movie");
     if (args.has_flag("--fast") && (!replay || record)) throw std::invalid_argument("--fast requires --replay");
     if (!replay && (args.has_value("--until") || args.has_value("--edit") || args.has_value("--sync")))
         throw std::invalid_argument("TAS options require --replay");
@@ -416,7 +437,12 @@ int cmd_client(const std::vector<std::string> &raw) {
         probe.insert(probe.find("        ctx.Events().OnPostStartMenu"),
                      "        Playback(ctx);\n        ctx.Events().OnBallOff(BML::EventCallback(this.Fall));\n");
         probe.insert(probe.find("    }\n    int sample"), "        Playback(ctx);\n");
-        probe.replace(probe.find("++sample;"), 9, "if (sample == 0 || done) return; ++rendered;");
+        if (park) {
+            if (park < tape->first || park >= tape->last || !tape->reference.empty())
+                throw std::invalid_argument("park frame must precede the end of a TAS movie");
+            probe.replace(probe.find("int parkAt = 0;"), 15, "int parkAt = " + std::to_string(park) + ";");
+        }
+        probe.replace(probe.find("++sample;"), 9, "if (sample == 0 || done || Resume(ctx)) return; ++rendered;");
     }
     view::ClientSamples samples;
     if (capture) {
@@ -531,7 +557,36 @@ int cmd_client(const std::vector<std::string> &raw) {
             field(d, obj, "playback", record ? "record" : "keys");
             field(d, obj, "tape_sha256", core::sha256_text(tape->tape));
         }
-        auto code = launch(cmd, opts, seconds, tape.has_value());
+        std::function<void()> update;
+        bool published = false, resumed = false;
+        if (park) {
+            const fs::path slot(*capture);
+            if (!fs::exists(slot)) fs::create_directories(slot);
+            update = [&, slot] {
+                if (resumed || !fs::exists(*opts.cwd / "Toolkit.parked")) return;
+                if (!published) {
+                    core::write_text_atomic(slot / "source.json", verify::input_movie(*tape, tape->tape.substr(9)));
+                    core::write_text_atomic(slot / "parked.json", "{\"frame\":" + std::to_string(park) +
+                                            ",\"map_sha256\":\"" + digest + "\"}");
+                    published = true;
+                }
+                if (!fs::is_regular_file(slot / "resume.json")) return;
+                auto branch = verify::prepare_playback(slot / "resume.json", digest);
+                if (branch.first != tape->first || branch.last != tape->last ||
+                    branch.tape.compare(0, 10 + park - tape->first, tape->tape, 0, 10 + park - tape->first))
+                    throw std::invalid_argument("branch changes parked input history");
+                core::write_text_atomic(*opts.cwd / "ToolkitBranch.bin", branch.tape);
+                core::write_text_atomic(*opts.cwd / "Toolkit.resume", "ready");
+                *tape = std::move(branch);
+                resumed = true;
+            };
+        }
+        auto code = launch(cmd, opts, seconds, tape.has_value(), update);
+        if (park) {
+            yyjson_mut_obj_add_int(d.get(), obj, "park_at", park);
+            yyjson_mut_obj_add_bool(d.get(), obj, "branch_sent", resumed);
+            field(d, obj, "branch_sha256", core::sha256_text(tape->tape));
+        }
         yyjson_mut_obj_add_real(d.get(), obj, "seconds",
                                 std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count());
         yyjson_mut_obj_add_bool(d.get(), obj, "survived", !code);
