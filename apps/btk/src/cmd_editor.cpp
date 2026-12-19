@@ -148,7 +148,6 @@ struct Session {
         write_text_atomic(workspace / "native-session.json", doc.dump(YYJSON_WRITE_PRETTY));
     }
     void change(std::string action, yyjson_val *input) {
-        if (is_scene) throw std::invalid_argument("Scene inspection is read-only");
         if (action == "save") {
             if (original != sha256_file(source))
                 throw std::runtime_error("source changed externally; preserving both files");
@@ -219,6 +218,8 @@ struct Session {
         if (is_scene) {
             add_json(d,o,"instances",g.instances);
             add_json(d,o,"checks",g.checks);
+            if (fs::is_regular_file(g.folder/"scripts.json"))
+                add_json(d,o,"programs",read_text_file(g.folder/"scripts.json"));
         }
         auto marks = yyjson_mut_obj_add_obj(d, o, "poses");
         for (auto &[id, p] : g.poses) {

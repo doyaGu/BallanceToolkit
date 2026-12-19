@@ -4,6 +4,7 @@
 <style>
 *{box-sizing:border-box}body{margin:0;background:#10151c;color:#e5eaf2;font:14px/1.45 system-ui,sans-serif;--line:1px solid #313a47;--accent:#77dec1}body,main,section,aside{min-height:0}body{height:100dvh;display:grid;grid-template-rows:auto 1fr auto}header,footer,.row{display:flex;align-items:center;gap:7px;flex-wrap:wrap}header{padding:12px 18px;border-bottom:var(--line)}h1{font-size:16px;margin:0 14px 0 0;letter-spacing:.02em}h1 i{color:var(--accent);font-style:normal}h2{font-size:11px;text-transform:uppercase;letter-spacing:.13em;color:#a3aec1;margin:16px 0 9px}h2:first-child{margin-top:0}.grow{flex:1}button,select,input,a{font:inherit;color:inherit;border:1px solid #3a4656;background:#232b38;padding:6px 10px;border-radius:6px;cursor:pointer;text-decoration:none}button:hover,a:hover,select:hover{border-color:var(--accent)}button:disabled{opacity:.4;cursor:default}.primary,.active{background:var(--accent);color:#102620;border-color:transparent;font-weight:600}main{display:grid;grid-template-columns:222px minmax(0,1fr) 318px}aside{overflow:auto;background:#161d27;padding:14px}aside:first-child{border-right:var(--line)}aside:last-child{border-left:var(--line)}section{position:relative;overflow:hidden;min-height:300px;background:#1c2633}canvas,#markers{position:absolute;inset:0;width:100%;height:100%}canvas{outline:none;touch-action:none}#markers{pointer-events:none}#markers span{position:absolute;background:#131d2be0;border:1px solid #9fd9f4;color:#d7f5ff;border-radius:50%;transform:translate(-50%,-50%);font-size:11px;padding:2px 5px;cursor:pointer;pointer-events:auto}#markers span.selected{background:var(--accent);color:#132433;border-color:white;z-index:2}#markers span.ball{background:#ffb84f;border-color:white;width:16px;height:16px;pointer-events:none;z-index:3}.hint{color:#abb9cc;font-size:12px}.help,.tools{position:absolute;left:14px;right:14px;padding:9px 12px;border-radius:8px;background:#0d131ddd}.help{bottom:12px;pointer-events:none}.tools{top:12px;display:flex;align-items:center;gap:6px;flex-wrap:wrap}.tools button,select{font-size:13px}.list button{display:flex;width:100%;text-align:left;gap:9px;align-items:center;margin:4px 0;overflow-wrap:anywhere}.list small{font:12px ui-monospace,monospace;opacity:.7}textarea,pre{font:12px/1.6 ui-monospace,monospace;white-space:pre-wrap;overflow-wrap:anywhere;background:#0d141e;padding:12px;color:#c7deec;border:var(--line);border-radius:6px;width:100%}textarea{height:30vh;min-height:150px;resize:vertical;tab-size:2}textarea:focus{outline:1px solid var(--accent)}pre{max-height:25vh;overflow:auto;margin:9px 0}#palette{width:100%;margin-bottom:6px}#name{max-width:26vw;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}footer{padding:8px 16px;border-top:var(--line);color:#adbfce;font-size:12px}#notice{max-height:90px;overflow:auto;white-space:pre-wrap}.bad{color:#ff9b93}#frames{width:66px}#playbar[hidden]{display:none}#playbar{margin-top:9px}#info{color:var(--accent)}.line{margin:8px 0}.warning{color:#ffc46c}@media(max-width:960px){main{grid-template-columns:175px minmax(0,1fr) 260px}aside{padding:9px}}@media(max-width:720px){body{height:auto}main{display:flex;flex-direction:column}section{height:48vh;order:-1}.list{max-height:27vh;overflow:auto}header{padding:10px}#name{display:none}}
 [hidden]{display:none!important}.scene #list button{overflow-wrap:anywhere;text-align:left}.scene #list{max-height:none}.scene #actions,.scene #whole,.scene #palette,.scene #insert,.scene #description,.scene aside:first-child h2:nth-of-type(2){display:none}.scene #code{height:25vh}.scene #filter{width:100%;margin:5px 0 10px}#field{color:#77dec1;font:12px/1.55 monospace;overflow-wrap:anywhere;white-space:pre-wrap;margin:10px 0}
+#instance select,#scope{max-width:100%;width:100%;margin-bottom:5px}#instance input{width:100%}#instance label{display:block;flex:1;min-width:0;color:#a3aec1;font-size:12px}#instance summary{cursor:pointer;margin:9px 0;color:var(--accent)}.scene #code{height:19vh}.scene #title{overflow-wrap:anywhere}#motion{accent-color:var(--accent)}.scene #info{font-size:12px}
 </style></head>
 <body>
 <header><h1><i>◩</i> Ballance <span class="hint">/ Route editor</span></h1><span id="name"></span><span id="saved" class="hint"></span><div class="grow"></div><button id="undo">Undo</button><button id="redo">Redo</button><button id="verify">Verify</button><a href="/level.nmo" download="level.nmo">Export NMO</a><button id="save" class="primary">Save route</button></header>
@@ -18,7 +19,16 @@
 </section>
 <aside><div class="row"><strong id="title" class="grow"></strong><button id="whole">Edit route</button></div>
 <div class="row line" id="actions"><button id="up" title="Move up">↑</button><button id="down" title="Move down">↓</button><button id="duplicate">Duplicate</button><button id="remove">Delete</button></div>
-<div id="field" hidden></div><textarea id="code" spellcheck="false" aria-label="Route JSON"></textarea>
+<div id="field" hidden></div><select id="scope" hidden aria-label="Source scope"></select>
+<div id="instance" hidden>
+<div class="row"><label>Span<input id="span" type="number" min=".01" step=".5"></label><label>Yaw °<input id="yaw" type="number" step="15"></label></div>
+<label>Room template<select id="choice"></select></label>
+<details><summary>Snap to another port</summary>
+<label>Moving port<select id="moving"></select></label><label>Fixed port<select id="fixed"></select></label>
+<button id="snap">Align and preview</button></details>
+<label id="motionRow">Mechanism pose · preview only<input type="range" min="0" max="100" value="0" id="motion"></label>
+</div>
+<textarea id="code" spellcheck="false" aria-label="Route JSON"></textarea>
 <div class="row line"><button id="reset">Reset</button><button id="preview">Preview</button><button id="apply" class="primary grow">Apply</button></div>
 <div id="warnings" class="hint warning"></div>
 <h2>Local play</h2>
@@ -69,26 +79,87 @@ async function scene(which=''){
  const q='?mode='+which;
  const [meta,bin]=await Promise.all([api('scene'+q),fetch('/scene.bin'+q).then(r=>r.arrayBuffer())]);
  mode=which;view.load(meta,bin,key=>'/texture/'+encodeURIComponent(key)+q);
- if(state.instances && !which)inspectObject(selectedObject);
- $('info').textContent=which==='before'?'Previous build':which==='preview'?'Preview · unsaved':'Sector '+(sector+1);
+ if(state.instances){$('motion').disabled=which==='before';pose()}
+ $('info').textContent=which==='before'?'Previous build':which==='preview'?'Preview · unsaved':state.instances?'Scene · click an object':'Sector '+(sector+1);
  pins();
 }
+const pathParts=path=>path.split('/').slice(1).map(k=>k.replaceAll('~1','/').replaceAll('~0','~'));
+const readSource=(path,doc=state.route)=>pathParts(path).reduce((v,k)=>v?.[k],doc);
+function syncRoom(){
+ const path=$('scope').value;
+ const room=/^\/rooms\/\d+$/.test(path);
+ $('instance').hidden=!room;
+ $('code').value=JSON.stringify(path?readSource(path):state.route,null,2);
+ $('motion').value=0;
+ $('motion').disabled=mode==='before';
+ if(!room)return;
+ const r=readSource(path);
+ $('span').value=r.span??1;$('yaw').value=r.yaw??0;
+ $('choice').replaceChildren(...Object.keys(state.route.room_types).map(t=>new Option(t,t)));
+ $('choice').value=r.type;
+ const ports=Object.keys(state.checks.surface_checks.ports||{});
+ const own=Object.keys(state.route.room_types[r.type].ports).map(n=>r.id+'_'+n);
+ for(const [el,items] of [['moving',own],['fixed',ports.filter(n=>!own.includes(n))]])
+    $(el).replaceChildren(...items.map(n=>new Option(n,n)));
+ $('motionRow').hidden=!state.programs?.scripts.some(p=>p.id===r.id+'_Relay');
+}
+function pose(){
+ if(!view?.meta)return;
+ view.shifts.clear();
+ const doc=mode==='preview'?previewState:state;
+ const r=readSource($('scope').value,doc.route);
+ const p=doc.programs?.scripts.find(p=>p.id===r?.id+'_Relay');
+ if(p&&mode!=='before'){
+   const t=$('motion').valueAsNumber/100;
+   for(const [name,a,b] of [[p.deck,p.home,p.away],[p.gate,p.closed,p.open]])
+     view.shifts.set(name,a.map((v,i)=>(b[i]-v)*t));
+ }
+ selectedPoint=view.locate(selectedObject);
+}
+$('motion').oninput=pose;
+$('scope').onchange=()=>{syncRoom();pose()};
+for(const k of ['span','yaw','choice'])$(k).onchange=task(()=>{
+ const room=JSON.parse($('code').value);
+ const value=k==='choice'?$(k).value:$(k).valueAsNumber;
+ if(typeof value==='number'&&!Number.isFinite(value))throw Error('Enter a number');
+ room[k==='choice'?'type':k]=value;
+ $('code').value=JSON.stringify(room,null,2);
+});
+on('snap',async()=>{
+ const doc=draft(),r=readSource($('scope').value,doc),old=readSource($('scope').value);
+ if(JSON.stringify(old)!==JSON.stringify(r))throw Error('Apply or reset pending changes before snapping');
+ const ports=state.checks.surface_checks.ports,a=ports[$('moving').value],b=ports[$('fixed').value];
+ if(!a||!b||a.section!==b.section||Math.abs(a.width-b.width)>.0001||Math.abs(a.depth-b.depth)>.0001||
+    (a.section==='rail'&&Math.abs(a.gauge-b.gauge)>.0001)||!a.balls.some(x=>b.balls.includes(x)))
+   throw Error('Incompatible section, width, depth, rail gauge or ball set');
+ const angle=v=>Math.atan2(-v[2],v[0]),turn=angle(b.forward)-angle(a.forward);
+ const rotate=([x,y,z])=>[x*Math.cos(turn)+z*Math.sin(turn),y,z*Math.cos(turn)-x*Math.sin(turn)];
+ for(const k of ['forward','up'])if(rotate(a[k]).some((x,i)=>Math.abs(x-b[k][i])>.00001))
+   throw Error('Port frames cannot be matched by a yaw rotation');
+ const offset=rotate(a.at.map((x,i)=>x-(r.at?.[i]??0)));
+ r.at=b.at.map((x,i)=>x-offset[i]);r.yaw=(r.yaw??0)+turn*180/Math.PI;
+ previewState=await api('preview',{route:doc});
+ $('code').value=JSON.stringify(r,null,2);$('yaw').value=r.yaw;
+ await scene('preview');view.lookAt(b.at,55);notify('Ports aligned · Apply to keep');
+});
 let selectedObject='',selectedPoint=null;
 function inspectObject(name,focus=false){
  const item=state.instances.find(x=>x.name===name)||state.instances[0];
  if(!item)return;
  selectedObject=item.name;
- if(view?.meta)selectedPoint=view.locate(item.name,focus);
+ if(view?.meta){view.shifts.clear();selectedPoint=view.locate(item.name,focus)}
  const fields=item.field.split(' -> ');
- const read=path=>path.split('/').slice(1).reduce((v,k)=>v?.[k],state.route);
+ $('scope').replaceChildren(...fields.map((path,i)=>new Option(fields.length===1?'Selected source field':i?'Shared template · affects all instances':'Room instance',path)),new Option('Entire scene',''));
+ syncRoom();
  $('title').textContent=item.name;
+ if(focus && !selectedPoint)notify('No visible triangles for '+item.name);
  $('field').textContent=item.field+'\n'+(state.checks.surface_checks.roles?.[item.name]||'object')+' · '+item.mesh+'\n'+item.id;
- $('code').value=JSON.stringify(read(fields.at(-1)),null,2);
+ pose();
  $('list').replaceChildren();
  const filter=$('filter').value.toLowerCase();
  for(const e of state.instances){
-   if(!(e.name+' '+e.field+' '+e.id).toLowerCase().includes(filter))continue;
-   const b=document.createElement('button');b.textContent=e.name;
+   const key=(e.name+' '+e.field+' '+e.id).toLowerCase();
+   const b=document.createElement('button');b.textContent=e.name;b.dataset.key=key;b.hidden=!key.includes(filter);
    if(e===item)b.className='active';
    b.onclick=()=>inspectObject(e.name,true);
    $('list').append(b);
@@ -96,7 +167,7 @@ function inspectObject(name,focus=false){
  if(focus)$('list').querySelector('.active')?.scrollIntoView({block:'nearest'});
  pins();
 }
-$('filter').oninput=()=>inspectObject(selectedObject);
+$('filter').oninput=()=>{for(const b of $('list').children)b.hidden=!b.dataset.key.includes($('filter').value.toLowerCase())};
 let down;
 $('canvas').addEventListener('pointerdown',e=>down=[e.clientX,e.clientY]);
 $('canvas').addEventListener('pointerup',e=>{
@@ -132,9 +203,9 @@ function refresh(value){
    document.body.classList.add('scene');
    $('outline').textContent='Scene objects';
    $('filter').hidden=$('field').hidden=false;
-   $('code').readOnly=true;
-   document.querySelector('h1 span').textContent='/ Scene inspector';
-   for(const id of ['apply','preview','save','spawn','reset'])$(id).disabled=true;
+   $('scope').hidden=false;$('save').textContent='Save scene';
+   document.querySelector('h1 span').textContent='/ Scene editor';
+   $('spawn').disabled=true;
  }
  $('name').textContent=state.source.split('/').pop();$('name').title=state.source;
  $('saved').textContent=state.saved?'Saved':'Draft';
@@ -145,6 +216,12 @@ function refresh(value){
 }
 function draft(){
  const r=structuredClone(state.route),value=JSON.parse($('code').value);
+ if(state.instances){
+   const path=$('scope').value;
+   if(!path)return value;
+   const parts=pathParts(path),key=parts.pop();
+   parts.reduce((v,k)=>v[k],r)[key]=value;return r;
+ }
  if(whole)return value;
  pieces(sector,r)[index]=value;return r;
 }
@@ -152,7 +229,7 @@ async function apply(route,at=index){
  notify('Building…');const value=await api('apply',{route});index=at;local=null;$('playbar').hidden=true;refresh(value);await scene();notify('Draft built');
 }
 on('whole',()=>select(sector,index,!whole));
-on('reset',async()=>{select(sector,index,whole);await scene()});
+on('reset',async()=>{select(sector,index,whole);await scene();if(state.instances)inspectObject(selectedObject,true);notify('Current build')});
 on('apply',()=>apply(draft()));
 on('preview',async()=>{previewState=await api('preview',{route:draft()});await scene('preview');notify('Preview only. Apply to keep it.')});
 on('save',async()=>{if(mode==='preview'||JSON.stringify(draft())!==JSON.stringify(state.route))throw Error('Apply or reset the draft first.');refresh(await api('save',{}));notify('Saved '+state.source)});

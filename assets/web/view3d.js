@@ -16,8 +16,9 @@
   const VS = `#version 300 es
 in vec3 p; in vec3 n; in vec2 uv;
 uniform mat4 m;
+uniform vec3 shift;
 out vec3 normal; out vec2 tc; out vec3 world;
-void main() { gl_Position = m * vec4(p, 1.); normal = n; tc = uv; world = p; }`;
+void main() { world = p + shift; gl_Position = m * vec4(world, 1.); normal = n; tc = uv; }`;
   const FS = `#version 300 es
 precision mediump float;
 in vec3 normal; in vec2 tc; in vec3 world;
@@ -99,7 +100,7 @@ void main() {
       this.pathVao = gl.createVertexArray();
       this.pathBuffers = [gl.createBuffer(), gl.createBuffer()];
       this.pathCount = 0;
-      this.u = Object.fromEntries(['m', 'tex', 'hasTex', 'environment', 'diffuse', 'emissive', 'specular',
+      this.u = Object.fromEntries(['m', 'shift', 'tex', 'hasTex', 'environment', 'diffuse', 'emissive', 'specular',
         'power', 'eye', 'view', 'fade', 'cut', 'background']
         .map(k => [k, gl.getUniformLocation(program, k)]));
       this.attrs = ['p', 'n', 'uv'].map(k => gl.getAttribLocation(program, k));
@@ -339,6 +340,7 @@ void main() {
             gl.bindTexture(gl.TEXTURE_2D, tex || null);
             gl.uniform1f(this.u.hasTex, tex ? 1 : 0);
             gl.uniform1f(this.u.environment, b.environment ? 1 : 0);
+            gl.uniform3fv(this.u.shift, this.shifts.get(b.object) || [0,0,0]);
             gl.uniform4fv(this.u.diffuse, b.diffuse);
             gl.uniform3fv(this.u.emissive, b.object && this.selected===b.object ? [.15,.6,.45] : b.emissive);
             gl.uniform3fv(this.u.specular, b.specular);
