@@ -569,6 +569,7 @@ std::vector<CommandSpec> build_command_tree() {
                 {opt_out("Report and native logs", "DIR"), opt_nmo(), opt_game(), opt_json()},
                 {R"(Suite: {"version":1,"cases":[{"id":"door","frames":900,"keys":"Up@280-650","timing":[{"from":"Open","to":"Close","min":60,"max":80}]}]})",
                  "Use points (XZ pairs) or points_file relative to the suite instead of keys for steering.",
+                 R"(Use recording: {"file":"Inputs.json","track":"viewer"} for long arrow traces pinned to map SHA-256, seed 1 and 16.667 ms.)",
                  R"(Optional clearance: [{"a":"Ball_Wood","b":"Cargo","first":300,"last":500,"radius_a":2,"radius_b":2,"min_gap":-0.1,"max_gap":0.1}] (swept spheres).)",
                  R"(Optional passage: {"entry":[0,2,0],"exit":[20,2,0],"radius":2,"stall_frames":60,"expect":{"Paper":"pass","Stone":"blocked","Wood":"pass"}})",
                  R"(Optional shortcuts: {"before":"Door","target":"Checkpoint reached","occurrence":1,"max_gain":30,"splices":[[2,6]]} (zero-based retained endpoints).)"},

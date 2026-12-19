@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <charconv>
 #include <fstream>
+#include <map>
 #include <regex>
 #include <cmath>
 #include <sstream>
@@ -337,8 +338,68 @@ std::string steering(Val* points) {
     }
     return format_steer_points_json(points) + "@276";
 }
+// Long recordings exceed both the OS argument size and the native --keys
+// interval budget. Only validated arrow edges are emitted, after frame N-1.
+struct Controls {
+    std::map<int, std::string> edits;
+    void add(const std::string& interval, int frames) {
+        static const std::regex pattern(R"((Up|Down|Left|Right)@([0-9]+)(-([0-9]+))?)");
+        std::smatch match;
+        if (!std::regex_match(interval, match, pattern))
+            throw std::invalid_argument("expected arrow interval");
+        int start = std::stoi(match[2]), end = match[4].matched ? std::stoi(match[4]) : start;
+        if (start < 1 || end < start || end > frames)
+            throw std::invalid_argument("arrow interval outside replay");
+        auto key = "run:key(\"" + match[1].str() + "\",";
+        edits[start - 1] += key + "true) ";
+        edits[end] += key + "false) ";
+    }
+    std::string script() const {
+        std::ostringstream out;
+        out << "local edits = {\n";
+        for (auto& [frame, commands] : edits)
+            out << "[" << frame << "]=function(run) " << commands << "end,\n";
+        out << "}\nfunction on_frame(run)\n local change=edits[run.frame]\n if change then change(run) "
+               "end\nend\n";
+        return out.str();
+    }
+};
+
+void recorded_events(Checks& checks, Val* recording, const Playback& trace, int frames) {
+    auto o = yyjson_mut_arr_add_obj(checks.doc, checks.array);
+    put(checks.doc, o, "type", "recording");
+    auto expected = items(recording, "events");
+    std::set<std::string> names;
+    for (auto pair : expected) {
+        if (yyjson_arr_size(pair) != 2 || !yyjson_is_uint(yyjson_arr_get(pair, 0)) ||
+            !yyjson_is_str(yyjson_arr_get(pair, 1)))
+            throw std::invalid_argument("expected frame and message in recording");
+        names.insert(yyjson_get_str(yyjson_arr_get(pair, 1)));
+    }
+    if (expected.empty()) throw std::invalid_argument("recording must declare events");
+    if (trace.frames != frames || trace.signals.empty())
+        return checks.finish(o, "inconclusive", "incomplete recording");
+    size_t i = 0;
+    for (auto& e : trace.signals) {
+        if (!names.contains(e.name) || e.recipient == "All_Sound") continue;
+        if (i >= expected.size() || e.frame != yyjson_get_sint(yyjson_arr_get(expected[i], 0)) ||
+            e.name != yyjson_get_str(yyjson_arr_get(expected[i], 1))) {
+            yyjson_mut_obj_add_uint(checks.doc, o, "index", i);
+            yyjson_mut_obj_add_int(checks.doc, o, "frame", e.frame);
+            put(checks.doc, o, "message", e.name);
+            return checks.finish(o, "failed", "first event mismatch");
+        }
+        ++i;
+    }
+    yyjson_mut_obj_add_uint(checks.doc, o, "matched", i);
+    if (i != expected.size())
+        checks.finish(o, "failed", "missing recorded events");
+    else
+        checks.finish(o, "passed", "recorded event frames matched");
+}
 Playback replay(const fs::path& folder, const fs::path& level, const core::Nmo& nmo, const fs::path& game,
-                int frames, const std::string& ball, const std::string& keys, const std::string& steer) {
+                int frames, const std::string& ball, const Controls& controls, const std::string& steer,
+                bool poses) {
     fs::create_directories(folder);
     fs::copy_file(level, folder / "Level_01.NMO", fs::copy_options::overwrite_existing);
     auto harness = runtime::ensure_harness(nmo, 1, ball);
@@ -357,22 +418,33 @@ Playback replay(const fs::path& folder, const fs::path& level, const core::Nmo& 
                                     fs::absolute(game).string(),
                                     "-n",
                                     std::to_string(frames)};
-    if (!keys.empty())
-        cmd.insert(cmd.end(), {"--keys", keys});
-    else
+    if (!controls.edits.empty()) {
+        auto script = folder / "arrows.lua";
+        core::write_text_atomic(script, controls.script());
+        cmd.insert(cmd.end(), {"--lua", script.string()});
+    } else
         cmd.insert(cmd.end(), {"--steer", steer, "--steer-object", "Ball_Wood,Ball_Stone,Ball_Paper",
                                "--steer-log", (folder / "steer.csv").string()});
-    cmd.insert(cmd.end(), {"--physics-log", (folder / "physics.csv").string()});
+    if (poses) cmd.insert(cmd.end(), {"--physics-log", (folder / "physics.csv").string()});
     cmd.push_back(fs::absolute(harness).string());
     core::ProcessOptions opts;
     opts.cwd = fs::absolute(game);
     opts.env_overrides = runtime::harness_run_env(nmo);
-    opts.output_log = folder / "runtime.log";
+    auto events = folder / "runtime.log";
+    std::ofstream log(events);
+    if (!log) throw std::runtime_error("cannot write event log");
     auto child = core::PipeProcess::spawn(cmd, opts);
     child.close_stdin();
+    std::string line;
+    while (child.read_line(line)) {
+        if (line.starts_with("Frames: ") || line.find(" sends \"") != std::string::npos)
+            log << line << '\n';
+    }
+    log.close();
+    if (!log) throw std::runtime_error("incomplete event log");
     if (child.wait() != 0) throw std::runtime_error("IVP replay failed: " + folder.string());
-    std::ifstream log(*opts.output_log);
-    return read_playback(log);
+    std::ifstream stream(events);
+    return read_playback(stream);
 }
 
 struct Splice {
@@ -449,14 +521,15 @@ PhysicsReport run_physics(const fs::path& level, const fs::path& suite, const fs
     auto doc = report.get();
     auto root = yyjson_mut_obj(doc);
     yyjson_mut_doc_set_root(doc, root);
-    put(doc, root, "level_sha256", core::sha256_file(level));
+    auto digest = core::sha256_file(level);
+    put(doc, root, "level_sha256", digest);
     put(doc, root, "suite_sha256", core::sha256_file(suite));
     auto runs = yyjson_mut_obj_add_arr(doc, root, "runs");
     std::string status = "passed";
     std::set<std::string> ids;
     for (auto c : cases) {
-        fields(c, {"id", "frames", "keys", "points", "points_file", "timing", "clearance", "passage",
-                   "shortcuts"});
+        fields(c, {"id", "frames", "keys", "recording", "points", "points_file", "timing", "clearance",
+                   "passage", "shortcuts"});
         auto id = required(c, "id");
         if (!ids.insert(id).second) throw std::runtime_error("duplicate case: " + id);
         int frames = number(c, "frames", 1, 1000000);
@@ -464,27 +537,44 @@ PhysicsReport run_physics(const fs::path& level, const fs::path& suite, const fs
         auto gaps = items(c, "clearance");
         auto gate = yyjson_obj_get(c, "passage");
         auto guard = yyjson_obj_get(c, "shortcuts");
-        if (times.empty() && gaps.empty() && !gate && !guard) throw std::runtime_error("case needs checks");
+        auto recording = yyjson_obj_get(c, "recording");
+        if (times.empty() && gaps.empty() && !gate && !guard && !recording)
+            throw std::runtime_error("case needs checks");
         auto points = yyjson_obj_get(c, "points");
-        if (int(points != nullptr) + int(yyjson_obj_get(c, "keys") != nullptr) +
+        if (int(recording != nullptr) + int(points != nullptr) + int(yyjson_obj_get(c, "keys") != nullptr) +
                 int(yyjson_obj_get(c, "points_file") != nullptr) !=
             1)
-            throw std::runtime_error("choose exactly one of keys, points, points_file");
+            throw std::runtime_error("choose exactly one of keys, recording, points, points_file");
         core::JsonDoc route;
         if (yyjson_obj_get(c, "points_file")) {
             route = core::JsonDoc::parse_file(suite.parent_path() / required(c, "points_file"));
             points = route.root();
         }
-        std::string keys, steer;
+        Controls controls;
+        std::string steer, record_hash;
+        Val* track = nullptr;
         if (points)
             steer = steering(points);
-        else {
-            keys = required(c, "keys");
-            if (!std::regex_match(
-                    keys,
-                    std::regex(
-                        R"(((Up|Down|Left|Right)@[0-9]+(-[0-9]+)?)(,(Up|Down|Left|Right)@[0-9]+(-[0-9]+)?)*)")))
-                throw std::runtime_error("expected directional keys");
+        else if (recording) {
+            fields(recording, {"file", "track"});
+            auto path = suite.parent_path() / required(recording, "file");
+            route = core::JsonDoc::parse_file(path);
+            record_hash = core::sha256_file(path);
+            if (required(route.root(), "map_sha256") != digest || number(route.root(), "seed", 1, 1) != 1 ||
+                scalar(route.root(), "delta_ms") != 16.667)
+                throw std::invalid_argument("recording map or simulation settings mismatch");
+            track = yyjson_obj_get(route.root(), required(recording, "track").c_str());
+            if (!track) throw std::invalid_argument("unknown recording track");
+            for (auto v : items(track, "keys")) {
+                if (!yyjson_is_str(v)) throw std::invalid_argument("expected arrow interval");
+                controls.add(yyjson_get_str(v), frames);
+            }
+            if (controls.edits.empty()) throw std::invalid_argument("empty recording");
+        } else {
+            std::istringstream keys(required(c, "keys"));
+            std::string interval;
+            while (std::getline(keys, interval, ','))
+                controls.add(interval, frames);
         }
         if (gate && !points) throw std::runtime_error("passage requires steering points");
         auto splices = splice_routes(guard, points);
@@ -492,7 +582,8 @@ PhysicsReport run_physics(const fs::path& level, const fs::path& suite, const fs
             auto folder = fs::absolute(out) / ("run-" + std::to_string(yyjson_mut_arr_size(runs) + 1));
             GuardHit baseline;
             auto trial = [&](const fs::path& path, const std::string& input, const Splice* splice) {
-                auto trace = replay(path, level, nmo, game, frames, ball, keys, input);
+                auto trace =
+                    replay(path, level, nmo, game, frames, ball, controls, input, !splice && !gaps.empty());
                 auto run = yyjson_mut_arr_add_obj(doc, runs);
                 put(doc, run, "id", id);
                 put(doc, run, "ball", ball);
@@ -501,7 +592,13 @@ PhysicsReport run_physics(const fs::path& level, const fs::path& suite, const fs
                     yyjson_mut_obj_add_int(doc, run, "splice_from", splice->from);
                     yyjson_mut_obj_add_int(doc, run, "splice_to", splice->to);
                 }
-                put(doc, run, keys.empty() ? "steer" : "keys", keys.empty() ? input : keys);
+                if (recording) {
+                    put(doc, run, "recording_sha256", record_hash);
+                    put(doc, run, "track", required(recording, "track"));
+                } else if (points)
+                    put(doc, run, "steer", input);
+                else
+                    put(doc, run, "keys", required(c, "keys"));
                 yyjson_mut_obj_add_int(doc, run, "frames", trace.frames);
                 Checks checks{doc, yyjson_mut_obj_add_arr(doc, run, "checks")};
                 if (guard) {
@@ -513,6 +610,7 @@ PhysicsReport run_physics(const fs::path& level, const fs::path& suite, const fs
                                                                 : 1);
                 }
                 if (!splice) {
+                    if (track) recorded_events(checks, track, trace, frames);
                     for (auto r : times)
                         timing(checks, r, trace, frames);
                     for (auto r : gaps)
