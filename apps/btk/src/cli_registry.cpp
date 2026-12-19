@@ -493,6 +493,16 @@ std::vector<CommandSpec> build_command_tree() {
                 {}, cmd_progression,
             },
             CommandSpec{
+                "readability", CommandGroup::CheckVerify,
+                "Check stock-camera puzzle cues, pacing and first-play observations",
+                "btk check readability <project_dir> <review.json> [options]",
+                {val("--trace","CSV","Use a continuous player trace instead of authored waypoints"),opt_nmo(),opt_json()},
+                {"btk check readability build/project review.json --json",
+                 "Set waypoints [{frame,at}] and beats [{id,first,touch,feedback,return,last,goal,response,landmark}].",
+                 "Use ports, scene object names or XYZ for targets. Optional poses are absolute translations."},
+                {}, cmd_readability,
+            },
+            CommandSpec{
                 "camera", CommandGroup::CheckVerify,
                 "Run 4-way overhead camera occlusion analysis or trace sightline checks",
                 "btk check camera <level|1..13> [options]",

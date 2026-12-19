@@ -104,3 +104,38 @@ TEST_CASE("Disabling recall exposes a reachable trap even with an alternate fini
     CHECK(bad.trapped_states == 1);
     CHECK(bad.shortest_trap.value() == std::vector<std::string>{"borrow"});
 }
+
+#include "btk/verify/readability.hpp"
+#include "btk/kit/sculpt.hpp"
+TEST_CASE("First-play evidence stays separate from stock sightlines and advisory straights", "[journey]") {
+    kit::SculptMesh slab;
+    slab.add_box("Floor_Wood", {0, -.5, 0}, {30, .5, 15});
+    extract::SceneObject floor;
+    floor.name = "deck";
+    floor.packed = core::pack_triangles(core::read_obj_text(slab.mesh().to_obj_text()));
+    auto check = [&](std::string observations, std::string target = "[3,1,0]") {
+        auto input = core::JsonDoc::parse(
+            R"({"waypoints":[{"frame":0,"at":[-9,0,0]},{"frame":280,"at":[0,0,0]},{"frame":460,"at":[-9,0,0]}],
+ "beats":[{"id":"switch","first":0,"touch":280,"feedback":300,"return":380,"last":460,"trigger":[0,0,0],"goal":)" +
+            target + R"(,"response":[0,1,0],"landmark":[2,1,0]}],
+ "intent":[{"first":0,"last":300,"reason":"run-up"}],"observations":)" +
+            observations + "}");
+        return core::JsonDoc::parse(verify::analyze_readability({floor}, nullptr, input.root()));
+    };
+    auto empty = check("[]");
+    CHECK(core::json_str(empty.root(), "status") == "review");
+    auto good =
+        R"([{"player":"sample","beat":"switch","first_play":true,"noticed":30,"touch":222,"saw_response":true,"recognized_return":true,"unaided":true}])";
+    auto ok = check(good);
+    CHECK(core::json_str(ok.root(), "status") == "passed");
+    CHECK(yyjson_arr_size(yyjson_obj_get(ok.root(), "straight_review")) >= 1);
+    CHECK(
+        core::json_int(yyjson_arr_get(yyjson_obj_get(ok.root(), "landmarks"), 0), "first_contact").value() <
+        280);
+    auto hidden = check(good, "[500,0,0]");
+    CHECK(core::json_str(hidden.root(), "status") == "review");
+    auto late = std::string(good);
+    late.replace(late.find("30"), 2, "400");
+    CHECK(core::json_str(check(late).root(), "status") == "review");
+    CHECK_THROWS(check(R"([{"player":"sample","beat":"switch","first_play":false}])"));
+}

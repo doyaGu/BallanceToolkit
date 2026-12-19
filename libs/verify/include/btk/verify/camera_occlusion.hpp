@@ -71,6 +71,12 @@ struct CameraHotspot {
     std::vector<std::string> blocked{};
 };
 
+struct CameraCue {
+    CameraDestination target;
+    int first, last;
+    std::string object;
+};
+
 struct CameraOcclusion4WayOptions {
     double sample_step = 2.5;
     double self_clearance = 1.65;
@@ -81,6 +87,7 @@ struct CameraOcclusion4WayOptions {
     bool strict = false;
     std::vector<CameraDestination> destinations;
     double frame_ms = 16.667;
+    std::vector<CameraCue> cues;
 };
 
 struct CameraOcclusion4WayReport {
@@ -97,6 +104,7 @@ struct CameraOcclusion4WayReport {
     std::vector<btk::core::Vec3d> partial_occlusion_positions;
     std::vector<CameraHotspot> all_findings;
     std::vector<CameraOverlook> overlooks;
+    std::vector<CameraOverlook> cue_views;
 
     std::string to_json(bool pretty = true) const;
 };

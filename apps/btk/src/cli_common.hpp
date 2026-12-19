@@ -147,6 +147,7 @@ int cmd_tas_session(const std::vector<std::string>& raw);
 int cmd_records(const std::vector<std::string>& raw);
 int cmd_seek(const std::vector<std::string>& raw);
 int cmd_view(const std::vector<std::string>& raw);
+int cmd_readability(const std::vector<std::string>& raw);
 int cmd_verify_rooms(const std::vector<std::string>& raw);
 int cmd_verify_physics(const std::vector<std::string>& raw);
 int cmd_verify_scenarios(const std::vector<std::string>& raw);

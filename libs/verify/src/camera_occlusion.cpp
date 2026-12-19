@@ -661,6 +661,32 @@ CameraOcclusion4WayReport analyze_camera_occlusion_4way(
     // Screen future entrances against the same BVH and player visibility masks.
     // A conservative cone fits inside the stock 4:3 projection (vertical scale 2.4054).
     std::vector<int> stack;
+    // Unlike a distant overlook, a puzzle cue may be on the same deck.
+    // Keep only headings that can also see the player in the stock 4:3 frame.
+    for (const auto& cue : opts.cues) {
+        for (std::size_t i = 0; i < samples.size(); ++i) {
+            const auto& s = samples[i];
+            if (s.frame < cue.first || s.frame > cue.last) continue;
+            CameraOverlook view{cue.target, s.frame, {}};
+            for (int di = 0; di < 4; ++di) {
+                if (!(per_sample[i].clear_mask & (1u << di))) continue;
+                const auto off = kDirOffsets[di];
+                const auto cam = v_add(v_add(s.position, {0, 2, 0}), off);
+                const auto ray = v_sub(cam, cue.target.position);
+                const auto forward = v_unit(off);
+                const auto right = v_unit(v_cross(forward, {0, 1, 0}));
+                const auto up = v_cross(right, forward);
+                const double half = v_dot(ray, forward) / 2.4054;
+                if (half <= 0 || std::abs(v_dot(ray, right)) > half * 4 / 3 ||
+                    std::abs(v_dot(ray, up)) > half) continue;
+                auto hit = cast_ray_any(cam, cue.target.position, 0.05, stack);
+                if (!hit || (!cue.object.empty() && *hit == cue.object))
+                    view.directions.emplace_back(kDirNames[di]);
+            }
+            if (!view.directions.empty()) rep.cue_views.push_back(std::move(view));
+        }
+    }
+
     for (const auto& target : opts.destinations) {
         for (std::size_t i = 0; i < samples.size(); ++i) {
             const auto& s = samples[i];

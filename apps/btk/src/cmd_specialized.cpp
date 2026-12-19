@@ -13,6 +13,7 @@
 #include "btk/runtime/harness.hpp"
 #include "btk/verify/physics.hpp"
 #include "btk/verify/room_trials.hpp"
+#include "btk/verify/readability.hpp"
 #include "btk/verify/specialized.hpp"
 #include "btk/verify/traces.hpp"
 #include "btk/view/sheet.hpp"
@@ -582,6 +583,17 @@ int cmd_view(const std::vector<std::string>& raw) {
         std::cout << out_png.string() << "\n";
     }
     return 0;
+}
+
+int cmd_readability(const std::vector<std::string>& raw) {
+    auto args = parse_args(raw, {"--json"});
+    auto report = btk::verify::check_readability(args.require_positional(0,"project_dir"),
+        args.require_positional(1,"review.json"), resolve_nmo(args), args.get("--trace").value_or(""));
+    auto result = btk::core::JsonDoc::parse(report);
+    auto state = btk::core::json_str(result.root(),"status").value();
+    if (args.has_flag("--json")) std::cout << report << "\n";
+    else std::cout << "readability: " << state << " (use --json for cue and first-play evidence)\n";
+    return state == "passed" ? 0 : 3;
 }
 
 int cmd_verify_rooms(const std::vector<std::string>& raw) {
