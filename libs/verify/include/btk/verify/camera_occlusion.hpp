@@ -47,6 +47,19 @@ struct TrackCameraSample {
     std::string chain_id;
     std::optional<btk::core::Vec2d> heading;
     double slope = 0.0;
+    int frame = -1;
+};
+
+struct CameraDestination {
+    std::string area;
+    core::Vec3d position;
+    int frame;
+};
+
+struct CameraOverlook {
+    CameraDestination target;
+    int frame;
+    std::vector<std::string> directions;
 };
 
 struct CameraHotspot {
@@ -66,6 +79,8 @@ struct CameraOcclusion4WayOptions {
     double lookahead_distance = 5.0;
     double max_chain_gap = 6.5;
     bool strict = false;
+    std::vector<CameraDestination> destinations;
+    double frame_ms = 16.667;
 };
 
 struct CameraOcclusion4WayReport {
@@ -81,6 +96,7 @@ struct CameraOcclusion4WayReport {
     std::vector<btk::core::Vec3d> blind_spot_positions;
     std::vector<btk::core::Vec3d> partial_occlusion_positions;
     std::vector<CameraHotspot> all_findings;
+    std::vector<CameraOverlook> overlooks;
 
     std::string to_json(bool pretty = true) const;
 };

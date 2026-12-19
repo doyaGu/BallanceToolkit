@@ -406,6 +406,7 @@ int cmd_trace(const std::vector<std::string>& raw) {
             distance = 0;
             btk::verify::TrackCameraSample sample;
             sample.position = {p.x,p.y-2,p.z};
+            sample.frame = rows[i].frame;
             sample.label = "frame "+std::to_string(rows[i].frame);
             sample.chain_id = "trace-"+std::to_string(chain);
             if (contiguous(i+1)) {
@@ -418,7 +419,19 @@ int cmd_trace(const std::vector<std::string>& raw) {
             }
             samples.push_back(sample);
         }
-        auto camera = btk::verify::analyze_camera_occlusion_4way(scene,samples,{});
+        btk::verify::CameraOcclusion4WayOptions camera_opts;
+        camera_opts.frame_ms = opts.frame_ms;
+        for (const auto& a : opts.areas) {
+            for (const auto& r : rows) {
+                auto p = r.pos;
+                if (p.x >= a.low.x && p.x <= a.high.x && p.y >= a.low.y && p.y <= a.high.y &&
+                    p.z >= a.low.z && p.z <= a.high.z) {
+                    camera_opts.destinations.push_back({a.name, p, r.frame});
+                    break;
+                }
+            }
+        }
+        auto camera = btk::verify::analyze_camera_occlusion_4way(scene,samples,camera_opts);
         opts.camera_json = camera.to_json(false);
     }
     const auto rep = btk::verify::inspect_trace(csv, opts);

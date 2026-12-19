@@ -658,6 +658,33 @@ CameraOcclusion4WayReport analyze_camera_occlusion_4way(
         for (auto& w : workers) w.join();
     }
 
+    // Screen future entrances against the same BVH and player visibility masks.
+    // A conservative cone fits inside the stock 4:3 projection (vertical scale 2.4054).
+    std::vector<int> stack;
+    for (const auto& target : opts.destinations) {
+        for (std::size_t i = 0; i < samples.size(); ++i) {
+            const auto& s = samples[i];
+            if (s.frame < 0 || (double(target.frame) - s.frame) * opts.frame_ms < 2000) continue;
+            const auto ball = v_add(s.position, {0, 2, 0});
+            const auto delta = v_sub(ball, target.position);
+            if (delta.y < 6 || std::hypot(delta.x, delta.z) < 5) continue;
+            CameraOverlook view{target, s.frame, {}};
+            for (int di = 0; di < 4; ++di) {
+                if (!(per_sample[i].clear_mask & (1u << di))) continue;
+                const auto cam = v_add(ball, kDirOffsets[di]);
+                const auto ray = v_sub(cam, target.position);
+                const auto depth = v_dot(ray, v_unit(kDirOffsets[di]));
+                if (depth <= 0 || v_dot(ray, ray) > depth * depth * (1 + 1 / (2.4054 * 2.4054))) continue;
+                if (!cast_ray_any(cam, target.position, 0.1, stack))
+                    view.directions.emplace_back(kDirNames[di]);
+            }
+            if (!view.directions.empty()) {
+                rep.overlooks.push_back(std::move(view));
+                break;
+            }
+        }
+    }
+
     std::vector<uint8_t> clear_masks(samples.size(), 0);
     for (std::size_t si = 0; si < samples.size(); ++si) {
         const auto& s = samples[si];
@@ -769,6 +796,15 @@ std::string CameraOcclusion4WayReport::to_json(bool pretty) const {
     yyjson_mut_obj_add_uint(doc.get(), root, "samples_tested", samples_tested);
     yyjson_mut_obj_add_uint(doc.get(), root, "occluded_samples", occluded_samples);
     yyjson_mut_obj_add_uint(doc.get(), root, "blind_spots", blind_spots);
+    auto* views = yyjson_mut_obj_add_arr(doc.get(), root, "overlooks");
+    for (const auto& view : overlooks) {
+        auto* item = yyjson_mut_arr_add_obj(doc.get(), views);
+        yyjson_mut_obj_add_int(doc.get(), item, "frame", view.frame);
+        yyjson_mut_obj_add_int(doc.get(), item, "arrival", view.target.frame);
+        yyjson_mut_obj_add_strcpy(doc.get(), item, "area", view.target.area.c_str());
+        auto* dirs = yyjson_mut_obj_add_arr(doc.get(), item, "camera_offsets");
+        for (const auto& d : view.directions) yyjson_mut_arr_add_strcpy(doc.get(), dirs, d.c_str());
+    }
     auto* findings = yyjson_mut_arr(doc.get());
     for (const auto& f : all_findings) {
         auto* item = yyjson_mut_obj(doc.get());

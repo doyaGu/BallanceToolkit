@@ -142,6 +142,11 @@ if(report.camera){
  get('camera').onclick=()=>{
     get('legend').textContent=report.camera.blind_spots+' four-way blind samples · static geometry';
     get('list').replaceChildren();
+    for(const v of report.camera.overlooks||[]){
+        let b=document.createElement('button');
+        b.textContent=v.frame+'   Possible view of '+v.area+' · arrival '+v.arrival+' · camera offsets '+v.camera_offsets.join(' ');
+        b.onclick=()=>seek(v.frame);get('list').append(b)
+    }
     for(const f of report.camera.findings){
         let b=document.createElement('button');
         b.textContent=f.frame+'   '+f.kind.replaceAll('_',' ')+'  '+f.blocked.join(' ')+'   '+f.objects.join(', ');

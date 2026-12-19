@@ -365,3 +365,21 @@ TEST_CASE("Scene comparison binds UVs and material names to oriented faces", "[v
     CHECK_FALSE(rep.modified.front().geometry_changed);
     CHECK(rep.modified.front().surface_changed);
 }
+
+TEST_CASE("Overlooks need an early, unblocked stock view of a lower entrance", "[design]") {
+    using namespace btk::verify;
+    TrackCameraSample sample;
+    sample.position = {0, 10, 0};
+    sample.frame = 1;
+    CameraOcclusion4WayOptions opts;
+    opts.destinations = {{"Lower", {10, 2, 0}, 200}, {"Soon", {10, 2, 0}, 30},
+                         {"Away", {100, 2, 0}, 300}, {"Upper", {10, 12, 0}, 500}};
+    auto floor = make_quad_object("Landing", {}, -50, 50, 0, -50, 50);
+    auto report = analyze_camera_occlusion_4way({floor}, {sample}, opts);
+    REQUIRE(report.overlooks.size() == 1);
+    CHECK(report.overlooks.front().target.area == "Lower");
+    CHECK(report.overlooks.front().frame == 1);
+    CHECK(report.to_json().find("Lower") != std::string::npos);
+    auto roof = make_quad_object("Roof", {}, -50, 50, 7, -50, 50);
+    CHECK(analyze_camera_occlusion_4way({floor, roof}, {sample}, opts).overlooks.empty());
+}
