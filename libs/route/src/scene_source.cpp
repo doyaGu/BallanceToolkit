@@ -2,6 +2,7 @@
 #include "scene_tracks.hpp"
 #include "scene_graphs.hpp"
 #include "scene_evidence.hpp"
+#include "scene_transaction.hpp"
 
 #include "btk/core/geometry.hpp"
 #include "btk/core/embedded_assets.hpp"
@@ -57,7 +58,7 @@ fs::path input_path(const fs::path& root, std::string_view rel) {
 }
 
 void emit_mesh(yyjson_val* spec, const fs::path& root, const BuildRouteOptions& opts,
-               const fs::path& output, SceneEvidence& evidence) {
+               const fs::path& output, SceneEvidence& evidence, SceneTransaction& transaction) {
     auto source = btk::core::json_str(spec, "source");
     auto element = btk::core::json_str(spec, "element");
     if (source.has_value() == element.has_value())
@@ -65,7 +66,8 @@ void emit_mesh(yyjson_val* spec, const fs::path& root, const BuildRouteOptions& 
     if (element && !opts.elements_dir) throw std::invalid_argument("element requires --elements");
     const auto file = element ? input_path(*opts.elements_dir, *element) : input_path(root, *source);
     if (file.extension() != ".obj") throw std::invalid_argument("expected OBJ input");
-    evidence.mesh(output.filename().string(), spec, file, element.has_value());
+    auto key = evidence.mesh(output.filename().string(), spec, file, element.has_value());
+    if (transaction.reuse(output.filename().string(), key)) return;
     auto* faces = yyjson_obj_get(spec, "faces");
     if (btk::core::json_bool(spec, "underside").value_or(false)) {
         if (faces) throw std::invalid_argument("cannot select faces of an underside");
@@ -183,23 +185,14 @@ BuildRouteResult build_scene(yyjson_val* source, const fs::path& file_path, std:
                              const fs::path& out, const BuildRouteOptions& opts) {
     const auto root = file_path.parent_path();
     SceneEvidence evidence(file_path, digest);
-    if (opts.incremental) throw std::invalid_argument("incremental builds require a route");
     auto* manifest = yyjson_obj_get(source, "manifest");
     auto* scenes = yyjson_obj_get(manifest, "scenes");
     auto* meshes = yyjson_obj_get(source, "meshes");
     if (!yyjson_is_obj(meshes) || !yyjson_is_arr(scenes) || !yyjson_arr_size(scenes))
         throw std::invalid_argument("scene requires manifest.scenes and meshes");
-    if (fs::exists(out) && (!fs::is_directory(out) || !fs::is_empty(out)))
-        throw std::invalid_argument("scene build requires an empty output directory");
-    const auto stage = out.parent_path() /
-        (".scene-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
-    if (!fs::create_directories(stage)) throw std::runtime_error("cannot create scene staging directory");
-    struct Cleanup {
-        fs::path dir;
-        ~Cleanup() { std::error_code ec; fs::remove_all(dir, ec); }
-    } cleanup{stage};
-
     BuildRouteResult result;
+    SceneTransaction transaction(opts, result, out, file_path);
+    const auto& stage = transaction.directory();
     result.manifest_path = out / "manifest.json";
     std::set<std::string> needed;
     std::size_t i, n;
@@ -229,13 +222,13 @@ BuildRouteResult build_scene(yyjson_val* source, const fs::path& file_path, std:
         auto* spec = yyjson_obj_get(meshes, name.c_str());
         if (yyjson_obj_get(spec, "sweep") || yyjson_obj_get(spec, "connect")) continue;
         try {
-            emit_mesh(spec, root, opts, stage / path, evidence);
+            emit_mesh(spec, root, opts, stage / path, evidence, transaction);
         } catch (const std::exception& e) {
             throw std::runtime_error("meshes." + name + ": " + e.what());
         }
     }
     if (needed.size() != yyjson_obj_size(meshes)) throw std::invalid_argument("unreferenced scene meshes");
-    auto tracks = build_scene_tracks(meshes, scenes, stage);
+    auto tracks = build_scene_tracks(meshes, scenes, stage, evidence, transaction);
     if (auto* scripts = yyjson_obj_get(source, "graphs")) {
         if (!yyjson_is_arr(scripts)) throw std::invalid_argument("expected graph paths");
         btk::core::JsonMutDoc doc;
@@ -326,12 +319,7 @@ BuildRouteResult build_scene(yyjson_val* source, const fs::path& file_path, std:
     fill_track_materials(doc.get(), compiled, std::move(tracks.materials));
     btk::core::write_text_atomic(stage / "manifest.json", doc.dump(true));
     for (const auto& name : btk::core::project_inputs(stage)) (void)input_path(stage, name);
-    evidence.save(stage);
-    if (fs::exists(out)) {
-        if (fs::is_symlink(out) || !fs::is_directory(out)) throw std::runtime_error("invalid output directory");
-        fs::remove(out); // Empty directory only.
-    }
-    fs::rename(stage, out);
+    transaction.publish(evidence);
     return result;
 }
 

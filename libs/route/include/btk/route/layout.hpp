@@ -11,6 +11,7 @@
 
 #include <array>
 #include <filesystem>
+#include <functional>
 #include <map>
 #include <optional>
 #include <set>
@@ -390,6 +391,9 @@ struct BuildRouteOptions {
     std::optional<std::filesystem::path> route_dir;
     bool incremental = false;
     bool fail_on_proximity_hazard = false;
+    // Scene packs are validated inside the build transaction before either output is replaced.
+    std::optional<std::filesystem::path> scene_package;
+    std::function<void(const std::filesystem::path&, const std::filesystem::path&)> pack_scene;
 };
 
 struct BuildRouteResult {
@@ -398,6 +402,8 @@ struct BuildRouteResult {
     std::vector<std::string> warnings;
     std::size_t sector_count = 0;
     std::size_t object_count = 0;
+    std::size_t reused_meshes = 0;
+    std::size_t rebuilt_meshes = 0;
 };
 
 /// Compiles `route.json` into a packable level directory (`manifest.json`, OBJs, `route_points.json`,

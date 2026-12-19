@@ -588,8 +588,67 @@ TEST_CASE("Editable scenes resolve pinned faces, author meshes and ordered graph
         auto graphs = read_text(out / "script_graphs.json");
         CHECK(graphs.find("First") < graphs.find("Second"));
         CHECK(graphs.find("Second") != std::string::npos);
-        CHECK_THROWS(btk::route::build_route_file(src, out, opts));
+        CHECK(btk::route::build_route_file(src, out, opts).rebuilt_meshes == 3);
         CHECK(read_text(out / "script_graphs.json") == graphs);
+    }
+    SECTION("incremental publication validates reuse, rollback and ownership") {
+        opts.incremental = true;
+        auto package = temp.path / "release.nmo";
+        opts.scene_package = package;
+        opts.pack_scene = [](const auto& candidate, const auto& target) {
+            REQUIRE(btk::core::inspect_project(candidate).status == "passed");
+            write_text(target, "initial");
+        };
+        auto run = [&] { return btk::route::build_route_file(src, out, opts); };
+        REQUIRE(run().rebuilt_meshes == 3);
+        auto before = read_text(out / "build_info.json");
+        write_text(root / "lift.json", R"({"sym":"lift","name":"First","delay":76})");
+        bool rejected = true;
+        SECTION("only a script changed") {
+            rejected = false;
+            auto res = run();
+            CHECK(res.reused_meshes == 3);
+            CHECK(res.rebuilt_meshes == 0);
+            CHECK(read_text(out / "build_info.json") != before);
+            write_text(root / "model.obj", read_text(root / "model.obj") + "# revised\n");
+            CHECK(run().reused_meshes == 2);
+            opts.incremental = false;
+            btk::route::build_route_file(src, temp.path / "clean", opts);
+            CHECK(read_text(temp.path / "clean/build_info.json") == read_text(out / "build_info.json"));
+        }
+        SECTION("in-project package is tracked") {
+            rejected = false;
+            opts.scene_package = out / "level.nmo";
+            CHECK(run().reused_meshes == 3);
+            CHECK(run().reused_meshes == 3);
+            write_text(*opts.scene_package, "manual edit");
+            CHECK(btk::core::inspect_project(out).status == "failed");
+            CHECK_THROWS(run());
+            CHECK(read_text(*opts.scene_package) == "manual edit");
+        }
+        SECTION("invalid source") { recipe("[999]"); }
+        SECTION("pack rejects a staged candidate") {
+            opts.pack_scene = [](const auto&, const auto& path) {
+                write_text(path, "rejected");
+                throw std::runtime_error("rejected");
+            };
+        }
+        SECTION("destination conflict after validation rolls back the directory swap") {
+            opts.scene_package = temp.path / "occupied.nmo";
+            opts.pack_scene = [&](const auto&, const auto& path) {
+                write_text(path, "rejected");
+                std::filesystem::create_directory(*opts.scene_package);
+            };
+        }
+        SECTION("untracked file") { write_text(out / "author.txt", "keep"); }
+        SECTION("edited generated file") { write_text(out / "art.obj", "keep"); }
+        if (rejected) {
+            CHECK_THROWS(run());
+            CHECK(read_text(out / "build_info.json") == before);
+            CHECK(read_text(package) == "initial");
+            CHECK(read_text(out / "script_graphs.json").find("76") == std::string::npos);
+            if (std::filesystem::exists(out / "author.txt")) CHECK(read_text(out / "author.txt") == "keep");
+        }
     }
     SECTION("compiled Physicalize targets survive removal of declared receivers and groups") {
         write_text(root / "lift.json", R"({"sym":"lift","local_parameters":[{"sym":"deck",
@@ -702,6 +761,20 @@ TEST_CASE("Scene connectors weld transformed rail ports without internal caps", 
             "c.obj":{"connect":)" + spec + "}}}");
         btk::route::build_route_file(src, out);
     };
+    SECTION("incremental rail joins share invalidation and retain materials") {
+        scene(R"({"from":"a.obj","to":"b.obj"})");
+        btk::route::BuildRouteOptions options;
+        options.incremental = true;
+        auto before = read_text(out / "build_info.json");
+        CHECK(btk::route::build_route_file(src, out, options).reused_meshes == 3);
+        CHECK(read_text(out / "build_info.json") == before);
+        auto input = read_text(src);
+        input.replace(input.find("20,3,-20"), 8, "21,3,-20");
+        write_text(src, input);
+        CHECK(btk::route::build_route_file(src, out, options).rebuilt_meshes == 3);
+        btk::route::build_route_file(src, tmp.path / "fresh");
+        CHECK(read_text(out / "build_info.json") == read_text(tmp.path / "fresh/build_info.json"));
+    }
     SECTION("downstream tube centres, gauge, bank and vertices are inherited") {
         scene(R"({"from":"a.obj","to":"b.obj"})");
         auto doc = btk::core::JsonDoc::parse_file(out / "scene_checks.json");

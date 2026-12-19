@@ -22,6 +22,9 @@ struct SceneTracks {
     std::map<std::string, std::string> group_presets;
 };
 
-SceneTracks build_scene_tracks(yyjson_val* meshes, yyjson_val* scenes, const std::filesystem::path& stage);
+class SceneEvidence;
+class SceneTransaction;
+SceneTracks build_scene_tracks(yyjson_val* meshes, yyjson_val* scenes, const std::filesystem::path& stage,
+                               SceneEvidence& evidence, SceneTransaction& transaction);
 
 }

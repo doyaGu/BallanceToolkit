@@ -1,4 +1,6 @@
 #include "scene_tracks.hpp"
+#include "scene_transaction.hpp"
+#include <fstream>
 
 #include "btk/core/obj.hpp"
 #include "btk/core/gltf.hpp"
@@ -391,7 +393,8 @@ void phase_tracks(std::map<std::string, Track>& tracks, const std::map<std::stri
 
 } // namespace
 
-SceneTracks build_scene_tracks(yyjson_val* meshes, yyjson_val* scenes, const std::filesystem::path& stage) {
+SceneTracks build_scene_tracks(yyjson_val* meshes, yyjson_val* scenes, const std::filesystem::path& stage,
+                               SceneEvidence& evidence, SceneTransaction& transaction) {
     std::map<std::string, Track> tracks;
     std::map<std::string, std::string> next;
     SceneTracks result;
@@ -448,16 +451,59 @@ SceneTracks build_scene_tracks(yyjson_val* meshes, yyjson_val* scenes, const std
         }
     }
     phase_tracks(tracks, next);
+    // Caps, connector frames and paving phase depend on the entire connected run.
+    std::map<std::string, std::set<std::string>> adjacent;
+    for (const auto& [from, to] : next) {
+        adjacent[from].insert(to);
+        adjacent[to].insert(from);
+    }
+    std::map<std::string, std::string> inputs, keys;
+    for (const auto& [name, track] : tracks)
+        inputs[name] = core::canonical_json_sha256(yyjson_obj_get(meshes, name.c_str()));
+    yyjson_val* scene;
+    yyjson_arr_foreach(scenes, i, n, scene) {
+        size_t j, count;
+        yyjson_val* obj;
+        yyjson_arr_foreach(yyjson_obj_get(scene, "objects"), j, count, obj) {
+            auto name = core::json_str(yyjson_obj_get(obj, "mesh"), "obj");
+            if (name && inputs.contains(std::string(*name)))
+                inputs[std::string(*name)] += core::canonical_json_sha256(obj);
+        }
+    }
+    for (const auto& [name, track] : tracks) {
+        if (keys.contains(name)) continue;
+        std::set<std::string> component;
+        std::vector<std::string> pending{name};
+        while (!pending.empty()) {
+            auto id = pending.back();
+            pending.pop_back();
+            if (!component.insert(id).second) continue;
+            for (const auto& neighbor : adjacent[id]) pending.push_back(neighbor);
+        }
+        std::string run = "tracks-v1";
+        for (const auto& id : component) run += core::sha256_text(id) + core::sha256_text(inputs.at(id));
+        auto key = core::sha256_text(run);
+        for (const auto& id : component) keys[id] = key;
+    }
     for (const auto& [name, track] : tracks) {
         try {
-            auto mesh = render(track);
-            for (const auto& face : core::extract_faces(mesh))
-                if (face.material) result.materials.insert(*face.material);
+            evidence.mesh_key(name, keys.at(name));
             if (track.kind == "floor")
                 result.group_presets[name] = track.material == "Floor_Wood" ? "wood_floor" : "stone_floor";
             else if (track.kind == "beam" || track.kind == "rail")
                 result.group_presets[name] = "rail";
-            mesh.write_obj(stage / name);
+            if (transaction.reuse(name, keys.at(name))) {
+                std::ifstream file(stage / name);
+                std::string line;
+                while (std::getline(file, line))
+                    if (line.starts_with("usemtl ")) result.materials.insert(line.substr(7));
+                if (!file.eof()) throw std::runtime_error("cannot read cached materials");
+            } else {
+                auto mesh = render(track);
+                for (const auto& face : core::extract_faces(mesh))
+                    if (face.material) result.materials.insert(*face.material);
+                mesh.write_obj(stage / name);
+            }
         } catch (const std::exception& e) {
             throw std::invalid_argument("meshes." + name + ": " + e.what());
         }

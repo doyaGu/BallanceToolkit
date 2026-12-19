@@ -425,6 +425,13 @@ ProjectInspection inspect_project(const std::filesystem::path& folder) {
     std::set<std::string> changed_set;
     if (auto scene = yyjson_obj_get(root, "scene")) {
         if (json_str(root, "toolkit_version") != kToolkitVersion) changed_set.insert("toolkit_version");
+        if (auto package = json_str(scene, "package")) {
+            std::filesystem::path name(*package);
+            if (name.has_parent_path() || !std::filesystem::is_regular_file(folder / name))
+                missing_set.emplace(*package);
+            else if (sha256_file(folder / name) != json_str(scene, "package_sha256"))
+                changed_set.emplace(*package);
+        }
         auto deps = yyjson_obj_get(scene, "dependencies");
         if (!yyjson_arr_size(deps) || out.build_id.empty()) changed_set.insert(std::string(kBuildRecordFile));
         std::map<std::filesystem::path, std::string> hashes;

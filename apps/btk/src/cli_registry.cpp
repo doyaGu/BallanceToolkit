@@ -82,7 +82,7 @@ std::vector<CommandSpec> build_command_tree() {
             val("--elements", "DIR", "Extracted retail element meshes directory"),
             flag("--board", "Compile a GridBoard specification"),
             flag("--semantics-only", "Print --board gameplay semantics without creating a project"),
-            flag("--incremental", "Reuse unchanged sectors and archive previous build"),
+            flag("--incremental", "Reuse verified scene meshes or unchanged route sectors"),
             val("--pack", "FILE", "Also pack the built project to a release .nmo"),
             val("--compress", "N", "NMO compression level (0-9)", "", "9"),
             flag("--strict", "Treat warnings as errors when packing"),

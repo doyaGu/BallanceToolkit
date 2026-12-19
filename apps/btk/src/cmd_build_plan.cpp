@@ -237,6 +237,20 @@ int cmd_build(const std::vector<std::string>& raw) {
     }
     opts.incremental = args.has_flag("--incremental");
 
+    std::optional<std::size_t> packed_bytes;
+    auto pack_out = args.get("--pack");
+    auto pack = [&](const std::filesystem::path& project, const std::filesystem::path& output) {
+        auto nmo = resolve_nmo(args);
+        btk::extract::ReleasePackOptions options;
+        options.compress = args.get_int("--compress", 9);
+        options.strict = args.has_flag("--strict");
+        options.optimize = !args.has_flag("--no-optimize");
+        packed_bytes = btk::extract::pack_release(project, output, nmo, options).size_bytes;
+    };
+    if (pack_out) {
+        opts.scene_package = *pack_out;
+        opts.pack_scene = pack;
+    }
     btk::route::BuildRouteResult res;
     std::optional<btk::rooms::CompileBoardResult> compiled;
     if (board) {
@@ -248,16 +262,7 @@ int cmd_build(const std::vector<std::string>& raw) {
     } else {
         res = btk::route::build_route_file(route_path, out_dir, opts);
     }
-    std::optional<std::size_t> packed_bytes;
-    auto pack_out = args.get("--pack");
-    if (pack_out.has_value()) {
-        auto nmo = resolve_nmo(args);
-        btk::extract::ReleasePackOptions options;
-        options.compress = args.get_int("--compress", 9);
-        options.strict = args.has_flag("--strict");
-        options.optimize = !args.has_flag("--no-optimize");
-        packed_bytes = btk::extract::pack_release(out_dir, *pack_out, nmo, options).size_bytes;
-    }
+    if (pack_out && !packed_bytes) pack(out_dir, *pack_out);
 
     if (args.has_flag("--json")) {
         btk::core::JsonMutDoc doc;
@@ -269,6 +274,8 @@ int cmd_build(const std::vector<std::string>& raw) {
         yyjson_mut_obj_add_strcpy(doc.get(), root, "out", ostr.c_str());
         yyjson_mut_obj_add_uint(doc.get(), root, "sectors", res.sector_count);
         yyjson_mut_obj_add_uint(doc.get(), root, "objects", res.object_count);
+        yyjson_mut_obj_add_uint(doc.get(), root, "reused_meshes", res.reused_meshes);
+        yyjson_mut_obj_add_uint(doc.get(), root, "rebuilt_meshes", res.rebuilt_meshes);
         add_string_array(doc.get(), root, "warnings", res.warnings);
         if (compiled) {
             yyjson_mut_obj_add_uint(doc.get(), root, "solids_checked", compiled->solids_checked);

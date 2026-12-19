@@ -62,13 +62,29 @@ class SceneEvidence {
         auto hash = dependency(file, element ? "element" : "obj",
                                "/meshes/" + key + (element ? "/element" : "/source"), name);
         auto digest = core::sha256_text("mesh-v1:" + core::canonical_json_sha256(spec) + hash);
+        mesh_key(name, digest);
+        return digest;
+    }
+    void mesh_key(const std::string& name, const std::string& digest) {
         yyjson_mut_obj_add(meshes, yyjson_mut_strcpy(d, name.c_str()),
                            yyjson_mut_strcpy(d, digest.c_str()));
-        return digest;
+    }
+    void package(const std::filesystem::path& file) {
+        add(root, "package", file.filename().string());
+        add(root, "package_sha256", core::sha256_file(file));
+    }
+    bool is_input(const std::filesystem::path& path) const {
+        auto target = std::filesystem::weakly_canonical(path);
+        for (const auto& [file, hash] : hashes)
+            if (std::filesystem::weakly_canonical(file) == target) return true;
+        return false;
     }
     void save(const std::filesystem::path& stage) {
         auto snapshot = core::JsonDoc::parse(doc.dump());
         core::record_scene_build(stage, snapshot.root(), native);
+        verify(stage);
+    }
+    static void verify(const std::filesystem::path& stage) {
         auto check = core::inspect_project(stage);
         if (check.status != "passed")
             throw std::runtime_error("scene evidence failed: " +
