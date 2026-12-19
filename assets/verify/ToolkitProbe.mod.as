@@ -2,7 +2,15 @@
 class ToolkitProbe {
     // Wait for stock menu actions, then observe player control without changing the camera.
     int phase = 0;
+    private void Attach(const BML::Context &in ctx, const BML::PhysicalizeEvent &in ev) {
+        if (phase >= 3) ctx.Log().Info("physicalize " + sample + " " + ev.TargetId + " " + ev.EnableCollision + " " + ev.Fixed + " " + ev.TargetName);
+    }
+    private void Detach(const BML::Context &in ctx, const BML::ObjectEvent &in ev) {
+        if (phase >= 3) ctx.Log().Info("unphysicalize " + sample + " " + ev.TargetId + " " + ev.TargetName);
+    }
     void OnLoad(const BML::Context &in ctx) {
+        ctx.Events().OnPhysicalize(BML::PhysicalizeEventCallback(this.Attach));
+        ctx.Events().OnUnphysicalize(BML::ObjectEventCallback(this.Detach));
         ctx.Log().Info("probe-ready");
         ctx.Events().OnPostStartMenu(BML::EventCallback(this.Menu));
         ctx.Events().OnBallNavActive(BML::EventCallback(this.Play));
@@ -69,6 +77,37 @@ class ToolkitProbe {
     }
     int sample = 0;
     int pending = 0;
+    file motion;
+    bool streaming = false;
+    private void Track(const BML::Context &in ctx, CKContext@ engine, const string &in name) {
+        CK3dEntity@ entity;
+        if (name == "") {
+            CKDataArray@ current = cast<CKDataArray>(engine.GetObjectByName("CurrentLevel"));
+            if (current !is null && current.GetRowCount() > 0 && current.GetColumnCount() >= 2)
+                @entity = cast<CK3dEntity>(current.GetElementObject(0, 1));
+        } else {
+            CKObject@ obj = engine.GetObjectByName(name);
+            while (obj !is null) {
+                CK3dEntity@ candidate = cast<CK3dEntity>(obj);
+                if (candidate !is null) {
+                    if (entity !is null) return;
+                    @entity = candidate;
+                }
+                @obj = engine.GetObjectByName(name, obj);
+            }
+        }
+        if (entity is null) return;
+        if (!streaming) {
+            if (motion.open("ToolkitMotion.csv","w") != 0) return;
+            streaming = true;
+            motion.writeString("frame,id,name,m0,m1,m2,m3,m4,m5,m6,m7,m8,m9,m10,m11,m12,m13,m14,m15\n");
+        }
+        const VxMatrix m = entity.GetWorldMatrix();
+        string row = "" + sample + "," + entity.GetID() + ",\"" + BML::CK::GetName(entity) + "\"";
+        for (int i = 0; i < 4; ++i)
+            for (int j = 0; j < 4; ++j) row += "," + formatFloat(m[i][j],"",0,9);
+        motion.writeString(row + "\n");
+    }
     private string MatrixRows(const VxMatrix &in m) {
         string result = "";
         for (int i = 0; i < 4; ++i)
@@ -88,6 +127,27 @@ class ToolkitProbe {
         if (levels is null || levels.GetRowCount() < 1 || levels.GetColumnCount() < 2) return;
         CK3dEntity@ ball = cast<CK3dEntity>(levels.GetElementObject(0, 1));
         if (ball is null) return;
+        // Capture the renderer's actual material channels separately from Shadow membership.
+        CKObject@ groupObject = engine.GetObjectByName("Shadow");
+        int receivers = 0;
+        while (groupObject !is null) {
+            CKGroup@ group = cast<CKGroup>(groupObject);
+            if (group !is null) {
+                for (int i = 0; i < group.GetObjectCount(); ++i) {
+                    CK3dEntity@ obj = cast<CK3dEntity>(group.GetObject(i));
+                    if (obj is null || !obj.IsVisible()) continue;
+                    CKMesh@ mesh = obj.GetCurrentMesh();
+                    if (mesh is null) continue;
+                    ++receivers;
+                    for (int k = 0; k < mesh.GetChannelCount(); ++k) {
+                        CKMaterial@ mat = mesh.GetChannelMaterial(k);
+                        if (mat !is null) ctx.Log().Info("receiver " + sample + " " + BML::CK::GetName(obj) + " " + BML::CK::GetName(mat));
+                    }
+                }
+            }
+            @groupObject = engine.GetObjectByName("Shadow", groupObject);
+        }
+        ctx.Log().Info("receivers " + sample + " " + receivers);
         string tag = "visual " + sample + " ";
         ctx.Log().Info(tag + "view" + MatrixRows(rc.GetViewTransformationMatrix()));
         ctx.Log().Info(tag + "projection" + MatrixRows(rc.GetProjectionTransformationMatrix()));

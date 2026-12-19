@@ -305,9 +305,13 @@ int cmd_visual(const std::vector<std::string> &raw) {
 int cmd_client(const std::vector<std::string> &raw) {
     auto args = parse_args(raw, {"--original", "--direct", "--control", "--review", "--json"});
     auto replay = args.get("--replay");
-    const auto mode = args.get("--playback").value_or("keys");
-    if ((mode != "keys" && mode != "poses") || (!replay && args.has_value("--playback")))
-        throw std::invalid_argument("use --replay RUN with --playback keys or poses");
+    const int record = args.get_int("--record", 0);
+    if (args.has_value("--record")) {
+        if (replay || record < 2) throw std::invalid_argument("use either --record N or --replay");
+        replay = "";
+    }
+    if (!replay && (args.has_value("--until") || args.has_value("--edit") || args.has_value("--sync")))
+        throw std::invalid_argument("TAS options require --replay");
     const int seconds = args.get_int("--seconds", replay ? 1800 : 25);
     if (seconds < 1 || seconds > (replay ? 7200 : 300)) throw std::invalid_argument("invalid client timeout");
     Doc d;
@@ -362,9 +366,20 @@ int cmd_client(const std::vector<std::string> &raw) {
     if (replay) {
         if (!native || !capture || args.has_flag("--control") || args.has_flag("--review"))
             throw std::invalid_argument("--replay needs a single native run and --capture");
-        tape = verify::prepare_playback(*replay, sha256_file(level), mode == "poses");
+        tape = verify::prepare_playback(*replay, sha256_file(level), args.get_int("--until", 0),
+                                        args.get_all("--edit"), record);
+        if (auto sync = args.get("--sync")) {
+            auto source = fs::path(*sync);
+            auto ref = verify::prepare_playback(source / "movie.json", tape->map_digest);
+            const int count = (tape->edited ? tape->edited : tape->last+1) - tape->first;
+            if (record || count<1 || ref.first!=tape->first || ref.last<tape->first+count-1 ||
+                ref.tape.compare(9,count,tape->tape,9,count)!=0 || !fs::is_regular_file(source / "motion.csv"))
+                throw std::invalid_argument("TAS baseline lacks a matching unedited input prefix");
+        }
         probe.insert(probe.find("    void OnProcess"), core::load_asset_text("verify/Playback.as").value());
-        probe.insert(probe.find("        if (phase == 1"), "        Playback(ctx);\n");
+        probe.insert(probe.find("        ctx.Events().OnPostStartMenu"),
+                     "        Playback(ctx);\n        ctx.Events().OnBallOff(BML::EventCallback(this.Fall));\n");
+        probe.insert(probe.find("    }\n    int sample"), "        Playback(ctx);\n");
         probe.replace(probe.find("++sample;"), 9, "if (sample == 0 || done) return; ++rendered;");
     }
     view::ClientSamples samples;
@@ -391,6 +406,13 @@ int cmd_client(const std::vector<std::string> &raw) {
         for (size_t i = 0; i < samples.bodies.size(); ++i)
             watched += "Observe(ctx, engine, tag, \"" + samples.bodies[i] + "\", " + std::to_string(i) + ");\n";
         probe.replace(probe.find("// watched objects"), 18, watched);
+        if (tape) {
+            std::string motion;
+            for (auto& name : samples.bodies)
+                if (name != "Ball_Wood" && name != "Ball_Paper" && name != "Ball_Stone")
+                    motion += "Track(ctx, engine, \"" + name + "\");\n";
+            probe.replace(probe.find("// tracked bodies"), 17, motion);
+        }
     }
     auto nmo = resolve_nmo(args);
     auto run = [&](const fs::path &path, Val *obj) -> std::string {
@@ -445,7 +467,7 @@ int cmd_client(const std::vector<std::string> &raw) {
         auto start = std::chrono::steady_clock::now();
         if (tape) {
             core::write_text_atomic(binary.parent_path() / "Toolkit.bin", tape->tape);
-            field(d, obj, "playback", mode);
+            field(d, obj, "playback", record ? "record" : "keys");
             field(d, obj, "tape_sha256", core::sha256_text(tape->tape));
         }
         auto code = launch(cmd, opts, seconds, tape.has_value());
@@ -481,13 +503,22 @@ int cmd_client(const std::vector<std::string> &raw) {
             if (tape) {
                 fs::create_directories(*capture);
                 core::write_text_atomic(fs::path(*capture) / "replay.log", events);
+                auto motion = dir / "Bin/ToolkitMotion.csv";
+                if (fs::is_regular_file(motion) && !fs::is_symlink(motion))
+                    fs::copy_file(motion, fs::path(*capture) / "motion.csv");
             }
             if (capture && status == "review" && !code) {
                 auto count = view::save_client_samples(samples, events, dir, *capture, digest);
                 yyjson_mut_obj_add_uint(d.get(), obj, "captured_frames", count);
                 field(d, obj, "capture", *capture);
                 if (tape) {
-                    const auto evidence = verify::check_playback(*tape, events);
+                    std::string masks;
+                    auto source = dir / "Bin/ToolkitInputs.bin";
+                    if (fs::is_regular_file(source) && !fs::is_symlink(source)) masks = read_text_file(source);
+                    if (!masks.empty()) core::write_text_atomic(fs::path(*capture) / "movie.json",
+                                                                verify::input_movie(*tape, masks));
+                    auto actual = fs::path(*capture) / "motion.csv";
+                    const auto evidence = verify::check_playback(*tape, events, masks, actual);
                     yyjson_mut_obj_add_int(d.get(), obj, "last", evidence.last);
                     yyjson_mut_obj_add_int(d.get(), obj, "rendered", evidence.rendered);
                     yyjson_mut_obj_add_int(d.get(), obj, "observed", evidence.observed);
@@ -496,12 +527,24 @@ int cmd_client(const std::vector<std::string> &raw) {
                     yyjson_mut_obj_add_int(d.get(), obj, "checkpoints", evidence.checkpoints);
                     yyjson_mut_obj_add_bool(d.get(), obj, "native_finish", evidence.finish);
                     yyjson_mut_obj_add_bool(d.get(), obj, "fell", evidence.fell);
-                    status = evidence.complete ? "passed" : "failed";
+                    yyjson_mut_obj_add_bool(d.get(), obj, "inputs_match", evidence.synced);
+                    bool range = evidence.last == tape->last && !evidence.fell &&
+                                 evidence.observed == tape->last - tape->first + 1 && fs::is_regular_file(actual);
+                    field(d, obj, "physics_replay", evidence.complete ? "passed" : range ? "partial" : "failed");
+                    status = evidence.complete ? "passed" : range && (record || (evidence.synced && !tape->full)) ? "review" : "failed";
+                }
+                if (auto sync = args.get("--sync")) {
+                    int until = tape->edited ? tape->edited-1 : tape->last;
+                    int drift = verify::compare_motion(fs::path(*sync) / "motion.csv",
+                                                       fs::path(*capture) / "motion.csv", tape->first, until);
+                    yyjson_mut_obj_add_int(d.get(), obj, "sync_until", until);
+                    yyjson_mut_obj_add_int(d.get(), obj, "first_desync", drift);
+                    if (drift) status = "failed";
                 }
                 if (count != samples.frames.size() || status == "failed") status = "failed";
                 else if (auto ref = args.get("--baseline")) {
                     auto diff = view::compare_captures(*ref, *capture, std::nullopt, fs::path(*capture) / "diff");
-                    status = diff.status;
+                    if (!tape || diff.status != "passed") status = diff.status;
                     field(d, obj, "comparison", (fs::path(*capture) / "diff/visual.json").string());
                 }
             }
@@ -536,6 +579,8 @@ int cmd_client(const std::vector<std::string> &raw) {
         field(d, root, "target_status", status);
         if (control == "failed" || (control == "review" && status == "passed")) status = control;
     }
+    if (replay && capture && fs::is_directory(*capture))
+        core::write_text_atomic(fs::path(*capture) / "playback.json", d.dump(YYJSON_WRITE_ALLOW_INVALID_UNICODE));
     return finish(status);
 }
 } // namespace btk::cli

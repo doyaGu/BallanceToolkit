@@ -678,8 +678,11 @@ std::vector<CommandSpec> build_command_tree() {
                 "btk verify client <level|1..13> [options]",
                 {
                     val("--baseline", "DIR", "Automatically compare a new capture against a reference"),
-                    val("--replay", "RUN", "Replay a complete verified run in native Ballanced"),
-                    val("--playback", "MODE", "keys for live physics, poses for visual playback"),
+                    val("--replay", "RUN", "Replay a TAS input movie or import a verified IVP run directory"),
+                    val("--record", "N", "Record N native arrow ticks after BallNav activation"),
+                    val("--until", "FRAME", "Stop at an inclusive logic frame"),
+                    val("--edit", "FROM-TO:MASK", "Replace arrow ticks (U=1 D=2 L=4 R=8, repeatable)"),
+                    val("--sync", "DIR", "Require exact native trajectory agreement before the first edit"),
                     val("--capture", "DIR", "Save native frames and poses to an empty directory"),
                     val("--frames", "LIST", "Render frames after activation, or source frames with --replay", "", "270,360,450"),
                     val("--watch", "NAME", "Observe a uniquely named 3D object (repeatable)"),

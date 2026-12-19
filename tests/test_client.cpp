@@ -74,7 +74,7 @@ TEST_CASE("Capture comparison fails a missing player patch and rejects stale pix
     fs::remove_all(root);
 }
 
-TEST_CASE("Native playback separates key completion from visual coverage", "[client]") {
+TEST_CASE("TAS replays only arrow ticks, checks native finish and detects prefix drift", "[client]") {
     namespace fs = std::filesystem;
     using namespace btk::verify;
     using btk::core::write_text_atomic;
@@ -91,25 +91,39 @@ TEST_CASE("Native playback separates key completion from visual coverage", "[cli
     CHECK_THROWS(prepare_playback(dir, "level", false));
     write_text_atomic(dir / "steer.csv", rows + "11,1,2,0,5,Ball_Wood\n" + end);
     CHECK_THROWS(prepare_playback(dir, "stale", false));
-    CHECK_THROWS(prepare_playback(dir, "level", true));
-    auto tape = prepare_playback(dir, "level", false);
-    REQUIRE(tape.tape.size() == 12 + 3 * 66);
-    CHECK(tape.tape[13] == 5);
-    std::string done = "[ToolkitProbe] replay-end 12 3 3 0 0\n";
+    auto tape = prepare_playback(dir, "level");
+    REQUIRE(tape.tape.size() == 9 + 3);
+    CHECK(tape.tape[10] == 5);
+    std::string done = "[ToolkitProbe] replay-end 12 3 3\n";
     std::string events = "On Message PreCheckpoint\n" + done;
-    CHECK_FALSE(check_playback(tape, events).complete);
-    CHECK_FALSE(check_playback(tape, done + "On Message LevelFinish\n").complete);
-    CHECK(check_playback(tape, events + "On Message LevelFinish\n").complete);
-    std::string poses;
+    std::string poses="frame,id,name,m0,\n";
     for (int k = 0; k < 3; ++k)
         poses += std::to_string(k+10) + ",1,\"Ball_Wood\",1,0,0,0,0,1,0,0,0,0,1,0," +
                  std::to_string(k) + ",2,0,1\n";
-    write_text_atomic(dir / "physics.csv", poses);
-    tape = prepare_playback(dir, "level", true);
-    CHECK(check_playback(tape, events).complete);
-    CHECK_FALSE(check_playback(tape, events + done).complete);
-    CHECK_FALSE(check_playback(tape, events + "On Message BallOff\n").complete);
-    CHECK_FALSE(check_playback(tape, events.substr(0,events.size()-3)).complete);
+    auto csv = dir/"motion.csv";
+    write_text_atomic(csv,poses);
+    auto keys=tape.tape.substr(9);
+    auto check=[&](std::string log){return check_playback(tape,log,keys,csv).complete;};
+    CHECK_FALSE(check(events));
+    CHECK_FALSE(check(done + "On Message LevelFinish\n"));
+    events+="On Message LevelFinish\n";
+    CHECK(check(events));
+    CHECK_FALSE(check(events+done));
+    CHECK_FALSE(check(events+"On Message BallOff\n"));
+    CHECK_FALSE(check_playback(tape,events,"bad",csv).complete);
+    auto path=dir/"movie.json";
+    write_text_atomic(path,input_movie(tape,keys));
+    CHECK(prepare_playback(path,"level").tape==tape.tape);
+    auto branch=prepare_playback(path,"level",11,{"11-11:8"});
+    CHECK(branch.edited==11);
+    CHECK(branch.tape.back()==8);
+    CHECK_THROWS(prepare_playback(path,"level",11,{"11-12:8"}));
+    CHECK_THROWS(prepare_playback(path,"level",11,{"11-11:16"}));
+    CHECK_THROWS(prepare_playback(path,"level",11,{"10-11:1"}));
+    write_text_atomic(dir/"other.csv",poses.substr(0,poses.find("12,1,")));
+    CHECK(compare_motion(csv,dir/"other.csv",10,11)==0);
+    CHECK(compare_motion(csv,dir/"other.csv",10,12)==12);
+    CHECK(prepare_playback({},"level",0,{},120).recording);
     fs::remove_all(dir);
 }
 
