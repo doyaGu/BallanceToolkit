@@ -4,6 +4,7 @@
 #include "btk/core/project.hpp"
 #include "btk/runtime/harness.hpp"
 #include "btk/verify/suites.hpp"
+#include "btk/verify/traces.hpp"
 #include <algorithm>
 #include <charconv>
 #include <fstream>
@@ -427,6 +428,7 @@ std::string steering(Val* points) {
 // interval budget. Only validated arrow edges are emitted, after frame N-1.
 struct Controls {
     std::map<int, std::string> edits;
+    std::map<int, std::vector<std::pair<int, bool>>> edges;
     void add(const std::string& interval, int frames) {
         static const std::regex pattern(R"((Up|Down|Left|Right)@([0-9]+)(-([0-9]+))?)");
         std::smatch match;
@@ -436,6 +438,9 @@ struct Controls {
         if (start < 1 || end < start || end > frames)
             throw std::invalid_argument("arrow interval outside replay");
         auto key = "run:key(\"" + match[1].str() + "\",";
+        int bit = match[1] == "Up" ? 1 : match[1] == "Down" ? 2 : match[1] == "Left" ? 4 : 8;
+        edges[start].emplace_back(bit, true);
+        edges[end + 1].emplace_back(bit, false);
         edits[start - 1] += key + "true) ";
         edits[end] += key + "false) ";
     }
@@ -449,6 +454,57 @@ struct Controls {
         return out.str();
     }
 };
+
+// Reconstruct the key mask in exactly the order used by the arrow hook.
+// Poses come from the IVP world, never from the input waypoints.
+void save_timeline(const fs::path& folder, const std::string& digest, const Playback& trace,
+                   const Controls& controls) {
+    core::JsonMutDoc json;
+    auto d = json.get();
+    auto root = yyjson_mut_obj(d);
+    yyjson_mut_doc_set_root(d, root);
+    put(d, root, "map_sha256", digest);
+    auto signals = yyjson_mut_obj_add_arr(d, root, "signals");
+    auto falls = yyjson_mut_obj_add_arr(d, root, "falls");
+    int start = -1, finish = -1;
+    for (auto& event : trace.signals) {
+        // The stock transformation starts with a sound-only Trafo message.
+        if (event.recipient == "All_Sound" && event.name != "Trafo") continue;
+        if (start < 0 && event.name == "BallNav activate") start = event.frame;
+        if (start < 0) continue;
+        if (event.name == "Ball Off") yyjson_mut_arr_add_int(d, falls, event.frame);
+        auto pair = yyjson_mut_arr_add_arr(d, signals);
+        yyjson_mut_arr_add_int(d, pair, event.frame);
+        yyjson_mut_arr_add_strcpy(d, pair, event.name.c_str());
+        if (event.name == "Level_Finish") {
+            finish = event.frame;
+            break;
+        }
+    }
+    if (start < 0) throw std::runtime_error("timeline missing player activation");
+    if (finish > 0) yyjson_mut_obj_add_int(d, root, "finish", finish);
+    if (!controls.edits.empty()) {
+        auto path = folder / "player.csv";
+        extract_ball_trace_csv(folder / "physics.csv", path, start);
+        auto rows = read_trace_csv(path);
+        std::ostringstream csv;
+        csv << "frame,x,y,z,keymask,ball\n" << std::setprecision(12);
+        int mask = 0;
+        auto next = controls.edges.begin();
+        for (auto& r : rows) {
+            if (finish > 0 && r.frame > finish) break;
+            while (next != controls.edges.end() && next->first <= r.frame) {
+                for (auto [bit, down] : next->second)
+                    mask = down ? mask | bit : mask & ~bit;
+                ++next;
+            }
+            csv << r.frame << ',' << r.pos.x << ',' << r.pos.y << ',' << r.pos.z << ',' << mask << ",Ball_"
+                << r.object_name << '\n';
+        }
+        core::write_text_atomic(folder / "steer.csv", csv.str());
+    }
+    core::write_text_atomic(folder / "result.json", json.dump(YYJSON_WRITE_PRETTY));
+}
 
 void recorded_events(Checks& checks, Val* recording, const Playback& trace, int frames) {
     auto o = yyjson_mut_arr_add_obj(checks.doc, checks.array);
@@ -622,12 +678,15 @@ PhysicsReport run_physics(const fs::path& level, const fs::path& suite, const fs
     std::set<std::string> ids;
     for (auto c : cases) {
         fields(c, {"id", "frames", "keys", "recording", "points", "points_file", "timing", "clearance",
-                   "passage", "shortcuts"});
+                   "passage", "shortcuts", "timeline"});
         auto id = required(c, "id");
         if (!ids.insert(id).second) throw std::runtime_error("duplicate case: " + id);
         int frames = number(c, "frames", 1, 1000000);
         auto times = items(c, "timing");
         auto gaps = items(c, "clearance");
+        if (auto flag = yyjson_obj_get(c, "timeline"); flag && !yyjson_is_bool(flag))
+            throw std::invalid_argument("expected boolean timeline");
+        bool timeline = core::json_bool(c, "timeline").value_or(false);
         auto gate = yyjson_obj_get(c, "passage");
         auto guard = yyjson_obj_get(c, "shortcuts");
         auto recording = yyjson_obj_get(c, "recording");
@@ -680,8 +739,9 @@ PhysicsReport run_physics(const fs::path& level, const fs::path& suite, const fs
             } while (!fs::create_directory(folder));
             GuardHit baseline;
             auto trial = [&](const fs::path& path, const std::string& input, const Splice* splice) {
-                auto trace =
-                    replay(path, level, nmo, game, frames, ball, controls, input, !splice && !gaps.empty());
+                auto trace = replay(path, level, nmo, game, frames, ball, controls, input,
+                                    (!splice && !gaps.empty()) || (timeline && !controls.edits.empty()));
+                if (timeline) save_timeline(path, digest, trace, controls);
                 auto run = yyjson_mut_arr_add_obj(doc, runs);
                 put(doc, run, "id", id);
                 put(doc, run, "ball", ball);

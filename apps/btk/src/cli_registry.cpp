@@ -574,6 +574,7 @@ std::vector<CommandSpec> build_command_tree() {
                 {opt_out("Report and native logs", "DIR"), opt_nmo(), opt_game(), opt_json()},
                 {"btk verify physics level.nmo suite.json -o out/physics --json",
                  R"(Suite: {"version":1,"cases":[{"id":"door","frames":900,"keys":"Up@280-650","timing":[{"from":"Open","to":"Close","min":60,"max":80}]}]})",
+                 "Set timeline to true on a case to export steer.csv and result.json for btk view trace.",
                  "Use points (XZ pairs) or points_file relative to the suite instead of keys for steering.",
                  R"(Use recording: {"file":"Inputs.json","track":"viewer"} for long arrow traces pinned to map SHA-256, seed 1 and 16.667 ms.)",
                  R"(Optional clearance: [{"a":"Ball_Wood","b":"Cargo","first":300,"last":500,"radius_a":2,"radius_b":2,"min_gap":-0.1,"max_gap":0.1}] (swept spheres). Replace radius_b with "half_box_b":[4,1,0.5] for a centered rotating box.)",

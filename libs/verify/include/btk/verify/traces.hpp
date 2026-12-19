@@ -63,7 +63,7 @@ struct PacingOptions {
     std::vector<std::filesystem::path> solutions;
 };
 
-bool nearby_change(const TraceRow& prev, const TraceRow& next);
+bool nearby_change(const TraceRow& prev, const TraceRow& next, const PacingOptions& opts = {});
 std::string analyze_tempo(const std::vector<TraceRow>& rows, const PacingOptions& opts);
 
 std::string analyze_space(const std::vector<TraceRow>& rows, const PacingOptions& opts);

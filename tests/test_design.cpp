@@ -74,6 +74,13 @@ TEST_CASE("Rhythm separates coasting, gaps, transforms and key motifs", "[design
     CHECK(has("transform"));
     CHECK(yyjson_is_null(yyjson_obj_get(doc.root(), "no_input_s")));
     CHECK(btk::core::json_num(doc.root(), "longest_straight_s").value() == 2);
+    rows[21].frame = 169;
+    rows[21].pos.x = 23;
+    CHECK_FALSE(nearby_change(rows[20], rows[21], opts));
+    opts.events = {{18, "Trafo"}, {168, "BallNav activate"}};
+    CHECK(nearby_change(rows[20], rows[21], opts));
+    opts.events.emplace_back(32, "Ball Off");
+    CHECK_FALSE(nearby_change(rows[20], rows[21], opts));
     rows[21].pos.x = 40;
     CHECK_FALSE(nearby_change(rows[20], rows[21]));
 }

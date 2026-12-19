@@ -6,14 +6,27 @@
 #include <stdexcept>
 
 namespace btk::verify {
-bool nearby_change(const TraceRow& prev, const TraceRow& next) {
+bool nearby_change(const TraceRow& prev, const TraceRow& next, const PacingOptions& opts) {
     auto player = [](std::string_view name) {
         if (name.starts_with("Ball_")) name.remove_prefix(5);
         return name == "Wood" || name == "Paper" || name == "Stone";
     };
-    return next.frame > prev.frame && next.frame - prev.frame <= 2 && player(prev.object_name) &&
-           player(next.object_name) && prev.object_name != next.object_name &&
-           v_dist(prev.pos, next.pos) <= 2;
+    if (next.frame <= prev.frame || !player(prev.object_name) || !player(next.object_name) ||
+        next.object_name == prev.object_name)
+        return false;
+    auto distance = v_dist(prev.pos, next.pos);
+    if (next.frame - prev.frame <= 2) return distance <= 2;
+    // A physicalized ball leaves the IVP log for the transformation animation.
+    // Bridge only the spatial identity, never the missing movement samples.
+    if (next.frame - prev.frame > 240 || distance > 5) return false;
+    bool start = false, resume = false;
+    for (auto& [frame, name] : opts.events) {
+        if (frame < prev.frame - 5 || frame > next.frame) continue;
+        if (name == "Ball Off" || name == "Checkpoint reached") return false;
+        if (name == "Trafo" && frame <= prev.frame + 5) start = true;
+        if (name == "BallNav activate" && frame >= next.frame - 5) resume = true;
+    }
+    return start && resume;
 }
 namespace {
 struct Beat {
@@ -113,7 +126,7 @@ struct Stats {
 
 // Fit successive one-unit chords. Insignificant steering jitter and a
 // stationary ball must not split or extend long straight sections.
-Stats measure(const std::vector<TraceRow>& rows, double dt, double minimum) {
+Stats measure(const std::vector<TraceRow>& rows, double dt, double minimum, const PacingOptions& opts) {
     if (rows.size() < 2) throw std::invalid_argument("pacing needs at least two samples");
     Stats r;
     int bin = std::max(1, int(std::min(1e8, std::round(10 / dt))));
@@ -173,7 +186,7 @@ Stats measure(const std::vector<TraceRow>& rows, double dt, double minimum) {
             straight(i - 1);
             flush(prev.frame);
             start = anchor = i;
-            if (nearby_change(prev, cur))
+            if (nearby_change(prev, cur, opts))
                 r.marks.push_back(
                     {cur.frame, cur.frame, "transform", prev.object_name + " to " + cur.object_name});
             continue;
@@ -230,7 +243,7 @@ std::string analyze_tempo(const std::vector<TraceRow>& rows, const PacingOptions
     const double dt = opts.frame_ms / 1000.;
     if (!(dt > 0) || !std::isfinite(dt)) throw std::invalid_argument("invalid frame duration");
     if (rows.size() < 2) return "{}";
-    auto stats = measure(rows, dt, opts.minimum_seconds);
+    auto stats = measure(rows, dt, opts.minimum_seconds, opts);
     auto table = rules(opts);
     auto events = opts.events;
     std::sort(events.begin(), events.end());
@@ -319,7 +332,7 @@ std::string analyze_tempo(const std::vector<TraceRow>& rows, const PacingOptions
         for (auto& path : opts.references) {
             if (!seen.insert(std::filesystem::canonical(path)).second)
                 throw std::invalid_argument("duplicate reference");
-            auto s = measure(read_trace_csv(path), dt, opts.minimum_seconds);
+            auto s = measure(read_trace_csv(path), dt, opts.minimum_seconds, {});
             if (!s.transitions) throw std::invalid_argument("discontinuous reference");
             straight.push_back(s.longest * dt);
             turns.push_back(60 * s.turns / (s.transitions * dt));
