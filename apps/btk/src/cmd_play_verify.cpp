@@ -336,6 +336,8 @@ int cmd_solve(const std::vector<std::string>& raw) {
     yyjson_mut_doc_set_root(doc.get(), root);
     auto lvl_str = sol.level_nmo.string();
     yyjson_mut_obj_add_strcpy(doc.get(), root, "level", lvl_str.c_str());
+    yyjson_mut_obj_add_str(doc.get(), root, "solver_runtime", "libnmo");
+    yyjson_mut_obj_add_str(doc.get(), root, "original_client_alignment", "unverified");
     yyjson_mut_obj_add_bool(doc.get(), root, "finished", sol.finished);
     if (bounded) {
         yyjson_mut_obj_add_int(doc.get(), root, "nodes_expanded", limits.used);
@@ -417,6 +419,9 @@ int cmd_solve(const std::vector<std::string>& raw) {
         yyjson_mut_obj_add_bool(d, objective, "require_finish", !opts.last);
         if (constraints) witnesses(d, objective);
         auto* replay = yyjson_mut_obj_add_obj(d, obj, "replay");
+        // A native rerecording has its own tape. Its verdict cannot certify
+        // the original solver commands against a different engine.
+        yyjson_mut_obj_add_str(d, replay, "runtime", "libnmo");
         yyjson_mut_obj_add_bool(d, replay, "replay_verified", true);
         yyjson_mut_obj_add_int(d, replay, "final_frame", replay_frame);
         yyjson_mut_obj_add_int(d, replay, "deaths", replay_deaths);
@@ -437,7 +442,7 @@ int cmd_solve(const std::vector<std::string>& raw) {
     if (args.has_flag("--json")) {
         std::cout << json_out << "\n";
     } else {
-        std::cout << "solve: " << (sol.finished ? "FINISHED" : "INCOMPLETE")
+        std::cout << "libnmo solve: " << (sol.finished ? "FINISHED" : "INCOMPLETE")
                   << " frame=" << sol.frame
                   << " legs=" << sol.legs.size()
                   << " commands=" << all_cmds.size()
@@ -447,7 +452,7 @@ int cmd_solve(const std::vector<std::string>& raw) {
                       << " (deaths=" << replay_deaths << ", " << replay_ms << "ms)";
         }
         if (audit_requested) std::cout << " audit=" << (review ? "REVIEW" : replay_ok ? "MATCHED" : "UNVERIFIED");
-        if (native) std::cout << " Ballanced=" << (passed ? "PASS" : "UNVERIFIED");
+        if (native) std::cout << " Ballanced+BML+=" << (passed ? "PASS" : "UNVERIFIED");
         std::cout << "\n";
     }
     return !passed ? 1 : review ? 3 : 0;

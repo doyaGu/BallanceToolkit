@@ -53,6 +53,9 @@ bool native_solve(const ParsedArgs& args, const autoplay::SolverConfig& cfg, con
         throw std::invalid_argument("native evidence directory must be new");
     auto report = yyjson_mut_obj_add_obj(doc, root, "native");
     yyjson_mut_obj_add_strcpy(doc, report, "capture", folder.string().c_str());
+    yyjson_mut_obj_add_str(doc, report, "runtime", "Ballanced + BML+");
+    yyjson_mut_obj_add_bool(doc, report, "rerecorded", args.has_flag("--native-rerecord"));
+    yyjson_mut_obj_add_strcpy(doc, report, "map_sha256", digest.c_str());
     const int launches = args.get_int("--native-runs", 1);
     yyjson_mut_obj_add_int(doc, report, "requested", launches);
     auto run = [&](const fs::path& input, int index, yyjson_mut_val* attempt) {
@@ -126,6 +129,7 @@ bool native_solve(const ParsedArgs& args, const autoplay::SolverConfig& cfg, con
         movie = folder / "record/movie.json";
     }
     auto runs = yyjson_mut_obj_add_arr(doc, report, "runs");
+    yyjson_mut_obj_add_strcpy(doc, report, "replayed_movie", movie.string().c_str());
     int passed = 0;
     for (int i = 1; i <= launches; ++i) {
         auto attempt = yyjson_mut_arr_add_obj(doc, runs);
@@ -181,6 +185,8 @@ std::string hunt_skips(const autoplay::SolverConfig& cfg, const fs::path& level,
     core::write_text_atomic(folder / "summary.json", res.stdout_text);
     auto out = yyjson_mut_obj_add_obj(doc, root, "free_route");
     yyjson_mut_obj_add_strcpy(doc, out, "directory", folder.string().c_str());
+    yyjson_mut_obj_add_str(doc, out, "runtime", "libnmo");
+    yyjson_mut_obj_add_str(doc, out, "native_status", "not_tested");
     auto r = json.root();
     if ((res.exit_code != 0 && res.exit_code != 3) || core::json_bool(r, "level_finished") != true ||
         core::json_bool(r, "arrows_verified") != true || core::json_bool(r, "replay_ok") != true ||
