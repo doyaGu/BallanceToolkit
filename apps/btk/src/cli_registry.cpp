@@ -417,6 +417,7 @@ std::vector<CommandSpec> build_command_tree() {
                     val("--compare", "CSV", "Second trace CSV to diff against"),
                     val("--html", "FILE", "Write interactive offline HTML timeline"),
                     val("--cell-size", "U", "Spatial revisit grid spacing", "", "10"),
+                    val("--alternative", "DIR", "Completed run with the same map and start, compared by decision order (repeatable)"),
                     val("--beats", "JSON", "Event annotations [{signal,kind,id}] for decisions and mechanics"),
                     val("--reference", "CSV", "Reference trajectory for pacing comparison (repeatable)"),
                     val("--areas", "JSON", "Named volumes [{name,low:[x,y,z],high:[x,y,z],role}]"),

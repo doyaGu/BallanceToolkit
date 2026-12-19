@@ -60,6 +60,7 @@ struct PacingOptions {
     std::vector<TraceArea> areas;
     std::optional<std::filesystem::path> beats;
     std::vector<std::filesystem::path> references;
+    std::vector<std::filesystem::path> solutions;
 };
 
 bool nearby_change(const TraceRow& prev, const TraceRow& next);

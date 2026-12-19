@@ -350,6 +350,12 @@ int cmd_trace(const std::vector<std::string>& raw) {
     btk::verify::PacingOptions opts;
     if (auto cmp = args.get("--compare")) opts.compare_csv = *cmp;
     if (auto h = args.get("--html")) opts.html_out = *h;
+    if (args.has_value("--alternative")) {
+        if (!std::filesystem::is_directory(src) || !args.has_value("--beats"))
+            throw std::invalid_argument("--alternative requires a run directory and --beats");
+        opts.solutions.push_back(src);
+        for (auto &dir : args.get_all("--alternative")) opts.solutions.emplace_back(dir);
+    }
     if (auto beats = args.get("--beats")) opts.beats = *beats;
     for (auto &ref : args.get_all("--reference")) opts.references.emplace_back(ref);
     opts.cell_size = args.get_double("--cell-size", 10);

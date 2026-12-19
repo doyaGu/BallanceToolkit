@@ -40,6 +40,61 @@ Rules rules(const PacingOptions& opts) {
     }
     return table;
 }
+// Count observed paths through authored choices. Speed, steering corrections
+// and repeated signals at the same choice do not create additional paths.
+void add_orders(yyjson_mut_doc* d, yyjson_mut_val* root, const PacingOptions& opts, const Rules& table) {
+    std::map<std::vector<std::string>, int> orders;
+    std::set<std::filesystem::path> seen;
+    std::string digest, ball;
+    core::Vec3d start{};
+    for (auto& dir : opts.solutions) {
+        if (!seen.insert(std::filesystem::canonical(dir)).second)
+            throw std::invalid_argument("duplicate solution");
+        auto doc = core::JsonDoc::parse_file(dir / "result.json");
+        auto hash = core::json_str(doc.root(), "map_sha256").value_or("");
+        auto finish = core::json_int(doc.root(), "finish").value_or(-1);
+        auto rows = read_trace_csv(dir / "steer.csv");
+        auto falls = yyjson_obj_get(doc.root(), "falls");
+        if (rows.size() < 2 || hash.empty() || finish != rows.back().frame || !yyjson_is_arr(falls) ||
+            yyjson_arr_size(falls))
+            throw std::invalid_argument("solution requires a complete zero-fall trace");
+        if (digest.empty()) {
+            digest = hash;
+            start = rows.front().pos;
+            ball = rows.front().object_name;
+        }
+        if (hash != digest || ball != rows.front().object_name || !(v_dist(start, rows.front().pos) < 2))
+            throw std::invalid_argument("different solution map, starting material or position");
+        std::vector<std::string> order;
+        int previous = rows.front().frame;
+        bool finished = false;
+        size_t i, n;
+        yyjson_val* pair;
+        yyjson_arr_foreach(yyjson_obj_get(doc.root(), "signals"), i, n, pair) {
+            auto f = yyjson_arr_get(pair, 0), name = yyjson_arr_get(pair, 1);
+            if (!yyjson_is_int(f) || !yyjson_is_str(name) || yyjson_get_sint(f) < previous ||
+                yyjson_get_sint(f) > finish)
+                throw std::invalid_argument("invalid solution event order");
+            previous = static_cast<int>(yyjson_get_sint(f));
+            std::string key = yyjson_get_str(name);
+            if (key == "Level_Finish" && previous == finish) finished = true;
+            auto it = table.find(key);
+            if (it != table.end() && it->second.kind == "decision" &&
+                (order.empty() || order.back() != it->second.id))
+                order.push_back(it->second.id);
+        }
+        if (!finished || order.empty()) throw std::invalid_argument("missing finish or annotated choices");
+        ++orders[order];
+    }
+    auto array = yyjson_mut_obj_add_arr(d, root, "observed_orders");
+    for (auto& [order, count] : orders) {
+        auto entry = yyjson_mut_arr_add_obj(d, array);
+        yyjson_mut_obj_add_int(d, entry, "runs", count);
+        auto steps = yyjson_mut_obj_add_arr(d, entry, "steps");
+        for (auto& id : order)
+            yyjson_mut_arr_add_strcpy(d, steps, id.c_str());
+    }
+}
 struct Window {
     int changes = 0, coast = 0, sampled = 0, turns = 0, signals = 0;
     double distance = 0;
@@ -217,6 +272,7 @@ std::string analyze_tempo(const std::vector<TraceRow>& rows, const PacingOptions
     auto d = json.get();
     auto root = yyjson_mut_obj(d);
     yyjson_mut_doc_set_root(d, root);
+    if (!opts.solutions.empty()) add_orders(d, root, opts, table);
     double observed = stats.transitions * dt;
     yyjson_mut_obj_add_real(d, root, "observed_seconds", observed);
     yyjson_mut_obj_add_real(d, root, "longest_straight_s", stats.longest * dt);

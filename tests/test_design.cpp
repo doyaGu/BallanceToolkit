@@ -1,5 +1,7 @@
 #include <catch2/catch_test_macros.hpp>
 #include "btk/verify/traces.hpp"
+#include "btk/core/project.hpp"
+#include <chrono>
 using namespace btk::verify;
 
 TEST_CASE("Layered revisits retain entry context without bridging trace gaps", "[design]") {
@@ -74,4 +76,35 @@ TEST_CASE("Rhythm separates coasting, gaps, transforms and key motifs", "[design
     CHECK(btk::core::json_num(doc.root(), "longest_straight_s").value() == 2);
     rows[21].pos.x = 40;
     CHECK_FALSE(nearby_change(rows[20], rows[21]));
+}
+
+TEST_CASE("Solution orders compare matching runs and collapse equivalent choices", "[design]") {
+    namespace fs = std::filesystem;
+    auto root =
+        fs::temp_directory_path() /
+        ("btk-order-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    fs::create_directories(root);
+    PacingOptions opts;
+    opts.beats = root / "beats.json";
+    btk::core::write_text_atomic(*opts.beats,
+                                 R"([{"signal":"A","kind":"decision"},{"signal":"B","kind":"decision"}])");
+    auto run = [&](std::string name, std::string events, std::string hash) {
+        auto path = root / name;
+        opts.solutions.push_back(path);
+        fs::create_directories(path);
+        btk::core::write_text_atomic(
+            path / "steer.csv", "frame,x,y,z,speed,ball\n1,0,0,0,0,Wood\n2,1,0,0,0,Wood\n3,2,0,0,0,Wood\n");
+        btk::core::write_text_atomic(path / "result.json", R"({"map_sha256":")" + hash +
+                                                               R"(","finish":3,"falls":[],"signals":[)" +
+                                                               events + R"(,[3,"Level_Finish"]]})");
+    };
+    run("one", R"([1,"A"],[2,"B"])", "hash");
+    run("two", R"([1,"A"],[1,"A"],[2,"B"])", "hash");
+    run("three", R"([1,"B"],[2,"A"])", "hash");
+    auto rows = read_trace_csv(root / "one/steer.csv");
+    auto result = btk::core::JsonDoc::parse(analyze_tempo(rows, opts));
+    CHECK(yyjson_arr_size(yyjson_obj_get(result.root(), "observed_orders")) == 2);
+    run("wrong", R"([1,"A"])", "wrong");
+    CHECK_THROWS(analyze_tempo(rows, opts));
+    fs::remove_all(root);
 }

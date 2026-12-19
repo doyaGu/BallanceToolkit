@@ -26,7 +26,7 @@ output{display:block;font:15px/1.7 ui-monospace,monospace;white-space:pre-wrap;m
 <div id="pace" hidden>
  <small>10 s windows · <strong>turns</strong> · <em>signals</em> · grey shows time without input. Select a window to jump.</small>
  <canvas id="rhythm" width="1200" height="158" aria-label="Rhythm by window"></canvas>
- <p id="metrics"></p>
+ <p id="metrics"></p><div id="routes"></div>
 </div>
 <output id="status"></output>
 <nav><button id="prev">−1</button><button id="play">Play</button><button id="next">+1</button><select id="rate" aria-label="Playback speed"><option value="1">1×</option><option value="5">5×</option><option value="30">30×</option></select><button id="jump" hidden>First divergence</button></nav>
@@ -105,7 +105,13 @@ if(tempo.windows?.length){
  get('metrics').textContent='Longest straight '+tempo.longest_straight_s.toFixed(1)+' s'+
  (tempo.no_input_s==null?' · Inputs unrecorded':' · No input '+tempo.no_input_s.toFixed(1)+' s')+
  (tempo.annotated_decisions_per_min==null?'':' · Marked decisions/min '+tempo.annotated_decisions_per_min.toFixed(2))+
+ (tempo.observed_orders?' · '+tempo.observed_orders.length+' observed decision orders':'')+
  (tempo.references?' · Reference P90 '+tempo.reference_straight_p90_s.toFixed(1)+' s over '+tempo.references.length+' traces':'');
+}
+for(const order of tempo.observed_orders||[]){
+ const row=document.createElement('p');
+ row.textContent=order.runs+'×  '+order.steps.join(' → ');
+ get('routes').append(row);
 }
 get('tempo').onclick=()=>jumpList('Straight stretches, repeated inputs, material changes and tagged events',
  (tempo.markers||[]).map(m=>[m.start,m.kind+' '+m.label+(m.seconds?' · '+m.seconds.toFixed(1)+' s':'')]));
