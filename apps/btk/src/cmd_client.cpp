@@ -3,6 +3,7 @@
 #include "btk/core/project.hpp"
 #include "btk/runtime/harness.hpp"
 #include "btk/verify/suites.hpp"
+#include "btk/verify/playback.hpp"
 #include "btk/view/client.hpp"
 #include "btk/view/visual.hpp"
 #include "cli_common.hpp"
@@ -191,12 +192,13 @@ fs::path stage_windows(const fs::path &root, const fs::path &game, const fs::pat
     return root / "Bin/Player.exe";
 }
 
-std::optional<int> launch(const std::vector<std::string> &cmd, btk::core::ProcessOptions opts, int seconds) {
+std::optional<int> launch(const std::vector<std::string> &cmd, btk::core::ProcessOptions opts, int seconds, bool playback = false) {
     opts.output_log = opts.cwd.value() / "client.log";
     auto child = btk::core::PipeProcess::spawn(cmd, opts);
     child.close_stdin();
     auto until = std::chrono::steady_clock::now() + std::chrono::seconds(seconds);
-    while (child.running() && std::chrono::steady_clock::now() < until)
+    while (child.running() && std::chrono::steady_clock::now() < until &&
+           !(playback && fs::exists(*opts.cwd / "Toolkit.done")))
         std::this_thread::sleep_for(50ms);
     if (!child.running()) return child.wait();
     child.kill();
@@ -283,8 +285,12 @@ int cmd_visual(const std::vector<std::string> &raw) {
 
 int cmd_client(const std::vector<std::string> &raw) {
     auto args = parse_args(raw, {"--original", "--direct", "--control", "--review", "--json"});
-    const int seconds = args.get_int("--seconds", 25);
-    if (seconds < 1 || seconds > 300) throw std::invalid_argument("Test duration must be 1..300 seconds");
+    auto replay = args.get("--replay");
+    const auto mode = args.get("--playback").value_or("keys");
+    if ((mode != "keys" && mode != "poses") || (!replay && args.has_value("--playback")))
+        throw std::invalid_argument("use --replay RUN with --playback keys or poses");
+    const int seconds = args.get_int("--seconds", replay ? 1800 : 25);
+    if (seconds < 1 || seconds > (replay ? 7200 : 300)) throw std::invalid_argument("invalid client timeout");
     Doc d;
     auto *root = yyjson_mut_obj(d.get());
     yyjson_mut_doc_set_root(d.get(), root);
@@ -296,6 +302,7 @@ int cmd_client(const std::vector<std::string> &raw) {
         return status == "review" ? 3 : status == "passed" ? 0 : 1;
     };
     if (auto log = args.get("--classify-log")) {
+        if (replay) throw std::invalid_argument("log classification alone cannot prove playback");
         auto c = btk::verify::classify_ballanced_log(read_text_file(*log), 0);
         classification(d, root, c);
         return finish(c.status);
@@ -331,13 +338,34 @@ int cmd_client(const std::vector<std::string> &raw) {
         throw std::invalid_argument("--frames and --watch require --capture");
     std::string probe;
     if (native) probe = core::load_asset_text("verify/ToolkitProbe.mod.as").value();
+    const auto level = resolve_level(args.require_positional(0, "level"), game).path;
+    std::optional<verify::ClientPlayback> tape;
+    if (replay) {
+        if (!native || !capture || args.has_flag("--control") || args.has_flag("--review"))
+            throw std::invalid_argument("--replay needs a single native run and --capture");
+        tape = verify::prepare_playback(*replay, sha256_file(level), mode == "poses");
+        probe.insert(probe.find("    void OnProcess"), core::load_asset_text("verify/Playback.as").value());
+        probe.insert(probe.find("        if (phase == 1"), "        Playback(ctx);\n");
+        probe.replace(probe.find("++sample;"), 9, "if (sample == 0 || done) return; ++rendered;");
+    }
     view::ClientSamples samples;
     if (capture) {
         if (!native || args.has_flag("--control") || args.has_flag("--review"))
             throw std::invalid_argument("--capture needs a single native Ballanced runtime");
         if (fs::exists(*capture) && (!fs::is_directory(*capture) || !fs::is_empty(*capture)))
             throw std::invalid_argument("Capture directory must be empty");
-        samples = view::client_samples(args.get("--frames").value_or("270,360,450"), args.get_all("--watch"));
+        std::string defaults = "270,360,450";
+        if (tape) {
+            defaults.clear();
+            int count = std::min(24, tape->last - tape->first);
+            for (int i = 0; i <= count; ++i) {
+                if (i) defaults += ",";
+                defaults += std::to_string(tape->first + i * (tape->last - tape->first) / std::max(1, count));
+            }
+        }
+        samples = view::client_samples(args.get("--frames").value_or(defaults), args.get_all("--watch"));
+        if (tape && (*samples.frames.begin() < tape->first || *samples.frames.rbegin() > tape->last))
+            throw std::invalid_argument("sample outside replay");
         std::string selected, watched;
         for (int frame : samples.frames) selected += " || sample == " + std::to_string(frame);
         probe.replace(probe.find("/* samples */"), 13, selected);
@@ -345,11 +373,11 @@ int cmd_client(const std::vector<std::string> &raw) {
             watched += "Observe(ctx, engine, tag, \"" + samples.bodies[i] + "\", " + std::to_string(i) + ");\n";
         probe.replace(probe.find("// watched objects"), 18, watched);
     }
-    const auto level = resolve_level(args.require_positional(0, "level"), game).path;
     auto nmo = resolve_nmo(args);
     auto run = [&](const fs::path &path, Val *obj) -> std::string {
         if (lower(path.extension().string()) != ".nmo") throw std::invalid_argument("Expected a packed .nmo");
         const auto digest = sha256_file(path);
+        if (tape && digest != tape->map_digest) throw std::invalid_argument("map changed during playback staging");
         auto check = btk::core::run_process({nmo.executable(), "validate", "all", path.string()});
         if (check.exit_code != 0) {
             field(d, obj, "nmo_validation", "failed");
@@ -396,7 +424,12 @@ int cmd_client(const std::vector<std::string> &raw) {
         }
         if (args.has_flag("--review")) std::cerr << "Testing " << path.filename() << "\n";
         auto start = std::chrono::steady_clock::now();
-        auto code = launch(cmd, opts, seconds);
+        if (tape) {
+            core::write_text_atomic(binary.parent_path() / "Toolkit.bin", tape->tape);
+            field(d, obj, "playback", mode);
+            field(d, obj, "tape_sha256", core::sha256_text(tape->tape));
+        }
+        auto code = launch(cmd, opts, seconds, tape.has_value());
         yyjson_mut_obj_add_real(d.get(), obj, "seconds",
                                 std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count());
         yyjson_mut_obj_add_bool(d.get(), obj, "survived", !code);
@@ -426,11 +459,27 @@ int cmd_client(const std::vector<std::string> &raw) {
             auto c = btk::verify::classify_ballanced_log(events, code.value_or(0));
             classification(d, obj, c);
             status = c.status;
+            if (tape) {
+                fs::create_directories(*capture);
+                core::write_text_atomic(fs::path(*capture) / "replay.log", events);
+            }
             if (capture && status == "review" && !code) {
                 auto count = view::save_client_samples(samples, events, dir, *capture, digest);
                 yyjson_mut_obj_add_uint(d.get(), obj, "captured_frames", count);
                 field(d, obj, "capture", *capture);
-                if (count != samples.frames.size()) status = "failed";
+                if (tape) {
+                    const auto evidence = verify::check_playback(*tape, events);
+                    yyjson_mut_obj_add_int(d.get(), obj, "last", evidence.last);
+                    yyjson_mut_obj_add_int(d.get(), obj, "rendered", evidence.rendered);
+                    yyjson_mut_obj_add_int(d.get(), obj, "observed", evidence.observed);
+                    yyjson_mut_obj_add_int(d.get(), obj, "first_drift", evidence.drift);
+                    yyjson_mut_obj_add_int(d.get(), obj, "material_mismatches", evidence.wrong);
+                    yyjson_mut_obj_add_int(d.get(), obj, "checkpoints", evidence.checkpoints);
+                    yyjson_mut_obj_add_bool(d.get(), obj, "native_finish", evidence.finish);
+                    yyjson_mut_obj_add_bool(d.get(), obj, "fell", evidence.fell);
+                    status = evidence.complete ? "passed" : "failed";
+                }
+                if (count != samples.frames.size() || status == "failed") status = "failed";
                 else if (auto ref = args.get("--baseline")) {
                     auto diff = view::compare_captures(*ref, *capture, std::nullopt, fs::path(*capture) / "diff");
                     status = diff.status;

@@ -4,6 +4,7 @@
 #include <chrono>
 #include <fstream>
 #include "btk/view/client.hpp"
+#include "btk/verify/playback.hpp"
 using namespace btk::view;
 TEST_CASE("Client evidence requires matched frames, matrices and successful readback", "[client]") {
     CHECK_THROWS(client_samples("5,5", {}));
@@ -71,4 +72,43 @@ TEST_CASE("Capture comparison fails a missing player patch and rejects stale pix
     btk::core::write_text_atomic(current / "frame-1.png", "invalid");
     CHECK_THROWS(compare_captures(ref, current));
     fs::remove_all(root);
+}
+
+TEST_CASE("Native playback separates key completion from visual coverage", "[client]") {
+    namespace fs = std::filesystem;
+    using namespace btk::verify;
+    using btk::core::write_text_atomic;
+    auto dir = fs::temp_directory_path() /
+        ("btk-play-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    fs::create_directories(dir);
+    write_text_atomic(dir / "result.json",
+        R"({"map_sha256":"level","finish":12,"falls":[],"signals":[[10,"BallNav activate"],[11,"Checkpoint reached"],[12,"Level_Finish"]]})");
+    std::string rows = "frame,x,y,z,keymask,ball\n10,0,2,0,0,Ball_Wood\n";
+    std::string end = "12,2,2,0,0,Ball_Wood\n";
+    write_text_atomic(dir / "steer.csv", rows + end);
+    CHECK_THROWS(prepare_playback(dir, "level", false));
+    write_text_atomic(dir / "steer.csv", rows + "11,1,2,0,oops,Ball_Wood\n" + end);
+    CHECK_THROWS(prepare_playback(dir, "level", false));
+    write_text_atomic(dir / "steer.csv", rows + "11,1,2,0,5,Ball_Wood\n" + end);
+    CHECK_THROWS(prepare_playback(dir, "stale", false));
+    CHECK_THROWS(prepare_playback(dir, "level", true));
+    auto tape = prepare_playback(dir, "level", false);
+    REQUIRE(tape.tape.size() == 12 + 3 * 66);
+    CHECK(tape.tape[13] == 5);
+    std::string done = "[ToolkitProbe] replay-end 12 3 3 0 0\n";
+    std::string events = "On Message PreCheckpoint\n" + done;
+    CHECK_FALSE(check_playback(tape, events).complete);
+    CHECK_FALSE(check_playback(tape, done + "On Message LevelFinish\n").complete);
+    CHECK(check_playback(tape, events + "On Message LevelFinish\n").complete);
+    std::string poses;
+    for (int k = 0; k < 3; ++k)
+        poses += std::to_string(k+10) + ",1,\"Ball_Wood\",1,0,0,0,0,1,0,0,0,0,1,0," +
+                 std::to_string(k) + ",2,0,1\n";
+    write_text_atomic(dir / "physics.csv", poses);
+    tape = prepare_playback(dir, "level", true);
+    CHECK(check_playback(tape, events).complete);
+    CHECK_FALSE(check_playback(tape, events + done).complete);
+    CHECK_FALSE(check_playback(tape, events + "On Message BallOff\n").complete);
+    CHECK_FALSE(check_playback(tape, events.substr(0,events.size()-3)).complete);
+    fs::remove_all(dir);
 }

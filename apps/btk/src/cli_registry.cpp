@@ -668,8 +668,10 @@ std::vector<CommandSpec> build_command_tree() {
                 "btk verify client <level|1..13> [options]",
                 {
                     val("--baseline", "DIR", "Automatically compare a new capture against a reference"),
+                    val("--replay", "RUN", "Replay a complete verified run in native Ballanced"),
+                    val("--playback", "MODE", "keys for live physics, poses for visual playback"),
                     val("--capture", "DIR", "Save native frames and poses to an empty directory"),
-                    val("--frames", "LIST", "Render frames after control activation", "", "270,360,450"),
+                    val("--frames", "LIST", "Render frames after activation, or source frames with --replay", "", "270,360,450"),
                     val("--watch", "NAME", "Observe a uniquely named 3D object (repeatable)"),
                     val("--ballanced", "DIR", "Native Ballanced runtime directory"),
                     val("--wine", "PATH", "Wine executable for retail Windows Player.exe"),

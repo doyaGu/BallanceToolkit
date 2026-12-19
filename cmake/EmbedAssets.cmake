@@ -22,6 +22,7 @@ set(BTK_EMBEDDED_ASSET_SPECS
     "web/view3d.js|assets/web/view3d.js"
     "web/timeline.html|assets/web/timeline.html"
     "web/visual.html|assets/web/visual.html"
+    "verify/Playback.as|assets/verify/Playback.as"
     "verify/ToolkitProbe.mod.as|assets/verify/ToolkitProbe.mod.as"
 )
 

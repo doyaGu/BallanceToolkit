@@ -88,7 +88,7 @@ TEST_CASE("Phase 7 CLI version, grouped help, DX hints, meta, config, completion
     REQUIRE(assets.exit_code == 0);
     auto adoc = btk::core::JsonDoc::parse(assets.stdout_text);
     REQUIRE(yyjson_is_arr(adoc.root()));
-    REQUIRE(yyjson_arr_size(adoc.root()) == 21);
+    REQUIRE(yyjson_arr_size(adoc.root()) == 22);
 
     auto cfg = run_cli({"config", "--json"});
     REQUIRE(cfg.exit_code == 0);
