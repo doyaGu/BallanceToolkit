@@ -189,6 +189,27 @@ void stage_native_dynamics(const std::filesystem::path& src_dir, const std::file
     }
 }
 
+// The run host searches its writable directory before the retail asset tree.
+std::filesystem::path prepare_playback(core::Nmo& nmo, const std::filesystem::path& game,
+                                       const std::filesystem::path& saves) {
+    std::filesystem::create_directories(saves);
+    const auto stage = [&](const char* name) {
+        const auto script = saves.parent_path() / name;
+        write_text_file(script, core::load_asset_text("verify/" + script.filename().string()).value());
+        return script;
+    };
+    const auto transform = [&](const std::filesystem::path& script, const std::filesystem::path& source) {
+        nmo.run({"script", "run", script.string(), source.string(), "-o", (saves / source.filename()).string()});
+    };
+    const auto entities = game / "3D Entities";
+    const auto events = stage("PlaybackEvents.lua");
+    transform(events, game / "base.cmo");
+    transform(events, entities / "Gameplay.nmo");
+    transform(stage("LevelLoader.lua"), entities / "Levelinit.nmo");
+    transform(stage("LifeParticles.lua"), entities / "PH" / "P_Extra_Life.nmo");
+    return stage("Playback.lua");
+}
+
 } // namespace
 
 int cmd_new(const std::vector<std::string>& raw) {
@@ -880,6 +901,35 @@ int cmd_try(const std::vector<std::string>& raw) {
     if (!game.has_value()) throw std::runtime_error("try requires --game DIR");
     auto nmo = resolve_nmo(args);
     const auto work = std::filesystem::absolute(resolve_work_dir(args, "try"));
+    if (args.has_value("--warmup") != args.has_value("--warmup-level") ||
+        (args.has_value("--warmup") && !args.has_value("--tas"))) {
+        throw std::invalid_argument("--warmup and --warmup-level require each other and --tas");
+    }
+    if (auto recording = args.get("--tas")) {
+        const auto level = resolve_level(spec, game).official_level;
+        if (!level || args.has_value("--sector"))
+            throw std::invalid_argument("--tas requires an official level and starts at level load");
+        const auto saves = work / "saves";
+        const auto script = prepare_playback(nmo, *game, saves);
+        const auto output = nmo.run({
+            "behavior", "run", "--physics", "ivp", "--quiet",
+            "--path", game->string(), "--write", saves.string(),
+            "--frames", args.get_or("--frames", "2147483647"),
+            "--lua", script.string(), (saves / "base.cmo").string(), "--",
+            std::to_string(*level), *recording,
+            args.get_or("--warmup-level", ""), args.get_or("--warmup", ""),
+        });
+        const auto summary = output.substr(0, output.find_first_of("\r\n"));
+        const auto result = core::JsonDoc::parse(summary);
+        const bool finished = core::json_bool(result.root(), "finished").value();
+        if (args.has_flag("--json")) {
+            std::cout << summary << "\n";
+        } else {
+            std::cout << "Level " << *level << (finished ? " finished" : " recording ended")
+                      << " at frame " << core::json_int(result.root(), "frames").value() << "\n";
+        }
+        return finished ? 0 : 1;
+    }
     std::filesystem::path src(spec);
     std::optional<int> official_level;
     if (std::filesystem::is_directory(src) &&

@@ -341,10 +341,13 @@ std::vector<CommandSpec> build_command_tree() {
         "btk try [level|dir] [options]",
         {
             val("--sector", "N", "Starting sector", "", "1"),
-            val("--frames", "N", "Maximum simulation frames", "", "36000"),
+            val("--frames", "N", "Simulation limit (default 36000 for autopilot, full recording for TAS)"),
+            val("--tas", "FILE", "Play a legacy BallanceTAS recording through the retail base.cmo"),
+            val("--warmup-level", "N", "Official level for the preceding recording"),
+            val("--warmup", "FILE", "Finish this recording before loading the requested level"),
             opt_work(), opt_nmo(), opt_game(), opt_json(),
         },
-        {"btk try .", "btk try build/my-level.nmo --frames 4000 --json"},
+        {"btk try .", "btk try build/my-level.nmo --frames 4000 --json", "btk try 1 --tas run.tas"},
         {}, cmd_try,
     });
 
