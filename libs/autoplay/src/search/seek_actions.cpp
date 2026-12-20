@@ -698,6 +698,47 @@ std::vector<ObjectiveAction> Seeker::wait_crossings(const btk::runtime::State& s
     return out;
 }
 
+// An early lateral impulse lets the ball coast past the trigger on a descent.
+// The timing fractions are search heuristics relative to the estimated run.
+void Seeker::downhill_detours(const btk::runtime::State& state, Options& found) const {
+    const auto camera = btk::runtime::validate_camera_axes(state.camera);
+    if (!camera) return;
+    const int ball = ball_to_lex(state.ball);
+    for (const auto& t : guide_->ways().trafos) {
+        if (t.bidx == ball || state.at.y - kBallUp - t.y < kTrafoReach) continue;
+        const double dx = t.x - state.at.x;
+        const double dz = t.z - state.at.z;
+        const double distance = std::hypot(dx, dz);
+        if (distance < 4 * kTrafoReach || distance > 12 * kTrafoReach) continue;
+
+        // A single movement key must point through the trigger, leaving the
+        // other axis free to steer around either side.
+        const int forward = btk::runtime::world_dir_to_key(dx, dz, camera);
+        const bool longitudinal = forward == btk::runtime::kKeyUp || forward == btk::runtime::kKeyDown;
+        if (!longitudinal && forward != btk::runtime::kKeyLeft && forward != btk::runtime::kKeyRight) continue;
+        const auto& [fx, fz, rx, rz] = *camera;
+        const double miss = longitudinal ? dx * fz - dz * fx : dx * rz - dz * rx;
+        if (std::abs(miss) > kTrafoReach) continue;
+
+        const int left = btk::runtime::world_dir_to_key(-dz, dx, camera);
+        const int right = btk::runtime::world_dir_to_key(dz, -dx, camera);
+        if (!left || !right || ((left | right) & forward)) continue;
+        const double travel = distance * kFramesACell;
+        const int lead = static_cast<int>(std::round(travel / 16));
+        const int drift = static_cast<int>(std::round(travel / 6));
+        const int turn = static_cast<int>(std::round(travel * 5 / 8));
+        for (int side : {left, right}) {
+            const int back = side == left ? right : left;
+            found.push_back(OptionRec{
+                "bypass transformer",
+                {step_command(lead, forward), step_command(drift, forward | side),
+                 step_command(turn - lead - drift, forward), step_command((turn + 1) / 2, forward | back)},
+                0.0, "", "",
+            });
+        }
+    }
+}
+
 Seeker::LookaheadInfo Seeker::lookahead_scan(
     const Guide::TraceResult& tr, bool need_first_hard, bool need_mech) {
     LookaheadInfo info;
@@ -954,6 +995,7 @@ Seeker::Options Seeker::options(SeekNode* node) {
     }
 
     if (need_mech) {
+        if (node == root_) downhill_detours(state, found);
         if (la.narrow || node == root_) {
             auto crossing = braced_rail(state);
             if (!crossing.empty()) found.push_back(OptionRec{"brace rail", std::move(crossing), 0.0, "", ""});

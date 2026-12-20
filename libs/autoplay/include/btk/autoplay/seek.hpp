@@ -455,6 +455,7 @@ private:
     };
     LookaheadInfo lookahead_scan(const Guide::TraceResult& tr, bool need_first_hard, bool need_mech);
     using Options = std::vector<OptionRec>;
+    void downhill_detours(const btk::runtime::State& state, Options& found) const;
     Options options(SeekNode* node);
 
     std::shared_ptr<PoolSim> sim_of(SeekNode* node);
