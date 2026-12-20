@@ -457,6 +457,7 @@ private:
     LookaheadInfo lookahead_scan(const Guide::TraceResult& tr, bool need_first_hard, bool need_mech);
     using Options = std::vector<OptionRec>;
     void rail_detour(const btk::runtime::State& state, const Guide::TraceResult& trace, Options& found) const;
+    void trough_crossings(const btk::runtime::State& state, Options& found) const;
     void downhill_detours(const btk::runtime::State& state, Options& found) const;
     void bank_runs(const btk::runtime::State& state, const Guide::TraceResult& trace, Options& found) const;
     Options options(SeekNode* node);
@@ -594,6 +595,7 @@ private:
 
 bool rail_turn(const Terrain& ground, btk::core::Vec3d at, btk::core::Vec3d exit,
                int dx, int dz, SteerPoint (&points)[6]) noexcept;
+bool has_trough_crossing(const Terrain& ground, btk::core::Vec3d at, int dx, int dz) noexcept;
 
 std::vector<std::string> node_commands(const SeekNode* node);
 std::vector<std::string> node_labels(const SeekNode* node);

@@ -46,6 +46,23 @@ TEST_CASE("Rail turns require parallel runs and a connecting bend at the same he
     CHECK_FALSE(rail_turn(ground, start, exit, 0, 1, turn));
 }
 
+TEST_CASE("Trough crossings require a continuous rise and descent", "[phase4][autoplay]") {
+    using namespace btk::autoplay;
+    Terrain ground;
+    for (int i = 0; i <= 28; ++i) {
+        const double height = i <= 6 ? i : i < 12 ? 12 - i : 0;
+        ground.layers.push_cell_one(pack_cell(i, 0), height);
+        ground.layers.push_cell_one(pack_cell(i, 1), -i);
+        if (i != 7) ground.layers.push_cell_one(pack_cell(i, 2), height);
+        ground.layers.push_cell_one(pack_cell(i, 3), i < 7 ? height : -12.0);
+    }
+    CHECK(has_trough_crossing(ground, {0.5, kBallUp, 0.5}, 1, 0));
+    CHECK(has_trough_crossing(ground, {12.5, kBallUp, 0.5}, -1, 0));
+    CHECK_FALSE(has_trough_crossing(ground, {0.5, kBallUp, 1.5}, 1, 0));
+    CHECK_FALSE(has_trough_crossing(ground, {0.5, kBallUp, 2.5}, 1, 0));
+    CHECK_FALSE(has_trough_crossing(ground, {0.5, kBallUp, 3.5}, 1, 0));
+}
+
 TEST_CASE("runtime::bind_box and box_position bind exact and generic P_Box_MF bodies", "[phase4][runtime]") {
     auto st = btk::runtime::read_state(
         R"({"frame":400,"gameplay":{"deaths":0,"checkpoints":0,"finished":false},)"

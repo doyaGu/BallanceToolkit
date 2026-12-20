@@ -811,6 +811,57 @@ void Seeker::rail_detour(const btk::runtime::State& state, const Guide::TraceRes
     }
 }
 
+// Follow the same surface across the ridge. A drop alone, a gap or a
+// different floor underneath the track cannot provide the far bank.
+bool has_trough_crossing(const Terrain& ground, btk::core::Vec3d at, int dx, int dz) noexcept {
+    if (!axis_aligned_step(dx, dz)) return false;
+    constexpr int min_span = 12;
+    constexpr int max_span = 28;
+    double previous = at.y - kBallUp;
+    double bottom = previous;
+    double crest = previous;
+    for (int step = 1; step <= max_span; ++step) {
+        const double distance = step * kCellSize;
+        const auto y = at_rest(ground, at.x + dx * distance, at.z + dz * distance, previous);
+        if (!y || std::abs(*y - previous) > kBallUp) break;
+        previous = *y;
+        if (*y < bottom && crest - bottom < 2 * kBallUp) {
+            bottom = *y;
+            crest = *y;
+        }
+        crest = std::max(crest, *y);
+        if (step >= min_span && crest - bottom >= 2 * kBallUp &&
+            std::abs(*y - bottom) <= kBallUp && crest - *y >= 2 * kBallUp)
+            return true;
+    }
+    return false;
+}
+
+void Seeker::trough_crossings(const btk::runtime::State& state, Options& found) const {
+    const auto& at = state.at;
+    const auto target = guide_->goal();
+    auto cross = [&](int dx, int dz) {
+        // At high longitudinal speed the ball leaves the overlap before the turn.
+        const double along = state.velocity.x * dz - state.velocity.z * dx;
+        if (std::abs(along) >= kCellSize / kFramesACell) return;
+        if (!has_trough_crossing(guide_->ways().ground, at, dx, dz)) return;
+        const int across = btk::runtime::world_dir_to_key(dx, dz, state.camera);
+        const int back = btk::runtime::world_dir_to_key(-dx, -dz, state.camera);
+        if (!across || !back) return;
+
+        // Build speed on the opposite bank, then hold through the crest.
+        constexpr int stride = static_cast<int>(3 * kFramesACell);
+        for (int run = 2 * stride; run <= 7 * stride; run += stride) {
+            found.push_back(OptionRec{
+                "cross trough", {step_command(run, back), step_command(run + 5 * stride, across)},
+                0.0, "", "",
+            });
+        }
+    };
+    if (target.x != at.x) cross(target.x < at.x ? -1 : 1, 0);
+    if (target.z != at.z) cross(0, target.z < at.z ? -1 : 1);
+}
+
 // The shortest flat route can follow the rim around a bank. Try crossing
 // diagonally from the outside of a right-angle bend with room for a run-up.
 void Seeker::bank_runs(const btk::runtime::State& state, const Guide::TraceResult& trace, Options& found) const {
@@ -1121,6 +1172,7 @@ Seeker::Options Seeker::options(SeekNode* node) {
     if (need_mech) {
         if (state.ball == "Wood") {
             rail_detour(state, trace, found);
+            trough_crossings(state, found);
         }
         if (node == root_) downhill_detours(state, found);
         if (state.ball == "Wood") bank_runs(state, trace, found);
