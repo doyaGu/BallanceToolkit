@@ -23,8 +23,8 @@ inline constexpr int kKeyDown = 2;
 inline constexpr int kKeyLeft = 4;
 inline constexpr int kKeyRight = 8;
 inline constexpr int kMostFrames = 10000;
-// Earliest retail start at 16.666666 ms per frame (Level 1).
-// Other maps may spawn the player later.
+// Earliest opening supported by saved routes. The harness observes the
+// actual spawn before recording the first input frame for a new run.
 inline constexpr int kSteerFrom = 276;
 // Artificial checkpoint starts use the original settling interval.
 inline constexpr int kSettledStart = 360;

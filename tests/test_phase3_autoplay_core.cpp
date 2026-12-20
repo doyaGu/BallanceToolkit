@@ -493,7 +493,10 @@ TEST_CASE("Checkpoint siblings retain independent replies through pruning", "[ph
         btk::core::Nmo nmo{std::string(cli)};
         nmo.observe_energy = true;
         auto root = PoolSim::start(nmo, game, level, work, 1, "Wood", 2);
-        REQUIRE(root->state().frame == 276);
+        // The harness exposes the ball at 278. Steering first moves it on step 280.
+        REQUIRE(root->state().frame == 279);
+        REQUIRE(root->opening().size() == 2);
+        CHECK(root->opening()[1] == "step 279 0");
         auto steer = root->fork();
         auto idle = root->fork();
         CHECK(steer->step(1, btk::runtime::kKeyDown).at.x < idle->step(1, 0).at.x);
@@ -521,8 +524,11 @@ TEST_CASE("Checkpoint siblings retain independent replies through pruning", "[ph
         const auto late = level.parent_path() / "Level_12.NMO";
         if (!fs::exists(late)) SKIP("Requires Level 12");
         auto root = PoolSim::start(btk::core::Nmo(std::string(cli)), game, late, work, 1, "Wood", 1);
-        REQUIRE(root->state().frame == 315);
-        CHECK(root->opening() == std::vector<std::string>{"bodies 2", "step 315 0"});
+        // Level 12 exposes the ball at 317 and accepts movement on step 319.
+        REQUIRE(root->state().frame == 318);
+        REQUIRE(root->opening().size() == 2);
+        CHECK(root->opening()[0] == "bodies 2");
+        CHECK(root->opening()[1] == "step 318 0");
         auto idle = root->fork();
         CHECK(root->step(1, 1).at != idle->step(1, 0).at);
     }
