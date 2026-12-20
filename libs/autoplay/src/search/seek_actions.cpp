@@ -743,6 +743,74 @@ void Seeker::downhill_detours(const btk::runtime::State& state, Options& found) 
     }
 }
 
+// A lateral flight can be infeasible on rails that constrain the ball to
+// their axis. Look behind the landing for a bend joining both runs.
+bool rail_turn(const Terrain& ground, btk::core::Vec3d at, btk::core::Vec3d exit,
+               int dx, int dz, SteerPoint (&points)[6]) noexcept {
+    if (!axis_aligned_step(dx, dz)) return false;
+    const double width = (exit.x - at.x) * dz - (exit.z - at.z) * dx;
+    const double radius = std::abs(width) / 2;
+    if (radius < 2 * kBallUp || radius > 8 * kBallUp) return false;
+
+    auto point = [&](double back, double across) {
+        return make_sp(at.x - back * dx + across * width * dz, at.z - back * dz - across * width * dx);
+    };
+    auto supported_at = [&](double back, double across) {
+        const auto p = point(back, across);
+        const auto height = at_rest(ground, p.x, p.z, at.y);
+        return height && std::abs(*height - at.y) < kBallUp;
+    };
+    if (!supported_at(0, 1) || supported_at(0, 0.5)) return false;
+
+    // Sample just inside each rail to tolerate cell rounding at the rim.
+    for (int cell = 1; cell < 128; ++cell) {
+        const double back = cell * kCellSize;
+        if (!supported_at(back, 0.05) || !supported_at(back, 0.95)) break;
+        if (back < 2 * radius || !supported_at(back, 0.5)) continue;
+        const double apex = back + 2 * kBallUp;
+        if (!supported_at(apex, 0.5)) continue;
+        // Sample the semicircle at 45 degree intervals.
+        constexpr double diagonal = 0.7071067811865476;
+        const double shoulder = apex - (1 - diagonal) * radius;
+        points[0] = point(apex - radius, 0);
+        points[1] = point(shoulder, (1 - diagonal) / 2);
+        points[2] = point(apex, 0.5);
+        points[3] = point(shoulder, (1 + diagonal) / 2);
+        points[4] = point(apex - radius, 1);
+        points[5] = point(0, 1);
+        return true;
+    }
+    return false;
+}
+
+void Seeker::rail_detour(const btk::runtime::State& state, const Guide::TraceResult& trace, Options& found) const {
+    const auto& ways = guide_->ways();
+    constexpr int alignment = 6;
+    for (std::size_t i = 0; i + 1 + alignment < trace.places.size(); ++i) {
+        if (ways.kinds[trace.steps[i].kind_id].tag != StepTag::Flight) continue;
+        const auto& from = trace.places[i];
+        const auto& to = trace.places[i + 1];
+        const auto& exit = trace.places[i + 1 + alignment];
+        const double gap_x = std::abs(to.x - from.x);
+        const double gap_z = std::abs(to.z - from.z);
+        if (std::hypot(gap_x, gap_z) < 4 * kBallUp || std::abs(from.y - to.y) > kBallUp ||
+            std::abs(state.at.y - kBallUp - from.y) > kBallUp) continue;
+
+        const int dx = gap_x > gap_z ? 0 : (exit.x > to.x ? 1 : -1);
+        const int dz = gap_x > gap_z ? (exit.z > to.z ? 1 : -1) : 0;
+        const int along = btk::runtime::world_dir_to_key(dx, dz, state.camera);
+        SteerPoint turn[6];
+        if (!along || !rail_turn(ways.ground, {state.at.x, from.y, state.at.z}, exit, dx, dz, turn)) continue;
+        const auto steer = "steer 1600 0 pace=0.7 " +
+            format_steer_points({turn[0], turn[1], turn[2], turn[3], turn[4], turn[5]});
+        found.push_back(OptionRec{"rail turn", {steer}, 0.0, "", ""});
+        for (int frames : {100, 200, 260}) {
+            found.push_back(OptionRec{"rail turn", {steer, step_command(frames, along)}, 0.0, "", ""});
+        }
+        return;
+    }
+}
+
 // The shortest flat route can follow the rim around a bank. Try crossing
 // diagonally from the outside of a right-angle bend with room for a run-up.
 void Seeker::bank_runs(const btk::runtime::State& state, const Guide::TraceResult& trace, Options& found) const {
@@ -900,7 +968,8 @@ Seeker::Options Seeker::options(SeekNode* node) {
     if (!racing_) {
         const bool first_hard = turn == 0 || turn == 1;
         const double need = std::max({kNarrowLookahead, first_hard ? 32.0 : 0.0, need_mech ? 20.0 : 0.0});
-        trace = guide_->trace_from(state.at, state.ball, need);
+        const double horizon = need_mech && state.ball == "Wood" ? 3 * kNarrowLookahead : need;
+        trace = guide_->trace_from(state.at, state.ball, horizon);
         la = lookahead_scan(trace, first_hard, need_mech);
     } else if (turn == 0 || turn == 1) {
         auto fh = guide_->first_hard(state.at, state.ball, 32.0);
@@ -1050,6 +1119,9 @@ Seeker::Options Seeker::options(SeekNode* node) {
     }
 
     if (need_mech) {
+        if (state.ball == "Wood") {
+            rail_detour(state, trace, found);
+        }
         if (node == root_) downhill_detours(state, found);
         if (state.ball == "Wood") bank_runs(state, trace, found);
         if (la.narrow || node == root_) {

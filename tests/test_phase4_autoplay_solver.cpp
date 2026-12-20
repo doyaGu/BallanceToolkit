@@ -26,6 +26,26 @@ btk::autoplay::Terrain make_flat_grid(int x0, int x1, int z0, int z1, double y =
 
 } // namespace
 
+TEST_CASE("Rail turns require parallel runs and a connecting bend at the same height", "[phase4][autoplay]") {
+    using namespace btk::autoplay;
+    Terrain ground;
+    for (int z = 0; z <= 32; ++z) {
+        for (int x : {0, 1, 15, 16}) ground.layers.push_cell_one(pack_cell(x, z), 0.0);
+    }
+    SteerPoint turn[6];
+    const btk::core::Vec3d start{0.5, 0, 0.5}, exit{16.5, 0, -8.5};
+    ground.layers.push_cell_one(pack_cell(8, 16), -12.0);
+    CHECK_FALSE(rail_turn(ground, start, exit, 0, -1, turn));
+    for (int z = 28; z <= 32; ++z) ground.layers.push_cell_one(pack_cell(8, z), 0.0);
+    REQUIRE(rail_turn(ground, start, exit, 0, -1, turn));
+    CHECK(turn[0].x == start.x);
+    CHECK(turn[2].x == 8.5);
+    CHECK(turn[2].z == 32.5);
+    CHECK(turn[5].x == exit.x);
+    CHECK(turn[5].z == start.z);
+    CHECK_FALSE(rail_turn(ground, start, exit, 0, 1, turn));
+}
+
 TEST_CASE("runtime::bind_box and box_position bind exact and generic P_Box_MF bodies", "[phase4][runtime]") {
     auto st = btk::runtime::read_state(
         R"({"frame":400,"gameplay":{"deaths":0,"checkpoints":0,"finished":false},)"
