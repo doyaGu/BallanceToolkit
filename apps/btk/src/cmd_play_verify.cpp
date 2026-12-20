@@ -442,7 +442,7 @@ int cmd_solve(const std::vector<std::string>& raw) {
     if (args.has_flag("--json")) {
         std::cout << json_out << "\n";
     } else {
-        std::cout << "libnmo solve: " << (sol.finished ? "FINISHED" : "INCOMPLETE")
+        std::cout << "libnmo solve: " << (sol.finished ? "FINISHED" : completed ? "SECTOR COMPLETE" : "INCOMPLETE")
                   << " frame=" << sol.frame
                   << " legs=" << sol.legs.size()
                   << " commands=" << all_cmds.size()
