@@ -28,6 +28,10 @@ std::shared_ptr<PoolSim> Seeker::sim_of(SeekNode* node) {
         } else if (node->commands.size() == 1) {
             sim->run(node->commands[0]);
         }
+        // Replaying a descendant can pass through a displaced ancestor.
+        // Only the current owner of a state key participates in cache eviction.
+        const auto owner = nodes_.find(node->key);
+        if (owner == nodes_.end() || owner->second != node) return sim;
         node->sim = std::move(sim);
     }
     return node->sim;
