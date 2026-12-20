@@ -453,8 +453,9 @@ private:
         double first_dist = std::numeric_limits<double>::infinity();
         StepKind first_kind = StepKind::simple(StepTag::RollOpen);
     };
-    LookaheadInfo lookahead_scan(const btk::runtime::State& state, bool need_first_hard, bool need_mech);
-    std::vector<OptionRec> options(SeekNode* node);
+    LookaheadInfo lookahead_scan(const Guide::TraceResult& tr, bool need_first_hard, bool need_mech);
+    using Options = std::vector<OptionRec>;
+    Options options(SeekNode* node);
 
     std::shared_ptr<PoolSim> sim_of(SeekNode* node);
     void let_go();

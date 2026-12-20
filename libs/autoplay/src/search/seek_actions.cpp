@@ -50,6 +50,10 @@ std::string fmt_signed_1f(double v) {
     return std::string(buf);
 }
 
+auto step_command(int frames, int keys) {
+    return "step " + std::to_string(frames) + " " + std::to_string(keys);
+}
+
 constexpr std::array<int, 8> kKeys = {
     btk::runtime::kKeyUp,
     btk::runtime::kKeyDown,
@@ -581,7 +585,7 @@ std::vector<ObjectiveAction> Seeker::side_pushes(const btk::runtime::State& stat
                         {
                             "steer " + std::to_string(frames_cap) + " 0 " + fmt_g(start.x) + "," + fmt_g(start.z),
                             "steer " + std::to_string(kPushArmThrough) + " 0 " + fmt_g(end.x) + "," + fmt_g(end.z) + ",,rush",
-                            "step " + std::to_string(kPushArmSettle) + " 0",
+                            step_command(kPushArmSettle, 0),
                         },
                     });
                 }
@@ -639,7 +643,7 @@ std::vector<std::string> braced_rail_commands(const Terrain& ground,
         auto b = make_sp(p.x + along * dx + 5 * nx, p.z + along * dz + 5 * nz);
         a.hold = b.hold = -1;
         return {"steer " + std::to_string(kWaitFrames) + " 0 " + format_steer_points({a, b}),
-                "step " + std::to_string(2 * kSettleStep) + " 0"};
+                step_command(2 * kSettleStep, 0)};
     }
     return {};
 }
@@ -695,14 +699,8 @@ std::vector<ObjectiveAction> Seeker::wait_crossings(const btk::runtime::State& s
 }
 
 Seeker::LookaheadInfo Seeker::lookahead_scan(
-    const btk::runtime::State& state, bool need_first_hard, bool need_mech) {
-    const double need = std::max({
-        kNarrowLookahead,
-        need_first_hard ? 32.0 : 0.0,
-        need_mech ? 20.0 : 0.0,
-    });
+    const Guide::TraceResult& tr, bool need_first_hard, bool need_mech) {
     LookaheadInfo info;
-    auto tr = guide_->trace_from(state.at, state.ball, need);
     const auto& kinds = guide_->ways().kinds;
     for (std::size_t i = 0; i < tr.steps.size(); ++i) {
         const double gone = tr.cum[i];
@@ -731,11 +729,11 @@ Seeker::LookaheadInfo Seeker::lookahead_scan(
     return info;
 }
 
-std::vector<Seeker::OptionRec> Seeker::options(SeekNode* node) {
+Seeker::Options Seeker::options(SeekNode* node) {
     const auto& state = node->state;
     int turn = node->rounds;
     guide_ = node->guide;
-    std::vector<OptionRec> found;
+    Options found;
     // Old hosts lack hit observations. Keep their proximity-based detours.
     if (node->rounds == 0 && !rewards_.items.empty()) {
         for (const auto& reward : rewards_.items) {
@@ -802,8 +800,12 @@ std::vector<Seeker::OptionRec> Seeker::options(SeekNode* node) {
 
     const bool need_mech = !racing_ && node->rounds == 0;
     LookaheadInfo la;
+    Guide::TraceResult trace;
     if (!racing_) {
-        la = lookahead_scan(state, turn == 0 || turn == 1, need_mech);
+        const bool first_hard = turn == 0 || turn == 1;
+        const double need = std::max({kNarrowLookahead, first_hard ? 32.0 : 0.0, need_mech ? 20.0 : 0.0});
+        trace = guide_->trace_from(state.at, state.ball, need);
+        la = lookahead_scan(trace, first_hard, need_mech);
     } else if (turn == 0 || turn == 1) {
         auto fh = guide_->first_hard(state.at, state.ball, 32.0);
         la.first_dist = fh.first;
@@ -882,7 +884,7 @@ std::vector<Seeker::OptionRec> Seeker::options(SeekNode* node) {
         for (int k : kKeys) {
             found.push_back(OptionRec{
                 "keys " + std::to_string(k) + " " + std::to_string(frames_step),
-                {"step " + std::to_string(frames_step) + " " + std::to_string(k)},
+                {step_command(frames_step, k)},
                 0.0, "", "",
             });
         }
@@ -892,7 +894,7 @@ std::vector<Seeker::OptionRec> Seeker::options(SeekNode* node) {
             }
         } else {
             for (int w : {60, 150}) {
-                found.push_back(OptionRec{"wait " + std::to_string(w), {"step " + std::to_string(w) + " 0"}, 0.0, "", ""});
+                found.push_back(OptionRec{"wait " + std::to_string(w), {step_command(w, 0)}, 0.0, "", ""});
             }
         }
         const std::size_t rb_beg = (turn == 2) ? 0 : 2;
@@ -941,11 +943,11 @@ std::vector<Seeker::OptionRec> Seeker::options(SeekNode* node) {
             found.push_back(OptionRec{"run back " + fmt_0f(back), {made->first, made->second}, 0.0, "", ""});
         }
         for (int k = 0; k < 6; ++k) {
-            const int key = kKeys[choice(rng_, kKeys.size())];
+            const int key = kKeys[choice(rng_, static_cast<uint32_t>(kKeys.size()))];
             const int fr = 10 + static_cast<int>(choice(rng_, 81));
             found.push_back(OptionRec{
                 "keys " + std::to_string(key) + " " + std::to_string(fr),
-                {"step " + std::to_string(fr) + " " + std::to_string(key)},
+                {step_command(fr, key)},
                 0.0, "", "",
             });
         }
