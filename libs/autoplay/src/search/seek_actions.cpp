@@ -54,6 +54,10 @@ auto step_command(int frames, int keys) {
     return "step " + std::to_string(frames) + " " + std::to_string(keys);
 }
 
+bool axis_aligned_step(double dx, double dz) noexcept {
+    return (std::abs(dx) == 1.0 && dz == 0.0) || (std::abs(dz) == 1.0 && dx == 0.0);
+}
+
 constexpr std::array<int, 8> kKeys = {
     btk::runtime::kKeyUp,
     btk::runtime::kKeyDown,
@@ -739,6 +743,57 @@ void Seeker::downhill_detours(const btk::runtime::State& state, Options& found) 
     }
 }
 
+// The shortest flat route can follow the rim around a bank. Try crossing
+// diagonally from the outside of a right-angle bend with room for a run-up.
+void Seeker::bank_runs(const btk::runtime::State& state, const Guide::TraceResult& trace, Options& found) const {
+    constexpr int span = 3;
+    constexpr int stride = static_cast<int>(2 * span * kFramesACell);
+    const auto& ground = guide_->ways().ground;
+    const auto& path = trace.places;
+    for (std::size_t i = span; i + 1 + span < path.size(); ++i) {
+        const auto& a = path[i];
+        const auto& b = path[i + 1];
+        const double ix = (a.x - path[i - span].x) / (span * kCellSize);
+        const double iz = (a.z - path[i - span].z) / (span * kCellSize);
+        const double ox = (path[i + 1 + span].x - b.x) / (span * kCellSize);
+        const double oz = (path[i + 1 + span].z - b.z) / (span * kCellSize);
+        if (!axis_aligned_step(ix, iz) || !axis_aligned_step(ox, oz)) continue;
+        if (ix * ox + iz * oz != 0.0 || std::hypot(b.x - a.x, b.z - a.z) > 1.5 * kCellSize) continue;
+
+        // Intersect the straight sections across a clipped corner, then
+        // sample one span inside both legs to check the height of the bank.
+        const double x = ix != 0.0 ? b.x : a.x;
+        const double z = iz != 0.0 ? b.z : a.z;
+        const double dx = ox - ix;
+        const double dz = oz - iz;
+        const int col = static_cast<int>(std::floor(x / kCellSize)) + span * static_cast<int>(dx);
+        const int row = static_cast<int>(std::floor(z / kCellSize)) + span * static_cast<int>(dz);
+        const auto layers = ground.layers_at(col, row);
+        if (std::none_of(layers.begin(), layers.end(), [&](double h) {
+            return h > a.y + kBallUp && h < a.y + 2 * kBallUp;
+        })) continue;
+
+        const int across = btk::runtime::world_dir_to_key(dx, dz, state.camera);
+        const int along = btk::runtime::world_dir_to_key(ox, oz, state.camera);
+        if (!across || !along) continue;
+        const auto before = found.size();
+        for (double offset : {kBallUp, kBallUp + 0.5 * kCellSize}) {
+            const double sx = x - offset * dx;
+            const double sz = z - offset * dz;
+            if (!supported({sx, a.y + kBallUp, sz})) continue;
+            const double distance = std::hypot(sx - state.at.x, sz - state.at.z);
+            const int cap = static_cast<int>(distance / kSlowest) + kSpareFrames;
+            found.push_back(OptionRec{
+                "cross bank",
+                {"steer " + std::to_string(cap) + " 0 " + fmt_g(sx) + "," + fmt_g(sz) + ",,precision",
+                 step_command(2 * stride, across), step_command(stride, along)},
+                0.0, "", "",
+            });
+        }
+        if (found.size() != before) return;
+    }
+}
+
 Seeker::LookaheadInfo Seeker::lookahead_scan(
     const Guide::TraceResult& tr, bool need_first_hard, bool need_mech) {
     LookaheadInfo info;
@@ -996,6 +1051,7 @@ Seeker::Options Seeker::options(SeekNode* node) {
 
     if (need_mech) {
         if (node == root_) downhill_detours(state, found);
+        if (state.ball == "Wood") bank_runs(state, trace, found);
         if (la.narrow || node == root_) {
             auto crossing = braced_rail(state);
             if (!crossing.empty()) found.push_back(OptionRec{"brace rail", std::move(crossing), 0.0, "", ""});
