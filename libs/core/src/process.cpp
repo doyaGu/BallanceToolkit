@@ -630,7 +630,8 @@ std::wstring build_win_env_block(const std::map<std::string, std::string>& overr
             if (eq != std::wstring::npos) {
                 std::wstring k = entry.substr(0, eq);
                 std::wstring v = entry.substr(eq + 1);
-                env[upper_key(k)] = {std::move(k), std::move(v)};
+                const auto key = upper_key(k);
+                env[key] = {std::move(k), std::move(v)};
             }
         }
         ::FreeEnvironmentStringsW(raw);
