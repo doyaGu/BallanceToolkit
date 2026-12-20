@@ -36,7 +36,8 @@ TEST_CASE("All 11 architectural layers link and identify themselves", "[phase0][
 
 TEST_CASE("Embedded JSON specs and catalogs parse cleanly with yyjson", "[phase0][assets]") {
     const auto all = btk::core::embedded_assets();
-    REQUIRE(all.size() == 25);
+    REQUIRE(all.size() == 26);
+    REQUIRE(btk::core::find_embedded_asset("verify/PlaybackEvents.lua").has_value());
     REQUIRE(btk::core::find_embedded_asset("verify/LevelLoader.lua").has_value());
     REQUIRE(btk::core::find_embedded_asset("verify/LifeParticles.lua").has_value());
     REQUIRE(btk::core::find_embedded_asset("web/tas.html").has_value());

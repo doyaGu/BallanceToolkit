@@ -24,6 +24,7 @@ set(BTK_EMBEDDED_ASSET_SPECS
     "web/tas.html|assets/web/tas.html"
     "web/visual.html|assets/web/visual.html"
     "verify/Playback.as|assets/verify/Playback.as"
+    "verify/PlaybackEvents.lua|assets/verify/PlaybackEvents.lua"
     "verify/LevelLoader.lua|assets/verify/LevelLoader.lua"
     "verify/LifeParticles.lua|assets/verify/LifeParticles.lua"
     "verify/ToolkitProbe.mod.as|assets/verify/ToolkitProbe.mod.as"
