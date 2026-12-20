@@ -145,8 +145,13 @@ std::unique_ptr<Attempt> Solver::portfolio(
     const bool mode = terrain_search_;
     const bool aids_on = aids_;
     const bool at_hand_on = pushers_at_hand_;
-    const auto mech_key = std::make_tuple(mode, aids_on, at_hand_on);
-    const bool already_tried_mech = tried_mechs_.count(mech_key) > 0;
+    const bool already_tried_mech = tried_mechs_.count({mode, aids_on, at_hand_on}) > 0;
+    // Only the goal search is capped during a terrain probe. Each mechanism
+    // variant already receives the full budget, including inline retries.
+    auto search_mechanisms = [&](const PendingMechanisms* prepared = nullptr) -> std::unique_ptr<Attempt> {
+        if (!tried_mechs_.emplace(mode, aids_, pushers_at_hand_).second) return nullptr;
+        return try_mechanisms(sector, there, sim, tries, at_checkpoint, prepared);
+    };
     bool tried_rolling = false;
 
     bool has_special_convoy = false;
@@ -170,10 +175,7 @@ std::unique_ptr<Attempt> Solver::portfolio(
     }
 
     std::unique_ptr<Attempt> run;
-    if (!already_tried_mech) {
-        run = try_mechanisms(sector, there, sim, tries, at_checkpoint, &pm);
-        tried_mechs_.insert(mech_key);
-    }
+    if (!already_tried_mech) run = search_mechanisms(&pm);
     const bool local_aids_help = aids_help_;
     bool local_at_hand_help = pushers_at_hand_help_;
     aids_help_ = prev_aids_help || local_aids_help;
@@ -185,7 +187,7 @@ std::unique_ptr<Attempt> Solver::portfolio(
             aids_ = false;
             try {
                 log_msg("  retry mechanisms without stack and arm aids");
-                run = try_mechanisms(sector, there, sim, tries, at_checkpoint);
+                run = search_mechanisms();
             } catch (...) {
                 aids_ = true;
                 throw;
@@ -210,12 +212,12 @@ std::unique_ptr<Attempt> Solver::portfolio(
             pushers_at_hand_ = true;
             try {
                 log_msg("  retry mechanisms pushing frames with the ball at hand");
-                run = try_mechanisms(sector, there, sim, tries, at_checkpoint);
+                run = search_mechanisms();
                 if (!run && aids_on && local_aids_help) {
                     aids_ = false;
                     try {
                         log_msg("  retry mechanisms without aids pushing with the ball at hand");
-                        run = try_mechanisms(sector, there, sim, tries, at_checkpoint);
+                        run = search_mechanisms();
                     } catch (...) {
                         aids_ = true;
                         throw;
