@@ -213,6 +213,14 @@ TEST_CASE("autoplay::Ways, Guide, ForwardTree, and Regions navigate flat + gap +
     CHECK(ways->num_nodes() >= 100);
     CHECK(!ways->flights.empty());
 
+    // A ball passing outside the aiming circle still changes material.
+    const auto edge = ways->find_nid(Node{23, 3, 0});
+    REQUIRE(edge.has_value());
+    CHECK(ways->targets_bidx[*edge] == -1);
+    CHECK(ways->switch_bidx[*edge] == kBallStone);
+    const auto regular = ways->regular();
+    CHECK(regular.switch_bidx == ways->switch_bidx);
+
     // Guide targeting end of second platform as Stone
     Guide guide(ways, {28.5, 0.0, 3.5}, nullptr, kFlightDoubt, kBallStone);
     guide.start_from({2.5, 6.0, 3.5}, "Wood");

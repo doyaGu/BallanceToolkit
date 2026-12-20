@@ -2506,7 +2506,6 @@ Ways Ways::regular() const {
     Ways nw = *this;
     nw.invalidate_caches();
     nw.terrain_search = false;
-    nw.switch_bidx = nw.targets_bidx;
 
     // Strip Grade wrappers from back edges
     std::vector<uint32_t> remap(nw.kinds.size());
