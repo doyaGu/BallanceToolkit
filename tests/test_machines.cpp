@@ -126,3 +126,14 @@ TEST_CASE("Drive triggers distinguish the active player from a moving body", "[p
     CHECK_THROWS(parse(R"("balls":["Wood","Wood"])"));
     CHECK_THROWS(parse(R"("radius":-1)"));
 }
+
+TEST_CASE("Reset regions are scoped and cannot race an overlapping trigger", "[p5]") {
+    auto spec = rig(R"("kind":"ball")");
+    spec.pop_back();
+    auto passive = machine(spec + R"(,"reset":{"at":[0,0,0]}})");
+    CHECK(passive.reset->name == "Tip_ResetPad");
+    CHECK_FALSE(passive.trigger);
+    CHECK_THROWS(machine(spec + R"(,"reset":{"body":"Ghost","at":[0,0,0]}})"));
+    CHECK_THROWS(machine(spec + R"(,"trigger":{"at":[2,0,0]},"reset":{"at":[3,0,0]},
+        "drives":[{"id":"Up","kind":"force","body":"Beam","direction":[0,1,0],"magnitude":2}]})"));
+}

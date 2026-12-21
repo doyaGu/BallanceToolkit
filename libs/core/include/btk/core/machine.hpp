@@ -47,7 +47,7 @@ struct Machine {
     std::vector<MachineJoint> joints;
     std::vector<MachineSpring> springs;
     std::vector<MachineDrive> drives;
-    std::optional<MachineSensor> trigger;
+    std::optional<MachineSensor> trigger, reset;
     const RigidPart& part(const std::string& name) const;
 
     Vec3d point(Vec3d local) const;

@@ -566,6 +566,7 @@ struct Builder : Writer {
     }
     void assembly(const core::Machine& m) {
         if (m.trigger) reference(m.trigger->name, m.trigger->at);
+        if (m.reset) reference(m.reset->name, m.reset->at);
         for (const auto& j : m.joints) {
             if (j.kind == "hinge" || j.kind == "slider") reference(j.name + "_Pivot", j.pivot);
             if (j.kind == "slider") reference(j.name + "_End", v_add(j.pivot, j.axis));

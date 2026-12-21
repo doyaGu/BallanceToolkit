@@ -63,7 +63,7 @@ const RigidPart& Machine::part(const std::string& name) const {
 }
 
 Machine Machine::parse(V spec) {
-    fields(spec, {"kind", "id", "at", "yaw", "bodies", "joints", "springs", "drives", "trigger"});
+    fields(spec, {"kind", "id", "at", "yaw", "bodies", "joints", "springs", "drives", "trigger", "reset"});
     check(word(spec, "kind", "machine") == "machine", "invalid kind");
     Machine m;
     m.id = word(spec, "id");
@@ -179,11 +179,10 @@ Machine Machine::parse(V spec) {
         check(d.magnitude > 0, "drive requires positive magnitude");
         m.drives.push_back(d);
     }
-    if (auto sensor = yyjson_obj_get(spec, "trigger")) {
-        check(!m.drives.empty(), "trigger requires a drive");
+    auto read_sensor = [&](V sensor, const std::string& suffix) {
         fields(sensor, {"at", "radius", "body", "balls"});
         MachineSensor s;
-        s.name = m.id + "_Trigger";
+        s.name = m.id + suffix;
         s.at = m.point(vector(sensor, "at"));
         s.radius = number(sensor, "radius", 3, .01, 1000);
         if (yyjson_obj_get(sensor, "body")) {
@@ -199,7 +198,17 @@ Machine Machine::parse(V spec) {
                 s.balls.emplace_back(yyjson_get_str(v));
             }
         }
-        m.trigger = s;
+        return s;
+    };
+    if (auto v = yyjson_obj_get(spec, "trigger")) {
+        check(!m.drives.empty(), "trigger requires a drive");
+        m.trigger = read_sensor(v, "_Trigger");
+    }
+    if (auto v = yyjson_obj_get(spec, "reset")) {
+        m.reset = read_sensor(v, "_ResetPad");
+        if (m.trigger && m.trigger->body == m.reset->body)
+            check(v_dist(m.trigger->at, m.reset->at) > m.trigger->radius + m.reset->radius,
+                  "overlapping trigger and reset regions");
     }
     return m;
 }

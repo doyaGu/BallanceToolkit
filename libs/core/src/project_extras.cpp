@@ -891,30 +891,32 @@ void attach_scripts_file(
             const auto machine = Machine::parse(spec);
             auto graph = add_graph(dispatcher_id, machine.id);
             set_script_activity(graph);
-            auto cursor = add_io(graph, "input", "Start", true);
+            auto start = add_io(graph, "input", "Start", true);
+            auto cursor = start;
+            std::vector<int> bindings, constraints;
             auto object = [&](const std::string& name) {
                 return "object:" + std::to_string(resolve_script_target(by_name, name, "machine"));
             };
-            auto bind = [&](int node, const std::string& name) {
-                set_val({node, "target", 0}, object(name));
-            };
+            auto bind = [&](int node, const std::string& name) { set_val({node, "target", 0}, object(name)); };
             for (const auto& body : machine.bodies) {
                 const auto& name = body.name;
                 if (!meshes_by_obj.contains(name)) throw std::invalid_argument("missing rigid mesh " + name);
-                int node = add_node(graph, g_physicalize, "Bind " + name, {
-                    {"Fixed ?", body.fixed ? "TRUE" : "FALSE"},
-                    {"Friction", format_num_clean(body.friction)},
-                    {"Elasticity", format_num_clean(body.elasticity)},
-                    {"Mass", format_num_clean(body.mass)},
-                    {"Start Frozen", "FALSE"}, {"Enable Collision", "TRUE"},
-                    {"Automatic Calculate Mass Center", "TRUE"},
-                    {"Linear Speed Dampening", format_num_clean(body.linear_damping)},
-                    {"Rot Speed Dampening", format_num_clean(body.angular_damping)},
-                    {"Collision Surface", name + "_Surf"},
-                    {"Convex", "object:" + std::to_string(meshes_by_obj.at(name))}});
+                int node = add_node(graph, g_physicalize, "Bind " + name,
+                                    {{"Fixed ?", body.fixed ? "TRUE" : "FALSE"},
+                                     {"Friction", format_num_clean(body.friction)},
+                                     {"Elasticity", format_num_clean(body.elasticity)},
+                                     {"Mass", format_num_clean(body.mass)},
+                                     {"Start Frozen", "FALSE"},
+                                     {"Enable Collision", "TRUE"},
+                                     {"Automatic Calculate Mass Center", "TRUE"},
+                                     {"Linear Speed Dampening", format_num_clean(body.linear_damping)},
+                                     {"Rot Speed Dampening", format_num_clean(body.angular_damping)},
+                                     {"Collision Surface", name + "_Surf"},
+                                     {"Convex", "object:" + std::to_string(meshes_by_obj.at(name))}});
                 bind(node, name);
-                link(graph, cursor, {node,"input:Physicalize",0});
-                cursor = {node,"output:Out1",0};
+                bindings.push_back(node);
+                link(graph, cursor, {node, "input:Physicalize", 0});
+                cursor = {node, "output:Out1", 0};
             }
             // Physicalize both endpoints before handing the pair to IVP.
             for (const auto& j : machine.joints) {
@@ -928,113 +930,154 @@ void attach_scripts_file(
                     auto pivot = j.name + "_Pivot";
                     if (hinge) {
                         guid = lookup_bb_guid(rules_doc.root(), "Set Physics Hinge");
-                        Vec3d up = std::abs(j.axis.y) < .9 ? Vec3d{0,1,0} : Vec3d{1,0,0};
-                        up = v_unit(v_sub(up, v_scale(j.axis, v_dot(up,j.axis))));
+                        Vec3d up = std::abs(j.axis.y) < .9 ? Vec3d{0, 1, 0} : Vec3d{1, 0, 0};
+                        up = v_unit(v_sub(up, v_scale(j.axis, v_dot(up, j.axis))));
                         int orient = add_node(graph, g_set_ori, "Axis " + j.name,
-                                              {{"Dir",format_vec3(j.axis)},{"Up",format_vec3(up)}});
-                        bind(orient,pivot);
-                        link(graph,cursor,{orient,"input:In",0});
-                        cursor = {orient,"output:Out",0};
-                        values.emplace_back("Joint Referential",object(pivot));
+                                              {{"Dir", format_vec3(j.axis)}, {"Up", format_vec3(up)}});
+                        bind(orient, pivot);
+                        link(graph, cursor, {orient, "input:In", 0});
+                        cursor = {orient, "output:Out", 0};
+                        values.emplace_back("Joint Referential", object(pivot));
                     } else {
-                        values.emplace_back("Axis first Point",object(pivot));
-                        values.emplace_back("Axis second Point",object(j.name + "_End"));
+                        values.emplace_back("Axis first Point", object(pivot));
+                        values.emplace_back("Axis second Point", object(j.name + "_End"));
                     }
                     values.emplace_back(hinge ? "Limitations (-180 to 180 degree)" : "Limitations (meter)",
                                         j.limited ? "TRUE" : "FALSE");
                     if (j.limited) {
                         // The constraint limits describe object 2 relative to the driven body.
-                        values.emplace_back("Lower Limit",format_num_clean(-j.upper));
-                        values.emplace_back("Upper Limit",format_num_clean(-j.lower));
+                        values.emplace_back("Lower Limit", format_num_clean(-j.upper));
+                        values.emplace_back("Upper Limit", format_num_clean(-j.lower));
                     }
                 }
-                int joint = add_node(graph,guid,j.name,values);
-                bind(joint,j.body);
-                link(graph,cursor,{joint,"input:Create",0});
-                cursor = {joint,"output:Out1",0};
+                int joint = add_node(graph, guid, j.name, values);
+                bind(joint, j.body);
+                constraints.push_back(joint);
+                link(graph, cursor, {joint, "input:Create", 0});
+                cursor = {joint, "output:Out1", 0};
             }
             for (const auto& spring : machine.springs) {
-                int node = add_node(graph, lookup_bb_guid(rules_doc.root(), "Set Physics Spring"),
-                    spring.name, {{"Object2",object(spring.other)},
-                        {"Position 1",format_vec3(spring.offset)},{"Referential 1",object(spring.body)},
-                        {"Position 2",format_vec3(spring.other_offset)},{"Referential 2",object(spring.other)},
-                        {"Length",format_num_clean(spring.length)},{"Constant",format_num_clean(spring.stiffness)},
-                        {"Linear Dampening",format_num_clean(spring.damping)},
-                        {"Global Dampening",format_num_clean(spring.global_damping)}});
-                bind(node,spring.body);
-                link(graph,cursor,{node,"input:Create",0});
-                cursor = {node,"output:Out1",0};
+                int node = add_node(graph, lookup_bb_guid(rules_doc.root(), "Set Physics Spring"), spring.name,
+                                    {{"Object2", object(spring.other)},
+                                     {"Position 1", format_vec3(spring.offset)},
+                                     {"Referential 1", object(spring.body)},
+                                     {"Position 2", format_vec3(spring.other_offset)},
+                                     {"Referential 2", object(spring.other)},
+                                     {"Length", format_num_clean(spring.length)},
+                                     {"Constant", format_num_clean(spring.stiffness)},
+                                     {"Linear Dampening", format_num_clean(spring.damping)},
+                                     {"Global Dampening", format_num_clean(spring.global_damping)}});
+                bind(node, spring.body);
+                constraints.push_back(node);
+                link(graph, cursor, {node, "input:Create", 0});
+                cursor = {node, "output:Out1", 0};
             }
             // A sensor is polled once per frame until the first valid hit.
             // Inactive player meshes retain their last positions after a transformation.
-            auto sensor = [&](const MachineSensor& s, HandleRef source, const std::string& event) {
-                auto sense = add_node(graph, g_proximity, "Sense " + s.name, {
-                    {"Object B",object(s.name)},{"Distance",format_num_clean(s.radius)},{"Barycenter","FALSE"}});
-                HandleRef entry{sense,"input:In",0}, player;
+            HandleRef arm;
+            auto sensor = [&](const MachineSensor& s, HandleRef source, const std::string& event,
+                              bool clear = false) {
+                auto sense = add_node(graph, g_proximity, "Sense " + s.name,
+                                      {{"Object B", object(s.name)},
+                                       {"Distance", format_num_clean(s.radius)},
+                                       {"Barycenter", "FALSE"}});
+                HandleRef entry{sense, "input:In", 0}, player;
                 if (s.player()) {
-                    int read = add_node(graph,g_get_cell,"Current player for " + s.name,
-                                        {{"Row Index","0"},{"Column Index","1"}});
-                    player = {read,"output_param:Cell Value",0};
+                    int read = add_node(graph, g_get_cell, "Current player for " + s.name,
+                                        {{"Row Index", "0"}, {"Column Index", "1"}});
+                    player = {read, "output_param:Cell Value", 0};
                     auto type = yyjson_mut_obj(pdoc.get());
-                    yyjson_mut_obj_add_str(pdoc.get(),type,"op","set_parameter_type");
-                    add_ref_fields(pdoc.get(),type,"parameter",player);
-                    yyjson_mut_obj_add_strcpy(pdoc.get(),type,"type_guid",t_entity.c_str());
+                    yyjson_mut_obj_add_str(pdoc.get(), type, "op", "set_parameter_type");
+                    add_ref_fields(pdoc.get(), type, "parameter", player);
+                    yyjson_mut_obj_add_strcpy(pdoc.get(), type, "type_guid", t_entity.c_str());
                     push_op(type);
-                    wire(by_name_op(graph,"CurrentLevel",t_array),{read,"target",0});
-                    wire(player,{sense,"input_param:Object A",0});
-                    link(graph,{read,"output:Found",0},entry);
-                    entry = {read,"input:In",0};
-                    link(graph,{read,"output:Not Found",0},entry,1);
+                    wire(by_name_op(graph, "CurrentLevel", t_array), {read, "target", 0});
+                    wire(player, {sense, "input_param:Object A", 0});
+                    link(graph, {read, "output:Found", 0}, entry);
+                    entry = {read, "input:In", 0};
+                    link(graph, {read, "output:Not Found", 0}, entry, 1);
                 } else {
-                    set_val({sense,"input_param:Object A",0},object(s.body));
+                    set_val({sense, "input_param:Object A", 0}, object(s.body));
                 }
-                link(graph,source,entry,1);
-                std::vector<HandleRef> hit{{sense,"output:In Range",0},{sense,"output:Enter Range",0}};
-                for (auto pin : {"output:Out Range","output:Exit Range"}) link(graph,{sense,pin,0},entry,1);
-                if (!s.balls.empty()) {
-                    auto name = add_op(graph,lookup_op_guid(rules_doc.root(),"Get Name"),t_string,"Active ball",player);
+                link(graph, source, entry, 1);
+                std::vector<HandleRef> hit{{sense, "output:In Range", 0}, {sense, "output:Enter Range", 0}};
+                if (arm.op_idx < 0) arm = entry;
+                std::vector<HandleRef> miss{{sense, "output:Out Range", 0}, {sense, "output:Exit Range", 0}};
+                if (clear) hit.swap(miss);
+                for (auto& pin : miss) link(graph, pin, entry, 1);
+                if (!clear && !s.balls.empty()) {
+                    auto name = add_op(graph, lookup_op_guid(rules_doc.root(), "Get Name"), t_string,
+                                       "Active ball", player);
                     auto pending = hit;
                     hit.clear();
                     for (auto& ball : s.balls) {
-                        auto test = add_op(graph,op_equal,t_bool,"Is " + ball,name,
-                                           add_local(graph,t_string,"Allowed ball","Ball_" + ball));
-                        int pass = add_node(graph,g_bin_switch,"Allow " + ball);
-                        wire(test,{pass,"input_param:Condition",0});
-                        for (auto& p : pending) link(graph,p,{pass,"input:In",0});
-                        hit.push_back({pass,"output:True",0});
-                        pending = {{pass,"output:False",0}};
+                        auto test = add_op(graph, op_equal, t_bool, "Is " + ball, name,
+                                           add_local(graph, t_string, "Allowed ball", "Ball_" + ball));
+                        int pass = add_node(graph, g_bin_switch, "Allow " + ball);
+                        wire(test, {pass, "input_param:Condition", 0});
+                        for (auto& p : pending) link(graph, p, {pass, "input:In", 0});
+                        hit.push_back({pass, "output:True", 0});
+                        pending = {{pass, "output:False", 0}};
                     }
-                    link(graph,pending.front(),entry,1);
+                    link(graph, pending.front(), entry, 1);
                 }
                 auto dest = "object:" + std::to_string(dispatcher_id);
-                int send = add_node(graph,g_send_msg,event,{{"Dest",dest}});
-                set_val({send,"target",0},dest);
-                set_val({send,"input_param:Message",0},event,true);
-                for (auto& pin : hit) link(graph,pin,{send,"input:In",0});
-                return HandleRef{send,"output:Out",0};
+                int send = add_node(graph, g_send_msg, event, {{"Dest", dest}});
+                set_val({send, "target", 0}, dest);
+                set_val({send, "input_param:Message", 0}, event, true);
+                for (auto& pin : hit) link(graph, pin, {send, "input:In", 0});
+                return HandleRef{send, "output:Out", 0};
             };
-            if (machine.trigger && machine.trigger->player()) {
-                int ready = add_node(graph,g_wait_msg,"Wait for active player");
-                set_val({ready,"input_param:Message",0},"Counter active",true);
-                wire(by_name_op(graph,"All_Gameplay",t_beobj),{ready,"target",0});
-                link(graph,cursor,{ready,"input:In",0});
-                cursor={ready,"output:Out",0};
+            // Arm independently of the binding chain, which is reused on reset.
+            auto armed = start;
+            if ((machine.trigger && machine.trigger->player()) || (machine.reset && machine.reset->player())) {
+                int ready = add_node(graph, g_wait_msg, "Wait for active player");
+                set_val({ready, "input_param:Message", 0}, "Counter active", true);
+                wire(by_name_op(graph, "All_Gameplay", t_beobj), {ready, "target", 0});
+                link(graph, start, {ready, "input:In", 0});
+                armed = {ready, "output:Out", 0};
             }
-            if (machine.trigger) cursor=sensor(*machine.trigger,cursor,machine.id+"_Fired");
+            if (machine.trigger) cursor = sensor(*machine.trigger, armed, machine.id + "_Fired");
             for (const auto& drive : machine.drives) {
                 const bool force = drive.kind == "force";
                 auto guid = force ? g_force : lookup_bb_guid(rules_doc.root(), "Physics Impulse");
-                int wake = add_node(graph,g_wake,"Wake " + drive.name);
-                bind(wake,drive.body);
-                link(graph,cursor,{wake,"input:In",0});
-                int node = add_node(graph,guid,drive.name,{
-                    {"Position",format_vec3(drive.offset)},
-                    {force ? "Pos Referential" : "Referential",object(drive.body)},
-                    {"Direction",format_vec3(drive.direction)},
-                    {force ? "Force Value" : "Impulse",format_num_clean(drive.magnitude)}});
-                bind(node,drive.body);
-                link(graph,{wake,"output:Out",0},{node,force ? "input:Create" : "input:In",0});
-                cursor = {node,force ? "output:Out1" : "output:Out",0};
+                int wake = add_node(graph, g_wake, "Wake " + drive.name);
+                bind(wake, drive.body);
+                link(graph, cursor, {wake, "input:In", 0});
+                int node = add_node(graph, guid, drive.name,
+                                    {{"Position", format_vec3(drive.offset)},
+                                     {force ? "Pos Referential" : "Referential", object(drive.body)},
+                                     {"Direction", format_vec3(drive.direction)},
+                                     {force ? "Force Value" : "Impulse", format_num_clean(drive.magnitude)}});
+                bind(node, drive.body);
+                if (force) constraints.push_back(node);
+                link(graph, {wake, "output:Out", 0}, {node, force ? "input:Create" : "input:In", 0});
+                cursor = {node, force ? "output:Out1" : "output:Out", 0};
+            }
+            if (machine.reset) {
+                cursor = sensor(*machine.reset, machine.trigger ? cursor : armed, machine.id + "_Reset");
+                // Stop controllers on the very nodes that created them. Drop
+                // the old IVP bodies before writing either part of the pose.
+                for (auto it = constraints.rbegin(); it != constraints.rend(); ++it) {
+                    link(graph, cursor, {*it, "input:Shutdown", 0});
+                    cursor = {*it, "output:Out2", 0};
+                }
+                for (int node : bindings) {
+                    link(graph, cursor, {node, "input:Unphysicalize", 0});
+                    cursor = {node, "output:Out2", 0};
+                }
+                for (const auto& part : machine.bodies) {
+                    int pos=add_node(graph,g_set_pos,"Restore "+part.name,{{"Position",format_vec3(part.center)}});
+                    int ori=add_node(graph,g_set_ori,"Upright "+part.name,{{"Dir","0,0,1"},{"Up","0,1,0"}});
+                    bind(pos,part.name);
+                    bind(ori,part.name);
+                    link(graph,cursor,{pos,"input:In",0});
+                    link(graph,{pos,"output:Out",0},{ori,"input:In",0});
+                    cursor={ori,"output:Out",0};
+                }
+                link(graph,cursor,{bindings.front(),"input:Physicalize",0});
+                auto cleared=sensor(*machine.reset,cursor,machine.id+"_Rearmed",true);
+                link(graph,cleared,arm,1);
             }
             continue;
         }
