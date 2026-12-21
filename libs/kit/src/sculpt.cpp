@@ -569,7 +569,22 @@ SculptMesh build_sculpt_from_spec(yyjson_val* parts_arr, double uv_scale) {
         }
         const std::string_view mat = *mat_opt;
 
-        if (kind == "lathe") {
+        if (kind == "panel") {
+            std::vector<core::Vec2d> points;
+            size_t i, n;
+            yyjson_val* item;
+            yyjson_arr_foreach(yyjson_obj_get(cfg, "outline"), i, n, item) {
+                auto [x, y] = json_pair2(item, "panel.outline");
+                points.push_back({x, y});
+            }
+            auto edge = core::json_str(cfg, "edge");
+            if (yyjson_obj_get(cfg, "edge") && (!edge || edge->empty()))
+                throw std::invalid_argument("expected panel edge material");
+            mesh.add_panel(mat, edge.value_or(mat), json_vec3(cfg, "center", "panel.center"),
+                           json_vec3(cfg, "normal", "panel.normal"), json_vec3(cfg, "right", "panel.right"),
+                           points, req_num(cfg, "thickness", "panel.thickness"),
+                           opt_num(cfg, "bevel", 0, "panel.bevel"));
+        } else if (kind == "lathe") {
             SculptProfile profile;
             std::vector<std::string> bands;
             size_t i, n;

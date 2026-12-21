@@ -44,3 +44,21 @@ TEST_CASE("Turned profiles close their UV seam, preserve bevel creases and wrap 
         CHECK_THROWS(model(std::string(R"({"lathe":{"material":"Rail","center":[0,0,0],"profile":)") +
                            profile + "}}"));
 }
+
+TEST_CASE("Concave panels have a continuous bevel, separate rim material and no open edges", "[p7]") {
+    auto m = model(R"({"panel":{"center":[0,0,0],"normal":[0,0,1],"right":[1,0,0],"thickness":1,"bevel":0.1,
+        "outline":[[0,0],[0,4],[1,4],[1,1],[4,1],[4,0]],"material":"Floor_Wood","edge":"Rail"}})");
+    CHECK(m.materials().size() == 2);
+    CHECK(m.face_count() == 44);
+    closed(m);
+    std::vector<core::Vec2d> rect{{0, 0}, {2, 0}, {2, 1}, {0, 1}};
+    auto add = [&](core::Vec3d right, double bevel) {
+        kit::SculptMesh panel;
+        panel.add_panel("Rail", "Rail", {}, {0, 1, 0}, right, rect, 4, bevel);
+        return panel;
+    };
+    closed(add({1, 0, 0}, 0));
+    CHECK_THROWS(add({0, 1, 0}, .1));
+    CHECK_THROWS(add({1, 0, 0}, .6));
+    CHECK_THROWS(add({1, 0, 0}, 2));
+}

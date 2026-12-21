@@ -1,4 +1,5 @@
 #include "btk/kit/sculpt.hpp"
+#include "btk/kit/shapes.hpp"
 #include <cmath>
 #include <numbers>
 #include <stdexcept>
@@ -79,6 +80,64 @@ void SculptMesh::add_lathe(std::string_view material, Vec3d center, Vec3d axis, 
             add_triangle(material, origin, a, b, v_scale(axis, i ? 1 : -1),
                          std::array{Vec2d{}, uv(a), uv(b)});
         }
+    }
+}
+
+void SculptMesh::add_panel(std::string_view material, std::string_view edge, Vec3d center, Vec3d normal,
+                           Vec3d right, const Polygon2D& outline, double thickness, double bevel) {
+    require(std::isfinite(thickness) && thickness > 1e-4 && bevel >= 0 && 2 * bevel < thickness,
+            "panel bevel must leave a positive web");
+    require(v_len(normal) > 1e-6 && std::isfinite(v_len(normal)), "invalid panel normal");
+    normal = v_unit(normal);
+    auto up = v_cross(normal, right);
+    require(v_len(up) > 1e-6 && std::isfinite(v_len(up)), "invalid panel right axis");
+    up = v_unit(up);
+    right = v_cross(up, normal);
+    auto outer = validate_polygon(outline);
+    double area = 0;
+    for (size_t i = 0; i < outer.size(); ++i) {
+        auto a = outer[i], b = outer[(i + 1) % outer.size()];
+        area += a.x * b.y - b.x * a.y;
+    }
+    if (area < 0) std::reverse(outer.begin(), outer.end());
+    auto inner = bevel > 0 ? inset_outline(outer, bevel) : outer;
+    auto point = [&](Vec2d p, double h) {
+        return v_add(center, v_add(v_scale(normal, h), v_add(v_scale(right, p.x), v_scale(up, p.y))));
+    };
+    const double half = thickness * .5, web = half - bevel;
+    auto uv = [&](Vec2d p) { return Vec2d{p.x * uv_scale_, p.y * uv_scale_}; };
+    for (auto tri : triangulate_polygon(inner)) {
+        auto a = inner[tri[0]], b = inner[tri[1]], c = inner[tri[2]];
+        for (int dir : {-1, 1}) {
+            auto h = dir * half;
+            add_triangle(material, point(a, h), point(b, h), point(c, h), v_scale(normal, dir),
+                         std::array{uv(a), uv(b), uv(c)});
+        }
+    }
+    // Unroll the web by perimeter and map each bevel at its true slant height.
+    double u = 0;
+    for (size_t i = 0; i < outer.size(); ++i) {
+        auto j = (i + 1) % outer.size();
+        auto a = outer[i], b = outer[j];
+        auto tangent = v_sub(point(b, 0), point(a, 0));
+        require(v_dot(tangent, v_sub(point(inner[j], 0), point(inner[i], 0))) > 1e-8,
+                "panel bevel collapses an edge");
+        auto outward = v_unit(v_cross(tangent, normal));
+        double end = u + v_len(tangent) * uv_scale_, v = web * uv_scale_;
+        add_quad(edge, point(a, -web), point(b, -web), point(b, web), point(a, web), outward,
+                 std::array<Vec2d, 4>{{{u, -v}, {end, -v}, {end, v}, {u, v}}});
+        if (bevel > 0)
+            for (int dir : {-1, 1}) {
+                auto along = [&](Vec2d p) {
+                    return u + uv_scale_ * v_dot(v_sub(point(p, 0), point(a, 0)), v_unit(tangent));
+                };
+                double w = dir * (v + bevel * std::numbers::sqrt2 * uv_scale_);
+                add_quad(edge, point(a, dir * web), point(b, dir * web), point(inner[j], dir * half),
+                         point(inner[i], dir * half), v_add(outward, v_scale(normal, dir)),
+                         std::array<Vec2d, 4>{
+                             {{u, dir * v}, {end, dir * v}, {along(inner[j]), w}, {along(inner[i]), w}}});
+            }
+        u = end;
     }
 }
 } // namespace btk::kit

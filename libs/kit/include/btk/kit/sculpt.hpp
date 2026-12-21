@@ -48,6 +48,10 @@ public:
                    const SculptProfile& profile, int sides, int repeats, double crease,
                    const std::vector<std::string>& bands = {});
 
+    void add_panel(std::string_view material, std::string_view edge, core::Vec3d center,
+                   core::Vec3d normal, core::Vec3d right, const std::vector<core::Vec2d>& outline,
+                   double thickness, double bevel);
+
     void add_quad(
         std::string_view material,
         btk::core::Vec3d a,
