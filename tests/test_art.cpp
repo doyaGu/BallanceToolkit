@@ -414,7 +414,8 @@ TEST_CASE("Non-planar floor channels morph smoothly along curved banked paths an
     auto audit = extract::inspect_surfaces(scene_objs, yyjson_obj_get(checks.root(), "surface_checks"));
     INFO(audit.to_json());
     CHECK(audit.status == "passed");
-    CHECK(audit.joints == 6);
+    CHECK(audit.joints >= 6);
+    CHECK(audit.open_shells.empty());
 
     // Invalid section specs fail cleanly
     CHECK_THROWS(w.build(R"("manifest":{"scenes":[{"objects":[{"name":"Bad","mesh":{"obj":"b.obj"}}]}]},

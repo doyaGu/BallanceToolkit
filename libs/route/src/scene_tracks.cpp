@@ -485,6 +485,39 @@ Track read_sweep(yyjson_val* spec) {
         }
         return section_knots.back().second;
     };
+    // Unify lateral fractions across all interior varying sections so consecutive spans share identical
+    // ring vertices with zero T-junctions, while keeping flat endpoints matched to flat_section() for ports.
+    if (section_knots.size() >= 2) {
+        std::vector<double> all_u;
+        for (const auto& [_, prof] : section_knots)
+            for (const auto& [f, __] : prof) all_u.push_back(f);
+        std::sort(all_u.begin(), all_u.end());
+        kit::SectionProfile common;
+        for (double f : all_u) {
+            if (common.empty() || std::abs(f - common.back().first) > 1e-9) common.emplace_back(f, 0.0);
+        }
+        for (auto& [_, prof] : section_knots) {
+            kit::SectionProfile resampled;
+            resampled.reserve(common.size());
+            for (const auto& [f, __] : common) {
+                double h = prof.front().second;
+                if (f >= prof.back().first) {
+                    h = prof.back().second;
+                } else {
+                    for (std::size_t k = 0; k + 1 < prof.size(); ++k) {
+                        if (f <= prof[k + 1].first) {
+                            const double span = prof[k + 1].first - prof[k].first;
+                            const double alpha = (std::abs(span) > 1e-12) ? (f - prof[k].first) / span : 0.0;
+                            h = prof[k].second + alpha * (prof[k + 1].second - prof[k].second);
+                            break;
+                        }
+                    }
+                }
+                resampled.emplace_back(f, h);
+            }
+            prof = std::move(resampled);
+        }
+    }
     // Use the same snapped stations as the path sampler, even next to an existing width knot.
     std::vector<std::pair<size_t, size_t>> missing;
     auto index = [&](double u) {
@@ -1124,7 +1157,9 @@ SceneTracks build_scene_tracks(yyjson_val* meshes, yyjson_val* scenes, const std
                 auto& cap = start ? track.cap_start : track.cap_end;
                 const auto& cut = start ? track.cuts.front() : track.cuts.back();
                 const auto& cut_sec = cut.section.empty() ? track.section : cut.section;
-                if (!cap || track.kind != "floor" || cut_sec != kit::flat_section())
+                const bool flat_end = !cut_sec.empty() &&
+                    std::all_of(cut_sec.begin(), cut_sec.end(), [](const auto& p) { return std::abs(p.second) <= 1e-9; });
+                if (!cap || track.kind != "floor" || !flat_end)
                     throw std::invalid_argument("deck requires an unoccupied flat floor port");
                 auto src = placement(scenes, id);
                 auto r = relative_to(cut, src, dest).ring;
