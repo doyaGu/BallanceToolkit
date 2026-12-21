@@ -471,6 +471,38 @@ std::vector<PathSample> sample_path(
     std::array<double, 3> cur{0.0, 0.0, 0.0};
     double cur_dx = 1.0, cur_dz = 0.0;
 
+    using Point = std::array<double, 3>;
+    auto append_cubic = [&](const Point& p1, const Point& p2, const Point& p3) {
+        const auto p0 = cur;
+        const auto d0 = bezier_deriv(p0, p1, p2, p3, 0.0);
+        const double h0 = std::hypot(d0[0], d0[1]);
+        if (h0 < 1e-6) throw std::invalid_argument("bezier start tangent is degenerate");
+        const double sdx = d0[0] / h0, sdz = d0[1] / h0;
+        if ((sdx * cur_dx + sdz * cur_dz) < 1.0 - 1e-5) {
+            throw std::invalid_argument("bezier segment is not tangent to previous segment");
+        }
+        std::vector<double> ts{0.0};
+        collect_bezier_ts(p0, p1, p2, p3, 0.0, 1.0, step, tolerance, 0, ts);
+        for (double t : ts) {
+            const auto pt = bezier_eval(p0, p1, p2, p3, t);
+            const auto dv = bezier_deriv(p0, p1, p2, p3, t);
+            const double hv = std::hypot(dv[0], dv[1]);
+            if (hv < 1e-8) {
+                throw std::invalid_argument("a path cannot have a vertical or zero horizontal tangent");
+            }
+            const double dx = dv[0] / hv;
+            const double dz = dv[1] / hv;
+            const double slope = dv[2] / hv;
+            add_unique_sample(raw, PathSample{pt[0], pt[1], pt[2], dx, dz, 0.0, slope, 0.0});
+        }
+        const auto d1 = bezier_deriv(p0, p1, p2, p3, 1.0);
+        const double h1 = std::hypot(d1[0], d1[1]);
+        if (h1 < 1e-6) throw std::invalid_argument("bezier end tangent is degenerate");
+        cur = p3;
+        cur_dx = d1[0] / h1;
+        cur_dz = d1[1] / h1;
+    };
+
     std::size_t si = 0, sm = 0;
     yyjson_val* seg = nullptr;
     yyjson_arr_foreach(segments, si, sm, seg) {
@@ -506,42 +538,56 @@ std::vector<PathSample> sample_path(
             continue;
         }
 
+        if (auto* spline = yyjson_obj_get(seg, "spline")) {
+            // Centripetal Catmull-Rom. Clamp the incoming derivative to the
+            // previous frame and use a one-sided derivative at the far end.
+            const auto count = yyjson_arr_size(spline);
+            if (count < 2 || count > 512)
+                throw std::invalid_argument("spline requires 2 to 512 waypoints");
+            std::vector<Point> points{cur};
+            std::vector<double> dt;
+            for (std::size_t i = 0; i < count; ++i) {
+                const auto p = read_vec3_arr(yyjson_arr_get(spline, i), "spline waypoint");
+                const auto& a = points.back();
+                const double run = std::hypot(p[0]-a[0], p[1]-a[1]);
+                if (run < 1e-5) throw std::invalid_argument("spline needs distinct horizontal waypoints");
+                dt.push_back(std::sqrt(std::hypot(run, p[2]-a[2])));
+                points.push_back(p);
+            }
+            std::vector<Point> tangent(count + 1);
+            const double grade = raw.empty() ? 0 : raw.back().slope;
+            const double speed = dt.front() / std::hypot(1., grade);
+            tangent.front() = {cur_dx*speed, cur_dz*speed, grade*speed};
+            for (std::size_t i = 1; i <= count; ++i) {
+                for (int j = 0; j < 3; ++j) {
+                    double v = (points[i][j]-points[i-1][j])/dt[i-1];
+                    if (i < count) {
+                        const double w = (points[i+1][j]-points[i][j])/dt[i];
+                        v = (v*dt[i] + w*dt[i-1]) / (dt[i-1]+dt[i]);
+                    }
+                    tangent[i][j] = v;
+                }
+            }
+            for (std::size_t i = 0; i < count; ++i) {
+                Point a{}, b{};
+                for (int j = 0; j < 3; ++j) {
+                    a[j] = points[i][j] + tangent[i][j]*dt[i]/3;
+                    b[j] = points[i+1][j] - tangent[i+1][j]*dt[i]/3;
+                }
+                append_cubic(a, b, points[i+1]);
+            }
+            continue;
+        }
+
         if (yyjson_val* bez_v = yyjson_obj_get(seg, "bezier")) {
             if (!yyjson_is_arr(bez_v) || yyjson_arr_size(bez_v) != 3) {
                 throw std::invalid_argument("bezier segment must be [p1, p2, end]");
             }
-            const auto p0 = cur;
             const auto p1 = read_vec3_arr(yyjson_arr_get(bez_v, 0), "bezier p1");
             const auto p2 = read_vec3_arr(yyjson_arr_get(bez_v, 1), "bezier p2");
             const auto p3 = read_vec3_arr(yyjson_arr_get(bez_v, 2), "bezier end");
 
-            const auto d0 = bezier_deriv(p0, p1, p2, p3, 0.0);
-            const double h0 = std::hypot(d0[0], d0[1]);
-            if (h0 < 1e-6) throw std::invalid_argument("bezier start tangent is degenerate");
-            const double sdx = d0[0] / h0, sdz = d0[1] / h0;
-            if ((sdx * cur_dx + sdz * cur_dz) < 1.0 - 1e-5) {
-                throw std::invalid_argument("bezier segment is not tangent to previous segment");
-            }
-            std::vector<double> ts{0.0};
-            collect_bezier_ts(p0, p1, p2, p3, 0.0, 1.0, step, tolerance, 0, ts);
-            for (double t : ts) {
-                const auto pt = bezier_eval(p0, p1, p2, p3, t);
-                const auto dv = bezier_deriv(p0, p1, p2, p3, t);
-                const double hv = std::hypot(dv[0], dv[1]);
-                if (hv < 1e-8) {
-                    throw std::invalid_argument("a path cannot have a vertical or zero horizontal tangent");
-                }
-                const double dx = dv[0] / hv;
-                const double dz = dv[1] / hv;
-                const double slope = dv[2] / hv;
-                add_unique_sample(raw, PathSample{pt[0], pt[1], pt[2], dx, dz, 0.0, slope, 0.0});
-            }
-            const auto d1 = bezier_deriv(p0, p1, p2, p3, 1.0);
-            const double h1 = std::hypot(d1[0], d1[1]);
-            if (h1 < 1e-6) throw std::invalid_argument("bezier end tangent is degenerate");
-            cur = p3;
-            cur_dx = d1[0] / h1;
-            cur_dz = d1[1] / h1;
+            append_cubic(p1, p2, p3);
             continue;
         }
 
@@ -647,7 +693,7 @@ std::vector<PathSample> sample_path(
         }
 
         throw std::invalid_argument(
-            "unsupported path segment kind (expected line, bezier, arc, wave, weave, or eased_turn)");
+            "unsupported path segment kind (expected line, bezier, spline, arc, wave, weave, or eased_turn)");
     }
 
     if (raw.size() < 2) {
