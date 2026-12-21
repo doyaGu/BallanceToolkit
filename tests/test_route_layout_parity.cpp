@@ -1504,6 +1504,75 @@ TEST_CASE("Variable-height rollable platforms seal concave bowls, holes, and mul
                 "cuts":[{"from":[0,-10],"to":[0,10],"width":40.0}]
             }})"}}));
     }
+
+    SECTION("port-aligned platform UVs match sweep seam phase and grain orientation without jumps") {
+        // 45-degree diagonal wood sweep entering an octagonal wood platform with uv: "port"
+        build_tracks(tmp, {
+            {"diag_in", R"({"sweep":{"kind":"floor","paving":"wood","width":5,"depth":4,
+                          "origin":[-20,0,-20],"yaw":-45,"segments":[{"line":[14.1421356237,0,0]}]}})"},
+            {"plaza", R"({"platform":{
+                "outline":[[-14,-6],[-6,-14],[6,-14],[14,-6],[14,6],[6,14],[-6,14],[-14,6]],
+                "height":0.0,
+                "depth":4.0,
+                "paving":"wood",
+                "uv":"port",
+                "ports":[{"end":"diag_in.obj"}]
+            }})"}});
+        const auto out = tmp.path / "out";
+        const auto sweep_tris = btk::core::read_obj(out / "diag_in.obj");
+        const auto deck_tris = btk::core::read_obj(out / "plaza.obj");
+        // Compare exact (u, v) at every shared top vertex along the diagonal seam!
+        std::vector<std::pair<btk::core::Vec3d, btk::core::Vec2d>> sweep_rim;
+        for (const auto& t : sweep_tris) {
+            if (t.material != "Floor_Wood") continue;
+            for (int i = 0; i < 3; ++i) {
+                const auto p = t.points[i];
+                if (std::abs((p.x + p.z) - (-20.0)) < 1e-4) sweep_rim.emplace_back(p, (*t.uvs)[i]);
+            }
+        }
+        REQUIRE_FALSE(sweep_rim.empty());
+        int matched = 0;
+        for (const auto& t : deck_tris) {
+            if (t.material != "Floor_Wood") continue;
+            for (int i = 0; i < 3; ++i) {
+                const auto p = t.points[i];
+                const auto uv = (*t.uvs)[i];
+                for (const auto& [sp, suv] : sweep_rim) {
+                    if (v_dist(p, sp) < 1e-4) {
+                        CHECK(std::abs(uv.x - suv.x) < 1e-4);
+                        CHECK(std::abs(uv.y - suv.y) < 1e-4);
+                        ++matched;
+                        break;
+                    }
+                }
+            }
+        }
+        CHECK(matched >= 3);
+
+        // Sliced platform chains wall UVs smoothly (max wall U > single edge length / 5)
+        build_tracks(tmp, {
+            {"slab", R"({"platform":{
+                "outline":[[-10,-10],[10,-10],[10,10],[-10,10]],
+                "height":0.0,"depth":4.0,"uv":{"angle":30,"offset":[0.2,0.4],"scale":[1.5,1.5]},
+                "surface":{"step":2.0,"features":[{"bowl":{"center":[0,0],"radius":10,"depth":1.0}}]},
+                "cuts":[{"from":[0,-10],"to":[0,10],"width":3.0}]
+            }})"}});
+        double max_wall_u = 0.0;
+        for (const auto& t : btk::core::read_obj(out / "slab.obj")) {
+            if (t.material != "Floor_Side" || !t.uvs) continue;
+            const auto n = v_cross(v_sub(t.points[1], t.points[0]), v_sub(t.points[2], t.points[0]));
+            if (std::abs(n.y) < 1e-5) {
+                for (const auto& uv : *t.uvs) max_wall_u = std::max(max_wall_u, uv.x);
+            }
+        }
+        CHECK(max_wall_u > 4.0);
+
+        // Invalid uv options fail cleanly
+        CHECK_THROWS(build_tracks(tmp, {{"bad_uv", R"({"platform":{
+            "outline":[[-8,-8],[8,-8],[8,8],[-8,8]],"uv":"port"}})"}}));
+        CHECK_THROWS(build_tracks(tmp, {{"bad_uv2", R"({"platform":{
+            "outline":[[-8,-8],[8,-8],[8,8],[-8,8]],"uv":{"scale":0}}})"}}));
+    }
 }
 
 TEST_CASE("Freeform scenes generate adaptive and layered fall boxes below low finishes and stacked decks",

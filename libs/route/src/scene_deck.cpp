@@ -7,6 +7,8 @@
 
 #include <algorithm>
 #include <cmath>
+#include <map>
+#include <numbers>
 #include <stdexcept>
 
 namespace btk::route::detail {
@@ -20,16 +22,67 @@ struct Rim {
 
 Vec3d below(Vec3d p, double depth) { return {p.x, p.y - depth, p.z}; }
 
-core::MeshCorner corner(Vec3d p) { return {p, {p.x / kit::kFloorRepeat, p.z / kit::kFloorRepeat}, {}}; }
+struct UvProjector {
+    core::Vec2d origin{0.0, 0.0};
+    core::Vec2d u_axis{1.0, 0.0};
+    core::Vec2d v_axis{0.0, 1.0};
+    core::Vec2d offset{0.0, 0.0};
+    core::Vec2d scale{1.0, 1.0};
+
+    core::Vec2d eval(Vec3d p) const noexcept {
+        const double dx = p.x - origin.x;
+        const double dz = p.z - origin.y;
+        const double u = offset.x + (dx * u_axis.x + dz * u_axis.y) / (kit::kFloorRepeat * scale.x);
+        const double v = offset.y + (dx * v_axis.x + dz * v_axis.y) / (kit::kFloorRepeat * scale.y);
+        return {u, v};
+    }
+
+    static UvProjector from_deck(const Deck& deck) {
+        UvProjector proj;
+        if (deck.uv.mode == DeckUv::Mode::World) return proj;
+        if (deck.uv.mode == DeckUv::Mode::Custom) {
+            const double rad = deck.uv.angle_deg * std::numbers::pi / 180.0;
+            const double c = std::cos(rad), s = std::sin(rad);
+            proj.u_axis = {c, s};
+            proj.v_axis = {-s, c};
+            proj.offset = deck.uv.offset;
+            proj.scale = deck.uv.scale;
+            return proj;
+        }
+        // Mode::Port: match the exact transverse (U) and longitudinal (V) UV frame of the reference port sweep.
+        const DeckPort* ref = nullptr;
+        if (!deck.uv.align_port.empty()) {
+            for (const auto& port : deck.ports) {
+                if (port.source_mesh == deck.uv.align_port) {
+                    ref = &port;
+                    break;
+                }
+            }
+            if (!ref) throw std::invalid_argument("platform uv.align must name a connected port mesh");
+        } else if (!deck.ports.empty()) {
+            ref = &deck.ports.front();
+        } else {
+            throw std::invalid_argument("platform uv='port' requires at least one connected port");
+        }
+        proj.origin = {ref->outward.x, ref->outward.z};
+        proj.u_axis = ref->road_right;
+        proj.v_axis = ref->road_forward;
+        proj.offset = {0.5, ref->uv_v};
+        proj.scale = deck.uv.scale;
+        return proj;
+    }
+};
+
+core::MeshCorner corner(Vec3d p, const UvProjector& uv = {}) { return {p, uv.eval(p), {}}; }
 
 void panel(core::MeshBuilder& mesh, Vec3d a, Vec3d b, Vec3d c, bool top, double limit,
-           std::string_view top_material = "Floor_Top_Boderless") {
+           std::string_view top_material = "Floor_Top_Boderless", const UvProjector& uv = {}) {
     auto n = v_cross(v_sub(b, a), v_sub(c, a));
     if (std::abs(n.y) < 1e-9 || (top && std::hypot(n.x, n.z) > limit * std::abs(n.y) + 1e-8))
         throw std::invalid_argument("degenerate or steep junction panel; spread "
                                     "ports or reduce height differences");
-    mesh.add_triangle(top ? top_material : "Floor_Side", {0, top ? 1. : -1., 0}, corner(a), corner(b),
-                      corner(c));
+    mesh.add_triangle(top ? top_material : "Floor_Side", {0, top ? 1. : -1., 0}, corner(a, uv), corner(b, uv),
+                      corner(c, uv));
 }
 
 double snap10(double v) { return std::round(v * 1e10) / 1e10; }
@@ -567,6 +620,7 @@ Boundary plate(core::MeshBuilder& mesh, const Deck& deck, kit::Polygon2D outline
     };
     for (auto& hole : holes) snap(hole);
 
+    const auto uv_proj = UvProjector::from_deck(deck);
     const bool use_refined = standalone && (deck.surface.enabled || !deck.ports.empty() || !deck.cuts.empty());
     if (use_refined) {
         auto split = attach_ports_to_outline(std::move(outline), deck.ports, deck.port_blend);
@@ -634,8 +688,8 @@ Boundary plate(core::MeshBuilder& mesh, const Deck& deck, kit::Polygon2D outline
                 const Vec3d a{tri[0].x, ha, tri[0].y};
                 const Vec3d b{tri[1].x, hb, tri[1].y};
                 const Vec3d c{tri[2].x, hc, tri[2].y};
-                panel(mesh, a, b, c, true, deck.max_grade, deck.material);
-                panel(mesh, below(a, da), below(b, db), below(c, dc), false, deck.max_grade, deck.material);
+                panel(mesh, a, b, c, true, deck.max_grade, deck.material, uv_proj);
+                panel(mesh, below(a, da), below(b, db), below(c, dc), false, deck.max_grade, deck.material, uv_proj);
             }
             auto on_open_port = [&](core::Vec2d u, core::Vec2d v) {
                 for (const auto& rim : split.rims) {
@@ -646,17 +700,45 @@ Boundary plate(core::MeshBuilder& mesh, const Deck& deck, kit::Polygon2D outline
                 }
                 return false;
             };
-            for (const auto& [u2, v2] : sliced.boundary_edges) {
-                if (on_open_port(u2, v2)) continue;
-                const auto [hp, dp] = eval_with_cuts(u2);
-                const auto [hq, dq] = eval_with_cuts(v2);
-                const Vec3d p{u2.x, hp, u2.y};
-                const Vec3d q{v2.x, hq, v2.y};
-                const auto d = v_sub(q, p);
-                const double w = v_dist(p, q) / kit::kFloorRepeat;
-                mesh.add_quad("Floor_Side", {d.z, 0, -d.x}, {p, {0, 0}, {}}, {q, {w, 0}, {}},
-                              {below(q, dq), {w, dq / kit::kFloorRepeat}, {}},
-                              {below(p, dp), {0, dp / kit::kFloorRepeat}, {}});
+            // Chain boundary edges into contiguous loops for seamless horizontal wall UVs across every shard.
+            using QPt = std::pair<int64_t, int64_t>;
+            auto qpt = [](core::Vec2d p) -> QPt {
+                return {static_cast<int64_t>(std::llround(p.x * 1e6)), static_cast<int64_t>(std::llround(p.y * 1e6))};
+            };
+            std::map<QPt, std::vector<std::size_t>> outgoing;
+            for (std::size_t ei = 0; ei < sliced.boundary_edges.size(); ++ei) {
+                outgoing[qpt(sliced.boundary_edges[ei].first)].push_back(ei);
+            }
+            std::vector<bool> visited(sliced.boundary_edges.size(), false);
+            for (std::size_t start_ei = 0; start_ei < sliced.boundary_edges.size(); ++start_ei) {
+                if (visited[start_ei]) continue;
+                double distance = 0.0;
+                std::size_t cur = start_ei;
+                while (!visited[cur]) {
+                    visited[cur] = true;
+                    const auto [u2, v2] = sliced.boundary_edges[cur];
+                    const auto [hp, dp] = eval_with_cuts(u2);
+                    const auto [hq, dq] = eval_with_cuts(v2);
+                    const Vec3d p{u2.x, hp, u2.y};
+                    const Vec3d q{v2.x, hq, v2.y};
+                    const double u_uv = distance / kit::kFloorRepeat;
+                    distance += v_dist(p, q);
+                    if (!on_open_port(u2, v2)) {
+                        const double w_uv = distance / kit::kFloorRepeat;
+                        const auto d = v_sub(q, p);
+                        mesh.add_quad("Floor_Side", {d.z, 0, -d.x}, {p, {u_uv, 0}, {}}, {q, {w_uv, 0}, {}},
+                                      {below(q, dq), {w_uv, dq / kit::kFloorRepeat}, {}},
+                                      {below(p, dp), {u_uv, dp / kit::kFloorRepeat}, {}});
+                    }
+                    auto it = outgoing.find(qpt(v2));
+                    if (it == outgoing.end()) break;
+                    std::size_t next_ei = cur;
+                    for (std::size_t cand : it->second) {
+                        if (!visited[cand]) { next_ei = cand; break; }
+                    }
+                    if (next_ei == cur) break;
+                    cur = next_ei;
+                }
             }
             return {};
         }
@@ -671,8 +753,8 @@ Boundary plate(core::MeshBuilder& mesh, const Deck& deck, kit::Polygon2D outline
             const Vec3d a{tri[0].x, ha, tri[0].y};
             const Vec3d b{tri[1].x, hb, tri[1].y};
             const Vec3d c{tri[2].x, hc, tri[2].y};
-            panel(mesh, a, b, c, true, deck.max_grade, deck.material);
-            panel(mesh, below(a, da), below(b, db), below(c, dc), false, deck.max_grade, deck.material);
+            panel(mesh, a, b, c, true, deck.max_grade, deck.material, uv_proj);
+            panel(mesh, below(a, da), below(b, db), below(c, dc), false, deck.max_grade, deck.material, uv_proj);
         }
 
         auto emit_walls = [&](const kit::Polygon2D& loop, const std::vector<std::vector<core::Vec2d>>& edge_polys,
@@ -712,9 +794,9 @@ Boundary plate(core::MeshBuilder& mesh, const Deck& deck, kit::Polygon2D outline
     auto point = [&](core::Vec2d p) { return Vec3d{p.x, deck.center.y, p.y}; };
     for (const auto& tri : tris) {
         const auto a = point(tri[0]), b = point(tri[1]), c = point(tri[2]);
-        panel(mesh, a, b, c, true, deck.max_grade, deck.material);
+        panel(mesh, a, b, c, true, deck.max_grade, deck.material, uv_proj);
         panel(mesh, below(a, deck.depth), below(b, deck.depth), below(c, deck.depth), false, deck.max_grade,
-              deck.material);
+              deck.material, uv_proj);
     }
     std::set<double> cuts;
     for (const auto& p : outline) cuts.insert(p.x);

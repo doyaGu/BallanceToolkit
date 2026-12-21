@@ -12,6 +12,19 @@ namespace btk::route::detail {
 struct DeckPort {
     kit::Ring outward;
     double grade, width, depth;
+    std::string source_mesh;
+    core::Vec2d road_forward{1.0, 0.0};
+    core::Vec2d road_right{0.0, -1.0};
+    double uv_v = 0.0;
+};
+
+struct DeckUv {
+    enum class Mode { World, Port, Custom };
+    Mode mode = Mode::World;
+    std::string align_port; // empty = first port when Mode::Port
+    double angle_deg = 0.0;
+    core::Vec2d offset{0.0, 0.0};
+    core::Vec2d scale{1.0, 1.0};
 };
 
 struct SurfaceFeature {
@@ -64,6 +77,7 @@ struct Deck {
     std::vector<kit::Polygon2D> openings;
     std::vector<DeckCut> cuts;
     DeckSurface surface;
+    DeckUv uv;
 };
 
 core::MeshBuilder build_deck(const Deck& deck);

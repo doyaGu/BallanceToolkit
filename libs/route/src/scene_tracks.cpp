@@ -968,7 +968,7 @@ SceneTracks build_scene_tracks(yyjson_val* meshes, yyjson_val* scenes, const std
             const bool platform = yyjson_obj_get(yyjson_obj_get(meshes, name.c_str()), "platform");
             std::set<std::string_view> fields{"depth", "tolerance", "openings", "max_grade"};
             if (platform)
-                fields.insert({"outline", "height", "surface", "ports", "port_blend", "paving", "flare", "cuts"});
+                fields.insert({"outline", "height", "surface", "ports", "port_blend", "paving", "flare", "cuts", "uv"});
             else
                 fields.insert({"center", "ports", "core_ratio"});
             std::size_t index, count;
@@ -1001,6 +1001,50 @@ SceneTracks build_scene_tracks(yyjson_val* meshes, yyjson_val* scenes, const std
                 else if (style == "wood") deck.material = "Floor_Wood";
                 else if (style == "plain") deck.material = "Floor_Top_Boderless";
                 else throw std::invalid_argument("platform paving must be stone, wood or plain");
+            }
+            if (platform && yyjson_obj_get(spec, "uv")) {
+                auto* uv_v = yyjson_obj_get(spec, "uv");
+                if (yyjson_is_str(uv_v)) {
+                    const std::string_view s(yyjson_get_str(uv_v), yyjson_get_len(uv_v));
+                    if (s == "world") deck.uv.mode = DeckUv::Mode::World;
+                    else if (s == "port") deck.uv.mode = DeckUv::Mode::Port;
+                    else throw std::invalid_argument("platform uv string must be world or port");
+                } else if (yyjson_is_obj(uv_v)) {
+                    std::set<std::string_view> ukeys{"align", "angle", "offset", "scale"};
+                    std::size_t uk = 0, um = 0;
+                    yyjson_val *kf = nullptr, *vf = nullptr;
+                    yyjson_obj_foreach(uv_v, uk, um, kf, vf) {
+                        if (!ukeys.erase({yyjson_get_str(kf), yyjson_get_len(kf)}) || yyjson_is_null(vf))
+                            throw std::invalid_argument("unknown or duplicate platform uv field");
+                    }
+                    if (auto align = core::json_str(uv_v, "align")) {
+                        if (align->empty()) throw std::invalid_argument("platform uv.align cannot be empty");
+                        if (yyjson_obj_get(uv_v, "angle") || yyjson_obj_get(uv_v, "offset"))
+                            throw std::invalid_argument("platform uv.align cannot combine with angle or offset");
+                        deck.uv.mode = DeckUv::Mode::Port;
+                        deck.uv.align_port = std::string(*align);
+                    } else {
+                        deck.uv.mode = DeckUv::Mode::Custom;
+                        deck.uv.angle_deg = number(uv_v, "angle", 0.0);
+                        if (auto* off = yyjson_obj_get(uv_v, "offset"))
+                            deck.uv.offset = {coord(off, 0, 2), coord(off, 1, 2)};
+                    }
+                    if (auto* sc = yyjson_obj_get(uv_v, "scale")) {
+                        if (yyjson_is_num(sc)) {
+                            const double s = yyjson_get_num(sc);
+                            if (!std::isfinite(s) || s <= 0.0) throw std::invalid_argument("platform uv.scale must be positive");
+                            deck.uv.scale = {s, s};
+                        } else if (yyjson_is_arr(sc)) {
+                            deck.uv.scale = {coord(sc, 0, 2), coord(sc, 1, 2)};
+                            if (deck.uv.scale.x <= 0.0 || deck.uv.scale.y <= 0.0)
+                                throw std::invalid_argument("platform uv.scale components must be positive");
+                        } else {
+                            throw std::invalid_argument("platform uv.scale must be a number or [su, sv]");
+                        }
+                    }
+                } else {
+                    throw std::invalid_argument("platform uv must be a string or object");
+                }
             }
             read_openings(deck, spec);
             if (platform) {
@@ -1086,11 +1130,16 @@ SceneTracks build_scene_tracks(yyjson_val* meshes, yyjson_val* scenes, const std
                 auto r = relative_to(cut, src, dest).ring;
                 if (std::abs(std::remainder(r.bank, 360.)) > 1e-7 || std::abs(r.frame_slope) > 1e-7)
                     throw std::invalid_argument("deck requires upright port rims");
+                const auto [road_right3, road_up3] = r.axes();
+                const core::Vec2d road_fwd{r.dx, r.dz};
+                const core::Vec2d road_right{road_right3.x, road_right3.z};
+                const double uv_v = (track.offset + cut.length * track.repeat_scale) / kit::kFloorRepeat;
                 if (!start) {
                     r.dx = -r.dx;
                     r.dz = -r.dz;
                 }
-                deck.ports.push_back({r, start ? cut.slope : -cut.slope, cut.width, cut.depth});
+                deck.ports.push_back({r, start ? cut.slope : -cut.slope, cut.width, cut.depth,
+                                      id, road_fwd, road_right, uv_v});
                 add_joint(result, track, cut, src, dest);
                 cap = false;
                 adjacent[id].insert(name);
