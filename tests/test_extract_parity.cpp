@@ -1230,3 +1230,140 @@ TEST_CASE("Coverage distinguishes intentional gaps, manual splices, missing face
     REQUIRE(rep_bridged.findings.size() == 1);
     CHECK(rep_bridged.findings[0].kind == "bridged_gap");
 }
+
+TEST_CASE("check::check_level flags walking Phys_Floors missing visible Shadow receiver", "[extract][check]") {
+    TempDir tmp("missing-shadow");
+    const auto mock_nmo = tmp.path / "mock_nmo.py";
+    write_executable_script(mock_nmo, R"(#!/usr/bin/env python3
+import json, sys
+from pathlib import Path
+args = sys.argv[1:]
+if args[:2] == ['-f', 'json']:
+    args = args[2:]
+
+if args[:2] == ['validate', 'all']:
+    print(json.dumps({'data': {'passed': True, 'errors': [], 'warnings': []}}))
+elif args[:2] == ['file', 'info']:
+    print(json.dumps({'data': {'ck_version': 0x13022002, 'file_version': 8}}))
+elif args[:2] == ['object', 'list']:
+    print(json.dumps({'data': {'objects': [
+        {'id': 1, 'name': 'UnshadowedRoad', 'class_name': 'CK3dObject'},
+        {'id': 2, 'name': 'CoveredCollider', 'class_name': 'CK3dObject'},
+        {'id': 3, 'name': 'CoveredCollider_View1', 'class_name': 'CK3dObject'},
+        {'id': 4, 'name': 'DecorTower', 'class_name': 'CK3dObject'},
+        {'id': 5, 'name': 'NarrowBumper', 'class_name': 'CK3dObject'},
+        {'id': 6, 'name': 'A01_Block_01', 'class_name': 'CK3dObject'},
+        {'id': 11, 'name': 'M1', 'class_name': 'CKMesh'},
+        {'id': 12, 'name': 'M2', 'class_name': 'CKMesh'},
+        {'id': 13, 'name': 'M3', 'class_name': 'CKMesh'},
+        {'id': 14, 'name': 'M4', 'class_name': 'CKMesh'},
+        {'id': 15, 'name': 'M5', 'class_name': 'CKMesh'},
+        {'id': 16, 'name': 'M6', 'class_name': 'CKMesh'},
+    ]}}))
+elif args[:2] == ['group', 'list']:
+    print(json.dumps({'data': {'groups': [
+        {'id': 101, 'name': 'Phys_Floors'},
+        {'id': 102, 'name': 'Shadow'},
+        {'id': 103, 'name': 'Sector_1'},
+        {'id': 104, 'name': 'PS_Levelstart'},
+        {'id': 105, 'name': 'PE_Levelende'},
+        {'id': 106, 'name': 'PC_Checkpoints'},
+        {'id': 107, 'name': 'PR_Resetpoints'},
+    ]}}))
+elif args[:2] == ['group', 'show']:
+    gid = int(args[args.index('--id') + 1])
+    members_by_gid = {
+        101: [
+            {'id': 1, 'name': 'UnshadowedRoad', 'class': 'CK3dObject'},
+            {'id': 2, 'name': 'CoveredCollider', 'class': 'CK3dObject'},
+            {'id': 4, 'name': 'DecorTower', 'class': 'CK3dObject'},
+            {'id': 5, 'name': 'NarrowBumper', 'class': 'CK3dObject'},
+            {'id': 6, 'name': 'A01_Block_01', 'class': 'CK3dObject'},
+        ],
+        102: [{'id': 3, 'name': 'CoveredCollider_View1', 'class': 'CK3dObject'}],
+        103: [
+            {'id': 1, 'name': 'UnshadowedRoad', 'class': 'CK3dObject'},
+            {'id': 2, 'name': 'CoveredCollider', 'class': 'CK3dObject'},
+            {'id': 3, 'name': 'CoveredCollider_View1', 'class': 'CK3dObject'},
+            {'id': 4, 'name': 'DecorTower', 'class': 'CK3dObject'},
+            {'id': 5, 'name': 'NarrowBumper', 'class': 'CK3dObject'},
+            {'id': 6, 'name': 'A01_Block_01', 'class': 'CK3dObject'},
+        ],
+        104: [{'id': 1, 'name': 'UnshadowedRoad', 'class': 'CK3dObject'}],
+        105: [{'id': 1, 'name': 'UnshadowedRoad', 'class': 'CK3dObject'}],
+        106: [{'id': 1, 'name': 'UnshadowedRoad', 'class': 'CK3dObject'}],
+        107: [{'id': 1, 'name': 'UnshadowedRoad', 'class': 'CK3dObject'}],
+    }
+    print(json.dumps({'data': {'members': members_by_gid.get(gid, [])}}))
+elif args[:2] == ['mesh', 'export']:
+    out_dir = Path(args[args.index('--out-dir') + 1])
+    out_dir.mkdir(parents=True, exist_ok=True)
+    def slab(x0, x1, z1, mat):
+        return (
+            f"usemtl {mat}\n"
+            f"v {x0} 0 0\nv {x0} 0 {z1}\nv {x1} 0 {z1}\nv {x1} 0 0\n"
+            "vn 0 1 0\n"
+            "f 1//1 2//1 3//1\nf 1//1 3//1 4//1\n"
+        )
+    (out_dir / 'M1_11.obj').write_text(slab(0, 10, 4, 'Floor_Top_Flat'))
+    (out_dir / 'M2_12.obj').write_text(slab(20, 30, 4, 'Floor_Wood'))
+    (out_dir / 'M3_13.obj').write_text(slab(20, 30, 4, 'Floor_Wood'))
+    (out_dir / 'M4_14.obj').write_text(slab(40, 50, 4, 'TowerRoof'))
+    (out_dir / 'M5_15.obj').write_text(slab(60, 61, 12, 'Floor_Wood'))
+    (out_dir / 'M6_16.obj').write_text(slab(80, 90, 4, 'Floor_Top_Flat'))
+    print(json.dumps({'data': {'exported': [
+        {'id': 11, 'path': str(out_dir / 'M1_11.obj')},
+        {'id': 12, 'path': str(out_dir / 'M2_12.obj')},
+        {'id': 13, 'path': str(out_dir / 'M3_13.obj')},
+        {'id': 14, 'path': str(out_dir / 'M4_14.obj')},
+        {'id': 15, 'path': str(out_dir / 'M5_15.obj')},
+        {'id': 16, 'path': str(out_dir / 'M6_16.obj')},
+    ]}}))
+elif args[:3] == ['object', 'export', '--class']:
+    cls = args[3]
+    if cls in ('CK3dEntity', 'CK3dObject'):
+        print(json.dumps({'data': {'objects': [
+            {'id': 1, 'name': 'UnshadowedRoad', 'fields': [
+                {'name': 'visibility_flags', 'value': 'CK_OBJECT_INTERFACEOBJ'}, {'name': 'current_mesh', 'value': 11},
+                {'name': 'world_matrix', 'value': '[1,0,0,0;0,1,0,0;0,0,1,0;0,0,0,1]'}]},
+            {'id': 2, 'name': 'CoveredCollider', 'fields': [
+                {'name': 'visibility_flags', 'value': ''}, {'name': 'current_mesh', 'value': 12},
+                {'name': 'world_matrix', 'value': '[1,0,0,0;0,1,0,0;0,0,1,0;0,0,0,1]'}]},
+            {'id': 3, 'name': 'CoveredCollider_View1', 'fields': [
+                {'name': 'visibility_flags', 'value': 'CK_OBJECT_INTERFACEOBJ'}, {'name': 'current_mesh', 'value': 13},
+                {'name': 'world_matrix', 'value': '[1,0,0,0;0,1,0,0;0,0,1,0;0,0,0,1]'}]},
+            {'id': 4, 'name': 'DecorTower', 'fields': [
+                {'name': 'visibility_flags', 'value': 'CK_OBJECT_INTERFACEOBJ'}, {'name': 'current_mesh', 'value': 14},
+                {'name': 'world_matrix', 'value': '[1,0,0,0;0,1,0,0;0,0,1,0;0,0,0,1]'}]},
+            {'id': 5, 'name': 'NarrowBumper', 'fields': [
+                {'name': 'visibility_flags', 'value': 'CK_OBJECT_INTERFACEOBJ'}, {'name': 'current_mesh', 'value': 15},
+                {'name': 'world_matrix', 'value': '[1,0,0,0;0,1,0,0;0,0,1,0;0,0,0,1]'}]},
+            {'id': 6, 'name': 'A01_Block_01', 'fields': [
+                {'name': 'visibility_flags', 'value': 'CK_OBJECT_INTERFACEOBJ'}, {'name': 'current_mesh', 'value': 16},
+                {'name': 'world_matrix', 'value': '[1,0,0,0;0,1,0,0;0,0,1,0;0,0,0,1]'}]},
+        ]}}))
+    elif cls == 'CKMesh':
+        print(json.dumps({'data': {'objects': []}}))
+    else:
+        print(json.dumps({'data': {'objects': []}}))
+else:
+    print(json.dumps({'data': {}}))
+)");
+    const auto lvl = tmp.path / "shadow_cov.nmo";
+    write_file(lvl, "NMO");
+    btk::core::Nmo nmo(mock_nmo.string(), false);
+    auto rep = btk::extract::check_level(lvl, nmo);
+
+    std::string msg;
+    for (const auto& item : rep.items) {
+        if (item.code == "missing_shadow_receiver") {
+            msg = item.message;
+        }
+    }
+    REQUIRE_FALSE(msg.empty());
+    CHECK(msg.find("UnshadowedRoad") != std::string::npos);
+    CHECK(msg.find("CoveredCollider") == std::string::npos);
+    CHECK(msg.find("DecorTower") == std::string::npos);
+    CHECK(msg.find("NarrowBumper") == std::string::npos);
+    CHECK(msg.find("A01_Block_01") == std::string::npos);
+}

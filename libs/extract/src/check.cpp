@@ -1006,11 +1006,11 @@ void rule_meshes_and_shadow_geometry(CheckContext& ctx) {
             bool bleeds = false;
             auto check_pair = [&](const btk::core::ShadowTriEntry& ut, const btk::core::ShadowTriEntry& lt) {
                 if (ut.bbox[3] <= lt.bbox[2] + btk::core::kShadowDefaultVerticalGap) return false;
-                if (std::min(ut.bbox[1], lt.bbox[1]) - std::max(ut.bbox[0], lt.bbox[0]) <= 1e-4 ||
-                    std::min(ut.bbox[5], lt.bbox[5]) - std::max(ut.bbox[4], lt.bbox[4]) <= 1e-4) {
+                if (std::min(ut.bbox[1], lt.bbox[1]) - std::max(ut.bbox[0], lt.bbox[0]) <= 1e-3 ||
+                    std::min(ut.bbox[5], lt.bbox[5]) - std::max(ut.bbox[4], lt.bbox[4]) <= 1e-3) {
                     return false;
                 }
-                auto poly = btk::core::xz_tri_intersection(ut.tri, lt.tri);
+                auto poly = btk::core::xz_tri_intersection(ut.tri, lt.tri, 1e-3);
                 return !poly.empty() && btk::core::tris_bleed_upward(poly, ut.tri, lt.tri, hi.ymin);
             };
             for (const auto& [cell, hlist] : hi.idx.tri_grid) {
@@ -1048,6 +1048,201 @@ void rule_meshes_and_shadow_geometry(CheckContext& ctx) {
     }
     if (!bleed_pairs.empty()) {
         ctx.report.add("warning", "shadow_aabb_bleed", "cross-mesh upward shadow bleed: " + join_sample(bleed_pairs, 5));
+    }
+
+    // Check that every walkable Phys_Floors surface (Floor_Top_*, Floor_Wood, Modul_11_Wood*)
+    // is either directly in visible Shadow or covered by a visible Shadow receiver at matching height.
+    // Excludes obstacle/wall meshes (*_Block_*, *_Wall_*), steep >45 deg faces, and narrow bumper/curb caps (<1.5 u).
+    auto is_walking_material = [](std::string_view mat) {
+        return mat.starts_with("Floor_Top") || mat == "Floor_Wood" ||
+               mat == "Wood_Floor" || mat.starts_with("Modul_11_Wood");
+    };
+    auto is_obstacle_mesh_name = [](std::string_view name) {
+        return name.find("_Block_") != std::string_view::npos ||
+               name.find("_Wall_") != std::string_view::npos;
+    };
+    auto point_in_tri_xz = [](double px, double pz, const btk::core::ShadowTri3& tri) {
+        const double v0x = tri[2].x - tri[0].x, v0z = tri[2].z - tri[0].z;
+        const double v1x = tri[1].x - tri[0].x, v1z = tri[1].z - tri[0].z;
+        const double v2x = px - tri[0].x, v2z = pz - tri[0].z;
+        const double d00 = v0x * v0x + v0z * v0z;
+        const double d01 = v0x * v1x + v0z * v1z;
+        const double d02 = v0x * v2x + v0z * v2z;
+        const double d11 = v1x * v1x + v1z * v1z;
+        const double d12 = v1x * v2x + v1z * v2z;
+        const double denom = d00 * d11 - d01 * d01;
+        if (std::abs(denom) <= 1e-12) return false;
+        const double u = (d11 * d02 - d01 * d12) / denom;
+        const double v = (d00 * d12 - d01 * d02) / denom;
+        return u >= -0.02 && v >= -0.02 && (u + v) <= 1.02;
+    };
+    std::set<std::string> direct_shadow;
+    for (const auto& obj : scene) {
+        if (obj.visible && !obj.packed.empty() &&
+            std::find(obj.groups.begin(), obj.groups.end(), "Shadow") != obj.groups.end()) {
+            direct_shadow.insert(obj.name);
+        }
+    }
+    auto covered_by_shadow = [&](double cx, double cy, double cz) {
+        const int gx = static_cast<int>(std::floor(cx / btk::core::kShadowDefaultCellSize));
+        const int gz = static_cast<int>(std::floor(cz / btk::core::kShadowDefaultCellSize));
+        for (const auto& sh : sh_ents) {
+            if (cx < sh.obj->packed.bbox_min.x - 0.1 || cx > sh.obj->packed.bbox_max.x + 0.1 ||
+                cz < sh.obj->packed.bbox_min.z - 0.1 || cz > sh.obj->packed.bbox_max.z + 0.1 ||
+                cy < sh.ymin - 1.2 || cy > sh.ymax + 1.2) {
+                continue;
+            }
+            if (auto it = sh.idx.tri_grid.find({gx, gz}); it != sh.idx.tri_grid.end()) {
+                for (std::size_t ui : it->second) {
+                    const auto& ut = sh.idx.up_tris[ui];
+                    if (cy >= ut.bbox[2] - 1.2 && cy <= ut.bbox[3] + 1.2 &&
+                        point_in_tri_xz(cx, cz, ut.tri)) {
+                        return true;
+                    }
+                }
+            }
+            for (std::size_t ui : sh.idx.oversized) {
+                const auto& ut = sh.idx.up_tris[ui];
+                if (cy >= ut.bbox[2] - 1.2 && cy <= ut.bbox[3] + 1.2 &&
+                    point_in_tri_xz(cx, cz, ut.tri)) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    };
+
+    struct UncoveredTri {
+        std::array<double, 9> pts{};
+        double area = 0.0;
+    };
+    std::vector<std::string> missing_receivers;
+    for (const auto& obj : scene) {
+        if (obj.packed.empty() || direct_shadow.count(obj.name) > 0) continue;
+        if (is_obstacle_mesh_name(obj.name)) continue;
+        if (std::find(obj.groups.begin(), obj.groups.end(), "Phys_Floors") == obj.groups.end()) continue;
+        const std::size_t nt = obj.packed.triangle_count();
+        std::vector<UncoveredTri> uncov;
+        for (std::size_t t = 0; t < nt; ++t) {
+            const uint32_t mid = (t < obj.packed.tri_material_id.size()) ? obj.packed.tri_material_id[t] : 0;
+            const auto mit = obj.packed.material_names_by_id.find(mid);
+            const std::string_view mname = (mit != obj.packed.material_names_by_id.end())
+                ? std::string_view(mit->second)
+                : std::string_view{};
+            if (!is_walking_material(mname)) continue;
+            const float* p = obj.packed.positions.data() + t * 9;
+            const double ux = p[3] - p[0], uy = p[4] - p[1], uz = p[5] - p[2];
+            const double vx = p[6] - p[0], vy = p[7] - p[1], vz = p[8] - p[2];
+            const double nx = uy * vz - uz * vy;
+            const double ny = uz * vx - ux * vz;
+            const double nz = ux * vy - uy * vx;
+            const double len = std::sqrt(nx * nx + ny * ny + nz * nz);
+            if (len <= 1e-6 || (ny / len) < 0.70) continue;
+            const double cx = (static_cast<double>(p[0]) + p[3] + p[6]) / 3.0;
+            const double cy = (static_cast<double>(p[1]) + p[4] + p[7]) / 3.0;
+            const double cz = (static_cast<double>(p[2]) + p[5] + p[8]) / 3.0;
+            if (!covered_by_shadow(cx, cy, cz)) {
+                UncoveredTri ut;
+                for (int k = 0; k < 9; ++k) ut.pts[k] = static_cast<double>(p[k]);
+                ut.area = 0.5 * len;
+                uncov.push_back(ut);
+            }
+        }
+        if (uncov.empty()) continue;
+
+        // Group uncovered triangles by shared quantized vertices so narrow bumper/curb caps (<1.5 u)
+        // are distinguished from genuine rollable road patches.
+        std::vector<std::size_t> parent(uncov.size());
+        for (std::size_t i = 0; i < uncov.size(); ++i) parent[i] = i;
+        auto find_root = [&](std::size_t x) {
+            while (parent[x] != x) {
+                parent[x] = parent[parent[x]];
+                x = parent[x];
+            }
+            return x;
+        };
+        auto unite = [&](std::size_t a, std::size_t b) {
+            a = find_root(a);
+            b = find_root(b);
+            if (a != b) parent[b] = a;
+        };
+        using VKey = std::tuple<int64_t, int64_t, int64_t>;
+        std::map<VKey, std::size_t> vert_owner;
+        for (std::size_t i = 0; i < uncov.size(); ++i) {
+            for (int c = 0; c < 3; ++c) {
+                VKey vk{
+                    static_cast<int64_t>(std::llround(uncov[i].pts[c * 3 + 0] * 100.0)),
+                    static_cast<int64_t>(std::llround(uncov[i].pts[c * 3 + 1] * 100.0)),
+                    static_cast<int64_t>(std::llround(uncov[i].pts[c * 3 + 2] * 100.0)),
+                };
+                auto [it, inserted] = vert_owner.emplace(vk, i);
+                if (!inserted) unite(it->second, i);
+            }
+        }
+        std::map<std::size_t, std::vector<std::size_t>> comps;
+        for (std::size_t i = 0; i < uncov.size(); ++i) {
+            comps[find_root(i)].push_back(i);
+        }
+        bool has_walkable_gap = false;
+        for (const auto& [_, idxs] : comps) {
+            double comp_area = 0.0;
+            std::set<std::pair<int64_t, int64_t>> seen_xz;
+            std::vector<btk::core::Vec2d> uniq_xz;
+            for (std::size_t i : idxs) {
+                comp_area += uncov[i].area;
+                for (int c = 0; c < 3; ++c) {
+                    const double px = uncov[i].pts[c * 3 + 0];
+                    const double pz = uncov[i].pts[c * 3 + 2];
+                    if (seen_xz.insert({static_cast<int64_t>(std::llround(px * 100.0)),
+                                        static_cast<int64_t>(std::llround(pz * 100.0))}).second) {
+                        uniq_xz.push_back({px, pz});
+                    }
+                }
+            }
+            if (comp_area < 2.0 || uniq_xz.size() < 3) continue;
+            double mx = 0.0, mz = 0.0;
+            double xlo = 1e18, xhi = -1e18, zlo = 1e18, zhi = -1e18;
+            for (const auto& q : uniq_xz) {
+                mx += q.x;
+                mz += q.y;
+                xlo = std::min(xlo, q.x); xhi = std::max(xhi, q.x);
+                zlo = std::min(zlo, q.y); zhi = std::max(zhi, q.y);
+            }
+            mx /= static_cast<double>(uniq_xz.size());
+            mz /= static_cast<double>(uniq_xz.size());
+            double cxx = 0.0, czz = 0.0, cxz = 0.0;
+            for (const auto& q : uniq_xz) {
+                const double dx = q.x - mx;
+                const double dz = q.y - mz;
+                cxx += dx * dx;
+                czz += dz * dz;
+                cxz += dx * dz;
+            }
+            const double theta = 0.5 * std::atan2(2.0 * cxz, cxx - czz);
+            const double ct = std::cos(theta), st = std::sin(theta);
+            double lo1 = 1e18, hi1 = -1e18, lo2 = 1e18, hi2 = -1e18;
+            for (const auto& q : uniq_xz) {
+                const double dx = q.x - mx;
+                const double dz = q.y - mz;
+                const double p1 = dx * ct + dz * st;
+                const double p2 = -dx * st + dz * ct;
+                lo1 = std::min(lo1, p1); hi1 = std::max(hi1, p1);
+                lo2 = std::min(lo2, p2); hi2 = std::max(hi2, p2);
+            }
+            const double minor_width = std::min({xhi - xlo, zhi - zlo, hi1 - lo1, hi2 - lo2});
+            if (minor_width >= 1.5) {
+                has_walkable_gap = true;
+                break;
+            }
+        }
+        if (has_walkable_gap) {
+            missing_receivers.push_back(obj.name);
+        }
+    }
+    if (!missing_receivers.empty()) {
+        std::sort(missing_receivers.begin(), missing_receivers.end());
+        ctx.report.add("warning", "missing_shadow_receiver",
+                       "walking floor surface(s) missing visible Shadow receiver: " + join_sample(missing_receivers, 8));
     }
 }
 
