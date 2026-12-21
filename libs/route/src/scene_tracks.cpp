@@ -29,6 +29,7 @@ struct Station {
     Ring ring;
     double length, slope, width, depth;
     bool gap_before = false;
+    kit::SectionProfile section;
 };
 
 struct Track {
@@ -316,6 +317,40 @@ double twist_at(const StationSeries& angles, double u) {
     return angles.end();
 }
 
+kit::SectionProfile parse_floor_section(yyjson_val* profile) {
+    if (!profile) return kit::flat_section();
+    if (yyjson_is_str(profile)) {
+        return kit::section_by_name({yyjson_get_str(profile), yyjson_get_len(profile)});
+    }
+    if (yyjson_is_arr(profile)) {
+        kit::SectionProfile sec;
+        std::size_t i, n;
+        yyjson_val* p;
+        yyjson_arr_foreach(profile, i, n, p) sec.emplace_back(coord(p, 0, 2), coord(p, 1, 2));
+        return kit::validate_section_points(sec);
+    }
+    if (yyjson_is_obj(profile) && yyjson_obj_size(profile) == 1) {
+        if (auto* tr = yyjson_obj_get(profile, "trough"); tr && yyjson_is_obj(tr)) {
+            std::set<std::string_view> tkeys{"depth", "segments", "bias"};
+            std::size_t ti, tn;
+            yyjson_val *tk, *tv;
+            yyjson_obj_foreach(tr, ti, tn, tk, tv) {
+                if (!tkeys.erase({yyjson_get_str(tk), yyjson_get_len(tk)}) || yyjson_is_null(tv))
+                    throw std::invalid_argument("unknown or duplicate trough section field");
+            }
+            if (!yyjson_obj_get(tr, "depth"))
+                throw std::invalid_argument("trough section requires depth");
+            const double depth = number(tr, "depth", 1.2);
+            const double segs_d = number(tr, "segments", 8);
+            const double bias = number(tr, "bias", 0.0);
+            if (std::floor(segs_d) != segs_d)
+                throw std::invalid_argument("trough segments must be an integer");
+            return kit::trough_section(depth, static_cast<int>(segs_d), bias);
+        }
+    }
+    throw std::invalid_argument("invalid floor section");
+}
+
 Track read_sweep(yyjson_val* spec) {
     Track track;
     track.kind = core::json_str(spec, "kind").value_or("");
@@ -324,7 +359,7 @@ Track read_sweep(yyjson_val* spec) {
         throw std::invalid_argument("sweep kind must be loft, floor, rail or beam");
     std::set<std::string_view> keys{"kind","origin","yaw","segments","step","tolerance","bank","twist","elevation"};
     if (loft) keys.insert({"section","scale_x","scale_y","material"});
-    if (floor) keys.insert({"section","width","depth","paving","gaps","edges"});
+    if (floor) keys.insert({"section","sections","width","depth","paving","gaps","edges"});
     if (track.kind == "rail") keys.insert({"gauge","radius"});
     if (track.kind == "beam") keys.insert("radius");
     std::size_t field, count;
@@ -335,6 +370,7 @@ Track read_sweep(yyjson_val* spec) {
             throw std::invalid_argument("invalid or duplicate " + track.kind + " sweep field: " + name);
     }
     auto* profile = yyjson_obj_get(spec, "section");
+    std::vector<std::pair<double, kit::SectionProfile>> section_knots;
     if (loft) {
         if (auto* m = yyjson_obj_get(spec, "material"); m && !yyjson_is_str(m))
             throw std::invalid_argument("expected loft material name");
@@ -355,25 +391,36 @@ Track read_sweep(yyjson_val* spec) {
             else if (style == "auto") track.auto_paving = true;
             else throw std::invalid_argument("paving must be stone, wood, plain or auto");
         }
-        if (yyjson_is_arr(profile)) {
-            std::size_t i, n;
-            yyjson_val* p;
-            yyjson_arr_foreach(profile, i, n, p)
-                track.section.emplace_back(coord(p, 0, 2), coord(p, 1, 2));
-            track.section = kit::validate_section_points(track.section);
+        if (auto* secs = yyjson_obj_get(spec, "sections")) {
+            if (profile || !yyjson_is_arr(secs) || yyjson_arr_size(secs) < 2 || yyjson_arr_size(secs) > 64)
+                throw std::invalid_argument("use either section or 2 to 64 [station, section] pairs");
+            std::size_t si, sn;
+            yyjson_val* entry;
+            yyjson_arr_foreach(secs, si, sn, entry) {
+                if (!yyjson_is_arr(entry) || yyjson_arr_size(entry) != 2)
+                    throw std::invalid_argument("each sections entry must be [station, section]");
+                auto* uv = yyjson_arr_get(entry, 0);
+                if (!yyjson_is_num(uv) || !std::isfinite(yyjson_get_num(uv)))
+                    throw std::invalid_argument("section station must be numeric");
+                const double u = yyjson_get_num(uv);
+                if ((!si && u != 0) || (si && u - section_knots.back().first <= 2e-5) || (si + 1 == sn && u != 1))
+                    throw std::invalid_argument("sections stations must increase from 0 to 1");
+                section_knots.emplace_back(u, parse_floor_section(yyjson_arr_get(entry, 1)));
+            }
+            track.section = section_knots.front().second;
         } else {
-            if (profile && !yyjson_is_str(profile)) throw std::invalid_argument("invalid floor section");
-            track.section = kit::section_by_name(core::json_str(spec, "section").value_or("flat"));
+            track.section = parse_floor_section(profile);
         }
     }
 
-    if (track.auto_paving && track.section != kit::flat_section())
+    if (track.auto_paving && (!section_knots.empty() || track.section != kit::flat_section()))
         throw std::invalid_argument("automatic paving requires a flat section");
     Vec3d origin{};
     if (auto* p = yyjson_obj_get(spec, "origin")) origin = {coord(p, 0, 3), coord(p, 1, 3), coord(p, 2, 3)};
     const double yaw = number(spec, "yaw", 0) * std::numbers::pi / 180;
     const double dx = std::cos(yaw), dz = -std::sin(yaw);
     std::vector<double> knots;
+    for (const auto& [u, _] : section_knots) knots.push_back(u);
     auto series = [&](const char* key, double value) {
         auto s = StationSeries::parse(yyjson_obj_get(spec, key), value);
         for (const auto& [u, _] : s.knots) knots.push_back(u);
@@ -422,9 +469,22 @@ Track read_sweep(yyjson_val* spec) {
     }
     const auto samples = core::sample_path(yyjson_obj_get(spec, "segments"), number(spec, "step", 2),
                                            number(spec, "tolerance", 0.025), knots, yyjson_obj_get(spec, "elevation"));
-    const auto edges = std::max(track.outline.size(), track.section.size());
+    std::size_t max_section_pts = track.section.size();
+    for (const auto& [_, prof] : section_knots) max_section_pts = std::max(max_section_pts, prof.size());
+    const auto edges = std::max(track.outline.size(), max_section_pts);
     if (edges > 512 || edges * samples.size() > core::kMaxMeshVertices)
         throw std::invalid_argument("too many sweep samples or section points");
+    auto section_at = [&](double u) -> kit::SectionProfile {
+        if (section_knots.empty()) return track.section;
+        for (std::size_t k = 1; k < section_knots.size(); ++k) {
+            const auto& [u0, p0] = section_knots[k - 1];
+            const auto& [u1, p1] = section_knots[k];
+            if (u <= u1 + 1e-12) {
+                return kit::interpolate_section(p0, p1, (u - u0) / (u1 - u0));
+            }
+        }
+        return section_knots.back().second;
+    };
     // Use the same snapped stations as the path sampler, even next to an existing width knot.
     std::vector<std::pair<size_t, size_t>> missing;
     auto index = [&](double u) {
@@ -456,7 +516,7 @@ Track read_sweep(yyjson_val* spec) {
         const auto w = width.at(s.u), d = depth.at(s.u);
         if (w < 0.001 || d < 0.001 || r.radius < 0.001 || (track.kind == "rail" && r.gauge <= 2 * r.radius + 1e-6))
             throw std::invalid_argument("invalid sweep dimensions or intersecting rails");
-        track.cuts.push_back({r, s.distance, s.slope, w, d, gap_before});
+        track.cuts.push_back({r, s.distance, s.slope, w, d, gap_before, floor ? section_at(s.u) : kit::SectionProfile{}});
     }
     auto& first = track.cuts.front();
     auto& last = track.cuts.back();
@@ -465,7 +525,8 @@ Track read_sweep(yyjson_val* spec) {
         if (!same(first.ring.dx,last.ring.dx) || !same(first.ring.dz,last.ring.dz) ||
             !same(first.slope,last.slope) || !same(std::remainder(first.ring.bank-last.ring.bank, 360.),0) ||
             !same(first.width,last.width) || !same(first.depth,last.depth) ||
-            !same(first.ring.gauge,last.ring.gauge) || !same(first.ring.radius,last.ring.radius))
+            !same(first.ring.gauge,last.ring.gauge) || !same(first.ring.radius,last.ring.radius) ||
+            first.section != last.section)
             throw std::invalid_argument("closed sweep requires matching end frames and dimensions");
         last.ring = first.ring;
         track.cap_start = track.cap_end = false;
@@ -527,15 +588,20 @@ core::MeshBuilder render(const Track& track) {
             const auto& a = track.cuts[k-1];
             const auto& b = track.cuts[k];
             if (b.gap_before) continue;
-            const auto p = kit::section_points(a.ring, a.width, track.section);
-            const auto q = kit::section_points(b.ring, b.width, track.section);
-            for (std::size_t j = 0; j < p.size(); ++j) {
+            const auto& sa = a.section.empty() ? track.section : a.section;
+            const auto& sb = b.section.empty() ? track.section : b.section;
+            const auto pa = kit::interpolate_section(sa, sb, 0.0);
+            const auto pb = kit::interpolate_section(sa, sb, 1.0);
+            const auto p = kit::section_points(a.ring, a.width, pa.size() == pb.size() ? pa : sa);
+            const auto q = kit::section_points(b.ring, b.width, pa.size() == pb.size() ? pb : sb);
+            const std::size_t m = std::min(p.size(), q.size());
+            for (std::size_t j = 0; j < m; ++j) {
                 check_span(p[j], q[j], a.ring, b.ring);
                 if (a.ring.frame_slope || b.ring.frame_slope)
                     check_span(v_sub(p[j], v_scale(a.ring.axes().second, a.depth)),
                                v_sub(q[j], v_scale(b.ring.axes().second, b.depth)), a.ring, b.ring);
             }
-            kit::add_sweep(mesh, a.ring, b.ring, a.width, b.width, track.section, track.section,
+            kit::add_sweep(mesh, a.ring, b.ring, a.width, b.width, sa, sb,
                            (track.offset + a.length * track.repeat_scale) / kit::kFloorRepeat,
                            (track.offset + b.length * track.repeat_scale) / kit::kFloorRepeat,
                            a.depth, a.gap_before || (k == 1 && track.cap_start),
@@ -629,7 +695,8 @@ void add_joint(SceneTracks& result, const Track& track, const Station& cut,
             result.joints.push_back({source.name, join.name, world(points[k]), world(points[(k+1)%points.size()])});
     };
     if (track.kind == "floor") {
-        auto ring = kit::section_points(r, cut.width, track.section);
+        const auto& sec = cut.section.empty() ? track.section : cut.section;
+        auto ring = kit::section_points(r, cut.width, sec);
         for (auto k = ring.size(); k > 0; --k)
             ring.push_back(v_sub(ring[k-1], v_scale(up, cut.depth)));
         loop(ring);
@@ -676,10 +743,12 @@ Track connect(yyjson_val* spec, const Station& start, const Station& end, const 
     const auto samples = core::sample_path(json.root(), number(spec, "step", 1), number(spec, "tolerance", 0.01), cuts);
     Track track;
     track.kind = source.kind;
-    track.section = source.section;
+    track.section = start.section.empty() ? source.section : start.section;
     track.material = source.material;
     track.auto_paving = source.auto_paving;
     track.cap_start = track.cap_end = false;
+    const auto& sec_a = start.section.empty() ? source.section : start.section;
+    const auto& sec_b = end.section.empty() ? source.section : end.section;
     for (const auto& s : samples) {
         const double u = s.u*s.u*(3-2*s.u);
         Ring r{a.x + a.dx*s.fwd + a.dz*s.right, a.y + s.up, a.z + a.dz*s.fwd - a.dx*s.right,
@@ -687,7 +756,8 @@ Track connect(yyjson_val* spec, const Station& start, const Station& end, const 
                a.bank + turn*u, std::lerp(a.gauge,b.gauge,u), std::lerp(a.radius,b.radius,u),
                std::lerp(a.frame_slope, b.frame_slope, u)};
         track.cuts.push_back({r, s.distance, s.slope, std::lerp(start.width,end.width,u),
-                              std::lerp(start.depth,end.depth,u)});
+                              std::lerp(start.depth,end.depth,u), false,
+                              track.kind == "floor" ? kit::interpolate_section(sec_a, sec_b, s.u) : kit::SectionProfile{}});
     }
     track.cuts.front().ring = a;
     track.cuts.back().ring = b;
@@ -843,8 +913,14 @@ SceneTracks build_scene_tracks(yyjson_val* meshes, yyjson_val* scenes, const std
             auto& from = endpoint("from");
             auto& to = endpoint("to");
             if (!from.cap_end || !to.cap_start) throw std::invalid_argument("connector port already occupied");
-            if (from.kind == "loft" || from.kind != to.kind || from.section != to.section)
-                throw std::invalid_argument("connector needs matching rail, beam or floor sections");
+            if (from.kind == "loft" || from.kind != to.kind)
+                throw std::invalid_argument("connector needs matching rail, beam or floor kinds");
+            if (from.kind == "floor") {
+                const auto& fa = from.cuts.back().section.empty() ? from.section : from.cuts.back().section;
+                const auto& tb = to.cuts.front().section.empty() ? to.section : to.cuts.front().section;
+                if (from.auto_paving && (fa != kit::flat_section() || tb != kit::flat_section()))
+                    throw std::invalid_argument("auto-paved connector requires flat floor sections");
+            }
             if (from.material != to.material || from.auto_paving != to.auto_paving) throw std::invalid_argument("connector paving mismatch");
             next.emplace(*core::json_str(join, "from"), name);
             next.emplace(name, *core::json_str(join, "to"));
@@ -1002,9 +1078,10 @@ SceneTracks build_scene_tracks(yyjson_val* meshes, yyjson_val* scenes, const std
                     throw std::invalid_argument("deck port must name a sweep start or end");
                 auto& track = tracks.at(id);
                 auto& cap = start ? track.cap_start : track.cap_end;
-                if (!cap || track.kind != "floor" || track.section != kit::flat_section())
-                    throw std::invalid_argument("deck requires an unoccupied flat floor port");
                 const auto& cut = start ? track.cuts.front() : track.cuts.back();
+                const auto& cut_sec = cut.section.empty() ? track.section : cut.section;
+                if (!cap || track.kind != "floor" || cut_sec != kit::flat_section())
+                    throw std::invalid_argument("deck requires an unoccupied flat floor port");
                 auto src = placement(scenes, id);
                 auto r = relative_to(cut, src, dest).ring;
                 if (std::abs(std::remainder(r.bank, 360.)) > 1e-7 || std::abs(r.frame_slope) > 1e-7)

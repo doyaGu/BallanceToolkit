@@ -37,10 +37,91 @@ const SectionProfile& flat_section() {
     return kFlat;
 }
 
+SectionProfile trough_section(double depth, int segments, double bias) {
+    if (!std::isfinite(depth) || std::abs(depth) > 20.0) {
+        throw std::invalid_argument("trough depth must be finite and within [-20, 20]");
+    }
+    if (segments < 2 || segments > 32) {
+        throw std::invalid_argument("trough segments must be in [2, 32]");
+    }
+    if (!std::isfinite(bias) || std::abs(bias) > 0.45) {
+        throw std::invalid_argument("trough bias must be in [-0.45, 0.45]");
+    }
+    SectionProfile out;
+    out.reserve(static_cast<std::size_t>(segments) + 1);
+    const double span_left = std::max(0.05, 0.5 + bias);
+    const double span_right = std::max(0.05, 0.5 - bias);
+    for (int i = 0; i <= segments; ++i) {
+        const double f = -0.5 + static_cast<double>(i) / static_cast<double>(segments);
+        const double rel = f < bias ? (f - bias) / span_left : (f - bias) / span_right;
+        out.emplace_back(f, depth * rel * rel);
+    }
+    return out;
+}
+
+const SectionProfile& u_section() {
+    static const SectionProfile kU = trough_section(1.2, 8, 0.0);
+    return kU;
+}
+
+const SectionProfile& chute_section() {
+    static const SectionProfile kChute = [] {
+        constexpr int kSegs = 10;
+        constexpr double kMaxAngle = 0.42 * 3.14159265358979323846;
+        const double denom = 1.0 - std::cos(kMaxAngle);
+        SectionProfile out;
+        out.reserve(kSegs + 1);
+        for (int i = 0; i <= kSegs; ++i) {
+            const double f = -0.5 + static_cast<double>(i) / static_cast<double>(kSegs);
+            const double ang = 2.0 * f * kMaxAngle;
+            out.emplace_back(f, 2.0 * (1.0 - std::cos(ang)) / denom);
+        }
+        return out;
+    }();
+    return kChute;
+}
+
+SectionProfile interpolate_section(const SectionProfile& a, const SectionProfile& b, double t) {
+    t = std::clamp(t, 0.0, 1.0);
+    if (t <= 1e-12) return a;
+    if (t >= 1.0 - 1e-12) return b;
+    if (a == b) return a;
+    std::vector<double> us;
+    us.reserve(a.size() + b.size());
+    for (const auto& [u, _] : a) us.push_back(u);
+    for (const auto& [u, _] : b) us.push_back(u);
+    std::sort(us.begin(), us.end());
+    std::vector<double> uniq;
+    for (double u : us) {
+        if (uniq.empty() || std::abs(u - uniq.back()) > 1e-9) uniq.push_back(u);
+    }
+    auto sample = [](const SectionProfile& prof, double u) {
+        if (u <= prof.front().first) return prof.front().second;
+        if (u >= prof.back().first) return prof.back().second;
+        for (std::size_t k = 0; k + 1 < prof.size(); ++k) {
+            if (u <= prof[k + 1].first) {
+                const double span = prof[k + 1].first - prof[k].first;
+                const double alpha = (std::abs(span) > 1e-12) ? (u - prof[k].first) / span : 0.0;
+                return prof[k].second + alpha * (prof[k + 1].second - prof[k].second);
+            }
+        }
+        return prof.back().second;
+    };
+    const double s = t * t * (3.0 - 2.0 * t);
+    SectionProfile out;
+    out.reserve(uniq.size());
+    for (double u : uniq) {
+        out.emplace_back(u, std::lerp(sample(a, u), sample(b, u), s));
+    }
+    return out;
+}
+
 SectionProfile section_by_name(std::string_view name) {
     if (name == "v") return v_section();
     if (name == "flat") return flat_section();
-    throw std::invalid_argument("section needs 'v', 'flat', or [width fraction, height] pairs");
+    if (name == "u") return u_section();
+    if (name == "chute") return chute_section();
+    throw std::invalid_argument("section needs 'v', 'flat', 'u', 'chute', trough, or [width fraction, height] pairs");
 }
 
 SectionProfile validate_section_points(const SectionProfile& raw) {
@@ -243,20 +324,40 @@ void add_sweep(
     const bool custom = !profile && !adapter;
 
     if (!flat_material.empty()) {
-        if (!is_f_a || !is_f_b) throw std::invalid_argument("paving needs a flat section");
-        // A road carries exactly one pair of edge stripes, even while tapering.
-        // Unbordered materials keep their native repeat and stay centred instead.
-        auto u = [&](double f, double width) {
-            return 0.5 + f * (flat_material == "Floor_Top_Flat" ? 1 : width / kFloorRepeat);
+        // Compute transverse U coordinates: bordered flat stone spans [0,1];
+        // unbordered/wood materials advance by true 3D transverse arc length so curved channels do not stretch.
+        auto arc_us = [&](const std::vector<btk::core::Vec3d>& pts, const SectionProfile& prof, double width) {
+            std::vector<double> us(pts.size(), 0.0);
+            if (is_f_a && is_f_b) {
+                for (std::size_t i = 0; i < pts.size(); ++i) {
+                    us[i] = 0.5 + prof[i].first * (flat_material == "Floor_Top_Flat" ? 1.0 : width / kFloorRepeat);
+                }
+                return us;
+            }
+            std::vector<double> dist(pts.size(), 0.0);
+            for (std::size_t i = 1; i < pts.size(); ++i) {
+                dist[i] = dist[i - 1] + btk::core::v_dist(pts[i - 1], pts[i]);
+            }
+            const double total = dist.back();
+            for (std::size_t i = 0; i < pts.size(); ++i) {
+                if (flat_material == "Floor_Top_Flat" && total > 1e-9) {
+                    us[i] = dist[i] / total;
+                } else {
+                    us[i] = 0.5 + (dist[i] - 0.5 * total) / kFloorRepeat;
+                }
+            }
+            return us;
         };
-        for (std::size_t i = 0; i+1 < aa.size(); ++i) {
-            const auto j = i+1;
+        const auto ua = arc_us(aa, pa_eff, wa);
+        const auto ub = arc_us(bb, pb_eff, wb);
+        for (std::size_t i = 0; i + 1 < aa.size(); ++i) {
+            const auto j = i + 1;
             mesh.add_quad(flat_material, top,
-                {aa[i], {u(pa[i].first, wa), va}, {}}, {aa[j], {u(pa[j].first, wa), va}, {}},
-                {bb[j], {u(pb[j].first, wb), vb}, {}}, {bb[i], {u(pb[i].first, wb), vb}, {}});
+                {aa[i], {ua[i], va}, {}}, {aa[j], {ua[j], va}, {}},
+                {bb[j], {ub[j], vb}, {}}, {bb[i], {ub[i], vb}, {}});
         }
     } else if (custom) {
-        add_bordered_sweep(mesh, a, b, wa, wb, pa, pb, va, vb, top, paving_columns);
+        add_bordered_sweep(mesh, a, b, wa, wb, pa_eff, pb_eff, va, vb, top, paving_columns);
     }
     if (banded) {
         auto make_bands = [&](const Ring& ring, double width, bool is_v) {

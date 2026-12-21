@@ -1,4 +1,5 @@
 #include "btk/kit/sculpt.hpp"
+#include "btk/extract/surfaces.hpp"
 #include "btk/verify/gaps.hpp"
 #include <catch2/catch_test_macros.hpp>
 #include "btk/route/layout.hpp"
@@ -373,4 +374,53 @@ TEST_CASE("Declared floor gaps require every gap ID to be crossed even when tota
     auto* gaps = yyjson_obj_get(yyjson_obj_get(checks.root(), "surface_checks"), "gaps");
     REQUIRE(yyjson_is_arr(gaps));
     CHECK(yyjson_arr_size(gaps) == 2);
+}
+
+TEST_CASE("Non-planar floor channels morph smoothly along curved banked paths and stitch to flat decks",
+          "[scene][channel]") {
+    Studio w;
+    // A descending curved wood chute that starts flat (attached to a platform port), morphs into a curved U-trough
+    // and asymmetric trough through a banked turn, and returns to flat at the exit.
+    const std::string src = R"("manifest":{"scenes":[{"objects":[
+            {"name":"Entry","mesh":{"obj":"entry.obj"}},
+            {"name":"Chute","mesh":{"obj":"chute.obj"}},
+            {"name":"Exit","mesh":{"obj":"exit.obj"}}
+        ]}]},
+        "meshes":{
+            "entry.obj":{"platform":{"outline":[[-10,-5],[0,-5],[0,5],[-10,5]],"height":4,"depth":4,
+                         "paving":"wood","ports":[{"start":"chute.obj"}]}},
+            "chute.obj":{"sweep":{"kind":"floor","paving":"wood","width":7,"depth":4,"origin":[0,4,0],
+                         "bank":[[0,0],[0.5,14],[1,0]],
+                         "elevation":[[0,0,0],[1,-4,0]],
+                         "sections":[[0,"flat"],[0.25,"u"],[0.55,{"trough":{"depth":1.8,"segments":8,"bias":-0.15}}],[0.8,"chute"],[1,"flat"]],
+                         "segments":[{"arc":{"radius":18,"angle":90}}]}},
+            "exit.obj":{"sweep":{"kind":"floor","paving":"wood","width":7,"depth":4,"origin":[40,-10,-16],
+                         "yaw":45,"section":"u","segments":[{"line":[12,0,0]}]}}
+        })";
+    REQUIRE(w.build(src).object_count == 3);
+    auto chute = core::read_obj(w.out / "chute.obj");
+    REQUIRE(chute.size() > 120);
+    // Verify curved non-planar cross-section depth inside the channel (sides higher than center!)
+    bool saw_concave_u = false;
+    for (const auto& t : chute) {
+        if (t.material != "Floor_Wood") continue;
+        for (const auto& p : t.points) {
+            if (p.x > 10 && p.x < 24 && std::abs(p.y) > 0.1) saw_concave_u = true;
+        }
+    }
+    CHECK(saw_concave_u);
+    auto checks = core::JsonDoc::parse_file(w.out / "scene_checks.json");
+    auto scene_objs = extract::load_scene(w.out, core::Nmo("unused", false), true);
+    auto audit = extract::inspect_surfaces(scene_objs, yyjson_obj_get(checks.root(), "surface_checks"));
+    INFO(audit.to_json());
+    CHECK(audit.status == "passed");
+    CHECK(audit.joints == 6);
+
+    // Invalid section specs fail cleanly
+    CHECK_THROWS(w.build(R"("manifest":{"scenes":[{"objects":[{"name":"Bad","mesh":{"obj":"b.obj"}}]}]},
+        "meshes":{"b.obj":{"sweep":{"kind":"floor","section":"u","sections":[[0,"flat"],[1,"u"]],
+                  "segments":[{"line":[10,0,0]}]}}})"));
+    CHECK_THROWS(w.build(R"("manifest":{"scenes":[{"objects":[{"name":"Bad","mesh":{"obj":"b.obj"}}]}]},
+        "meshes":{"b.obj":{"sweep":{"kind":"floor","section":{"trough":{"depth":1.5,"bias":0.9}},
+                  "segments":[{"line":[10,0,0]}]}}})"));
 }

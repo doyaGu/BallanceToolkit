@@ -20,6 +20,10 @@ using Polygon2D = std::vector<btk::core::Vec2d>;
 
 const SectionProfile& v_section();
 const SectionProfile& flat_section();
+const SectionProfile& u_section();
+const SectionProfile& chute_section();
+SectionProfile trough_section(double depth, int segments = 8, double bias = 0.0);
+SectionProfile interpolate_section(const SectionProfile& a, const SectionProfile& b, double t);
 
 SectionProfile validate_section_points(const SectionProfile& raw);
 SectionProfile section_by_name(std::string_view name);
