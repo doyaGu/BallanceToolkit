@@ -18,6 +18,7 @@
 #include "btk/game/catalog.hpp"
 #include "btk/route/analysis.hpp"
 #include "btk/route/falls.hpp"
+#include "btk/route/shadow_split.hpp"
 
 #include <chrono>
 #include <cmath>
@@ -454,6 +455,209 @@ void apply_scene_death_zones(
     }
 }
 
+void apply_scene_shadow_split(
+    yyjson_val* source,
+    yyjson_mut_doc* doc,
+    yyjson_mut_val* manifest,
+    const fs::path& stage,
+    const std::set<std::string>& user_meshes,
+    SceneEvidence& evidence,
+    SceneTransaction& transaction,
+    BuildRouteResult& result) {
+    auto* ss = yyjson_obj_get(source, "shadow_split");
+    if (!ss) return;
+    double gap = kShadowVerticalGap;
+    double height_band = shadow_rules().height_band;
+    if (yyjson_is_bool(ss)) {
+        if (!yyjson_get_bool(ss)) return;
+    } else if (yyjson_is_obj(ss)) {
+        if (auto g = core::json_num(ss, "gap")) {
+            if (!std::isfinite(*g) || *g <= 0.0) throw std::invalid_argument("shadow_split.gap must be positive");
+            gap = *g;
+        }
+        if (auto hb = core::json_num(ss, "height_band")) {
+            if (!std::isfinite(*hb) || *hb <= 0.0) throw std::invalid_argument("shadow_split.height_band must be positive");
+            height_band = *hb;
+        }
+    } else {
+        throw std::invalid_argument("shadow_split must be a boolean or object");
+    }
+
+    auto* scenes = yyjson_mut_obj_get(manifest, "scenes");
+    auto* scene0 = scenes ? yyjson_mut_arr_get_first(scenes) : nullptr;
+    auto* objects = scene0 ? yyjson_mut_obj_get(scene0, "objects") : nullptr;
+    if (!objects || !yyjson_mut_is_arr(objects)) return;
+
+    auto obj_has_group = [](yyjson_mut_val* obj, std::string_view gname) {
+        auto* gs = yyjson_mut_obj_get(obj, "groups");
+        if (!gs || !yyjson_mut_is_arr(gs)) return false;
+        std::size_t i = 0, n = 0;
+        yyjson_mut_val* v = nullptr;
+        yyjson_mut_arr_foreach(gs, i, n, v) {
+            if (yyjson_mut_is_str(v) && std::string_view(yyjson_mut_get_str(v), yyjson_mut_get_len(v)) == gname)
+                return true;
+        }
+        return false;
+    };
+
+    std::map<std::string, std::string> mesh_by_obj;
+    std::set<std::string> used_names;
+    std::set<std::string> used_files = user_meshes;
+    std::size_t i = 0, n = 0;
+    yyjson_mut_val* obj = nullptr;
+    yyjson_mut_arr_foreach(objects, i, n, obj) {
+        if (auto* nv = yyjson_mut_obj_get(obj, "name"); yyjson_mut_is_str(nv))
+            used_names.emplace(yyjson_mut_get_str(nv));
+        auto* mv = yyjson_mut_obj_get(obj, "mesh");
+        auto* fv = mv ? yyjson_mut_obj_get(mv, "obj") : nullptr;
+        if (yyjson_mut_is_str(fv)) {
+            used_files.emplace(yyjson_mut_get_str(fv));
+            if (auto* nv = yyjson_mut_obj_get(obj, "name"); yyjson_mut_is_str(nv))
+                mesh_by_obj.emplace(yyjson_mut_get_str(nv), yyjson_mut_get_str(fv));
+        }
+    }
+
+    struct Candidate {
+        yyjson_mut_val* obj = nullptr;
+        std::string name;
+        std::string file;
+        core::Mat4d mat = core::kIdentityMat4d;
+        std::vector<core::Triangle> local_tris;
+        std::vector<core::Triangle> world_tris;
+        Box6 world_box{};
+    };
+    std::vector<Candidate> candidates;
+    yyjson_mut_arr_foreach(objects, i, n, obj) {
+        if (auto* vis = yyjson_mut_obj_get(obj, "visible"); vis && yyjson_mut_is_false(vis)) continue;
+        if (!obj_has_group(obj, "Shadow") || obj_has_group(obj, "DepthTestCubes")) continue;
+        auto* nv = yyjson_mut_obj_get(obj, "name");
+        if (!yyjson_mut_is_str(nv)) continue;
+        std::string name = yyjson_mut_get_str(nv);
+        if (name.find("_View") != std::string::npos) continue;
+
+        auto* mv = yyjson_mut_obj_get(obj, "mesh");
+        if (!mv || !yyjson_mut_is_obj(mv)) continue;
+        std::string file;
+        if (auto* f = yyjson_mut_obj_get(mv, "obj"); yyjson_mut_is_str(f)) {
+            file = yyjson_mut_get_str(f);
+        } else if (auto* ref = yyjson_mut_obj_get(mv, "of"); yyjson_mut_is_str(ref)) {
+            if (auto it = mesh_by_obj.find(yyjson_mut_get_str(ref)); it != mesh_by_obj.end()) file = it->second;
+        }
+        if (file.empty() || !fs::is_regular_file(stage / file)) continue;
+        auto local_tris = core::read_obj(stage / file);
+        if (local_tris.empty()) continue;
+
+        const core::Mat4d mat = read_mut_transform(obj);
+        std::vector<core::Triangle> world_tris;
+        world_tris.reserve(local_tris.size());
+        Box6 bb{1e30, -1e30, 1e30, -1e30, 1e30, -1e30};
+        for (const auto& t : local_tris) {
+            core::Triangle wt = t;
+            for (auto& pt : wt.points) {
+                pt = {
+                    pt.x * mat[0] + pt.y * mat[4] + pt.z * mat[8] + mat[12],
+                    pt.x * mat[1] + pt.y * mat[5] + pt.z * mat[9] + mat[13],
+                    pt.x * mat[2] + pt.y * mat[6] + pt.z * mat[10] + mat[14],
+                };
+                bb[0] = std::min(bb[0], pt.x); bb[1] = std::max(bb[1], pt.x);
+                bb[2] = std::min(bb[2], pt.y); bb[3] = std::max(bb[3], pt.y);
+                bb[4] = std::min(bb[4], pt.z); bb[5] = std::max(bb[5], pt.z);
+            }
+            world_tris.push_back(std::move(wt));
+        }
+        candidates.push_back({obj, std::move(name), std::move(file), mat,
+                              std::move(local_tris), std::move(world_tris), bb});
+    }
+
+    // Partition any receiver mesh that has intra-mesh vertical overlap or tall AABB bleed against another receiver.
+    // Partitioning preserves the exact face multiset of the hidden Phys_Floors object for inspect_surfaces.
+    for (std::size_t ci = 0; ci < candidates.size(); ++ci) {
+        auto& cand = candidates[ci];
+        const bool intra = triangles_have_vertical_overlap(cand.world_tris, gap);
+        bool tall_bleed = false;
+        if (!intra && (cand.world_box[3] - cand.world_box[2]) > height_band) {
+            for (std::size_t oi = 0; oi < candidates.size(); ++oi) {
+                if (oi != ci && aabb_shadow_hazard(cand.world_box, candidates[oi].world_box)) {
+                    tall_bleed = true;
+                    break;
+                }
+            }
+        }
+        if (!intra && !tall_bleed) continue;
+
+        // Build non-overlapping partitions without modifying or clipping original triangles.
+        std::vector<core::MeshBuilder> views;
+        if (intra) {
+            // Split in world-order? Local and world vertical overlap match for yaw/translation;
+            // pass local_tris directly so transforms remain identical to the parent object.
+            views = split_overlapping_triangles(cand.local_tris, gap);
+        } else {
+            // Bin by centroid Y into height_band layers while keeping original triangles intact.
+            std::map<int, core::MeshBuilder> bins;
+            for (std::size_t ti = 0; ti < cand.local_tris.size(); ++ti) {
+                const auto& wt = cand.world_tris[ti];
+                const double cy = (wt.points[0].y + wt.points[1].y + wt.points[2].y) / 3.0;
+                const int b = static_cast<int>(std::floor(cy / height_band));
+                const auto& lt = cand.local_tris[ti];
+                const auto cr = core::v_cross(core::v_sub(lt.points[1], lt.points[0]),
+                                              core::v_sub(lt.points[2], lt.points[0]));
+                auto make_c = [&](std::size_t k) -> core::MeshCorner {
+                    return {lt.points[k],
+                            lt.uvs ? (*lt.uvs)[k] : core::Vec2d{0, 0},
+                            lt.normals ? std::optional<core::Vec3d>((*lt.normals)[k]) : std::nullopt};
+                };
+                bins[b].add_triangle(lt.material.value_or("Floor_Top_Boderless"), core::obj_unit(cr),
+                                     make_c(0), make_c(1), make_c(2));
+            }
+            for (auto& [_, mb] : bins) {
+                if (mb.face_count() > 0) views.push_back(std::move(mb));
+            }
+        }
+        if (views.size() < 2) continue;
+
+        // Hide original physics object and strip Shadow from it; emit *_View1..K visible Shadow layers.
+        yyjson_mut_obj_put(cand.obj, yyjson_mut_str(doc, "visible"), yyjson_mut_bool(doc, false));
+        auto* kept_groups = yyjson_mut_arr(doc);
+        if (auto* gs = yyjson_mut_obj_get(cand.obj, "groups"); gs && yyjson_mut_is_arr(gs)) {
+            std::size_t gi = 0, gn = 0;
+            yyjson_mut_val* gv = nullptr;
+            yyjson_mut_arr_foreach(gs, gi, gn, gv) {
+                if (yyjson_mut_is_str(gv) && std::string_view(yyjson_mut_get_str(gv)) == "Shadow") continue;
+                yyjson_mut_arr_append(kept_groups, yyjson_mut_val_mut_copy(doc, gv));
+            }
+        }
+        yyjson_mut_obj_replace(cand.obj, yyjson_mut_str(doc, "groups"), kept_groups);
+
+        auto* orig_tr = yyjson_mut_obj_get(cand.obj, "transform");
+        for (std::size_t vi = 0; vi < views.size(); ++vi) {
+            const std::string vname = cand.name + "_View" + std::to_string(vi + 1);
+            if (!used_names.insert(vname).second)
+                throw std::invalid_argument("shadow_split view name collision: " + vname);
+            const std::string vfile = vname + ".obj";
+            if (!used_files.insert(vfile).second)
+                throw std::invalid_argument("shadow_split mesh filename collision: " + vfile);
+
+            const std::string obj_text = views[vi].to_obj_text();
+            const std::string key = core::sha256_text("shadow-view-v1:" + obj_text);
+            evidence.mesh_key(vfile, key);
+            if (!transaction.reuse(vfile, key)) core::write_text_atomic(stage / vfile, obj_text);
+
+            auto* item = yyjson_mut_arr_add_obj(doc, objects);
+            yyjson_mut_obj_add_strcpy(doc, item, "name", vname.c_str());
+            yyjson_mut_obj_add_str(doc, item, "class", "CK3dObject");
+            yyjson_mut_obj_add_bool(doc, item, "visible", true);
+            auto* g_arr = yyjson_mut_obj_add_arr(doc, item, "groups");
+            yyjson_mut_arr_add_str(doc, g_arr, "Shadow");
+            auto* m_obj = yyjson_mut_obj_add_obj(doc, item, "mesh");
+            yyjson_mut_obj_add_strcpy(doc, m_obj, "obj", vfile.c_str());
+            if (orig_tr) {
+                yyjson_mut_obj_add_val(doc, item, "transform", yyjson_mut_val_mut_copy(doc, orig_tr));
+            }
+            ++result.object_count;
+        }
+    }
+}
+
 } // namespace
 
 BuildRouteResult build_scene(yyjson_val* source, const fs::path& file_path, std::string_view digest,
@@ -699,6 +903,7 @@ BuildRouteResult build_scene(yyjson_val* source, const fs::path& file_path, std:
     tracks.materials.merge(rooms.materials);
     fill_track_materials(doc.get(), compiled, std::move(tracks.materials));
     apply_scene_death_zones(source, doc.get(), compiled, stage, needed, evidence, transaction, result);
+    apply_scene_shadow_split(source, doc.get(), compiled, stage, needed, evidence, transaction, result);
     btk::core::write_text_atomic(stage / "manifest.json", doc.dump(true));
     for (const auto& name : btk::core::project_inputs(stage)) (void)input_path(stage, name);
     transaction.publish(evidence);

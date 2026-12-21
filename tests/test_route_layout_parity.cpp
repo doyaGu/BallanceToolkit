@@ -5,6 +5,7 @@
 #include "btk/extract/scene.hpp"
 #include "btk/extract/surfaces.hpp"
 #include "btk/core/project.hpp"
+#include "btk/core/shadow.hpp"
 #include "btk/core/types.hpp"
 #include "btk/route/layout.hpp"
 
@@ -1598,4 +1599,83 @@ TEST_CASE("Freeform scenes generate adaptive and layered fall boxes below low fi
             }
         }
     }
+}
+
+TEST_CASE("Freeform scene shadow_split partitions a 450-degree helix into non-overlapping Shadow views",
+          "[scene][shadow_split]") {
+    TempDirGuard tmp("scene_helix_shadow");
+
+    auto make_scene = [](bool enable_split) {
+        return std::string(R"({"format":"btk.scene.v1",
+            "manifest":{"scenes":[{"objects":[
+                {"name":"Helix","class":"CK3dObject","mesh":{"obj":"helix.obj"}}
+            ]}]},
+            "meshes":{
+                "helix.obj":{"sweep":{
+                    "kind":"floor","paving":"stone","width":6,"depth":3,
+                    "elevation":[[0,0,0],[1,-18,0]],
+                    "segments":[{"arc":{"radius":14,"angle":450}}]
+                }}
+            })") + (enable_split ? R"(,"shadow_split":true})" : "}");
+    };
+    auto check_overlap = [](const btk::extract::SceneObject& obj) {
+        std::vector<btk::core::ShadowTri3> tris;
+        const auto& pos = obj.packed.positions;
+        for (std::size_t t = 0; t + 9 <= pos.size(); t += 9) {
+            tris.push_back({{{pos[t], pos[t + 1], pos[t + 2]},
+                             {pos[t + 3], pos[t + 4], pos[t + 5]},
+                             {pos[t + 6], pos[t + 7], pos[t + 8]}}});
+        }
+        return btk::core::has_intra_vertical_overlap(btk::core::index_upward_triangles(tris));
+    };
+
+    // 1. Unsplit 450-degree helix exhibits intra-mesh vertical shadow overlap
+    {
+        btk::core::write_text_atomic(tmp.path / "scene_raw.json", make_scene(false));
+        btk::route::build_route_file(tmp.path / "scene_raw.json", tmp.path / "out_raw");
+        auto world = btk::extract::load_scene(tmp.path / "out_raw", btk::core::Nmo("unused", false), true);
+        REQUIRE(world.size() == 1);
+        CHECK(world[0].visible);
+        CHECK(world[0].has_group("Shadow"));
+        CHECK(check_overlap(world[0]));
+    }
+
+    // 2. With shadow_split enabled, Helix becomes hidden physics and *_View* layers are shadow-safe and exact
+    btk::core::write_text_atomic(tmp.path / "scene.json", make_scene(true));
+    btk::route::BuildRouteOptions opts;
+    opts.incremental = true;
+    auto res1 = btk::route::build_route_file(tmp.path / "scene.json", tmp.path / "out", opts);
+    REQUIRE(res1.object_count >= 3);
+
+    auto world = btk::extract::load_scene(tmp.path / "out", btk::core::Nmo("unused", false), true);
+    int view_count = 0;
+    bool saw_hidden_helix = false;
+    for (const auto& obj : world) {
+        if (obj.name == "Helix") {
+            saw_hidden_helix = true;
+            CHECK_FALSE(obj.visible);
+            CHECK(obj.has_group("Phys_Floors"));
+            CHECK_FALSE(obj.has_group("Shadow"));
+        } else if (obj.name.starts_with("Helix_View")) {
+            ++view_count;
+            CHECK(obj.visible);
+            CHECK(obj.has_group("Shadow"));
+            CHECK_FALSE(obj.has_group("Phys_Floors"));
+            CHECK_FALSE(check_overlap(obj));
+        }
+    }
+    CHECK(saw_hidden_helix);
+    CHECK(view_count >= 2);
+
+    auto doc = btk::core::JsonDoc::parse_file(tmp.path / "out/scene_checks.json");
+    auto audit = btk::extract::inspect_surfaces(world, yyjson_obj_get(doc.root(), "surface_checks"));
+    INFO(audit.to_json());
+    REQUIRE(audit.status == "passed");
+    CHECK(audit.layered_objects == 1);
+    CHECK(audit.triangles_matched > 100);
+    CHECK(audit.findings.empty());
+
+    // 3. Incremental rebuild reuses Helix and all Helix_View* meshes
+    auto res2 = btk::route::build_route_file(tmp.path / "scene.json", tmp.path / "out", opts);
+    CHECK(res2.reused_meshes == static_cast<std::size_t>(view_count) + 1);
 }
