@@ -40,7 +40,7 @@ struct MachineSensor {
     bool player() const { return body.empty(); }
 };
 struct Machine {
-    std::string id;
+    std::string id, unlock;
     Vec3d origin;
     double yaw;
     std::vector<RigidPart> bodies;

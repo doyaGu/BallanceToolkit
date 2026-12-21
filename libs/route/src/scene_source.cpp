@@ -3,6 +3,7 @@
 #include "scene_rooms.hpp"
 #include "btk/core/bridge.hpp"
 #include "btk/core/machine.hpp"
+#include "btk/core/puzzle.hpp"
 #include "scene_graphs.hpp"
 #include "scene_evidence.hpp"
 #include "scene_transaction.hpp"
@@ -189,7 +190,7 @@ BuildRouteResult build_scene(yyjson_val* source, const fs::path& file_path, std:
     const auto root = opts.scene_asset_root.value_or(file_path.parent_path());
     SceneEvidence evidence(file_path, digest);
     RoomParts rooms;
-    if (yyjson_obj_get(source, "rooms") || yyjson_obj_get(source, "machines")) {
+    if (yyjson_obj_get(source, "rooms") || yyjson_obj_get(source, "machines") || yyjson_obj_get(source, "puzzles")) {
         rooms = expand_rooms(source);
         source = rooms.expanded.root();
     }
@@ -303,7 +304,8 @@ BuildRouteResult build_scene(yyjson_val* source, const fs::path& file_path, std:
         }
         auto programs = yyjson_obj_get(source, "room_programs");
         auto machines = yyjson_obj_get(source, "machines");
-        if (programs || yyjson_arr_size(machines)) {
+        auto puzzles = yyjson_obj_get(source, "puzzles");
+        if (programs || yyjson_arr_size(machines) || yyjson_arr_size(puzzles)) {
             core::JsonMutDoc native;
             auto data = yyjson_mut_obj(native.get());
             yyjson_mut_doc_set_root(native.get(), data);
@@ -316,8 +318,24 @@ BuildRouteResult build_scene(yyjson_val* source, const fs::path& file_path, std:
                 targets.insert({p.deck, p.gate, p.weight});
                 yyjson_mut_arr_append(scripts, yyjson_val_mut_copy(native.get(), entry));
             }
+            std::set<std::string> locks, sensors;
+            yyjson_arr_foreach(puzzles, i, n, entry) {
+                auto p = core::Puzzle::parse(entry);
+                if (!script_names.insert(p.id).second) throw std::invalid_argument("duplicate program " + p.id);
+                if (!p.analyze().valid()) throw std::invalid_argument("unsafe puzzle " + p.id + ", run check puzzle");
+                locks.insert(p.id);
+                for (const auto& pad : p.pads)
+                    if (!pad.sensor.player()) sensors.insert(pad.sensor.body);
+                auto item = yyjson_val_mut_copy(native.get(), entry);
+                if (!yyjson_obj_get(entry, "kind")) yyjson_mut_obj_add_str(native.get(), item, "kind", "puzzle");
+                yyjson_mut_arr_append(scripts, item);
+            }
             yyjson_arr_foreach(machines, i, n, entry) {
                 auto m = core::Machine::parse(entry);
+                if (!m.unlock.empty() && !locks.contains(m.unlock))
+                    throw std::invalid_argument("unknown puzzle " + m.unlock);
+                for (const auto& body : m.bodies)
+                    if (!body.fixed) sensors.erase(body.name);
                 if (!script_names.insert(m.id).second) throw std::invalid_argument("duplicate program " + m.id);
                 for (const auto& body : m.bodies)
                     if (!targets.insert(body.name).second)
@@ -326,6 +344,7 @@ BuildRouteResult build_scene(yyjson_val* source, const fs::path& file_path, std:
                 if (!yyjson_obj_get(entry, "kind")) yyjson_mut_obj_add_str(native.get(), item, "kind", "machine");
                 yyjson_mut_arr_append(scripts, item);
             }
+            if (!sensors.empty()) throw std::invalid_argument("expected dynamic puzzle body " + *sensors.begin());
             core::write_text_atomic(stage / "scripts.json", native.dump(YYJSON_WRITE_PRETTY));
             if (yyjson_arr_size(yyjson_obj_get(source, "graphs"))) {
                 result.warnings.push_back("Handwritten graph effects are not simulated; see scene_checks.json extension_effects");

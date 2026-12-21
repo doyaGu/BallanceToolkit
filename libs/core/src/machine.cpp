@@ -63,7 +63,7 @@ const RigidPart& Machine::part(const std::string& name) const {
 }
 
 Machine Machine::parse(V spec) {
-    fields(spec, {"kind", "id", "at", "yaw", "bodies", "joints", "springs", "drives", "trigger", "reset"});
+    fields(spec, {"kind", "id", "at", "yaw", "bodies", "joints", "springs", "drives", "trigger", "reset", "unlock"});
     check(word(spec, "kind", "machine") == "machine", "invalid kind");
     Machine m;
     m.id = word(spec, "id");
@@ -209,6 +209,10 @@ Machine Machine::parse(V spec) {
         if (m.trigger && m.trigger->body == m.reset->body)
             check(v_dist(m.trigger->at, m.reset->at) > m.trigger->radius + m.reset->radius,
                   "overlapping trigger and reset regions");
+    }
+    if (yyjson_obj_get(spec, "unlock")) {
+        m.unlock = word(spec, "unlock");
+        check(!m.drives.empty() && !m.trigger && !m.reset, "puzzle drive requires exclusive control");
     }
     return m;
 }

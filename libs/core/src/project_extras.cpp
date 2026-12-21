@@ -1,6 +1,7 @@
 #include "btk/core/embedded_assets.hpp"
 #include "btk/core/bridge.hpp"
 #include "btk/core/machine.hpp"
+#include "btk/core/puzzle.hpp"
 #include "btk/core/json_util.hpp"
 #include "btk/core/nmo.hpp"
 #include "btk/core/project.hpp"
@@ -643,7 +644,7 @@ void attach_scripts_file(
     if (!rules_text) throw std::runtime_error("Embedded specs/script_rules.json unavailable");
     auto rules_doc = JsonDoc::parse(*rules_text);
 
-    std::set<std::string> seen_script_names;
+    std::set<std::string> seen_script_names, puzzles, required_puzzles;
     std::set<std::string> mesh_targets;
     {
         std::size_t si = 0, sm = 0;
@@ -656,7 +657,11 @@ void attach_scripts_file(
             }
             const std::string kind(json_str(entry, "kind").value_or(""));
             if (kind == "machine") {
-                for (auto& part : Machine::parse(entry).bodies) mesh_targets.insert(part.name);
+                auto machine = Machine::parse(entry);
+                if (!machine.unlock.empty()) required_puzzles.insert(machine.unlock);
+                for (auto& part : machine.bodies) mesh_targets.insert(part.name);
+            } else if (kind == "puzzle") {
+                puzzles.insert(sname);
             } else if (kind == "borrow_bridge") {
                 auto p = BridgeProgram::parse(entry);
                 mesh_targets.insert({p.deck,p.gate,p.weight});
@@ -675,6 +680,8 @@ void attach_scripts_file(
         }
     }
 
+    for (const auto& id : required_puzzles)
+        if (!puzzles.contains(id)) throw std::invalid_argument("unknown puzzle " + id);
     const std::string dispatcher(json_str(scripts_root, "dispatcher_name").value_or("Script_Dispatcher"));
     const auto step0 = stage_dir / "scripts_step0.nmo";
     const auto step1 = stage_dir / "scripts_step1.nmo";
@@ -880,6 +887,67 @@ void attach_scripts_file(
     const std::string g_identity = lookup_bb_guid(rules_doc.root(), "Identity");
     const std::string g_proximity = lookup_bb_guid(rules_doc.root(), "Proximity");
 
+    struct Probe {
+        HandleRef entry;
+        std::vector<HandleRef> hit, miss;
+    };
+    auto sense_pad = [&](const HandleRef& graph, const MachineSensor& s, bool clear) -> Probe {
+        auto object = [&](const std::string& name) {
+            return "object:" + std::to_string(resolve_script_target(by_name, name, "sensor"));
+        };
+        auto sense = add_node(graph, g_proximity, "Sense " + s.name,
+                              {{"Object B", object(s.name)},
+                               {"Distance", format_num_clean(s.radius)},
+                               {"Barycenter", "FALSE"}});
+        HandleRef entry{sense, "input:In", 0}, player;
+        if (s.player()) {
+            int read = add_node(graph, g_get_cell, "Current player for " + s.name,
+                                {{"Row Index", "0"}, {"Column Index", "1"}});
+            player = {read, "output_param:Cell Value", 0};
+            auto type = yyjson_mut_obj(pdoc.get());
+            yyjson_mut_obj_add_str(pdoc.get(), type, "op", "set_parameter_type");
+            add_ref_fields(pdoc.get(), type, "parameter", player);
+            yyjson_mut_obj_add_strcpy(pdoc.get(), type, "type_guid", t_entity.c_str());
+            push_op(type);
+            wire(by_name_op(graph, "CurrentLevel", t_array), {read, "target", 0});
+            wire(player, {sense, "input_param:Object A", 0});
+            link(graph, {read, "output:Found", 0}, entry);
+            entry = {read, "input:In", 0};
+            link(graph, {read, "output:Not Found", 0}, entry, 1);
+        } else {
+            set_val({sense, "input_param:Object A", 0}, object(s.body));
+        }
+        std::vector<HandleRef> hit{{sense, "output:In Range", 0}, {sense, "output:Enter Range", 0}};
+        std::vector<HandleRef> miss{{sense, "output:Out Range", 0}, {sense, "output:Exit Range", 0}};
+        if (clear) hit.swap(miss);
+        if (!clear && !s.balls.empty()) {
+            auto name =
+                add_op(graph, lookup_op_guid(rules_doc.root(), "Get Name"), t_string, "Active ball", player);
+            auto pending = hit;
+            hit.clear();
+            for (auto& ball : s.balls) {
+                auto test = add_op(graph, op_equal, t_bool, "Is " + ball, name,
+                                   add_local(graph, t_string, "Allowed ball", "Ball_" + ball));
+                int pass = add_node(graph, g_bin_switch, "Allow " + ball);
+                wire(test, {pass, "input_param:Condition", 0});
+                for (auto& p : pending) link(graph, p, {pass, "input:In", 0});
+                hit.push_back({pass, "output:True", 0});
+                pending = {{pass, "output:False", 0}};
+            }
+            miss.push_back(pending.front());
+        }
+
+        return {entry, hit, miss};
+    };
+    auto notify = [&](const HandleRef& graph, const std::string& event) {
+        auto dest = "object:" + std::to_string(dispatcher_id);
+        int send = add_node(graph, g_send_msg, event, {{"Dest", dest}});
+        set_val({send, "target", 0}, dest);
+        set_val({send, "input_param:Message", 0}, event, true);
+
+        return send;
+    };
+
     std::size_t ei = 0, em = 0;
     yyjson_val* spec = nullptr;
     yyjson_arr_foreach(entries, ei, em, spec) {
@@ -887,6 +955,46 @@ void attach_scripts_file(
         const std::string kind(json_str(spec, "kind").value_or(""));
         const std::string sname = default_script_name(spec);
 
+        if (kind == "puzzle") {
+            auto p = Puzzle::parse(spec);
+            if (!p.analyze().valid()) throw std::invalid_argument("unsafe puzzle " + p.id);
+            auto graph = add_graph(dispatcher_id, p.id);
+            set_script_activity(graph);
+            auto start = add_io(graph, "input", "Start", true);
+            int ready = add_node(graph, g_wait_msg, "Arm " + p.id);
+            set_val({ready, "input_param:Message", 0}, "Counter active", true);
+            wire(by_name_op(graph, "All_Gameplay", t_beobj), {ready, "target", 0});
+            link(graph, start, {ready, "input:In", 0});
+            // Exactly one active scan chain. A hit commits a transition, then waits for
+            // physical release before another input can be accepted, even on self-loops.
+            std::map<std::string, HandleRef> first;
+            std::vector<std::pair<HandleRef, std::string>> pending{{{ready, "output:Out", 0}, "start"}};
+            int solved = notify(graph, p.id + ".solved");
+            for (const auto& [state, row] : p.states) {
+                std::vector<HandleRef> misses;
+                for (const auto& t : row) {
+                    const auto& s = p.pads[t.pad].sensor;
+                    auto probe = sense_pad(graph, s, false);
+                    first.try_emplace(state, probe.entry);
+                    for (auto& pin : misses) link(graph, pin, probe.entry);
+                    misses = std::move(probe.miss);
+                    int press = notify(graph, p.event(state, t));
+                    for (auto& pin : probe.hit) link(graph, pin, {press, "input:In", 0});
+                    HandleRef next{press, "output:Out", 0};
+                    if (t.to == "solved") {
+                        link(graph, next, {solved, "input:In", 0});
+                    } else {
+                        auto release = sense_pad(graph, s, true);
+                        link(graph, next, release.entry, 1);
+                        for (auto& pin : release.miss) link(graph, pin, release.entry, 1);
+                        for (auto& pin : release.hit) pending.emplace_back(pin, t.to);
+                    }
+                }
+                for (auto& pin : misses) link(graph, pin, first.at(state), 1);
+            }
+            for (auto& [pin, state] : pending) link(graph, pin, first.at(state), 1);
+            continue;
+        }
         if (kind == "machine") {
             const auto machine = Machine::parse(spec);
             auto graph = add_graph(dispatcher_id, machine.id);
@@ -977,54 +1085,11 @@ void attach_scripts_file(
             HandleRef arm;
             auto sensor = [&](const MachineSensor& s, HandleRef source, const std::string& event,
                               bool clear = false) {
-                auto sense = add_node(graph, g_proximity, "Sense " + s.name,
-                                      {{"Object B", object(s.name)},
-                                       {"Distance", format_num_clean(s.radius)},
-                                       {"Barycenter", "FALSE"}});
-                HandleRef entry{sense, "input:In", 0}, player;
-                if (s.player()) {
-                    int read = add_node(graph, g_get_cell, "Current player for " + s.name,
-                                        {{"Row Index", "0"}, {"Column Index", "1"}});
-                    player = {read, "output_param:Cell Value", 0};
-                    auto type = yyjson_mut_obj(pdoc.get());
-                    yyjson_mut_obj_add_str(pdoc.get(), type, "op", "set_parameter_type");
-                    add_ref_fields(pdoc.get(), type, "parameter", player);
-                    yyjson_mut_obj_add_strcpy(pdoc.get(), type, "type_guid", t_entity.c_str());
-                    push_op(type);
-                    wire(by_name_op(graph, "CurrentLevel", t_array), {read, "target", 0});
-                    wire(player, {sense, "input_param:Object A", 0});
-                    link(graph, {read, "output:Found", 0}, entry);
-                    entry = {read, "input:In", 0};
-                    link(graph, {read, "output:Not Found", 0}, entry, 1);
-                } else {
-                    set_val({sense, "input_param:Object A", 0}, object(s.body));
-                }
+                auto [entry, hit, miss] = sense_pad(graph, s, clear);
                 link(graph, source, entry, 1);
-                std::vector<HandleRef> hit{{sense, "output:In Range", 0}, {sense, "output:Enter Range", 0}};
                 if (arm.op_idx < 0) arm = entry;
-                std::vector<HandleRef> miss{{sense, "output:Out Range", 0}, {sense, "output:Exit Range", 0}};
-                if (clear) hit.swap(miss);
                 for (auto& pin : miss) link(graph, pin, entry, 1);
-                if (!clear && !s.balls.empty()) {
-                    auto name = add_op(graph, lookup_op_guid(rules_doc.root(), "Get Name"), t_string,
-                                       "Active ball", player);
-                    auto pending = hit;
-                    hit.clear();
-                    for (auto& ball : s.balls) {
-                        auto test = add_op(graph, op_equal, t_bool, "Is " + ball, name,
-                                           add_local(graph, t_string, "Allowed ball", "Ball_" + ball));
-                        int pass = add_node(graph, g_bin_switch, "Allow " + ball);
-                        wire(test, {pass, "input_param:Condition", 0});
-                        for (auto& p : pending) link(graph, p, {pass, "input:In", 0});
-                        hit.push_back({pass, "output:True", 0});
-                        pending = {{pass, "output:False", 0}};
-                    }
-                    link(graph, pending.front(), entry, 1);
-                }
-                auto dest = "object:" + std::to_string(dispatcher_id);
-                int send = add_node(graph, g_send_msg, event, {{"Dest", dest}});
-                set_val({send, "target", 0}, dest);
-                set_val({send, "input_param:Message", 0}, event, true);
+                int send = notify(graph, event);
                 for (auto& pin : hit) link(graph, pin, {send, "input:In", 0});
                 return HandleRef{send, "output:Out", 0};
             };
@@ -1036,6 +1101,16 @@ void attach_scripts_file(
                 wire(by_name_op(graph, "All_Gameplay", t_beobj), {ready, "target", 0});
                 link(graph, start, {ready, "input:In", 0});
                 armed = {ready, "output:Out", 0};
+            }
+            if (!machine.unlock.empty()) {
+                auto event = machine.unlock + ".solved";
+                int wait = add_node(graph, g_wait_msg, "Wait " + event);
+                set_val({wait, "input_param:Message", 0}, event, true);
+                set_val({wait, "target", 0}, "object:" + std::to_string(dispatcher_id));
+                link(graph, cursor, {wait, "input:In", 0});
+                int fired = notify(graph, machine.id + "_Fired");
+                link(graph, {wait, "output:Out", 0}, {fired, "input:In", 0});
+                cursor = {fired, "output:Out", 0};
             }
             if (machine.trigger) cursor = sensor(*machine.trigger, armed, machine.id + "_Fired");
             for (const auto& drive : machine.drives) {

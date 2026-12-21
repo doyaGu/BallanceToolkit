@@ -1,6 +1,7 @@
 #include "scene_rooms.hpp"
 #include "btk/core/bridge.hpp"
 #include "btk/core/machine.hpp"
+#include "btk/core/puzzle.hpp"
 #include "btk/core/embedded_assets.hpp"
 #include "btk/core/shadow.hpp"
 #include "btk/game/catalog.hpp"
@@ -622,7 +623,17 @@ struct Builder : Writer {
             require(yyjson_is_obj(base), "unknown machine template " + name);
             merge(instance, base, false);
         }
+        if (yyjson_obj_get(spec, "unlock") && builtin) {
+            yyjson_mut_obj_remove_key(instance, "trigger");
+            yyjson_mut_obj_remove_key(instance, "reset");
+        }
         merge(instance, spec, true);
+        if (auto unlock = yyjson_mut_obj_get(instance, "unlock")) {
+            require(yyjson_mut_is_str(unlock), "unlock requires a puzzle id");
+            auto key = scope + identifier(std::string(yyjson_mut_get_str(unlock), yyjson_mut_get_len(unlock)));
+            yyjson_mut_obj_remove_key(instance, "unlock");
+            yyjson_mut_obj_add_strcpy(doc, instance, "unlock", key.c_str());
+        }
         yyjson_mut_obj_add_strcpy(doc, instance, "id", id.c_str());
         auto position = yyjson_mut_obj_add_arr(doc, instance, "at");
         for (double x : {at.x, at.y, at.z}) yyjson_mut_arr_add_real(doc, position, x);
@@ -653,7 +664,50 @@ struct Builder : Writer {
         assembly(core::Machine::parse(expanded.root()));
         yyjson_mut_arr_append(ensure(root, "machines", true), yyjson_val_mut_copy(d, expanded.root()));
     }
+    void puzzles(V def, const Frame& basis) {
+        auto specs = yyjson_obj_get(def, "puzzles");
+        if (!specs) return;
+        auto path = field;
+        each(specs, [&](V spec, size_t index) {
+            field = path + "/puzzles/" + std::to_string(index);
+            auto p = core::Puzzle::parse(spec);
+            p.id = scope + p.id;
+            auto item = yyjson_val_mut_copy(d, spec);
+            yyjson_mut_obj_remove_key(item, "id");
+            str(item, "id", p.id);
+            auto pads = yyjson_mut_obj_get(item, "pads");
+            for (size_t i = 0; i < p.pads.size(); ++i) {
+                auto& pad = p.pads[i];
+                auto v = yyjson_mut_arr_get(pads, i);
+                auto at = basis.world(pad.sensor.at);
+                yyjson_mut_obj_remove_key(v, "at");
+                vec(v, "at", at);
+                auto qualify = [&](const char* key, const std::string& name) {
+                    if (name.empty()) return;
+                    yyjson_mut_obj_remove_key(v, key);
+                    str(v, key, scope + name);
+                };
+                qualify("body", pad.sensor.body);
+                qualify("port", pad.port);
+                auto name = scope + pad.sensor.name;
+                reference(name, at);
+                if (pad.marker_offset) {
+                    kit::SculptMesh marker;
+                    auto material = pad.sensor.balls.size() == 1 ? "Floor_Trafo_" + pad.sensor.balls[0]
+                                                                  : "Floor_Top_Checkpoint";
+                    auto radius = pad.sensor.radius * .8;
+                    marker.add_ring_prism(material, .015, .048, radius * .65, radius, 32);
+                    at.y += *pad.marker_offset;
+                    shape(name + "_Ring", at, std::move(marker.mesh()), "decoration");
+                }
+            }
+            yyjson_mut_arr_append(ensure(root, "puzzles", true), item);
+        });
+        field = path;
+    }
     void expand(V src) {
+        yyjson_mut_obj_remove_key(root, "puzzles");
+        puzzles(src, frame({}, {1, 0, 0}, {0, 1, 0}));
         yyjson_mut_obj_remove_key(root, "machines");
         if (auto specs = yyjson_obj_get(src, "machines"))
             each(specs, [&](V entry, size_t index) {
@@ -696,6 +750,7 @@ struct Builder : Writer {
                         run(spec);
                     });
                     field = "/rooms/" + std::to_string(index) + " -> /room_types/" + type;
+                    puzzles(def, basis);
                     machine(def, instance, basis, yaw * 180 / std::numbers::pi);
                     if (auto rigs=yyjson_obj_get(def,"machines")) {
                         auto parent=field;
