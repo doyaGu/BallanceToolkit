@@ -800,6 +800,24 @@ SceneTracks build_scene_tracks(yyjson_val* meshes, yyjson_val* scenes, const std
             throw std::invalid_argument("meshes." + name + ": " + e.what());
         }
     }
+    for (const auto& [name, track] : tracks) {
+        if (track.kind != "floor") continue;
+        std::size_t gap_idx = 0;
+        for (std::size_t k = 1; k < track.cuts.size(); ++k) {
+            if (!track.cuts[k].gap_before) continue;
+            const auto src = placement(scenes, name);
+            auto world = [&](Vec3d p) { return core::transform_point_vt(p, 1, src.yaw, src.position); };
+            const auto& a = track.cuts[k - 1];
+            const auto& b = track.cuts[k];
+            result.gaps.push_back({
+                src.name + "/gap_" + std::to_string(gap_idx++),
+                src.name,
+                world(centre(a.ring)),
+                world(centre(b.ring)),
+                0.5 * (a.width + b.width),
+            });
+        }
+    }
     phase_tracks(tracks, next);
     // Caps, connector frames and paving phase depend on the entire connected run.
     std::map<std::string, std::set<std::string>> adjacent;

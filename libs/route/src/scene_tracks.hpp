@@ -16,8 +16,15 @@ struct AttachmentEdge {
     core::Vec3d start, end;
 };
 
+struct DeclaredGap {
+    std::string id, object;
+    core::Vec3d start, end;
+    double width = 5.0;
+};
+
 struct SceneTracks {
     std::vector<AttachmentEdge> joints;
+    std::vector<DeclaredGap> gaps;
     std::set<std::string> materials;
     std::map<std::string, std::string> group_presets;
 };

@@ -49,7 +49,8 @@ Support support_at(const core::UpwardTriIndex& index, core::Vec3d p) {
 } // namespace
 
 GapReport inspect_floor_gaps(const std::vector<extract::SceneObject>& scene,
-                             const std::vector<TraceRow>& rows, int minimum) {
+                             const std::vector<TraceRow>& rows, int minimum,
+                             const std::vector<DeclaredGap>& declared) {
     if (minimum < 0 || rows.empty())
         throw std::invalid_argument("expected ball samples and a nonnegative crossing count");
     std::vector<core::ShadowTri3> triangles;
@@ -71,6 +72,39 @@ GapReport inspect_floor_gaps(const std::vector<extract::SceneObject>& scene,
         samples.push_back(support_at(index, p));
     }
     GapReport report;
+    report.declared_gaps.reserve(declared.size());
+    for (const auto& g : declared) {
+        report.declared_gaps.push_back({g.id, "unchecked", 0});
+    }
+    auto match_gap = [&](core::Vec3d void_mid) -> std::optional<size_t> {
+        if (declared.empty()) return std::nullopt;
+        std::optional<size_t> best;
+        double best_dist = 1e30;
+        for (size_t gi = 0; gi < declared.size(); ++gi) {
+            const auto& g = declared[gi];
+            const double dx = g.end.x - g.start.x;
+            const double dz = g.end.z - g.start.z;
+            const double len2 = dx * dx + dz * dz;
+            const double t = len2 > 1e-12
+                ? std::clamp(((void_mid.x - g.start.x) * dx + (void_mid.z - g.start.z) * dz) / len2, 0.0, 1.0)
+                : 0.0;
+            const double cx = g.start.x + dx * t;
+            const double cy = g.start.y + (g.end.y - g.start.y) * t;
+            const double cz = g.start.z + dz * t;
+            const double horiz = std::hypot(void_mid.x - cx, void_mid.z - cz);
+            const double vert = std::abs(void_mid.y - cy);
+            const double horiz_limit = std::max(g.width * 0.5 + 2.5, 4.0);
+            const double vert_limit = std::max(4.0, std::abs(g.end.y - g.start.y) + 4.0);
+            if (horiz <= horiz_limit && vert <= vert_limit) {
+                const double dist = std::hypot(horiz, vert);
+                if (dist < best_dist) {
+                    best_dist = dist;
+                    best = gi;
+                }
+            }
+        }
+        return best;
+    };
     for (size_t i = 0; i < rows.size();) {
         if (samples[i].below || samples[i].near) {
             ++i;
@@ -90,11 +124,27 @@ GapReport inspect_floor_gaps(const std::vector<extract::SceneObject>& scene,
         bool continuous = true;
         for (size_t k = a + 1; k <= b; ++k)
             if (v_dist(rows[k - 1].pos, rows[k].pos) > 2.) continuous = false;
-        if (continuous)
+        if (continuous) {
+            const auto void_mid = v_scale(v_add(rows[start].pos, rows[i - 1].pos), 0.5);
+            std::string matched_id;
+            if (!declared.empty()) {
+                if (auto gi = match_gap(void_mid)) {
+                    matched_id = declared[*gi].id;
+                    ++report.declared_gaps[*gi].crossings;
+                    report.declared_gaps[*gi].status = "checked";
+                } else {
+                    ++report.undeclared_crossings;
+                }
+            }
             report.crossings.push_back({rows[a].frame, rows[start].frame, rows[i - 1].frame, rows[b].frame,
-                                        span, rows[a].pos.y - rows[b].pos.y});
+                                        span, rows[a].pos.y - rows[b].pos.y, std::move(matched_id)});
+        }
     }
-    report.status = report.crossings.size() >= static_cast<size_t>(minimum) ? "passed" : "failed";
+    for (const auto& g : report.declared_gaps) {
+        if (g.crossings == 0) report.missed_gaps.push_back(g.id);
+    }
+    const bool count_ok = report.crossings.size() >= static_cast<size_t>(minimum);
+    report.status = (count_ok && report.missed_gaps.empty()) ? "passed" : "failed";
     return report;
 }
 std::string GapReport::to_json() const {
@@ -106,6 +156,28 @@ std::string GapReport::to_json() const {
     yyjson_mut_obj_add_str(d, root, "scope",
                            "static Phys_Floors, empty vertical projection and separated from rims");
     yyjson_mut_obj_add_uint(d, root, "count", crossings.size());
+    auto cov = yyjson_mut_obj_add_obj(d, root, "coverage");
+    const size_t total = declared_gaps.size();
+    const size_t checked = total - missed_gaps.size();
+    yyjson_mut_obj_add_uint(d, cov, "declared", total);
+    yyjson_mut_obj_add_uint(d, cov, "checked", checked);
+    yyjson_mut_obj_add_int(d, cov, "undeclared_crossings", undeclared_crossings);
+    yyjson_mut_obj_add_str(d, cov, "status",
+                           total == 0 ? "not_applicable"
+                           : checked == 0 ? "unchecked"
+                           : checked < total ? "incomplete"
+                                             : "checked");
+    if (!declared_gaps.empty()) {
+        auto decl = yyjson_mut_obj_add_arr(d, root, "declared_gaps");
+        for (const auto& g : declared_gaps) {
+            auto item = yyjson_mut_arr_add_obj(d, decl);
+            yyjson_mut_obj_add_strcpy(d, item, "id", g.id.c_str());
+            yyjson_mut_obj_add_strcpy(d, item, "status", g.status.c_str());
+            yyjson_mut_obj_add_int(d, item, "crossings", g.crossings);
+        }
+        auto missed = yyjson_mut_obj_add_arr(d, root, "missed_gaps");
+        for (const auto& id : missed_gaps) yyjson_mut_arr_add_strcpy(d, missed, id.c_str());
+    }
     auto events = yyjson_mut_obj_add_arr(d, root, "crossings");
     for (auto& c : crossings) {
         auto event = yyjson_mut_arr_add_obj(d, events);
@@ -115,6 +187,7 @@ std::string GapReport::to_json() const {
         yyjson_mut_obj_add_int(d, event, "next_near_floor", c.landing);
         yyjson_mut_obj_add_real(d, event, "sampled_span", c.span);
         yyjson_mut_obj_add_real(d, event, "drop", c.drop);
+        if (!c.gap_id.empty()) yyjson_mut_obj_add_strcpy(d, event, "gap_id", c.gap_id.c_str());
     }
     return doc.dump(true);
 }

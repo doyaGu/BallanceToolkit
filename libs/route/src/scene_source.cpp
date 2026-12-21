@@ -404,6 +404,23 @@ BuildRouteResult build_scene(yyjson_val* source, const fs::path& file_path, std:
                 point("end", edge.end);
             }
         }
+        if (!tracks.gaps.empty()) {
+            auto* gaps = yyjson_mut_obj_get(sc, "gaps");
+            if (!gaps) gaps = yyjson_mut_obj_add_arr(doc.get(), sc, "gaps");
+            if (!yyjson_mut_is_arr(gaps)) throw std::invalid_argument("expected surface_checks.gaps array");
+            for (const auto& gap : tracks.gaps) {
+                auto* item = yyjson_mut_arr_add_obj(doc.get(), gaps);
+                yyjson_mut_obj_add_strcpy(doc.get(), item, "id", gap.id.c_str());
+                yyjson_mut_obj_add_strcpy(doc.get(), item, "object", gap.object.c_str());
+                yyjson_mut_obj_add_real(doc.get(), item, "width", gap.width);
+                auto point = [&](const char* key, core::Vec3d p) {
+                    auto* arr = yyjson_mut_obj_add_arr(doc.get(), item, key);
+                    for (auto x : {p.x, p.y, p.z}) yyjson_mut_arr_add_real(doc.get(), arr, x);
+                };
+                point("start", gap.start);
+                point("end", gap.end);
+            }
+        }
         btk::core::write_text_atomic(stage / "scene_checks.json", doc.dump(true));
     }
     btk::core::JsonMutDoc doc;

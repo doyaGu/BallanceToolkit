@@ -143,6 +143,65 @@ std::array<int64_t, 3> quant_pt(Vec3d p) {
     };
 }
 
+double dist_seg_seg_3d(Vec3d p1, Vec3d q1, Vec3d p2, Vec3d q2) {
+    const Vec3d d1 = btk::core::v_sub(q1, p1);
+    const Vec3d d2 = btk::core::v_sub(q2, p2);
+    const Vec3d r = btk::core::v_sub(p1, p2);
+    const double a = btk::core::v_dot(d1, d1);
+    const double e = btk::core::v_dot(d2, d2);
+    const double f = btk::core::v_dot(d2, r);
+    double s = 0.0, t = 0.0;
+    if (a <= 1e-12 && e <= 1e-12) return btk::core::v_dist(p1, p2);
+    if (a <= 1e-12) {
+        t = std::clamp(f / e, 0.0, 1.0);
+    } else {
+        const double c = btk::core::v_dot(d1, r);
+        if (e <= 1e-12) {
+            s = std::clamp(-c / a, 0.0, 1.0);
+        } else {
+            const double b = btk::core::v_dot(d1, d2);
+            const double denom = a * e - b * b;
+            s = denom > 1e-12 ? std::clamp((b * f - c * e) / denom, 0.0, 1.0) : 0.0;
+            t = (b * s + f) / e;
+            if (t < 0.0) {
+                t = 0.0;
+                s = std::clamp(-c / a, 0.0, 1.0);
+            } else if (t > 1.0) {
+                t = 1.0;
+                s = std::clamp((b - c) / a, 0.0, 1.0);
+            }
+        }
+    }
+    const Vec3d c1 = btk::core::v_add(p1, btk::core::v_scale(d1, s));
+    const Vec3d c2 = btk::core::v_add(p2, btk::core::v_scale(d2, t));
+    return btk::core::v_dist(c1, c2);
+}
+
+bool edge_on_segment(Vec3d a, Vec3d b, Vec3d st, Vec3d en, double eps) {
+    const double len = btk::core::v_dist(st, en);
+    if (len <= eps) return false;
+    const Vec3d unit = btk::core::v_scale(btk::core::v_sub(en, st), 1.0 / len);
+    const Vec3d va = btk::core::v_sub(a, st);
+    const Vec3d vb = btk::core::v_sub(b, st);
+    const double ta = btk::core::v_dot(va, unit);
+    const double tb = btk::core::v_dot(vb, unit);
+    if (std::min(ta, tb) < -eps || std::max(ta, tb) > len + eps) return false;
+    const double da = btk::core::v_len(btk::core::v_cross(va, unit));
+    const double db = btk::core::v_len(btk::core::v_cross(vb, unit));
+    return std::max(da, db) <= eps;
+}
+
+bool point_in_tri_xz(double x, double z, Vec3d a, Vec3d b, Vec3d c, double& y_out) {
+    const double det = (b.z - c.z) * (a.x - c.x) + (c.x - b.x) * (a.z - c.z);
+    if (std::abs(det) <= 1e-10) return false;
+    const double l1 = ((b.z - c.z) * (x - c.x) + (c.x - b.x) * (z - c.z)) / det;
+    const double l2 = ((c.z - a.z) * (x - c.x) + (a.x - c.x) * (z - c.z)) / det;
+    const double l3 = 1.0 - l1 - l2;
+    if (l1 < -1e-6 || l2 < -1e-6 || l3 < -1e-6) return false;
+    y_out = l1 * a.y + l2 * b.y + l3 * c.y;
+    return true;
+}
+
 struct FaceKey {
     std::string material;
     std::array<float, 9> points{};
@@ -228,7 +287,7 @@ SurfaceReport inspect_surfaces(
         throw std::invalid_argument("Joint tolerance must be positive and <= 0.1");
     }
 
-    for (auto key : {"joints", "sweeps"}) {
+    for (auto key : {"joints", "sweeps", "gaps"}) {
         if (auto* list = yyjson_obj_get(spec_obj, key); list && !yyjson_is_arr(list))
             throw std::invalid_argument(std::string("surface_checks.") + key + " must be an array");
     }
@@ -318,6 +377,9 @@ SurfaceReport inspect_surfaces(
     }
 
     // 2. Joints
+    std::set<std::pair<std::string, std::string>> joint_pairs;
+    std::set<std::pair<std::string, std::string>> failed_joint_pairs;
+    std::map<std::string, std::vector<std::pair<Vec3d, Vec3d>>> perimeter_joints_by_obj;
     if (spec_obj && yyjson_is_obj(spec_obj)) {
         if (yyjson_val* joints = yyjson_obj_get(spec_obj, "joints"); joints && yyjson_is_arr(joints)) {
             rep.declared_joints = yyjson_arr_size(joints);
@@ -355,6 +417,11 @@ SurfaceReport inspect_surfaces(
                     continue;
                 }
                 ++rep.joints;
+                for (const auto& l : sides[0]) {
+                    for (const auto& r : sides[1]) {
+                        if (l != r) joint_pairs.insert(l < r ? std::make_pair(l, r) : std::make_pair(r, l));
+                    }
+                }
                 const double len = btk::core::v_dist(*st, *en);
                 const Vec3d unit = btk::core::v_scale(btk::core::v_sub(*en, *st), 1.0 / len);
                 for (int sidx = 0; sidx < 2; ++sidx) {
@@ -368,6 +435,9 @@ SurfaceReport inspect_surfaces(
                         }
                         const Vec3d offset = btk::core::v_sub(dock, obj->at);
                         const Vec3d origin = btk::core::v_sub(*st, offset);
+                        if (scope == "perimeter") {
+                            perimeter_joints_by_obj[name].emplace_back(origin, btk::core::v_sub(*en, offset));
+                        }
                         const auto& pos = obj->packed.positions;
                         const std::size_t nt = pos.size() / 9;
                         for (std::size_t t = 0; t < nt; ++t) {
@@ -417,6 +487,11 @@ SurfaceReport inspect_surfaces(
                 };
                 const double best_gap = std::min(gap_sum(1), gap_sum(-1));
                 if (best_gap > eps) {
+                    for (const auto& l : sides[0]) {
+                        for (const auto& r : sides[1]) {
+                            if (l != r) failed_joint_pairs.insert(l < r ? std::make_pair(l, r) : std::make_pair(r, l));
+                        }
+                    }
                     const std::string jid = std::string(
                         btk::core::json_str(jv, "id").value_or(std::to_string(ji)));
                     rep.findings.push_back(SurfaceFinding{
@@ -463,6 +538,9 @@ SurfaceReport inspect_surfaces(
         }
     }
     rep.roles = roles.size();
+    for (const auto& [_, role] : roles) {
+        if (role == "moving_deck" || role == "rolling_weight") rep.has_dynamic_roles = true;
+    }
     std::map<std::string, std::string> reasons;
     for (const auto& name : previous)
         if (!objects.contains(name))
@@ -635,10 +713,12 @@ SurfaceReport inspect_surfaces(
     }
 
     // 5. Solids manifold check
+    std::set<std::string> declared_solid_names;
     if (spec_obj && yyjson_is_obj(spec_obj)) {
         auto solids = parse_names(yyjson_obj_get(spec_obj, "solids"));
         rep.solids = solids.size();
         for (const auto& name : solids) {
+            declared_solid_names.insert(name);
             auto oit = objects.find(name);
             if (oit == objects.end()) {
                 throw std::invalid_argument("Unknown or ambiguous solid '" + name + "'");
@@ -677,6 +757,200 @@ SurfaceReport inspect_surfaces(
         }
     }
 
+    // 6. Intentional gaps, adjacent floor splices, and open-shell missing faces
+    std::vector<const SceneObject*> floor_objs;
+    for (const auto& obj : scene) {
+        if (!has_group(obj, "Phys_Floors") || obj.packed.empty()) continue;
+        floor_objs.push_back(&obj);
+    }
+
+    struct GapSpan {
+        Vec3d start{};
+        Vec3d end{};
+        double width = 5.0;
+    };
+    std::vector<GapSpan> valid_gaps;
+    if (spec_obj && yyjson_is_obj(spec_obj)) {
+        if (yyjson_val* gaps = yyjson_obj_get(spec_obj, "gaps"); gaps && yyjson_is_arr(gaps)) {
+            rep.declared_gaps = yyjson_arr_size(gaps);
+            std::size_t gi = 0, gm = 0;
+            yyjson_val* gv = nullptr;
+            yyjson_arr_foreach(gaps, gi, gm, gv) {
+                const auto gid = std::string(btk::core::json_str(gv, "id").value_or(""));
+                const auto st = parse_vec3(yyjson_obj_get(gv, "start"));
+                const auto en = parse_vec3(yyjson_obj_get(gv, "end"));
+                const double w = btk::core::json_num(gv, "width").value_or(5.0);
+                if (gid.empty() || !st || !en || btk::core::v_dist(*st, *en) <= eps || !(w > 0.0)) {
+                    rep.findings.push_back({"invalid_gap", "error", gid,
+                        "gaps[" + std::to_string(gi) + "] requires non-empty id, nonzero start/end span and positive width"});
+                    continue;
+                }
+                ++rep.gaps;
+                valid_gaps.push_back({*st, *en, w});
+                const Vec3d mid = btk::core::v_scale(btk::core::v_add(*st, *en), 0.5);
+                for (const auto* fobj : floor_objs) {
+                    if (mid.x < fobj->packed.bbox_min.x - 1e-4 || mid.x > fobj->packed.bbox_max.x + 1e-4 ||
+                        mid.z < fobj->packed.bbox_min.z - 1e-4 || mid.z > fobj->packed.bbox_max.z + 1e-4) {
+                        continue;
+                    }
+                    const auto& pos = fobj->packed.positions;
+                    const std::size_t nt = pos.size() / 9;
+                    bool bridged = false;
+                    for (std::size_t t = 0; t < nt; ++t) {
+                        const float* p = pos.data() + t * 9;
+                        const Vec3d a{p[0], p[1], p[2]}, b{p[3], p[4], p[5]}, c{p[6], p[7], p[8]};
+                        const auto n = btk::core::v_cross(btk::core::v_sub(b, a), btk::core::v_sub(c, a));
+                        if (n.y <= 1e-10) continue;
+                        double y_hit = 0.0;
+                        if (point_in_tri_xz(mid.x, mid.z, a, b, c, y_hit) && std::abs(y_hit - mid.y) <= 1.0) {
+                            rep.findings.push_back({"bridged_gap", "error", gid,
+                                "intentional gap midpoint is bridged by floor " + fobj->name});
+                            bridged = true;
+                            break;
+                        }
+                    }
+                    if (bridged) break;
+                }
+            }
+        }
+    }
+
+    // 6b. Detect adjacent static Phys_Floors splices (touching/near-touching upward rims)
+    constexpr double kSpliceRadius = 0.25;
+    struct FloorRim {
+        const SceneObject* obj = nullptr;
+        std::vector<std::pair<Vec3d, Vec3d>> edges;
+        Vec3d bmin{1e30, 1e30, 1e30};
+        Vec3d bmax{-1e30, -1e30, -1e30};
+    };
+    std::vector<FloorRim> floor_rims;
+    floor_rims.reserve(floor_objs.size());
+    using QPt = std::array<int64_t, 3>;
+    for (const auto* fobj : floor_objs) {
+        FloorRim rim;
+        rim.obj = fobj;
+        const auto& pos = fobj->packed.positions;
+        const std::size_t nt = pos.size() / 9;
+        std::map<std::pair<QPt, QPt>, int> up_edges;
+        std::map<std::pair<QPt, QPt>, std::pair<Vec3d, Vec3d>> edge_pts;
+        for (std::size_t t = 0; t < nt; ++t) {
+            const float* p = pos.data() + t * 9;
+            Vec3d pts[3] = {{p[0], p[1], p[2]}, {p[3], p[4], p[5]}, {p[6], p[7], p[8]}};
+            const auto n = btk::core::v_cross(btk::core::v_sub(pts[1], pts[0]), btk::core::v_sub(pts[2], pts[0]));
+            if (n.y <= 1e-10) continue;
+            QPt qpts[3] = {quant_pt(pts[0]), quant_pt(pts[1]), quant_pt(pts[2])};
+            for (int e = 0; e < 3; ++e) {
+                auto u = qpts[e], v = qpts[(e + 1) % 3];
+                auto pu = pts[e], pv = pts[(e + 1) % 3];
+                if (v < u) { std::swap(u, v); std::swap(pu, pv); }
+                up_edges[{u, v}]++;
+                edge_pts.emplace(std::make_pair(u, v), std::make_pair(pu, pv));
+            }
+        }
+        for (const auto& [k, cnt] : up_edges) {
+            if (cnt != 1) continue;
+            const auto& seg = edge_pts.at(k);
+            rim.edges.push_back(seg);
+            for (const auto& pt : {seg.first, seg.second}) {
+                rim.bmin.x = std::min(rim.bmin.x, pt.x);
+                rim.bmin.y = std::min(rim.bmin.y, pt.y);
+                rim.bmin.z = std::min(rim.bmin.z, pt.z);
+                rim.bmax.x = std::max(rim.bmax.x, pt.x);
+                rim.bmax.y = std::max(rim.bmax.y, pt.y);
+                rim.bmax.z = std::max(rim.bmax.z, pt.z);
+            }
+        }
+        if (!rim.edges.empty()) floor_rims.push_back(std::move(rim));
+    }
+
+    auto boxes_near = [](Vec3d a0, Vec3d a1, Vec3d b0, Vec3d b1, double pad) {
+        return a0.x <= b1.x + pad && b0.x <= a1.x + pad &&
+               a0.y <= b1.y + pad && b0.y <= a1.y + pad &&
+               a0.z <= b1.z + pad && b0.z <= a1.z + pad;
+    };
+    for (std::size_t i = 0; i < floor_rims.size(); ++i) {
+        for (std::size_t j = i + 1; j < floor_rims.size(); ++j) {
+            const auto& A = floor_rims[i];
+            const auto& B = floor_rims[j];
+            if (!boxes_near(A.bmin, A.bmax, B.bmin, B.bmax, kSpliceRadius)) continue;
+            bool touching = false;
+            for (const auto& ea : A.edges) {
+                const Vec3d ea0{std::min(ea.first.x, ea.second.x), std::min(ea.first.y, ea.second.y), std::min(ea.first.z, ea.second.z)};
+                const Vec3d ea1{std::max(ea.first.x, ea.second.x), std::max(ea.first.y, ea.second.y), std::max(ea.first.z, ea.second.z)};
+                if (!boxes_near(ea0, ea1, B.bmin, B.bmax, kSpliceRadius)) continue;
+                for (const auto& eb : B.edges) {
+                    const Vec3d eb0{std::min(eb.first.x, eb.second.x), std::min(eb.first.y, eb.second.y), std::min(eb.first.z, eb.second.z)};
+                    const Vec3d eb1{std::max(eb.first.x, eb.second.x), std::max(eb.first.y, eb.second.y), std::max(eb.first.z, eb.second.z)};
+                    if (!boxes_near(ea0, ea1, eb0, eb1, kSpliceRadius)) continue;
+                    if (dist_seg_seg_3d(ea.first, ea.second, eb.first, eb.second) <= kSpliceRadius) {
+                        touching = true;
+                        break;
+                    }
+                }
+                if (touching) break;
+            }
+            if (!touching) continue;
+            const auto key = A.obj->name < B.obj->name
+                ? std::make_pair(A.obj->name, B.obj->name)
+                : std::make_pair(B.obj->name, A.obj->name);
+            ++rep.detected_splices;
+            if (joint_pairs.contains(key)) {
+                ++rep.declared_splices;
+                if (!failed_joint_pairs.contains(key)) ++rep.checked_splices;
+            } else {
+                rep.uncovered_splices.push_back({key.first, key.second});
+            }
+        }
+    }
+
+    // 6c. Missing faces / open shells on static Phys_Floors and declared solids
+    std::set<std::string> shell_names;
+    for (const auto* fobj : floor_objs) shell_names.insert(fobj->name);
+    for (const auto& name : declared_solid_names) shell_names.insert(name);
+    rep.shell_objects = shell_names.size();
+    for (const auto& name : shell_names) {
+        auto oit = objects.find(name);
+        if (oit == objects.end()) continue;
+        const auto& pos = oit->second->packed.positions;
+        const std::size_t nt = pos.size() / 9;
+        std::map<std::pair<QPt, QPt>, int> edges;
+        std::map<std::pair<QPt, QPt>, std::pair<Vec3d, Vec3d>> edge_pts;
+        for (std::size_t t = 0; t < nt; ++t) {
+            const float* p = pos.data() + t * 9;
+            Vec3d pts[3] = {{p[0], p[1], p[2]}, {p[3], p[4], p[5]}, {p[6], p[7], p[8]}};
+            QPt qpts[3] = {quant_pt(pts[0]), quant_pt(pts[1]), quant_pt(pts[2])};
+            for (int e = 0; e < 3; ++e) {
+                auto u = qpts[e], v = qpts[(e + 1) % 3];
+                auto pu = pts[e], pv = pts[(e + 1) % 3];
+                if (v < u) { std::swap(u, v); std::swap(pu, pv); }
+                edges[{u, v}]++;
+                edge_pts.emplace(std::make_pair(u, v), std::make_pair(pu, pv));
+            }
+        }
+        const auto pjit = perimeter_joints_by_obj.find(name);
+        std::size_t open_edges = 0;
+        for (const auto& [k, cnt] : edges) {
+            if (cnt == 2) continue;
+            if (cnt == 1 && pjit != perimeter_joints_by_obj.end()) {
+                const auto& seg = edge_pts.at(k);
+                bool on_port = false;
+                for (const auto& [st, en] : pjit->second) {
+                    if (edge_on_segment(seg.first, seg.second, st, en, eps)) {
+                        on_port = true;
+                        break;
+                    }
+                }
+                if (on_port) continue;
+            }
+            ++open_edges;
+        }
+        if (nt > 0 && open_edges == 0) {
+            ++rep.closed_shells;
+        } else {
+            rep.open_shells.push_back({name, open_edges});
+        }
+    }
+
     bool any_error = false;
     for (const auto& f : rep.findings) {
         if (f.severity != "warning") { any_error = true; break; }
@@ -691,22 +965,75 @@ std::string SurfaceReport::to_json(bool pretty) const {
     yyjson_mut_doc_set_root(doc.get(), root);
     yyjson_mut_obj_add_strcpy(doc.get(), root, "status", status.c_str());
     auto* coverage = yyjson_mut_obj_add_obj(doc.get(), root, "coverage");
-    auto add = [&](const char* key, std::size_t declared, std::size_t checked) {
+    auto add = [&](const char* key, std::size_t declared, std::size_t checked, bool applicable = true) {
         auto* part = yyjson_mut_obj_add_obj(doc.get(), coverage, key);
         yyjson_mut_obj_add_uint(doc.get(), part, "declared", declared);
         yyjson_mut_obj_add_uint(doc.get(), part, "checked", checked);
         yyjson_mut_obj_add_str(doc.get(), part, "status",
-            !declared ? "unchecked" : checked < declared ? "incomplete" : "checked");
+            (!declared && !applicable) ? "not_applicable"
+            : !declared ? "unchecked"
+            : checked < declared ? "incomplete" : "checked");
     };
-    add("joints", declared_joints, joints);
-    add("sweeps", declared_sweeps, sweeps);
+    add("joints", declared_joints, joints, true);
+    const bool sweeps_applicable = declared_sweeps > 0 || script_targets > 0 || has_dynamic_roles;
+    add("sweeps", declared_sweeps, sweeps, sweeps_applicable);
+    add("intentional_gaps", declared_gaps, gaps, false);
+
+    auto* splices_obj = yyjson_mut_obj_add_obj(doc.get(), coverage, "splices");
+    yyjson_mut_obj_add_uint(doc.get(), splices_obj, "detected", detected_splices);
+    yyjson_mut_obj_add_uint(doc.get(), splices_obj, "declared", declared_splices);
+    yyjson_mut_obj_add_uint(doc.get(), splices_obj, "checked", checked_splices);
+    yyjson_mut_obj_add_str(doc.get(), splices_obj, "status",
+        detected_splices == 0 ? "not_applicable"
+        : declared_splices == 0 ? "unchecked"
+        : checked_splices < detected_splices ? "incomplete" : "checked");
+    auto* uncov_arr = yyjson_mut_obj_add_arr(doc.get(), splices_obj, "uncovered");
+    for (const auto& sp : uncovered_splices) {
+        auto* item = yyjson_mut_arr_add_obj(doc.get(), uncov_arr);
+        yyjson_mut_obj_add_strcpy(doc.get(), item, "left", sp.left.c_str());
+        yyjson_mut_obj_add_strcpy(doc.get(), item, "right", sp.right.c_str());
+    }
+
+    auto* missing_obj = yyjson_mut_obj_add_obj(doc.get(), coverage, "missing_faces");
+    yyjson_mut_obj_add_uint(doc.get(), missing_obj, "inspected", shell_objects);
+    yyjson_mut_obj_add_uint(doc.get(), missing_obj, "closed", closed_shells);
+    yyjson_mut_obj_add_str(doc.get(), missing_obj, "status",
+        shell_objects == 0 ? "not_applicable"
+        : open_shells.empty() ? "checked" : "incomplete");
+    auto* open_arr = yyjson_mut_obj_add_arr(doc.get(), missing_obj, "open_shells");
+    for (const auto& os : open_shells) {
+        auto* item = yyjson_mut_arr_add_obj(doc.get(), open_arr);
+        yyjson_mut_obj_add_strcpy(doc.get(), item, "object", os.object.c_str());
+        yyjson_mut_obj_add_uint(doc.get(), item, "open_edges", os.open_edges);
+    }
+
+    auto* solids_obj = yyjson_mut_obj_add_obj(doc.get(), coverage, "solids");
+    yyjson_mut_obj_add_uint(doc.get(), solids_obj, "declared", solids);
+    yyjson_mut_obj_add_uint(doc.get(), solids_obj, "floor_objects", shell_objects);
+    yyjson_mut_obj_add_str(doc.get(), solids_obj, "status",
+        shell_objects == 0 && solids == 0 ? "not_applicable"
+        : solids == 0 ? "unchecked"
+        : solids < shell_objects ? "incomplete" : "checked");
+
+    auto* recv_obj = yyjson_mut_obj_add_obj(doc.get(), coverage, "receivers");
+    yyjson_mut_obj_add_uint(doc.get(), recv_obj, "checked", receivers);
+    yyjson_mut_obj_add_str(doc.get(), recv_obj, "status", receivers == 0 ? "not_applicable" : "checked");
+
+    auto* layered_obj = yyjson_mut_obj_add_obj(doc.get(), coverage, "layered_views");
+    yyjson_mut_obj_add_uint(doc.get(), layered_obj, "checked", layered_objects);
+    yyjson_mut_obj_add_uint(doc.get(), layered_obj, "triangles_matched", triangles_matched);
+    yyjson_mut_obj_add_str(doc.get(), layered_obj, "status", layered_objects == 0 ? "not_applicable" : "checked");
+
     yyjson_mut_obj_add_uint(doc.get(), coverage, "roles", roles);
     yyjson_mut_obj_add_uint(doc.get(), coverage, "script_targets", script_targets);
     yyjson_mut_obj_add_uint(doc.get(), coverage, "unresolved_physics", unresolved_physics);
     yyjson_mut_obj_add_str(doc.get(), coverage, "script_physics",
-                           !script_inventory ? "unchecked" : unresolved_physics ? "incomplete" : "checked");
+                           !script_inventory ? "unchecked"
+                           : unresolved_physics ? "incomplete"
+                           : script_targets == 0 ? "not_applicable" : "checked");
     yyjson_mut_obj_add_uint(doc.get(), root, "joints", joints);
     yyjson_mut_obj_add_uint(doc.get(), root, "sweeps", sweeps);
+    yyjson_mut_obj_add_uint(doc.get(), root, "gaps", gaps);
     yyjson_mut_obj_add_uint(doc.get(), root, "receivers", receivers);
     yyjson_mut_obj_add_uint(doc.get(), root, "solids", solids);
     yyjson_mut_obj_add_real(doc.get(), root, "tolerance", tolerance);

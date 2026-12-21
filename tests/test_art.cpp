@@ -320,3 +320,57 @@ TEST_CASE("A trace must cross real empty space and return to a floor without ski
     path.erase(path.begin() + 6);
     CHECK_THROWS(run());
 }
+
+TEST_CASE("Declared floor gaps require every gap ID to be crossed even when total count matches", "[p8]") {
+    auto deck = [](double a, double b) {
+        extract::SceneObject o;
+        o.groups = {"Phys_Floors"};
+        core::Triangle t1, t2;
+        t1.points = {core::Vec3d{a, 0, -2}, {a, 0, 2}, {b, 0, 2}};
+        t2.points = {core::Vec3d{a, 0, -2}, {b, 0, 2}, {b, 0, -2}};
+        o.packed = core::pack_triangles({t1, t2});
+        return o;
+    };
+    std::vector scene{deck(-5, 0), deck(5, 15), deck(20, 30)};
+    std::vector<verify::DeclaredGap> declared{
+        {"Track/gap_0", "Track", {0, 0, 0}, {5, 0, 0}, 4.0},
+        {"Track/gap_1", "Track", {15, 0, 0}, {20, 0, 0}, 4.0},
+    };
+
+    // Trace 1 crosses gap_0 forward AND backward (count == 2), but misses gap_1!
+    std::vector<verify::TraceRow> bounce;
+    int f = 0;
+    for (int i = 0; i <= 16; ++i) bounce.push_back({f++, {i * 0.5 - 1.0, 2.0, 0}, {}, {}, {}});
+    for (int i = 15; i >= 0; --i) bounce.push_back({f++, {i * 0.5 - 1.0, 2.0, 0}, {}, {}, {}});
+    auto rep_miss = verify::inspect_floor_gaps(scene, bounce, 2, declared);
+    CHECK(rep_miss.crossings.size() == 2);
+    CHECK(rep_miss.status == "failed");
+    REQUIRE(rep_miss.missed_gaps.size() == 1);
+    CHECK(rep_miss.missed_gaps[0] == "Track/gap_1");
+    CHECK(rep_miss.declared_gaps[0].crossings == 2);
+    CHECK(rep_miss.declared_gaps[0].status == "checked");
+    CHECK(rep_miss.declared_gaps[1].crossings == 0);
+    CHECK(rep_miss.declared_gaps[1].status == "unchecked");
+
+    // Trace 2 crosses both gap_0 and gap_1
+    std::vector<verify::TraceRow> full;
+    for (int i = 0; i <= 50; ++i) full.push_back({i, {i * 0.5 - 1.0, 2.0, 0}, {}, {}, {}});
+    auto rep_ok = verify::inspect_floor_gaps(scene, full, 2, declared);
+    CHECK(rep_ok.status == "passed");
+    REQUIRE(rep_ok.crossings.size() == 2);
+    CHECK(rep_ok.crossings[0].gap_id == "Track/gap_0");
+    CHECK(rep_ok.crossings[1].gap_id == "Track/gap_1");
+    CHECK(rep_ok.missed_gaps.empty());
+    CHECK(rep_ok.undeclared_crossings == 0);
+
+    // Swept floor with gaps exports surface_checks.gaps automatically into scene_checks.json
+    Studio w;
+    REQUIRE(w.build(R"("manifest":{"scenes":[{"objects":[{"name":"Jump","mesh":{"obj":"D.obj"}}]}]},
+        "meshes":{"D.obj":{"sweep":{"kind":"floor","segments":[{"line":[40,0,0]}],"step":3,
+                   "gaps":[[0.25,0.5],[0.6,0.8]],"width":6}}})")
+                .object_count == 1);
+    auto checks = core::JsonDoc::parse_file(w.out / "scene_checks.json");
+    auto* gaps = yyjson_obj_get(yyjson_obj_get(checks.root(), "surface_checks"), "gaps");
+    REQUIRE(yyjson_is_arr(gaps));
+    CHECK(yyjson_arr_size(gaps) == 2);
+}

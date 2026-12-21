@@ -1145,3 +1145,88 @@ TEST_CASE("Sweeps can refine disconnected obstacle bounds without missing a wall
     REQUIRE(report.findings.size() == 1);
     CHECK(report.findings[0].kind == "swept_bounds_contact");
 }
+
+TEST_CASE("Coverage distinguishes intentional gaps, manual splices, missing faces, and not-applicable checks",
+          "[p8][extract][surfaces]") {
+    auto box = [](std::string name, double x0, double x1, bool drop_top_tri = false) {
+        btk::extract::SceneObject o;
+        o.name = std::move(name);
+        o.groups = {"Phys_Floors", "Shadow"};
+        btk::core::Vec3d p000{x0, -2, -2}, p100{x1, -2, -2}, p101{x1, -2, 2}, p001{x0, -2, 2};
+        btk::core::Vec3d p010{x0, 0, -2}, p110{x1, 0, -2}, p111{x1, 0, 2}, p011{x0, 0, 2};
+        std::vector<btk::core::Triangle> tris;
+        auto quad = [&](btk::core::Vec3d a, btk::core::Vec3d b, btk::core::Vec3d c, btk::core::Vec3d d,
+                        std::string mat, bool skip_second = false) {
+            tris.push_back({mat, {a, b, c}, {}, {}});
+            if (!skip_second) tris.push_back({mat, {a, c, d}, {}, {}});
+        };
+        quad(p010, p011, p111, p110, "Floor_Top_Flat", drop_top_tri); // top (+Y)
+        quad(p000, p100, p101, p001, "Floor_Side");                   // bottom (-Y)
+        quad(p000, p001, p011, p010, "Floor_Side");                   // -X
+        quad(p100, p110, p111, p101, "Floor_Side");                   // +X
+        quad(p000, p010, p110, p100, "Floor_Side");                   // -Z
+        quad(p001, p101, p111, p011, "Floor_Side");                   // +Z
+        o.packed = btk::core::pack_triangles(tris);
+        return o;
+    };
+
+    // 1. Two manually spliced closed slabs without joint declarations
+    auto a = box("A", 0, 10);
+    auto b = box("B", 10, 20);
+    auto rep_manual = btk::extract::inspect_surfaces({a, b});
+    CHECK(rep_manual.status == "passed");
+    CHECK(rep_manual.detected_splices == 1);
+    CHECK(rep_manual.declared_splices == 0);
+    REQUIRE(rep_manual.uncovered_splices.size() == 1);
+    CHECK(rep_manual.uncovered_splices[0].left == "A");
+    CHECK(rep_manual.uncovered_splices[0].right == "B");
+    CHECK(rep_manual.closed_shells == 2);
+    CHECK(rep_manual.open_shells.empty());
+    auto j_manual = btk::core::JsonDoc::parse(rep_manual.to_json());
+    auto* cov = yyjson_obj_get(j_manual.root(), "coverage");
+    CHECK(btk::core::json_str(yyjson_obj_get(cov, "splices"), "status") == "unchecked");
+    CHECK(btk::core::json_str(yyjson_obj_get(cov, "missing_faces"), "status") == "checked");
+    CHECK(btk::core::json_str(yyjson_obj_get(cov, "intentional_gaps"), "status") == "not_applicable");
+    CHECK(btk::core::json_str(yyjson_obj_get(cov, "sweeps"), "status") == "not_applicable");
+
+    // 2. Declare the joint between A and B -> splices becomes checked
+    auto jspec = btk::core::JsonDoc::parse(R"({
+        "joints":[{"id":"AB","scope":"top","left":["A"],"right":["B"],"start":[10,0,-2],"end":[10,0,2]}]
+    })");
+    auto rep_joint = btk::extract::inspect_surfaces({a, b}, jspec.root());
+    CHECK(rep_joint.status == "passed");
+    CHECK(rep_joint.checked_splices == 1);
+    CHECK(rep_joint.uncovered_splices.empty());
+    auto j_joint = btk::core::JsonDoc::parse(rep_joint.to_json());
+    CHECK(btk::core::json_str(yyjson_obj_get(yyjson_obj_get(j_joint.root(), "coverage"), "splices"), "status") == "checked");
+
+    // 3. Missing face (dropped top triangle) is caught by missing_faces open-shell inspection
+    auto broken = box("B", 10, 20, true);
+    auto rep_hole = btk::extract::inspect_surfaces({a, broken});
+    CHECK(rep_hole.closed_shells == 1);
+    REQUIRE(rep_hole.open_shells.size() == 1);
+    CHECK(rep_hole.open_shells[0].object == "B");
+    CHECK(rep_hole.open_shells[0].open_edges == 3);
+    auto j_hole = btk::core::JsonDoc::parse(rep_hole.to_json());
+    CHECK(btk::core::json_str(yyjson_obj_get(yyjson_obj_get(j_hole.root(), "coverage"), "missing_faces"), "status") == "incomplete");
+
+    // 4. Separated slabs with a declared intentional gap (and bridge detection)
+    auto far = box("C", 16, 26);
+    auto gspec = btk::core::JsonDoc::parse(R"({
+        "gaps":[{"id":"Jump_0","start":[10,0,0],"end":[16,0,0],"width":4}]
+    })");
+    auto rep_gap = btk::extract::inspect_surfaces({a, far}, gspec.root());
+    CHECK(rep_gap.status == "passed");
+    CHECK(rep_gap.detected_splices == 0);
+    CHECK(rep_gap.gaps == 1);
+    auto j_gap = btk::core::JsonDoc::parse(rep_gap.to_json());
+    auto* gcov = yyjson_obj_get(j_gap.root(), "coverage");
+    CHECK(btk::core::json_str(yyjson_obj_get(gcov, "splices"), "status") == "not_applicable");
+    CHECK(btk::core::json_str(yyjson_obj_get(gcov, "intentional_gaps"), "status") == "checked");
+
+    auto bridge = box("Stray", 11, 15);
+    auto rep_bridged = btk::extract::inspect_surfaces({a, far, bridge}, gspec.root());
+    CHECK(rep_bridged.status == "failed");
+    REQUIRE(rep_bridged.findings.size() == 1);
+    CHECK(rep_bridged.findings[0].kind == "bridged_gap");
+}

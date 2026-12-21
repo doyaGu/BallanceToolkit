@@ -362,9 +362,40 @@ int cmd_audit(const std::vector<std::string>& raw) {
     } else if (logic) throw std::invalid_argument("Logic-only check requires route.progression");
     if (!logic) {
         auto scene = btk::extract::load_scene(src, resolve_nmo(args), true);
-        if (auto file = args.get("--gap-trace"))
+        if (auto file = args.get("--gap-trace")) {
+            std::vector<btk::verify::DeclaredGap> declared_gaps;
+            if (auto* sc = yyjson_obj_get(route.root(), "surface_checks")) {
+                if (auto* gaps = yyjson_obj_get(sc, "gaps"); gaps && yyjson_is_arr(gaps)) {
+                    std::size_t gi = 0, gn = 0;
+                    yyjson_val* gv = nullptr;
+                    auto vec3 = [](yyjson_val* v) -> std::optional<btk::core::Vec3d> {
+                        if (!v || !yyjson_is_arr(v) || yyjson_arr_size(v) != 3) return std::nullopt;
+                        for (std::size_t k = 0; k < 3; ++k)
+                            if (!yyjson_is_num(yyjson_arr_get(v, k))) return std::nullopt;
+                        return btk::core::Vec3d{
+                            yyjson_get_num(yyjson_arr_get(v, 0)),
+                            yyjson_get_num(yyjson_arr_get(v, 1)),
+                            yyjson_get_num(yyjson_arr_get(v, 2)),
+                        };
+                    };
+                    yyjson_arr_foreach(gaps, gi, gn, gv) {
+                        auto id = btk::core::json_str(gv, "id");
+                        auto st = vec3(yyjson_obj_get(gv, "start"));
+                        auto en = vec3(yyjson_obj_get(gv, "end"));
+                        if (!id || id->empty() || !st || !en) continue;
+                        declared_gaps.push_back({
+                            std::string(*id),
+                            std::string(btk::core::json_str(gv, "object").value_or("")),
+                            *st,
+                            *en,
+                            btk::core::json_num(gv, "width").value_or(5.0),
+                        });
+                    }
+                }
+            }
             add("floor_gaps", btk::verify::inspect_floor_gaps(scene, btk::verify::read_trace_csv(*file),
-                                                             args.get_int("--min-crossings", 0)));
+                                                             args.get_int("--min-crossings", 0), declared_gaps));
+        }
         add("surfaces", btk::extract::inspect_surfaces(scene, yyjson_obj_get(route.root(), "surface_checks"),
                                                        yyjson_obj_get(route.root(), "props")));
     }
