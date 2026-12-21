@@ -71,6 +71,7 @@ struct Deck {
     double flare = 0.35;
     bool is_platform = false;
     bool auto_height = false;
+    bool smooth = false;
     std::string material = "Floor_Top_Boderless";
     std::vector<DeckPort> ports;
     kit::Polygon2D outline;

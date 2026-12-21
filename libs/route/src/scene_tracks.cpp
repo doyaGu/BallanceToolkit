@@ -42,6 +42,7 @@ struct Track {
     double offset = 0, repeat_scale = 1;
     bool cap_start = true, cap_end = true;
     bool auto_paving = false;
+    bool smooth = false;
     double paving_columns = 0;
 };
 
@@ -359,8 +360,8 @@ Track read_sweep(yyjson_val* spec) {
     if (!loft && !floor && track.kind != "rail" && track.kind != "beam")
         throw std::invalid_argument("sweep kind must be loft, floor, rail or beam");
     std::set<std::string_view> keys{"kind","origin","yaw","segments","step","tolerance","bank","twist","elevation"};
-    if (loft) keys.insert({"section","scale_x","scale_y","material"});
-    if (floor) keys.insert({"section","sections","width","depth","paving","gaps","edges"});
+    if (loft) keys.insert({"section","scale_x","scale_y","material","smooth"});
+    if (floor) keys.insert({"section","sections","width","depth","paving","gaps","edges","smooth"});
     if (track.kind == "rail") keys.insert({"gauge","radius"});
     if (track.kind == "beam") keys.insert("radius");
     std::size_t field, count;
@@ -414,6 +415,10 @@ Track read_sweep(yyjson_val* spec) {
         }
     }
 
+    if (auto* sm = yyjson_obj_get(spec, "smooth")) {
+        if (!yyjson_is_bool(sm)) throw std::invalid_argument("smooth must be a boolean");
+        track.smooth = yyjson_get_bool(sm);
+    }
     if (track.auto_paving && (!section_knots.empty() || track.section != kit::flat_section()))
         throw std::invalid_argument("automatic paving requires a flat section");
     Vec3d origin{};
@@ -663,6 +668,9 @@ core::MeshBuilder render(const Track& track) {
         }
         mesh = rails.build_mesh();
     }
+    if (track.smooth) {
+        mesh = mesh.smooth_normals();
+    }
     if (!mesh.face_count() || mesh.vertex_count() > core::kMaxMeshVertices)
         throw std::invalid_argument("empty or oversized sweep; split the path into pieces");
     return mesh;
@@ -780,6 +788,11 @@ Track connect(yyjson_val* spec, const Station& start, const Station& end, const 
     track.section = start.section.empty() ? source.section : start.section;
     track.material = source.material;
     track.auto_paving = source.auto_paving;
+    track.smooth = source.smooth;
+    if (auto* sm = yyjson_obj_get(spec, "smooth")) {
+        if (!yyjson_is_bool(sm)) throw std::invalid_argument("smooth must be a boolean");
+        track.smooth = yyjson_get_bool(sm);
+    }
     track.cap_start = track.cap_end = false;
     const auto& sec_a = start.section.empty() ? source.section : start.section;
     const auto& sec_b = end.section.empty() ? source.section : end.section;
@@ -1037,7 +1050,7 @@ SceneTracks build_scene_tracks(yyjson_val* meshes, yyjson_val* scenes, const std
     }
     for (const auto& [name, join] : joins) {
         try {
-            std::set<std::string_view> allowed{"from","to","min_radius","max_grade","step","tolerance"};
+            std::set<std::string_view> allowed{"from","to","min_radius","max_grade","step","tolerance","smooth"};
             std::size_t index, count;
             yyjson_val *field, *value;
             yyjson_obj_foreach(join, index, count, field, value) {
@@ -1082,7 +1095,7 @@ SceneTracks build_scene_tracks(yyjson_val* meshes, yyjson_val* scenes, const std
             if (!yyjson_is_obj(jspec)) throw std::invalid_argument("jump spec must be an object");
             std::set<std::string_view> allowed{
                 "ball", "from", "origin", "yaw", "target", "length", "width", "depth", "step",
-                "paving", "section", "entry_speed", "entry_grade", "min_grade", "max_grade",
+                "paving", "section", "smooth", "entry_speed", "entry_grade", "min_grade", "max_grade",
                 "thrust_scale", "sag", "target_radius", "drive_compensation",
                 "wind", "bounce", "require_wind", "require_bounce", "allow_balls", "reject_balls"};
             std::size_t idx = 0, cnt = 0;
@@ -1135,6 +1148,7 @@ SceneTracks build_scene_tracks(yyjson_val* meshes, yyjson_val* scenes, const std
                 track.section = start.section.empty() ? from.section : start.section;
                 track.material = from.material;
                 track.auto_paving = from.auto_paving;
+                track.smooth = from.smooth;
                 track.cap_start = false;
                 from.cap_end = false;
                 next.emplace(from_id, name);
@@ -1170,6 +1184,10 @@ SceneTracks build_scene_tracks(yyjson_val* meshes, yyjson_val* scenes, const std
             if (auto* sec = yyjson_obj_get(jspec, "section")) {
                 if (from_opt) throw std::invalid_argument("jump section is inherited when using from");
                 track.section = parse_floor_section(sec);
+            }
+            if (auto* sm = yyjson_obj_get(jspec, "smooth")) {
+                if (!yyjson_is_bool(sm)) throw std::invalid_argument("jump.smooth must be a boolean");
+                track.smooth = yyjson_get_bool(sm);
             }
             if (track.auto_paving && track.section != kit::flat_section())
                 throw std::invalid_argument("automatic paving requires a flat jump section");
@@ -1282,9 +1300,9 @@ SceneTracks build_scene_tracks(yyjson_val* meshes, yyjson_val* scenes, const std
             const bool platform = yyjson_obj_get(yyjson_obj_get(meshes, name.c_str()), "platform");
             std::set<std::string_view> fields{"depth", "tolerance", "openings", "max_grade"};
             if (platform)
-                fields.insert({"outline", "height", "surface", "ports", "port_blend", "paving", "flare", "cuts", "uv"});
+                fields.insert({"outline", "height", "surface", "ports", "port_blend", "paving", "flare", "cuts", "uv", "smooth"});
             else
-                fields.insert({"center", "ports", "core_ratio"});
+                fields.insert({"center", "ports", "core_ratio", "smooth"});
             std::size_t index, count;
             yyjson_val *field, *value;
             yyjson_obj_foreach(spec, index, count, field, value) {
@@ -1309,6 +1327,10 @@ SceneTracks build_scene_tracks(yyjson_val* meshes, yyjson_val* scenes, const std
                 deck.port_blend <= 0 || deck.port_blend > 200.0 ||
                 deck.flare < 0.0 || deck.flare > 0.8)
                 throw std::invalid_argument("invalid deck dimensions, grade, flare or tolerance");
+            if (auto* sm = yyjson_obj_get(spec, "smooth")) {
+                if (!yyjson_is_bool(sm)) throw std::invalid_argument("smooth must be a boolean");
+                deck.smooth = yyjson_get_bool(sm);
+            }
             if (platform && yyjson_obj_get(spec, "paving")) {
                 const auto style = core::json_str(spec, "paving");
                 if (style == "stone") deck.material = "Floor_Top_Flat";
@@ -1529,6 +1551,9 @@ SceneTracks build_scene_tracks(yyjson_val* meshes, yyjson_val* scenes, const std
                 if (!file.eof()) throw std::runtime_error("cannot read cached materials");
             } else {
                 auto mesh = decks.contains(name) ? build_deck(decks.at(name)) : render(tracks.at(name));
+                if (decks.contains(name) && decks.at(name).smooth) {
+                    mesh = mesh.smooth_normals();
+                }
                 if (!mesh.face_count() || mesh.vertex_count() > core::kMaxMeshVertices)
                     throw std::invalid_argument("empty or oversized track mesh");
                 for (const auto& face : core::extract_faces(mesh))

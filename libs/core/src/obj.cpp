@@ -8,6 +8,7 @@
 #include <set>
 #include <sstream>
 #include <stdexcept>
+#include <unordered_map>
 
 namespace btk::core {
 
@@ -324,6 +325,57 @@ std::vector<MeshBuilder> MeshBuilder::split(uint32_t max_vertices) const {
         chunks.push_back(std::move(cur));
     }
     return chunks;
+}
+
+MeshBuilder MeshBuilder::smooth_normals(double min_cos_angle) const {
+    auto faces = extract_faces(*this);
+    if (faces.empty()) {
+        return {};
+    }
+
+    struct FaceGeom {
+        Vec3d area_normal{};
+        Vec3d unit_normal{};
+        bool valid = false;
+    };
+
+    std::vector<FaceGeom> geom(faces.size());
+    std::unordered_map<std::string, std::vector<std::size_t>> by_vertex;
+    by_vertex.reserve(corners_.size());
+
+    for (std::size_t fi = 0; fi < faces.size(); ++fi) {
+        const auto& pts = faces[fi].points;
+        if (pts.size() < 3) continue;
+        const Vec3d area_n = v_cross(v_sub(pts[1], pts[0]), v_sub(pts[2], pts[0]));
+        const double len = v_len(area_n);
+        if (len <= 1e-12) continue;
+        geom[fi] = FaceGeom{area_n, v_scale(area_n, 1.0 / len), true};
+        for (const auto& key : faces[fi].keys) {
+            by_vertex[key.v_line].push_back(fi);
+        }
+    }
+
+    for (std::size_t fi = 0; fi < faces.size(); ++fi) {
+        if (!geom[fi].valid) continue;
+        const Vec3d& fn = geom[fi].unit_normal;
+        for (auto& key : faces[fi].keys) {
+            auto it = by_vertex.find(key.v_line);
+            if (it == by_vertex.end()) continue;
+            Vec3d acc{0.0, 0.0, 0.0};
+            for (const std::size_t other : it->second) {
+                if (v_dot(geom[other].unit_normal, fn) >= min_cos_angle) {
+                    acc = v_add(acc, geom[other].area_normal);
+                }
+            }
+            const Vec3d un = obj_unit(acc, fn);
+            const Vec3d rn{round6(un.x), round6(un.y), round6(un.z)};
+            key.vn_line = "vn " + obj_decimal(rn.x) + " " + obj_decimal(rn.y) + " " + obj_decimal(rn.z);
+        }
+    }
+
+    MeshBuilder result;
+    append_faces(result, faces);
+    return result;
 }
 
 std::string MeshBuilder::to_obj_text() const {

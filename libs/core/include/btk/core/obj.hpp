@@ -90,6 +90,10 @@ public:
 
     std::vector<MeshBuilder> split(uint32_t max_vertices = kMaxMeshVertices) const;
 
+    /// Smooths vertex normals across shared positions whose geometric face normals
+    /// satisfy dot(n_a, n_b) >= min_cos_angle (default ~41.4 deg), preserving sharp creases.
+    MeshBuilder smooth_normals(double min_cos_angle = 0.75) const;
+
     std::string to_obj_text() const;
     void write_obj(const std::filesystem::path& path) const;
 
