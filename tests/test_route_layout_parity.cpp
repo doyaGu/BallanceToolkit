@@ -1077,3 +1077,40 @@ TEST_CASE("Deck cutouts have matched top, underside and shaft walls", "[p4][scen
         CHECK_THROWS(build_tracks(tmp, crossroads(R"(,"openings":[{"ellipse":[0,0,6,2]}])")));
     }
 }
+
+TEST_CASE("Auto paving fits whole repeats across a graded or tapered chain", "[p4][paving]") {
+    TempDirGuard tmp("autopave");
+    auto build = [&](int width) {
+        build_tracks(tmp, {
+            {"a", R"({"sweep":{"kind":"floor","paving":"auto","width":)" + std::to_string(width) +
+                  R"(,"segments":[{"line":[7,0,0]}]}})"},
+            {"b", R"({"sweep":{"kind":"floor","paving":"auto","width":)" + std::to_string(width+2) +
+                  R"(,"origin":[23,0,0],"segments":[{"line":[5,0,0]}]}})"},
+            {"join", R"({"connect":{"from":"a.obj","to":"b.obj"}})"}
+        });
+    };
+    for (int width : {4,10}) {
+        build(width);
+        for (auto name : {"a.obj","join.obj","b.obj"}) {
+            const auto mesh = btk::core::read_obj(tmp.path / "out" / name);
+            double low=100, high=-100;
+            bool border = false;
+            for (const auto& tri : mesh) {
+                if (tri.material == "Floor_Top_Border") border = true;
+                if (tri.material != (width==4 ? "Floor_Top_Flat" : "Floor_Top_Boderless")) continue;
+                REQUIRE(tri.uvs);
+                for (int i=0;i<3;++i) {
+                    const auto uv=(*tri.uvs)[i];
+                    low=std::min(low,uv.x);
+                    high=std::max(high,uv.x);
+                    CHECK(std::abs(uv.y-tri.points[i].x*6/28) < 1e-6);
+                }
+            }
+            CHECK(border == (width==10));
+            CHECK(low==0);
+            CHECK(high==(width==4?1:2));
+        }
+    }
+    CHECK_THROWS(build_tracks(tmp,{{"v",R"({"sweep":{"kind":"floor","paving":"auto",
+        "section":"v","segments":[{"line":[10,0,0]}]}})"}}));
+}

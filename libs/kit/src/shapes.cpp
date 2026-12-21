@@ -88,7 +88,8 @@ void add_bordered_sweep(
     const SectionProfile& pb,
     double va,
     double vb,
-    btk::core::Vec3d top) {
+    btk::core::Vec3d top,
+    double paving_columns) {
     auto boundaries = [](double width) -> std::vector<double> {
         const double edge = std::min(0.75 / width, 0.25);
         return {-0.5, -0.5 + edge, 0.5 - edge, 0.5};
@@ -140,6 +141,10 @@ void add_bordered_sweep(
             tex[0] = total - tex[0];
             tex[1] = total - tex[1];
         }
+        // The inner strip spans an integral number of tiles. The original
+        // border texture stays at stock world width, including through tapers.
+        if (paving_columns > 0 && lo >= 1 && hi <= 2)
+            tex = {(lo-1)*paving_columns,(hi-1)*paving_columns};
         return std::array<btk::core::MeshCorner, 2>{{
             {pts[0], {tex[0], distance}, std::nullopt},
             {pts[1], {tex[1], distance}, std::nullopt},
@@ -172,7 +177,8 @@ void add_sweep(
     bool cap_start,
     bool cap_end,
     std::optional<double> end_depth_opt,
-    std::string_view flat_material) {
+    std::string_view flat_material,
+    double paving_columns) {
     if (pa.size() < 2 || pb.size() < 2) {
         return;
     }
@@ -250,7 +256,7 @@ void add_sweep(
                 {bb[j], {u(pb[j].first, wb), vb}, {}}, {bb[i], {u(pb[i].first, wb), vb}, {}});
         }
     } else if (custom) {
-        add_bordered_sweep(mesh, a, b, wa, wb, pa, pb, va, vb, top);
+        add_bordered_sweep(mesh, a, b, wa, wb, pa, pb, va, vb, top, paving_columns);
     }
     if (banded) {
         auto make_bands = [&](const Ring& ring, double width, bool is_v) {

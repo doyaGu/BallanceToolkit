@@ -41,7 +41,8 @@ void add_sweep(
     bool cap_start = false,
     bool cap_end = false,
     std::optional<double> end_depth = std::nullopt,
-    std::string_view flat_material = {});
+    std::string_view flat_material = {},
+    double paving_columns = 0);
 
 void add_bordered_sweep(
     btk::core::MeshBuilder& mesh,
@@ -53,7 +54,8 @@ void add_bordered_sweep(
     const SectionProfile& pb,
     double va,
     double vb,
-    btk::core::Vec3d top);
+    btk::core::Vec3d top,
+    double paving_columns = 0);
 
 double cross2d(btk::core::Vec2d a, btk::core::Vec2d b, btk::core::Vec2d c) noexcept;
 bool point_in_polygon(btk::core::Vec2d p, const Polygon2D& points) noexcept;

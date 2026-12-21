@@ -38,6 +38,8 @@ struct Track {
     std::string material;
     double offset = 0, repeat_scale = 1;
     bool cap_start = true, cap_end = true;
+    bool auto_paving = false;
+    double paving_columns = 0;
 };
 
 double number(yyjson_val* obj, const char* key, double fallback) {
@@ -182,7 +184,8 @@ Track read_sweep(yyjson_val* spec) {
             if (style == "stone") track.material = "Floor_Top_Flat";
             else if (style == "wood") track.material = "Floor_Wood";
             else if (style == "plain") track.material = "Floor_Top_Boderless";
-            else throw std::invalid_argument("paving must be stone, wood or plain");
+            else if (style == "auto") track.auto_paving = true;
+            else throw std::invalid_argument("paving must be stone, wood, plain or auto");
         }
         if (yyjson_is_arr(profile)) {
             std::size_t i, n;
@@ -196,6 +199,8 @@ Track read_sweep(yyjson_val* spec) {
         }
     }
 
+    if (track.auto_paving && track.section != kit::flat_section())
+        throw std::invalid_argument("automatic paving requires a flat section");
     Vec3d origin{};
     if (auto* p = yyjson_obj_get(spec, "origin")) origin = {coord(p, 0, 3), coord(p, 1, 3), coord(p, 2, 3)};
     const double yaw = number(spec, "yaw", 0) * std::numbers::pi / 180;
@@ -308,7 +313,7 @@ core::MeshBuilder render(const Track& track) {
                            (track.offset + a.length * track.repeat_scale) / kit::kFloorRepeat,
                            (track.offset + b.length * track.repeat_scale) / kit::kFloorRepeat,
                            a.depth, k == 1 && track.cap_start,
-                           k+1 == track.cuts.size() && track.cap_end, b.depth, track.material);
+                           k+1 == track.cuts.size() && track.cap_end, b.depth, track.material, track.paving_columns);
         }
     } else {
         kit::Rails rails;
@@ -446,6 +451,7 @@ Track connect(yyjson_val* spec, const Station& start, const Station& end, const 
     track.kind = source.kind;
     track.section = source.section;
     track.material = source.material;
+    track.auto_paving = source.auto_paving;
     track.cap_start = track.cap_end = false;
     for (const auto& s : samples) {
         const double u = s.u*s.u*(3-2*s.u);
@@ -476,7 +482,25 @@ void phase_tracks(std::map<std::string, Track>& tracks, const std::map<std::stri
             if (!next.contains(name)) break;
             name = next.at(name);
         }
-        if (loop && length > 0) {
+        if (chain.empty()) return;
+        if (chain.front()->auto_paving) {
+            // Select the number of columns once for the entire chain.
+            // Integrate width over distance so denser bends carry no extra weight.
+            double area = 0;
+            for (const auto* track : chain) {
+                for (std::size_t k = 1; k < track->cuts.size(); ++k) {
+                    const auto& a = track->cuts[k-1];
+                    const auto& b = track->cuts[k];
+                    area += (b.length-a.length)*(a.width+b.width)/2;
+                }
+            }
+            const double width = area/length;
+            for (auto* track : chain) {
+                if (width <= 1.5*kit::kFloorRepeat) track->material = "Floor_Top_Flat";
+                else track->paving_columns = std::max(1.,std::round((width-1.5)/kit::kFloorRepeat));
+            }
+        }
+        if ((loop || chain.front()->auto_paving) && length > 0) {
             const double count = std::max(1., std::round(length / kit::kFloorRepeat));
             const double scale = count * kit::kFloorRepeat / length;
             for (auto* track : chain) {
@@ -535,7 +559,7 @@ SceneTracks build_scene_tracks(yyjson_val* meshes, yyjson_val* scenes, const std
             if (!from.cap_end || !to.cap_start) throw std::invalid_argument("connector port already occupied");
             if (from.kind == "loft" || from.kind != to.kind || from.section != to.section)
                 throw std::invalid_argument("connector needs matching rail, beam or floor sections");
-            if (from.material != to.material) throw std::invalid_argument("connector paving mismatch");
+            if (from.material != to.material || from.auto_paving != to.auto_paving) throw std::invalid_argument("connector paving mismatch");
             next.emplace(*core::json_str(join, "from"), name);
             next.emplace(name, *core::json_str(join, "to"));
             const auto dest = placement(scenes, name);
