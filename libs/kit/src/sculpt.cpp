@@ -569,7 +569,21 @@ SculptMesh build_sculpt_from_spec(yyjson_val* parts_arr, double uv_scale) {
         }
         const std::string_view mat = *mat_opt;
 
-        if (kind == "knot") {
+        if (kind == "cage") {
+            RibCage cage{req_num(cfg, "length", "cage.length"), req_num(cfg, "radius", "cage.radius"),
+                         req_num(cfg, "thickness", "cage.thickness")};
+            cage.waist = opt_num(cfg, "waist", 0, "cage.waist");
+            cage.flare = opt_num(cfg, "flare", 0, "cage.flare");
+            cage.wave = opt_num(cfg, "wave", 0, "cage.wave");
+            cage.twist = opt_num(cfg, "twist", 0, "cage.twist");
+            cage.phase = opt_num(cfg, "phase", 0, "cage.phase");
+            cage.ribs = opt_int(cfg, "ribs", cage.ribs, "cage.ribs");
+            cage.bays = opt_int(cfg, "bays", cage.bays, "cage.bays");
+            cage.lobes = opt_int(cfg, "lobes", cage.lobes, "cage.lobes");
+            cage.open = opt_int(cfg, "open", 0, "cage.open");
+            mesh.add_cage(mat, core::json_str(cfg, "rim").value_or(mat),
+                          json_vec3(cfg, "center", "cage.center"), json_vec3(cfg, "axis", "cage.axis"), cage);
+        } else if (kind == "knot") {
             const double width = req_num(cfg, "width", "knot.width");
             TorusKnot knot{req_num(cfg, "major", "knot.major"), req_num(cfg, "orbit", "knot.orbit"),
                            width, opt_num(cfg, "height", width, "knot.height")};

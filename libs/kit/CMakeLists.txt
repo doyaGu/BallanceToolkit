@@ -1,5 +1,6 @@
 add_library(btk_kit ${BTK_LIB_TYPE}
     src/architecture.cpp
+    src/cage.cpp
     src/floors.cpp
     src/joints.cpp
     src/knot.cpp

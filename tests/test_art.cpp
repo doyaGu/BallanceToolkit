@@ -199,3 +199,22 @@ TEST_CASE("Twisted torus knots weld both seams with independent UVs and periodic
     k.segments = 10;
     CHECK_THROWS(make());
 }
+
+TEST_CASE("Warped cages have closed window reveals and an optional full-length opening", "[p7]") {
+    auto make = [](int open) {
+        return model(R"({"cage":{"material":"Colums_blue","rim":"Rail","center":[0,0,0],"axis":[1,0,0],
+          "radius":7,"length":14,"thickness":0.3,"waist":1,"flare":0.5,"wave":0.8,"lobes":3,
+          "bays":2,"ribs":5,"twist":65,"open":)" +
+                     std::to_string(open) + "}}");
+    };
+    auto full = make(0), cut = make(2);
+    closed(full);
+    closed(cut);
+    CHECK(cut.face_count() < full.face_count());
+    CHECK(cut.materials().size() == 2);
+    CHECK_THROWS(make(5));
+    kit::RibCage c{14, 6, .4};
+    c.waist = 5;
+    c.wave = 1;
+    CHECK_THROWS(kit::SculptMesh().add_cage("A", "B", {}, {0, 0, 1}, c));
+}

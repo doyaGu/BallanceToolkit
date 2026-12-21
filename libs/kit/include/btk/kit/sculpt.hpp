@@ -19,6 +19,12 @@ namespace btk::kit {
 using SculptProfile = std::vector<std::pair<double, double>>;
 using SculptBox = std::array<double, 6>; // xmin, xmax, ymin, ymax, zmin, zmax
 
+struct RibCage {
+    double length, radius, thickness;
+    double waist = 0, flare = 0, wave = 0, twist = 0, phase = 0;
+    int ribs = 9, bays = 3, lobes = 3, open = 0;
+};
+
 struct TorusKnot {
     double major, orbit, width, height; // radii of the torus and elliptic section
     int p = 2, q = 3, twists = 0, segments = 144, sides = 12, repeats = 12;
@@ -53,6 +59,9 @@ public:
     void add_lathe(std::string_view material, core::Vec3d center, core::Vec3d axis,
                    const SculptProfile& profile, int sides, int repeats, double crease,
                    const std::vector<std::string>& bands = {});
+
+    void add_cage(std::string_view material, std::string_view rim, core::Vec3d center,
+                  core::Vec3d axis, const RibCage& cage);
 
     void add_knot(std::string_view material, std::string_view trim, core::Vec3d center,
                   core::Vec3d axis, const TorusKnot& knot);
