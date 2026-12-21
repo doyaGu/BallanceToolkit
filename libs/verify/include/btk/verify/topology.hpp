@@ -18,6 +18,7 @@ struct TopologyBranchSpec {
     std::string id;
     std::vector<core::Vec3d> waypoints;
     std::optional<std::string> required_ball;
+    double radius = 3.5;
 };
 
 struct TopologyMarker {
