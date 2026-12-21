@@ -1,6 +1,7 @@
 #include "btk/route/journey.hpp"
 #include "btk/route/progression.hpp"
 #include "btk/core/bridge.hpp"
+#include "btk/core/puzzle.hpp"
 #include "scene_rooms.hpp"
 #include <map>
 #include <set>
@@ -362,6 +363,51 @@ struct Model {
     }
 };
 } // namespace
+core::JsonDoc analyze_puzzles(V scene) {
+    auto parts = detail::expand_rooms(scene);
+    auto src = parts.expanded.root();
+    check(yyjson_arr_size(get(src, "puzzles")) > 0, "scene has no puzzles");
+    core::JsonMutDoc doc;
+    auto d = doc.get();
+    auto root = yyjson_mut_obj(d);
+    yyjson_mut_doc_set_root(d, root);
+    auto list = yyjson_mut_obj_add_arr(d, root, "puzzles");
+    yyjson_mut_obj_add_str(d, root, "scope", "input sequences independent of physical reachability");
+    bool ok = true;
+    Names ids, bodies;
+    std::map<std::string, std::vector<std::string>> gates;
+    each(get(src, "machines"), [&](V entry) {
+        auto m = core::Machine::parse(entry);
+        if (!m.unlock.empty()) gates[m.unlock].push_back(m.id);
+        for (auto& part : m.bodies)
+            if (!part.fixed) bodies.insert(part.name);
+    });
+    each(get(src, "puzzles"), [&](V entry) {
+        auto p = core::Puzzle::parse(entry);
+        check(ids.insert(p.id).second, "duplicate puzzle " + p.id);
+        for (auto& pad : p.pads)
+            check(pad.sensor.player() || bodies.contains(pad.sensor.body), "invalid body " + pad.sensor.body);
+        auto proof = p.analyze();
+        auto o = yyjson_mut_arr_add_obj(d, list);
+        yyjson_mut_obj_add_strcpy(d, o, "id", p.id.c_str());
+        yyjson_mut_obj_add_uint(d, o, "states", p.states.size());
+        yyjson_mut_obj_add_str(d, o, "status", proof.valid() ? "passed" : "failed");
+        auto emit = [&](const char* key, const std::vector<std::string>& strings) {
+            auto arr = yyjson_mut_obj_add_arr(d, o, key);
+            for (auto& s : strings) yyjson_mut_arr_add_strcpy(d, arr, s.c_str());
+        };
+        emit("shortest", proof.solution);
+        emit("mandatory", proof.mandatory);
+        emit("unreachable", proof.unreachable);
+        emit("trapped", proof.trapped);
+        emit("shortest_trap", proof.counterexample);
+        emit("unlocks", gates[p.id]);
+        ok &= proof.valid();
+    });
+    for (auto& [key, targets] : gates) check(ids.contains(key), "missing puzzle " + key);
+    yyjson_mut_obj_add_str(d, root, "status", ok ? "passed" : "failed");
+    return core::JsonDoc::parse(doc.dump());
+}
 core::JsonDoc detail::compile_expanded_journey(V scene) { return Model(scene).build(); }
 core::JsonDoc compile_journey(V scene) {
     check(get(scene, "rooms"), "rooms required");

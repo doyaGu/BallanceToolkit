@@ -479,10 +479,10 @@ std::vector<CommandSpec> build_command_tree() {
             },
             CommandSpec{
                 "puzzle", CommandGroup::CheckVerify,
-                "Find a shortest zero-death GridBoard solution with sector resets",
-                "btk check puzzle <board.json> [options]",
+                "Solve GridBoards or check scene puzzle inputs, mandatory pads and softlocks",
+                "btk check puzzle <board.json|scene.json> [options]",
                 {val("--limit", "N", "Maximum distinct states", "", "300000"), opt_json()},
-                {"btk check puzzle board.json --json"},
+                {"btk check puzzle board.json --json", "btk check puzzle scene.json --json"},
                 {}, cmd_puzzle,
             },
             CommandSpec{

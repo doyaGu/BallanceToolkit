@@ -2,6 +2,7 @@
 #include <catch2/catch_test_macros.hpp>
 #include "btk/core/project.hpp"
 #include "btk/route/layout.hpp"
+#include "btk/route/journey.hpp"
 #include <chrono>
 #include <filesystem>
 
@@ -94,4 +95,16 @@ TEST_CASE("Broken puzzle references and double-owned gate drives cannot publish"
     CHECK_THROWS(b.build(R"("puzzles":[{"id":"Key","mode":"any","pads":[{"id":"A","at":[0,0,0]}]}],
         "machines":[{"id":"Door","preset":"sliding_gate","unlock":"Key","trigger":{"at":[0,0,0]}}])"));
     CHECK_FALSE(fs::exists(b.root / "out"));
+}
+
+TEST_CASE("Puzzle reports link unreachable states to scoped gate outputs before building", "[p6]") {
+    auto input = core::JsonDoc::parse(R"({"manifest":{"scenes":[{"objects":[]}]},
+        "machines":[{"id":"Door","preset":"sliding_gate","unlock":"Key"}],
+        "puzzles":[{"id":"Key","mode":"custom","pads":[{"id":"A","at":[0,2,0]}],
+        "transitions":[{"from":"start","pad":"A","to":"lost"}]}]})");
+    auto report = route::analyze_puzzles(input.root());
+    CHECK(core::json_str(report.root(),"status")=="failed");
+    auto p = yyjson_arr_get_first(yyjson_obj_get(report.root(),"puzzles"));
+    CHECK(yyjson_arr_size(yyjson_obj_get(p,"trapped"))==2);
+    CHECK(yyjson_arr_size(yyjson_obj_get(p,"unlocks"))==1);
 }

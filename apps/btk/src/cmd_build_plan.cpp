@@ -339,6 +339,28 @@ int cmd_pack(const std::vector<std::string>& raw) {
 int cmd_puzzle(const std::vector<std::string>& raw) {
     auto args = parse_args(raw, {"--json"});
     const auto input = core::JsonDoc::parse_file(args.require_positional(0, "board.json"));
+    if (core::json_str(input.root(), "format") == "btk.scene.v1") {
+        if (args.has_value("--limit")) throw std::invalid_argument("--limit is for GridBoard searches");
+        auto report = route::analyze_puzzles(input.root());
+        auto render = [](yyjson_val* value, bool pretty) {
+            core::JsonMutDoc doc;
+            yyjson_mut_doc_set_root(doc.get(), yyjson_val_mut_copy(doc.get(), value));
+            return doc.dump(pretty ? YYJSON_WRITE_PRETTY : 0);
+        };
+        if (args.has_flag("--json")) {
+            std::cout << render(report.root(), true) << "\n";
+        } else {
+            size_t i, n;
+            yyjson_val* p;
+            yyjson_arr_foreach(yyjson_obj_get(report.root(), "puzzles"), i, n, p) {
+                std::cout << core::json_str(p, "id").value() << " " << core::json_str(p, "status").value();
+                for (auto key : {"shortest", "mandatory", "trapped", "shortest_trap", "unreachable", "unlocks"})
+                    std::cout << " " << key << "=" << render(yyjson_obj_get(p, key), false);
+                std::cout << "\n";
+            }
+        }
+        return core::json_str(report.root(), "status") == "passed" ? 0 : 1;
+    }
     auto result = rooms::solve_board(rooms::parse_board_spec(input.root()), args.get_int("--limit", 300000));
     if (args.has_flag("--json")) std::cout << result.to_json() << "\n";
     else {
