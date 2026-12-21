@@ -23,6 +23,7 @@ btk::core::MeshBuilder project_marking(
     const std::vector<btk::core::Triangle>& marking,
     const std::vector<btk::core::Triangle>& support,
     double lift = 0.016,
-    double reach = 0.2);
+    double reach = 0.2,
+    bool* complete = nullptr);
 
 } // namespace btk::kit

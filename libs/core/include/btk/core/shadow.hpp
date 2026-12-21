@@ -33,7 +33,7 @@ struct UpwardTriIndex {
 
 double xz_poly_area(const std::vector<Vec2d>& poly) noexcept;
 
-std::vector<Vec2d> xz_tri_intersection(const ShadowTri3& ta, const ShadowTri3& tb);
+std::vector<Vec2d> xz_tri_intersection(const ShadowTri3& ta, const ShadowTri3& tb, double min_area = 1e-4);
 
 double tri_y_at(const ShadowTri3& tri, double x, double z) noexcept;
 

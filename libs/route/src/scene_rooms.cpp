@@ -729,6 +729,55 @@ struct Builder : Writer {
         });
         field=parent;
     }
+    void inlay(const std::string& name, Inlay mark) {
+        object(name, mark.at, {"Shadow"});
+        role(name, "decoration");
+        out.materials.insert(mark.material);
+        out.inlays.emplace(name + ".obj", std::move(mark));
+    }
+    void inlays(V def, const Frame& basis, double yaw) {
+        auto list = yyjson_obj_get(def, "inlays");
+        if (!list) return;
+        auto parent = field;
+        each(list, [&](V item, size_t i) {
+            field = parent + "/inlays/" + std::to_string(i);
+            Names keys{"id", "on", "material", "at", "yaw", "ring", "outline", "min_scale", "reach"};
+            size_t z, count;
+            V k, v;
+            yyjson_obj_foreach(item, z, count, k, v) {
+                std::string key(yyjson_get_str(k), yyjson_get_len(k));
+                require(keys.erase(key) && !yyjson_is_null(v), "unsupported inlay field " + key);
+            }
+            Inlay mark;
+            mark.at = basis.world(point(item, "at"));
+            mark.yaw = yaw + number(item, "yaw", 0);
+            mark.support = scope + identifier(text(item, "on"));
+            mark.material = identifier(text(item, "material"));
+            mark.reach = number(item, "reach", 1);
+            mark.min_scale = number(item, "min_scale", 1);
+            require(mark.reach > .016 && mark.reach <= 10 && mark.min_scale >= .1 && mark.min_scale <= 1,
+                    "invalid inlay limits");
+            auto pair = [](V p) {
+                auto a = yyjson_arr_get(p, 0), b = yyjson_arr_get(p, 1);
+                require(yyjson_arr_size(p) == 2 && yyjson_is_num(a) && yyjson_is_num(b),
+                        "expected numeric pair");
+                return core::Vec2d{yyjson_get_num(a), yyjson_get_num(b)};
+            };
+            auto ring = yyjson_obj_get(item, "ring"), outline = yyjson_obj_get(item, "outline");
+            require(bool(ring) != bool(outline), "choose a ring or outline");
+            if (ring) {
+                auto radii = pair(ring);
+                mark.inner = radii.x;
+                mark.outer = radii.y;
+                require(mark.inner > 0 && mark.outer > mark.inner, "invalid inlay radii");
+            } else {
+                require(yyjson_arr_size(outline) >= 3, "empty inlay polygon");
+                yyjson_arr_foreach(outline, z, count, v) mark.outline.push_back(pair(v));
+            }
+            inlay(scope + identifier(text(item, "id")), std::move(mark));
+        });
+        field = parent;
+    }
     void puzzles(V def, const Frame& basis) {
         auto specs = yyjson_obj_get(def, "puzzles");
         if (!specs) return;
@@ -782,6 +831,7 @@ struct Builder : Writer {
     }
     void expand(V src) {
         yyjson_mut_obj_remove_key(root, "puzzles");
+        inlays(src, frame({}, {1, 0, 0}, {0, 1, 0}), 0);
         details(src, src, frame({}, {1, 0, 0}, {0, 1, 0}));
         puzzles(src, frame({}, {1, 0, 0}, {0, 1, 0}));
         yyjson_mut_obj_remove_key(root, "machines");
@@ -826,6 +876,7 @@ struct Builder : Writer {
                         run(spec);
                     });
                     field = "/rooms/" + std::to_string(index) + " -> /room_types/" + type;
+                    inlays(def, basis, number(instance, "yaw", 0));
                     details(src, def, basis);
                     puzzles(def, basis);
                     machine(def, instance, basis, yaw * 180 / std::numbers::pi);

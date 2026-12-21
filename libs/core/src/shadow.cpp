@@ -137,7 +137,7 @@ double small_poly_area(const SmallPoly& p) noexcept {
 }
 
 /// Zero-allocation Sutherland-Hodgman XZ intersection of two triangles (at most 6 vertices).
-SmallPoly xz_tri_intersection_fast(const ShadowTri3& ta, const ShadowTri3& tb) noexcept {
+SmallPoly xz_tri_intersection_fast(const ShadowTri3& ta, const ShadowTri3& tb, double min_area = 1e-4) noexcept {
     SmallPoly poly;
     poly.push({ta[0].x, ta[0].z});
     poly.push({ta[1].x, ta[1].z});
@@ -181,13 +181,13 @@ SmallPoly xz_tri_intersection_fast(const ShadowTri3& ta, const ShadowTri3& tb) n
         }
         poly = out;
     }
-    return (small_poly_area(poly) > 1e-4) ? poly : SmallPoly{};
+    return (small_poly_area(poly) > min_area) ? poly : SmallPoly{};
 }
 
 } // namespace
 
-std::vector<Vec2d> xz_tri_intersection(const ShadowTri3& ta, const ShadowTri3& tb) {
-    const SmallPoly p = xz_tri_intersection_fast(ta, tb);
+std::vector<Vec2d> xz_tri_intersection(const ShadowTri3& ta, const ShadowTri3& tb, double min_area) {
+    const SmallPoly p = xz_tri_intersection_fast(ta, tb, min_area);
     return std::vector<Vec2d>(p.pts.begin(), p.pts.begin() + static_cast<std::ptrdiff_t>(p.count));
 }
 

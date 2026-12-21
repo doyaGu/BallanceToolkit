@@ -1,6 +1,7 @@
 #include "layout_internal.hpp"
 #include "scene_tracks.hpp"
 #include "scene_art.hpp"
+#include "scene_inlays.hpp"
 #include "scene_rooms.hpp"
 #include "btk/core/bridge.hpp"
 #include "btk/core/machine.hpp"
@@ -191,7 +192,7 @@ BuildRouteResult build_scene(yyjson_val* source, const fs::path& file_path, std:
     const auto root = opts.scene_asset_root.value_or(file_path.parent_path());
     SceneEvidence evidence(file_path, digest);
     RoomParts rooms;
-    if (yyjson_obj_get(source, "details") || yyjson_obj_get(source, "rooms") || yyjson_obj_get(source, "machines") || yyjson_obj_get(source, "puzzles")) {
+    if (yyjson_obj_get(source, "inlays") || yyjson_obj_get(source, "details") || yyjson_obj_get(source, "rooms") || yyjson_obj_get(source, "machines") || yyjson_obj_get(source, "puzzles")) {
         rooms = expand_rooms(source);
         source = rooms.expanded.root();
     }
@@ -231,6 +232,7 @@ BuildRouteResult build_scene(yyjson_val* source, const fs::path& file_path, std:
         if (path.has_parent_path() || path.extension() != ".obj" || name.find('\0') != std::string::npos)
             throw std::invalid_argument("invalid scene mesh name: " + name);
         auto* spec = yyjson_obj_get(meshes, name.c_str());
+        if (rooms.inlays.contains(name)) continue;
         if (yyjson_obj_get(spec, "sculpt")) {
             try {
                 auto key = core::sha256_text("sculpt-v1:" + core::canonical_json_sha256(spec));
@@ -259,6 +261,7 @@ BuildRouteResult build_scene(yyjson_val* source, const fs::path& file_path, std:
     }
     if (needed.size() != yyjson_obj_size(meshes)) throw std::invalid_argument("unreferenced scene meshes");
     auto tracks = build_scene_tracks(meshes, scenes, stage, evidence, transaction);
+    if (!rooms.inlays.empty()) build_inlays(rooms,scenes,tracks,evidence,transaction);
     if (auto* scripts = yyjson_obj_get(source, "graphs")) {
         if (!yyjson_is_arr(scripts)) throw std::invalid_argument("expected graph paths");
         btk::core::JsonMutDoc doc;

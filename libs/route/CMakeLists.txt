@@ -11,6 +11,7 @@ add_library(btk_route ${BTK_LIB_TYPE}
     src/room_slice.cpp
     src/scenery.cpp
     src/scene_art.cpp
+    src/scene_inlays.cpp
     src/scene_deck.cpp
     src/scene_graphs.cpp
     src/scene_source.cpp

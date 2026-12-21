@@ -141,3 +141,37 @@ TEST_CASE("Detail arrays measure 3D length and share one mesh across banked and 
     src.replace(src.find("6.5"), 3, "0");
     CHECK_THROWS(w.build(src));
 }
+
+TEST_CASE("Inlays retain their outline across sloped triangles without creating invisible floors", "[p7]") {
+    Studio w;
+    auto spec = [](double z, double scale) {
+        return R"("manifest":{"scenes":[{"objects":[{"name":"Hill","mesh":{"obj":"D.obj"}}]}]},
+        "meshes":{"D.obj":{"sweep":{"kind":"floor","segments":[{"line":[10,0,2]}],"width":6}}},
+        "inlays":[{"id":"Rose","on":"Hill","at":[5,1,)" +
+               std::to_string(z) + R"(],"material":"Rail","ring":[1,2],"min_scale":)" +
+               std::to_string(scale) + "}]";
+    };
+    CHECK(w.build(spec(0, 1)).object_count == 2);
+    auto check = [&](double radius) {
+        auto tris = core::read_obj(w.out / "Rose.obj");
+        REQUIRE(tris.size() >= 96);
+        double largest = 0, error = 0;
+        for (auto& tri : tris)
+            for (auto p : tri.points) {
+                largest = std::max(largest, std::hypot(p.x, p.z));
+                error = std::max(error, std::abs(p.y - .2 * p.x - .016));
+            }
+        CHECK(std::abs(largest - radius) < 1e-5);
+        CHECK(error < 1e-5);
+    };
+    check(2);
+    CHECK_THROWS(w.build(spec(2, 1)));
+    check(2);
+    CHECK(w.build(spec(2, .4)).reused_meshes == 1);
+    check(1);
+    auto doc = core::JsonDoc::parse_file(w.out / "manifest.json");
+    auto objs = yyjson_obj_get(yyjson_arr_get_first(yyjson_obj_get(doc.root(), "scenes")), "objects");
+    auto groups = yyjson_obj_get(yyjson_arr_get(objs, 1), "groups");
+    REQUIRE(yyjson_arr_size(groups) == 1);
+    CHECK(std::string(yyjson_get_str(yyjson_arr_get_first(groups))) == "Shadow");
+}

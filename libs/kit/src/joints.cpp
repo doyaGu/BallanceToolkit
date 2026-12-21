@@ -75,7 +75,8 @@ btk::core::MeshBuilder project_marking(
     const std::vector<btk::core::Triangle>& marking,
     const std::vector<btk::core::Triangle>& support,
     double lift,
-    double reach) {
+    double reach, bool* complete) {
+    if (complete) *complete = true;
     if (!std::isfinite(lift) || !std::isfinite(reach) || !(0.0 < lift && lift < reach)) {
         throw std::invalid_argument("Marking needs 0 < lift < reach");
     }
@@ -108,8 +109,9 @@ btk::core::MeshBuilder project_marking(
             {pts[1].x, uvs[1].y, pts[1].z},
             {pts[2].x, uvs[2].y, pts[2].z},
         }};
+        double covered = 0;
         for (const auto& floor : floors) {
-            const auto poly = btk::core::xz_tri_intersection(pts, floor);
+            const auto poly = btk::core::xz_tri_intersection(pts, floor, 1e-10);
             if (poly.empty()) continue;
             bool out_of_reach = false;
             for (const auto& p : poly) {
@@ -119,6 +121,7 @@ btk::core::MeshBuilder project_marking(
                 }
             }
             if (out_of_reach) continue;
+            if (complete) covered += btk::core::xz_poly_area(poly);
             std::vector<btk::core::MeshCorner> corners;
             corners.reserve(poly.size());
             for (const auto& p : poly) {
@@ -133,6 +136,11 @@ btk::core::MeshBuilder project_marking(
                     mesh.add_triangle(*tri.material, {0.0, 1.0, 0.0}, corners[0], corners[i - 1], corners[i]);
                 }
             }
+        }
+        if (complete) {
+            const double area = std::abs(btk::core::v_cross(btk::core::v_sub(pts[1], pts[0]),
+                                                           btk::core::v_sub(pts[2], pts[0])).y) * .5;
+            if (std::abs(covered - area) > 1e-5 * area) *complete = false;
         }
     }
     return mesh;
