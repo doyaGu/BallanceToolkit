@@ -37,6 +37,7 @@ struct TopologyOptions {
     int min_trap_nodes = 4;
     std::vector<TopologyBranchSpec> branches;
     std::vector<TopologyMarker> markers; // auto-extracted from scene if empty
+    std::vector<extract::SceneObject> parts; // optional retail ground_parts (PS/PE/P_Modul meshes)
     std::vector<autoplay::FanField> fans;
     std::map<std::string, core::Vec3d> trafos; // auto-extracted from scene if empty
 };

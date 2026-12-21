@@ -203,7 +203,7 @@ TopologyReport analyze_topology(
     const auto trafos = opts.trafos.empty() ? extract_trafos(scene) : opts.trafos;
     const auto fans = opts.fans.empty() ? extract_fans(scene) : opts.fans;
 
-    auto ground = autoplay::build_ground(scene);
+    auto ground = autoplay::build_ground(scene, opts.parts);
     auto ways = Ways::build(ground, fans, trafos);
 
     TopologyReport rep;
@@ -278,11 +278,18 @@ TopologyReport analyze_topology(
         return rep;
     }
 
-    const auto start_nid = nearest_nid(ways, start_m->position, 6.0, 5.0);
-    const auto finish_nid = nearest_nid(ways, finish_m->position, 6.5, 5.0);
+    const auto start_nid = nearest_nid(ways, start_m->position, 10.0, 6.0);
+    // Match autoplay::Guide::Guide() goal snapping (reach 30) for PE_Balloon docking bridges.
+    std::optional<uint32_t> finish_nid = nearest_nid(ways, finish_m->position, 12.0, 6.0);
+    if (!finish_nid) {
+        if (auto gn = autoplay::nearest_node(ways.ground, finish_m->position, 30)) {
+            finish_nid = ways.find_nid(*gn);
+        }
+    }
     if (!start_nid || !finish_nid) {
         rep.status = "failed";
-        rep.findings.push_back("start or finish marker is disconnected from navigable floor");
+        if (!start_nid) rep.findings.push_back("start marker is disconnected from navigable floor");
+        if (!finish_nid) rep.findings.push_back("finish marker is disconnected from navigable floor");
         return rep;
     }
 

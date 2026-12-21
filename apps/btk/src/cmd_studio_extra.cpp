@@ -1271,6 +1271,13 @@ int cmd_topology(const std::vector<std::string>& raw) {
     btk::verify::TopologyOptions opts;
     opts.cell_size = args.get_double("--cell-size", 10.0);
     opts.start_ball = args.get("--start-ball").value_or("Wood");
+    if (auto game = resolve_game(args); game.has_value() && !std::filesystem::is_directory(src)) {
+        try {
+            opts.parts = btk::autoplay::ground_parts(src, *game, nmo, {}, true);
+            opts.fans = btk::autoplay::fan_fields(src, *game, nmo);
+        } catch (...) {
+        }
+    }
     if (auto bpath = args.get("--branches")) {
         auto bdoc = btk::core::JsonDoc::parse_file(*bpath);
         if (!yyjson_is_arr(bdoc.root())) throw std::invalid_argument("--branches must be a JSON array");

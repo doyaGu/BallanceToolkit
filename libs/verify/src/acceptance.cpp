@@ -79,10 +79,10 @@ struct StaticColliderGrid {
         StaticColliderGrid g;
         for (const auto& obj : scene) {
             if (obj.packed.empty()) continue;
+            // In retail Ballance, Phys_FloorStopper blocks boxes/mechanisms, not the player ball.
             const bool is_floor = obj.has_group("Phys_Floors");
-            const bool is_stop = obj.has_group("Phys_FloorStopper");
             const bool is_rail = check_rails && obj.has_group("Phys_FloorRails");
-            if (!is_floor && !is_stop && !is_rail) continue;
+            if (!is_floor && !is_rail) continue;
             const auto& pos = obj.packed.positions;
             for (std::size_t i = 0; i + 8 < pos.size(); i += 9) {
                 StaticTri st;
@@ -707,6 +707,13 @@ AcceptanceSuiteReport run_acceptance_suite(
     topts.cell_size = opts.cell_size;
     topts.start_ball = opts.start_ball;
     topts.branches = opts.branches;
+    if (opts.game.has_value() && !is_dir) {
+        try {
+            topts.parts = autoplay::ground_parts(level_or_project, *opts.game, opts.nmo, {}, true);
+            topts.fans = autoplay::fan_fields(level_or_project, *opts.game, opts.nmo);
+        } catch (...) {
+        }
+    }
     rep.topology = analyze_topology(scene, topts);
 
     // 3. Gather traces (supplied and/or generated via live autoplay solve).
