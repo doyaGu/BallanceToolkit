@@ -1,4 +1,5 @@
 add_library(btk_game ${BTK_LIB_TYPE}
+    src/ballistics.cpp
     src/catalog.cpp
     src/death_zone_timing.cpp
     src/layer.cpp

@@ -1,7 +1,7 @@
 #pragma once
 
-#include "btk/autoplay/ballistics.hpp"
 #include "btk/autoplay/book.hpp"
+#include "btk/game/ballistics.hpp"
 #include "btk/autoplay/graph_algo.hpp"
 #include "btk/autoplay/modules.hpp"
 #include "btk/autoplay/space.hpp"

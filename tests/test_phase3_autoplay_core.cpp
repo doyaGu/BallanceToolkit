@@ -1,7 +1,7 @@
 #include <catch2/catch_approx.hpp>
 #include <catch2/catch_test_macros.hpp>
 
-#include "btk/autoplay/ballistics.hpp"
+#include "btk/game/ballistics.hpp"
 #include "btk/autoplay/book.hpp"
 #include "btk/autoplay/graph_algo.hpp"
 #include "btk/autoplay/guide.hpp"
@@ -157,8 +157,8 @@ TEST_CASE("autoplay::space room_and_tops and build_ground on flat floor", "[phas
     CHECK(!gw_inc.in_way.empty());
 }
 
-TEST_CASE("autoplay::ballistics matches damped physics equations", "[phase3][autoplay][ballistics]") {
-    using namespace btk::autoplay;
+TEST_CASE("game::ballistics matches damped physics equations", "[phase3][autoplay][ballistics]") {
+    using namespace btk::game;
 
     const auto& wood = ball_flight_params("Wood");
     const auto& paper = ball_flight_params("Paper");

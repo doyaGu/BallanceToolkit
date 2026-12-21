@@ -87,7 +87,7 @@ double fan_glide_drop(
     const double free_d = dist - r_exit - extra_entry;
     if (free_d <= 0.0) return 0.0;
 
-    const auto& params = ball_flight_params("Paper");
+    const auto& params = btk::game::ball_flight_params("Paper");
     const double k = params.drag;
     const double vt = params.gravity / k;
     const double v0 = kLiftExitSpeed * gain;
@@ -1594,8 +1594,8 @@ void Ways::build_near_flights(uint32_t beam_k) {
                     for (int bidx : kCameAll) {
                         const double top_s = kTopSpeedLex[static_cast<std::size_t>(bidx)];
                         if (v <= top_s) continue;
-                        const auto& bp = ball_flight_params(kBallsLex[static_cast<std::size_t>(bidx)]);
-                        auto [b_raw0, b_t] = required_launch_speed(
+                        const auto& bp = btk::game::ball_flight_params(kBallsLex[static_cast<std::size_t>(bidx)]);
+                        auto [b_raw0, b_t] = btk::game::required_launch_speed(
                             rc, f, lip_slope, dx, dz, bp, kSag, kAirThrustScale);
                         if (!std::isfinite(b_t)) continue;
                         const double b_raw = b_raw0 * slope_sec;
@@ -1670,7 +1670,7 @@ bool Ways::long_arc_clear(
     }
 
     const int n_samples = std::max(6, static_cast<int>(std::ceil(dist * inv_cell)));
-    const auto& params = ball_flight_params(kBallsLex[static_cast<std::size_t>(bidx)]);
+    const auto& params = btk::game::ball_flight_params(kBallsLex[static_cast<std::size_t>(bidx)]);
     const double k = params.drag;
     const double vt = params.gravity / k;
     const double dt = t_air / static_cast<double>(n_samples + 1);
@@ -1720,7 +1720,7 @@ bool Ways::long_arc_clear(
         const double x_lo = std::min(x0, x1) - r, x_hi = std::max(x0, x1) + r;
         const double z_lo = std::min(z0, z1) - r, z_hi = std::max(z0, z1) + r;
         const double y_lo = std::min(y0, y1) + kBallUp - r, y_hi = std::max(y0, y1) + kBallUp + r;
-        std::vector<ArcSample> arc;
+        std::vector<btk::game::ArcSample> arc;
         bool arc_built = false;
         double last_t = -1.0;
         int8_t last_bidx = -1;
@@ -1728,7 +1728,7 @@ bool Ways::long_arc_clear(
             if (tr.x < x_lo || tr.x > x_hi || tr.z < z_lo || tr.z > z_hi ||
                 tr.y < y_lo || tr.y > y_hi) continue;
             if (!arc_built) {
-                damped_arc_points(x0, y0, z0, x1, z1, v0, 0.0, t_air, params, n_samples, kAirThrustScale, arc);
+                btk::game::damped_arc_points(x0, y0, z0, x1, z1, v0, 0.0, t_air, params, n_samples, kAirThrustScale, arc);
                 arc_built = true;
             }
             auto pt_at = [&](int idx) -> btk::core::Vec3d {
@@ -1866,12 +1866,12 @@ void Ways::build_long_drop_flights() {
     struct BallBound {
         int bidx;
         double v_lim, inv_k, sqrt_two_over_g, a_over_g, a_diag_over_g;
-        const BallFlightParams* bp;
+        const btk::game::BallFlightParams* bp;
     };
     std::array<BallBound, 3> bounds{};
     for (int bi = 0; bi < 3; ++bi) {
         const int bidx = kCameAll[bi];
-        const auto& bp = ball_flight_params(kBallsLex[static_cast<std::size_t>(bidx)]);
+        const auto& bp = btk::game::ball_flight_params(kBallsLex[static_cast<std::size_t>(bidx)]);
         bounds[bi] = BallBound{
             bidx,
             kTopSpeedLex[static_cast<std::size_t>(bidx)] + 1e-6,
@@ -1902,7 +1902,7 @@ void Ways::build_long_drop_flights() {
 
         double rmax = 0.0;
         for (const auto& b : bounds) {
-            const double mr = max_horizontal_reach(max_drop_u, max_v0, *b.bp, 0.0, kSag, true, kAirThrustScale);
+            const double mr = btk::game::max_horizontal_reach(max_drop_u, max_v0, *b.bp, 0.0, kSag, true, kAirThrustScale);
             if (mr > rmax) rmax = mr;
         }
         rmax = std::min(rmax + 1e-5, cap_dist);
@@ -1931,17 +1931,17 @@ void Ways::build_long_drop_flights() {
 
                     const double f_sag = f + kSag;
                     const double sqrt_fsag = std::sqrt(f_sag);
-                    const double gain = hull_gain(dx, dz);
+                    const double gain = btk::game::hull_gain(dx, dz);
 
                     for (int bi = 0; bi < 3; ++bi) {
                         const auto& b = bounds[bi];
                         const double a_ub = std::min(b.inv_k, b.sqrt_two_over_g * sqrt_fsag);
                         if (r > b.v_lim * a_ub + b.a_over_g * gain * f_sag + 1e-5) continue;
 
-                        const double t_c = fall_time_frames(f_sag, 0.0, *b.bp);
+                        const double t_c = btk::game::fall_time_frames(f_sag, 0.0, *b.bp);
                         if (!std::isfinite(t_c)) continue;
                         const double kb = b.bp->drag;
-                        const double a_int = decay_integral(t_c, kb);
+                        const double a_int = btk::game::decay_integral(t_c, kb);
                         if (a_int <= 1e-9) continue;
                         const double s_disp = (b.bp->air_accel * kAirThrustScale * gain) * (t_c - a_int) / kb;
                         const double v_c = std::max(0.0, (r - s_disp) / a_int);

@@ -3,9 +3,9 @@
 set(autoplay_modules navigation simulation search solver refinement)
 
 set(navigation_sources
-    ballistics book graph_algo guide level_analysis modules regions search space steer ways)
+    book graph_algo guide level_analysis modules regions search space steer ways)
 set(navigation_headers
-    ballistics book graph_algo guide level_analysis modules regions search space steer terrain)
+    book graph_algo guide level_analysis modules regions search space steer terrain)
 set(navigation_layers core game extract)
 
 set(simulation_sources fork_session pool session)
