@@ -120,6 +120,16 @@
       "dll": "physics_RT.dll",
       "category": "physics"
     },
+    "Set Physics Spring": {
+      "guid": "24A06A3A-07100FCE",
+      "dll": "physics_RT.dll",
+      "category": "physics"
+    },
+    "Physics Impulse": {
+      "guid": "0C7E39BB-16DB20D5",
+      "dll": "physics_RT.dll",
+      "category": "physics"
+    },
     "SetPhysicsForce": {
       "guid": "56E20C57-0B926068",
       "dll": "physics_RT.dll",

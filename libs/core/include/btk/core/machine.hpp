@@ -21,12 +21,24 @@ struct MachineJoint {
     double lower = 0, upper = 0;
 };
 
+struct MachineSpring {
+    std::string name, body, other;
+    Vec3d offset, other_offset;
+    double length, stiffness, damping, global_damping;
+};
+struct MachineDrive {
+    std::string name, body, kind;
+    Vec3d offset, direction;
+    double magnitude;
+};
 struct Machine {
     std::string id;
     Vec3d origin;
     double yaw;
     std::vector<RigidPart> bodies;
     std::vector<MachineJoint> joints;
+    std::vector<MachineSpring> springs;
+    std::vector<MachineDrive> drives;
     const RigidPart& part(const std::string& name) const;
 
     Vec3d point(Vec3d local) const;

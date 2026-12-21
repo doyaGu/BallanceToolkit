@@ -83,3 +83,25 @@ TEST_CASE("Spatial joints transform anchors, normalize axes and reject unsatisfi
     CHECK_THROWS(machine(rig(R"("kind":"slider","axis":[0,1,0],"limits":[2,5])")));
     CHECK_THROWS(machine(rig(R"("kind":"ball","axis":[0,1,0])")));
 }
+
+TEST_CASE("Spring anchors and off-center drives follow the assembly frame", "[p5]") {
+    auto src = rig(R"("kind":"ball")");
+    src.pop_back();
+    src += R"(,"springs":[{"id":"Cable","body":"Beam","other":"Base","offset":[2,0,0],"stiffness":25}],
+        "drives":[{"id":"Thrust","kind":"force","body":"Beam","direction":[0,0,2],"magnitude":3},
+                  {"id":"Tap","kind":"impulse","body":"Beam","offset":[1,0,0],"direction":[0,1,0],"magnitude":8}]})";
+    auto m = machine(src);
+    CHECK(std::abs(m.springs.at(0).length - std::sqrt(5.)) < 1e-6);
+    CHECK(std::abs(m.drives.at(0).direction.x - 1) < 1e-6);
+    CHECK(std::abs(m.drives.at(1).offset.z + 1) < 1e-6);
+    for (auto [before, after] : std::vector<std::pair<std::string, std::string>>{{"[0,0,2]", "[0,0,0]"},
+                                                                                 {"[2,0,0]", "[0,-1,0]"},
+                                                                                 {"Thrust", "Cable"},
+                                                                                 {"25", "-1"},
+                                                                                 {"Beam", "missing"},
+                                                                                 {"force", "motor"}}) {
+        auto bad = src;
+        bad.replace(bad.find(before), before.size(), after);
+        CHECK_THROWS(machine(bad));
+    }
+}

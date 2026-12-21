@@ -953,6 +953,33 @@ void attach_scripts_file(
                 link(graph,cursor,{joint,"input:Create",0});
                 cursor = {joint,"output:Out1",0};
             }
+            for (const auto& spring : machine.springs) {
+                int node = add_node(graph, lookup_bb_guid(rules_doc.root(), "Set Physics Spring"),
+                    spring.name, {{"Object2",object(spring.other)},
+                        {"Position 1",format_vec3(spring.offset)},{"Referential 1",object(spring.body)},
+                        {"Position 2",format_vec3(spring.other_offset)},{"Referential 2",object(spring.other)},
+                        {"Length",format_num_clean(spring.length)},{"Constant",format_num_clean(spring.stiffness)},
+                        {"Linear Dampening",format_num_clean(spring.damping)},
+                        {"Global Dampening",format_num_clean(spring.global_damping)}});
+                bind(node,spring.body);
+                link(graph,cursor,{node,"input:Create",0});
+                cursor = {node,"output:Out1",0};
+            }
+            for (const auto& drive : machine.drives) {
+                const bool force = drive.kind == "force";
+                auto guid = force ? g_force : lookup_bb_guid(rules_doc.root(), "Physics Impulse");
+                int wake = add_node(graph,g_wake,"Wake " + drive.name);
+                bind(wake,drive.body);
+                link(graph,cursor,{wake,"input:In",0});
+                int node = add_node(graph,guid,drive.name,{
+                    {"Position",format_vec3(drive.offset)},
+                    {force ? "Pos Referential" : "Referential",object(drive.body)},
+                    {"Direction",format_vec3(drive.direction)},
+                    {force ? "Force Value" : "Impulse",format_num_clean(drive.magnitude)}});
+                bind(node,drive.body);
+                link(graph,{wake,"output:Out",0},{node,force ? "input:Create" : "input:In",0});
+                cursor = {node,force ? "output:Out1" : "output:Out",0};
+            }
             continue;
         }
         if (kind == "borrow_bridge") {

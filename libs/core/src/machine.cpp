@@ -63,7 +63,7 @@ const RigidPart& Machine::part(const std::string& name) const {
 }
 
 Machine Machine::parse(V spec) {
-    fields(spec, {"kind", "id", "at", "yaw", "bodies", "joints"});
+    fields(spec, {"kind", "id", "at", "yaw", "bodies", "joints", "springs", "drives"});
     check(word(spec, "kind", "machine") == "machine", "invalid kind");
     Machine m;
     m.id = word(spec, "id");
@@ -133,6 +133,51 @@ Machine Machine::parse(V spec) {
             }
         }
         m.joints.push_back(j);
+    }
+    auto springs = yyjson_obj_get(spec, "springs");
+    check(!springs || (yyjson_is_arr(springs) && yyjson_arr_size(springs) <= 64),
+          "expected at most 64 springs");
+    yyjson_arr_foreach(springs, i, n, v) {
+        fields(v, {"id", "body", "other", "offset", "other_offset", "length", "stiffness", "damping",
+                   "global_damping"});
+        MachineSpring spring;
+        auto id = word(v, "id");
+        check(ids.insert(id).second, "duplicate spring " + id);
+        spring.name = m.id + "_" + id;
+        spring.body = m.id + "_" + word(v, "body");
+        spring.other = m.id + "_" + word(v, "other");
+        const auto& a = m.part(spring.body);
+        const auto& b = m.part(spring.other);
+        check(!a.fixed && spring.body != spring.other, "spring needs a mobile body and a distinct anchor");
+        spring.offset = m.direction(vector(v, "offset", true));
+        spring.other_offset = m.direction(vector(v, "other_offset", true));
+        double distance = v_dist(v_add(a.center, spring.offset), v_add(b.center, spring.other_offset));
+        check(distance > .001, "coincident spring endpoints");
+        spring.length = number(v, "length", distance, .001, 10000);
+        spring.stiffness = number(v, "stiffness", 50, .001, 100000);
+        spring.damping = number(v, "damping", .1, 0, 10000);
+        spring.global_damping = number(v, "global_damping", .1, 0, 10000);
+        m.springs.push_back(spring);
+    }
+    auto drives = yyjson_obj_get(spec, "drives");
+    check(!drives || (yyjson_is_arr(drives) && yyjson_arr_size(drives) <= 64), "expected at most 64 drives");
+    yyjson_arr_foreach(drives, i, n, v) {
+        fields(v, {"id", "kind", "body", "offset", "direction", "magnitude"});
+        MachineDrive d;
+        auto id = word(v, "id");
+        check(ids.insert(id).second, "duplicate drive " + id);
+        d.name = m.id + "_" + id;
+        d.body = m.id + "_" + word(v, "body");
+        check(!m.part(d.body).fixed, "cannot drive fixed body");
+        d.kind = word(v, "kind");
+        check(d.kind == "force" || d.kind == "impulse", "unknown drive " + d.kind);
+        d.offset = m.direction(vector(v, "offset", true));
+        auto dir = m.direction(vector(v, "direction"));
+        check(v_len(dir) > .0001, "zero drive direction");
+        d.direction = v_unit(dir);
+        d.magnitude = number(v, "magnitude", 0, .0001, 1000000);
+        check(d.magnitude > 0, "drive requires positive magnitude");
+        m.drives.push_back(d);
     }
     return m;
 }
