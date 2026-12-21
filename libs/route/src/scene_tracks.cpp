@@ -157,7 +157,7 @@ Track read_sweep(yyjson_val* spec) {
         throw std::invalid_argument("sweep kind must be loft, floor, rail or beam");
     std::set<std::string_view> keys{"kind","origin","yaw","segments","step","tolerance","bank","twist","elevation"};
     if (loft) keys.insert({"section","scale_x","scale_y","material"});
-    if (floor) keys.insert({"section","width","depth","paving","gaps"});
+    if (floor) keys.insert({"section","width","depth","paving","gaps","edges"});
     if (track.kind == "rail") keys.insert({"gauge","radius"});
     if (track.kind == "beam") keys.insert("radius");
     std::size_t field, count;
@@ -215,7 +215,25 @@ Track read_sweep(yyjson_val* spec) {
     const auto bank = series("bank", 0);
     auto* twist = yyjson_obj_get(spec, "twist");
     const auto angles = twist_profile(twist, knots);
-    const auto width = series(loft ? "scale_x" : "width", loft ? 1 : kit::kFloorNarrow);
+    auto width = series(loft ? "scale_x" : "width", loft ? 1 : kit::kFloorNarrow);
+    auto lateral = StationSeries::constant(0);
+    if (auto edges = yyjson_obj_get(spec, "edges")) {
+        if (yyjson_obj_get(spec, "width") || yyjson_arr_size(edges) < 2 || yyjson_arr_size(edges) > 1024)
+            throw std::invalid_argument("use either width or a list of [station, left, right] offsets");
+        width.knots.clear();
+        lateral.knots.clear();
+        size_t i, n;
+        yyjson_val* point;
+        yyjson_arr_foreach(edges, i, n, point) {
+            auto u = coord(point,0,3), left = coord(point,1,3), right = coord(point,2,3);
+            if ((!i && u != 0) || (i && u - width.knots.back().first <= 2e-5) || (i+1 == n && u != 1) ||
+                right-left < .001 || std::max(std::abs(left),std::abs(right)) > 10000)
+                throw std::invalid_argument("expected ordered stations from 0 to 1 and left < right");
+            width.knots.emplace_back(u, right-left);
+            lateral.knots.emplace_back(u, (right+left)*.5);
+            knots.push_back(u);
+        }
+    }
     const auto depth = series(loft ? "scale_y" : "depth", loft ? 1 : kit::kFloorWall);
     const auto gauge = series("gauge", kit::kRailGauge);
     const auto radius = series("radius", kit::kRailTube);
@@ -261,6 +279,13 @@ Track read_sweep(yyjson_val* spec) {
                origin.z + dz * s.fwd - dx * s.right, dx * s.dx + dz * s.dz,
                dz * s.dx - dx * s.dz, bank.at(s.u) + twist_at(angles, s.u),
                gauge.at(s.u), radius.at(s.u), twist ? s.slope : 0};
+        // Both boundaries are measured in the banked cross-section, not world XZ.
+        if (auto offset = lateral.at(s.u); offset != 0) {
+            auto p = v_add(centre(r), v_scale(r.axes().first, offset));
+            r.x = p.x;
+            r.y = p.y;
+            r.z = p.z;
+        }
         const auto w = width.at(s.u), d = depth.at(s.u);
         if (w < 0.001 || d < 0.001 || r.radius < 0.001 || (track.kind == "rail" && r.gauge <= 2 * r.radius + 1e-6))
             throw std::invalid_argument("invalid sweep dimensions or intersecting rails");

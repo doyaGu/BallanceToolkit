@@ -254,3 +254,25 @@ TEST_CASE("Swept floors leave real voids with capped lips and no floating path d
     for (auto invalid : {"[[0,0.5]]", "[[0.2,0.1]]", "[[0.1,0.4],[0.3,0.6]]", "[[0.1,1]]", "3"})
         CHECK_THROWS(w.build(spec(invalid)));
 }
+
+TEST_CASE("Independent signed floor edges can place an entire island beside a banked spine", "[p7]") {
+    Studio w;
+    auto spec = [](std::string edges) {
+        return R"("manifest":{"scenes":[{"objects":[{"name":"Spur","mesh":{"obj":"D.obj"}}]}]},
+        "meshes":{"D.obj":{"sweep":{"kind":"floor","segments":[{"line":[20,0,0]}],
+                    "bank":30,"edges":)" +
+               edges + "}}}";
+    };
+    REQUIRE(w.build(spec("[[0,-2,2],[0.5,3,9],[1,-1,5]]")).object_count == 1);
+    bool left = false, right = false;
+    for (const auto& tri : core::read_obj(w.out / "D.obj"))
+        for (auto p : tri.points)
+            if (std::abs(p.x - 10) < 1e-6) {
+                left |= v_dist(p, {10, 1.5, -3 * std::sqrt(.75)}) < 1e-6;
+                right |= v_dist(p, {10, 4.5, -9 * std::sqrt(.75)}) < 1e-6;
+            }
+    CHECK(left);
+    CHECK(right);
+    for (auto bad : {"[[0,1,1],[1,-1,1]]", "[[0,-2,2],[0.8,-2,2]]", "[[0,-1,1],[1,-1,1]],\"width\":5"})
+        CHECK_THROWS(w.build(spec(bad)));
+}
