@@ -58,7 +58,7 @@ TEST_CASE("Embedded JSON specs and catalogs parse cleanly with yyjson", "[phase0
             yyjson_doc_free(doc);
         }
     }
-    CHECK(json_count == 15);
+    CHECK(json_count == 16);
 }
 
 TEST_CASE("Asset loader prefers explicit override directory over embedded data", "[phase0][assets]") {
