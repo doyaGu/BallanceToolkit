@@ -21,6 +21,7 @@
 #include <cstring>
 #include <fstream>
 #include <iomanip>
+#include <limits>
 #include <regex>
 #include <set>
 #include <sstream>
@@ -672,6 +673,529 @@ std::string ShortcutSuiteReport::to_json(bool pretty) const {
     return doc.dump(pretty ? YYJSON_WRITE_PRETTY : 0);
 }
 
+namespace {
+
+btk::core::Vec3d parse_scene_vec3(yyjson_val* arr, const char* label) {
+    if (!arr || !yyjson_is_arr(arr) || yyjson_arr_size(arr) != 3) {
+        throw std::invalid_argument(std::string(label) + " must be a 3-number array");
+    }
+    btk::core::Vec3d v{};
+    for (int i = 0; i < 3; ++i) {
+        yyjson_val* item = yyjson_arr_get(arr, i);
+        if (!yyjson_is_num(item) || !std::isfinite(yyjson_get_num(item))) {
+            throw std::invalid_argument(std::string(label) + " coordinates must be finite");
+        }
+        v[i] = yyjson_get_num(item);
+    }
+    return v;
+}
+
+std::optional<SceneShortcutProfileSpec::GoalCheck> parse_scene_goal(yyjson_val* obj) {
+    if (!obj) return std::nullopt;
+    if (!yyjson_is_obj(obj)) throw std::invalid_argument("goal must be an object");
+    SceneShortcutProfileSpec::GoalCheck g;
+    g.point = parse_scene_vec3(yyjson_obj_get(obj, "point"), "goal.point");
+    g.radius = btk::core::json_num(obj, "radius").value_or(3.0);
+    g.height_tolerance = btk::core::json_num(obj, "height_tolerance").value_or(2.0);
+    if (!std::isfinite(g.radius) || g.radius <= 0.0 ||
+        !std::isfinite(g.height_tolerance) || g.height_tolerance <= 0.0) {
+        throw std::invalid_argument("goal radius and height_tolerance must be positive");
+    }
+    return g;
+}
+
+std::vector<ShortcutWaypoint> parse_scene_steer(yyjson_val* arr) {
+    if (!arr || !yyjson_is_arr(arr) || yyjson_arr_size(arr) == 0 || yyjson_arr_size(arr) > 512) {
+        throw std::invalid_argument("steer must be a non-empty array of 1..512 waypoints");
+    }
+    std::vector<ShortcutWaypoint> out;
+    out.reserve(yyjson_arr_size(arr));
+    std::size_t i = 0, n = 0;
+    yyjson_val* wv = nullptr;
+    yyjson_arr_foreach(arr, i, n, wv) {
+        ShortcutWaypoint wp;
+        if (yyjson_is_arr(wv)) {
+            if (yyjson_arr_size(wv) != 2 || !yyjson_is_num(yyjson_arr_get(wv, 0)) ||
+                !yyjson_is_num(yyjson_arr_get(wv, 1))) {
+                throw std::invalid_argument("steer array waypoint must be [x, z]");
+            }
+            wp.x = yyjson_get_num(yyjson_arr_get(wv, 0));
+            wp.z = yyjson_get_num(yyjson_arr_get(wv, 1));
+        } else if (yyjson_is_obj(wv)) {
+            yyjson_val* pt = yyjson_obj_get(wv, "point");
+            if (!pt || !yyjson_is_arr(pt) || yyjson_arr_size(pt) != 2 ||
+                !yyjson_is_num(yyjson_arr_get(pt, 0)) || !yyjson_is_num(yyjson_arr_get(pt, 1))) {
+                throw std::invalid_argument("steer object waypoint requires point: [x, z]");
+            }
+            wp.x = yyjson_get_num(yyjson_arr_get(pt, 0));
+            wp.z = yyjson_get_num(yyjson_arr_get(pt, 1));
+            const bool has_hold = yyjson_obj_get(wv, "hold") != nullptr;
+            const bool has_drive = yyjson_obj_get(wv, "drive") != nullptr;
+            if (has_hold && has_drive) {
+                throw std::invalid_argument("steer waypoint cannot set both hold and drive");
+            }
+            wp.is_drive = has_drive;
+            wp.frames = has_drive
+                            ? static_cast<int>(btk::core::json_int(wv, "drive").value_or(0))
+                            : static_cast<int>(btk::core::json_int(wv, "hold").value_or(0));
+            if (wp.frames < (has_drive ? 1 : 0) || wp.frames > 600) {
+                throw std::invalid_argument("steer hold needs 0..600 frames; drive needs 1..600");
+            }
+        } else {
+            throw std::invalid_argument("steer waypoint must be [x, z] or an object");
+        }
+        if (!std::isfinite(wp.x) || !std::isfinite(wp.z)) {
+            throw std::invalid_argument("steer waypoint coordinates must be finite");
+        }
+        out.push_back(wp);
+    }
+    return out;
+}
+
+std::string format_scene_steer_waypoints(const std::vector<ShortcutWaypoint>& wps) {
+    std::ostringstream oss;
+    oss << std::fixed << std::setprecision(4);
+    for (std::size_t i = 0; i < wps.size(); ++i) {
+        if (i > 0) oss << ";";
+        oss << wps[i].x << "," << wps[i].z;
+        if (wps[i].is_drive) {
+            oss << ",1000000,push:" << wps[i].frames;
+        } else if (wps[i].frames > 0) {
+            oss << ",," << wps[i].frames;
+        }
+    }
+    return oss.str();
+}
+
+std::vector<std::string> load_movie_step_commands(const std::filesystem::path& movie_path, int max_frames) {
+    auto doc = btk::core::JsonDoc::parse_file(movie_path);
+    yyjson_val* root = doc.root();
+    if (!root || !yyjson_is_obj(root)) {
+        throw std::invalid_argument("movie file must be a JSON object: " + movie_path.string());
+    }
+
+    std::vector<int> masks;
+    if (yyjson_val* mv = yyjson_obj_get(root, "masks"); mv && yyjson_is_str(mv)) {
+        const std::string_view s(yyjson_get_str(mv), yyjson_get_len(mv));
+        masks.reserve(s.size());
+        for (char c : s) {
+            int m = -1;
+            if (c >= '0' && c <= '9') m = c - '0';
+            else if (c >= 'a' && c <= 'f') m = 10 + (c - 'a');
+            else if (c >= 'A' && c <= 'F') m = 10 + (c - 'A');
+            if (m < 0 || m > 15) throw std::invalid_argument("invalid hex mask in movie");
+            masks.push_back(m);
+        }
+    } else if (yyjson_val* ins = yyjson_obj_get(root, "inputs"); ins && yyjson_is_arr(ins)) {
+        yyjson_val* first_item = yyjson_arr_get_first(ins);
+        const auto first_opt = btk::core::json_int(root, "first");
+        const auto last_opt = btk::core::json_int(root, "last");
+        if ((first_opt && last_opt) || (first_item && yyjson_is_arr(first_item))) {
+            const int first = static_cast<int>(first_opt.value_or(1));
+            int last = static_cast<int>(last_opt.value_or(first));
+            std::size_t i = 0, n = 0;
+            yyjson_val* item = nullptr;
+            if (!last_opt) {
+                yyjson_arr_foreach(ins, i, n, item) {
+                    if (yyjson_is_arr(item) && yyjson_arr_size(item) == 3 && yyjson_is_int(yyjson_arr_get(item, 1))) {
+                        last = std::max(last, static_cast<int>(yyjson_get_sint(yyjson_arr_get(item, 1))));
+                    }
+                }
+            }
+            if (first < 1 || last < first || last - first > 2000000) {
+                throw std::invalid_argument("invalid movie first/last range");
+            }
+            std::vector<int> full(static_cast<std::size_t>(last - first + 1), 0);
+            yyjson_arr_foreach(ins, i, n, item) {
+                if (!yyjson_is_arr(item) || yyjson_arr_size(item) != 3) {
+                    throw std::invalid_argument("movie interval entry must be [from, to, mask]");
+                }
+                yyjson_val* va = yyjson_arr_get(item, 0);
+                yyjson_val* vb = yyjson_arr_get(item, 1);
+                yyjson_val* vm = yyjson_arr_get(item, 2);
+                if (!yyjson_is_int(va) || !yyjson_is_int(vb) || !yyjson_is_int(vm)) {
+                    throw std::invalid_argument("movie interval values must be integers");
+                }
+                const int a = static_cast<int>(yyjson_get_sint(va));
+                const int b = static_cast<int>(yyjson_get_sint(vb));
+                const int m = static_cast<int>(yyjson_get_sint(vm));
+                if (a < first || b < a || b > last || m < 0 || m > 15) {
+                    throw std::invalid_argument("movie interval out of bounds");
+                }
+                std::fill(full.begin() + (a - first), full.begin() + (b - first + 1), m);
+            }
+            // In btk.tas.v1, tick `first` is the neutral activation observation before stepping.
+            if (full.size() > 1) {
+                masks.assign(full.begin() + 1, full.end());
+            }
+        } else {
+            int min_f = std::numeric_limits<int>::max();
+            int max_f = -1;
+            std::size_t i = 0, n = 0;
+            yyjson_val* item = nullptr;
+            yyjson_arr_foreach(ins, i, n, item) {
+                auto f = btk::core::json_int(item, "frame");
+                auto m = btk::core::json_int(item, "mask");
+                if (!f || !m || *m < 0 || *m > 15) throw std::invalid_argument("invalid movie input object");
+                min_f = std::min(min_f, static_cast<int>(*f));
+                max_f = std::max(max_f, static_cast<int>(*f));
+            }
+            if (max_f >= min_f) {
+                masks.assign(static_cast<std::size_t>(max_f - min_f + 1), 0);
+                yyjson_arr_foreach(ins, i, n, item) {
+                    const int f = static_cast<int>(*btk::core::json_int(item, "frame"));
+                    const int m = static_cast<int>(*btk::core::json_int(item, "mask"));
+                    masks[static_cast<std::size_t>(f - min_f)] = m;
+                }
+            }
+        }
+    } else {
+        throw std::invalid_argument("unsupported movie format: " + movie_path.string());
+    }
+
+    if (masks.empty()) {
+        throw std::invalid_argument("movie has no stepped input frames: " + movie_path.string());
+    }
+    if (max_frames > 0 && static_cast<int>(masks.size()) > max_frames) {
+        masks.resize(static_cast<std::size_t>(max_frames));
+    }
+
+    std::vector<std::string> cmds;
+    for (std::size_t i = 0; i < masks.size();) {
+        std::size_t j = i + 1;
+        while (j < masks.size() && masks[j] == masks[i]) ++j;
+        cmds.push_back("step " + std::to_string(j - i) + " " + std::to_string(masks[i]));
+        i = j;
+    }
+    return cmds;
+}
+
+std::vector<TraceRow> read_ball_rows_from_physics_csv(const std::filesystem::path& csv_path) {
+    std::vector<TraceRow> rows;
+    std::ifstream in(csv_path);
+    std::string line;
+    while (std::getline(in, line)) {
+        if (line.find("\"Ball_") == std::string::npos) continue;
+        std::istringstream ss(line);
+        std::array<std::string, 19> fields;
+        bool ok = true;
+        for (auto& f : fields) {
+            if (!std::getline(ss, f, ',')) {
+                ok = false;
+                break;
+            }
+        }
+        if (!ok) continue;
+        if (fields[2] != "\"Ball_Wood\"" && fields[2] != "\"Ball_Stone\"" && fields[2] != "\"Ball_Paper\"") {
+            continue;
+        }
+        TraceRow r;
+        r.frame = std::stoi(fields[0]) + 1;
+        r.object_id = std::stoi(fields[1]);
+        r.object_name = fields[2].substr(1, fields[2].size() - 2);
+        r.pos = {std::stod(fields[15]), std::stod(fields[16]), std::stod(fields[17])};
+        rows.push_back(std::move(r));
+    }
+    return rows;
+}
+
+ShortcutSuiteReport run_scene_shortcut_suite(
+    const std::filesystem::path& source_path,
+    const std::filesystem::path& shortcuts_json,
+    const std::filesystem::path& out_dir,
+    const btk::core::Nmo& nmo,
+    const std::filesystem::path& game_dir) {
+    ShortcutSuiteReport report;
+    report.report_path = out_dir / "shortcuts.json";
+
+    auto sc_doc = btk::core::JsonDoc::parse_file(shortcuts_json);
+    const auto spec = compile_scene_shortcuts(sc_doc.root(), shortcuts_json.parent_path());
+
+    std::filesystem::path packed_nmo;
+    if (std::filesystem::is_regular_file(source_path)) {
+        packed_nmo = source_path;
+    } else {
+        if (btk::core::inspect_project(source_path).status != "passed" ||
+            check_resources(source_path, game_dir).status == "failed") {
+            throw std::runtime_error("shortcut source or native resources are stale; rebuild first");
+        }
+        packed_nmo = out_dir / "_packed_level.nmo";
+        btk::extract::ReleasePackOptions popts;
+        popts.check = false;
+        btk::extract::pack_release(source_path, packed_nmo, nmo, popts);
+    }
+
+    std::vector<SceneShortcutProfileSpec> profiles;
+    profiles.push_back(spec.baseline);
+    for (const auto& s : spec.shortcuts) profiles.push_back(s);
+
+    std::optional<int> baseline_finish;
+    bool all_passed = true;
+
+    for (std::size_t idx = 0; idx < profiles.size(); ++idx) {
+        const auto& prof = profiles[idx];
+        const bool is_baseline = (idx == 0);
+        const auto folder = out_dir / prof.id;
+        std::filesystem::create_directories(folder);
+
+        bool run_ok = false;
+        std::optional<int> finished_frame;
+        std::vector<int> checkpoints;
+        std::vector<int> falls;
+        std::vector<TraceRow> trace_rows;
+
+        if (prof.movie.has_value()) {
+            const auto steps = load_movie_step_commands(*prof.movie, prof.frames);
+            const auto phys_log = folder / "physics.csv";
+            std::vector<btk::runtime::State> states;
+            const auto res = btk::runtime::replay_control_commands(
+                nmo, game_dir, packed_nmo, steps, prof.sector, prof.ball, true, phys_log, &states);
+            run_ok = (res.exit_code == 0 && states.size() >= 1);
+            int prev_cp = states.empty() ? 0 : states.front().checkpoints;
+            int prev_deaths = states.empty() ? 0 : states.front().deaths;
+            for (std::size_t si = 1; si < states.size(); ++si) {
+                const auto& st = states[si];
+                while (prev_cp < st.checkpoints) {
+                    checkpoints.push_back(st.frame);
+                    ++prev_cp;
+                }
+                while (prev_deaths < st.deaths) {
+                    falls.push_back(st.frame);
+                    ++prev_deaths;
+                }
+                if (st.finished && !finished_frame.has_value()) {
+                    finished_frame = st.frame;
+                }
+            }
+            if (std::filesystem::is_regular_file(phys_log)) {
+                trace_rows = read_ball_rows_from_physics_csv(phys_log);
+            }
+        } else {
+            const auto base = btk::runtime::ensure_harness(nmo, prof.sector, prof.ball);
+            std::filesystem::copy_file(packed_nmo, folder / "Level_01.NMO",
+                                       std::filesystem::copy_options::overwrite_existing);
+            if (std::filesystem::is_directory(source_path) &&
+                std::filesystem::is_regular_file(source_path / "manifest.json")) {
+                std::filesystem::copy_file(source_path / "manifest.json", folder / "manifest.json",
+                                           std::filesystem::copy_options::overwrite_existing);
+            }
+            const std::vector<std::string> cmd = {
+                nmo.executable(), "behavior", "run",
+                "--physics", "ivp", "--delta", kFrameMsStr, "--seed", "1",
+                "--write", folder.string(), "--path", game_dir.string(),
+                "-n", std::to_string(prof.frames),
+                "--steer", format_scene_steer_waypoints(prof.steer) + "@" + std::to_string(btk::runtime::kSteerFrom),
+                "--steer-object", kBallsCsv,
+                "--steer-log", (folder / "steer.csv").string(),
+                "--physics-log", (folder / "physics.csv").string(),
+                base.string(),
+            };
+            btk::core::ProcessOptions proc_opts;
+            proc_opts.cwd = game_dir;
+            proc_opts.env_overrides = btk::runtime::harness_run_env(nmo);
+            const auto res = btk::core::run_process(cmd, proc_opts);
+            {
+                std::ofstream lf(folder / "run.log");
+                lf << res.stdout_text << res.stderr_text;
+            }
+            run_ok = (res.exit_code == 0);
+            const auto play = read_play_run(folder, prof.frames, prof.sector);
+            finished_frame = play.finished_frame;
+            checkpoints = play.checkpoint_frames;
+            falls = play.falls;
+            trace_rows = play.trace;
+        }
+
+        if (prof.goal.has_value()) {
+            finished_frame.reset();
+            const int cutoff = falls.empty() ? std::numeric_limits<int>::max() : falls.front();
+            for (const auto& r : trace_rows) {
+                if (r.frame >= cutoff) break;
+                const double xz = std::hypot(r.pos.x - prof.goal->point.x, r.pos.z - prof.goal->point.z);
+                const double dy = std::abs(r.pos.y - prof.goal->point.y);
+                if (xz <= prof.goal->radius && dy <= prof.goal->height_tolerance) {
+                    finished_frame = r.frame;
+                    break;
+                }
+            }
+        }
+
+        bool landing_ok = true;
+        if (prof.landing.has_value()) {
+            std::vector<TraceRow> ball_rows;
+            for (const auto& r : trace_rows) {
+                if (r.object_name == "Ball_" + prof.ball &&
+                    (!finished_frame.has_value() || r.frame <= *finished_frame)) {
+                    ball_rows.push_back(r);
+                }
+            }
+            landing_ok = observe_landing(prof.id, prof.landing->departure, prof.landing->landing,
+                                         prof.landing->radius, ball_rows).status == "passed";
+        }
+
+        if (is_baseline) baseline_finish = finished_frame;
+        const int saving = (!is_baseline && baseline_finish.has_value() && finished_frame.has_value())
+                               ? (*baseline_finish - *finished_frame)
+                               : 0;
+
+        const bool completed_clean =
+            run_ok &&
+            finished_frame.has_value() &&
+            falls.empty() &&
+            static_cast<int>(checkpoints.size()) >= prof.require_checkpoints &&
+            landing_ok;
+
+        bool passed = false;
+        if (is_baseline) {
+            passed = completed_clean;
+        } else if (prof.expect == "blocked") {
+            passed = run_ok && !completed_clean;
+        } else {
+            passed = completed_clean && baseline_finish.has_value() && saving >= prof.min_saved_frames;
+        }
+        if (!passed) all_passed = false;
+
+        ShortcutProfileReport pr;
+        pr.id = prof.id;
+        pr.status = passed ? "passed" : "failed";
+        pr.finish_frame = finished_frame;
+        pr.saved_frames = saving;
+        pr.saved_seconds = saving * 16.667 / 1000.0;
+        pr.checkpoints = std::move(checkpoints);
+        pr.falls = std::move(falls);
+        if (!prof.tradeoff.empty()) pr.tradeoffs.push_back(prof.tradeoff);
+        report.profiles.push_back(std::move(pr));
+    }
+
+    report.status = all_passed ? "passed" : "failed";
+    btk::core::write_text_atomic(report.report_path, report.to_json(true) + "\n");
+    return report;
+}
+
+} // namespace
+
+CompiledSceneShortcuts compile_scene_shortcuts(
+    yyjson_val* spec_root,
+    const std::filesystem::path& spec_dir) {
+    if (!spec_root || !yyjson_is_obj(spec_root) || btk::core::json_int(spec_root, "version") != 1) {
+        throw std::invalid_argument("expected a v1 scene shortcuts specification");
+    }
+    const int default_cps = static_cast<int>(btk::core::json_int(spec_root, "require_checkpoints").value_or(0));
+    if (default_cps < 0 || default_cps > 64) {
+        throw std::invalid_argument("require_checkpoints must be in 0..64");
+    }
+    const auto default_goal = parse_scene_goal(yyjson_obj_get(spec_root, "goal"));
+
+    auto parse_profile = [&](yyjson_val* obj, bool is_baseline,
+                             const SceneShortcutProfileSpec* fallback) -> SceneShortcutProfileSpec {
+        if (!obj || !yyjson_is_obj(obj)) {
+            throw std::invalid_argument(is_baseline ? "baseline must be an object" : "shortcut entry must be an object");
+        }
+        SceneShortcutProfileSpec p;
+        p.id = std::string(btk::core::json_str(obj, "id").value_or(is_baseline ? "normal" : ""));
+        if (!valid_stable_id(p.id)) {
+            throw std::invalid_argument("invalid shortcut profile id: " + p.id);
+        }
+        p.ball = std::string(btk::core::json_str(obj, "ball").value_or(fallback ? fallback->ball : "Wood"));
+        if (p.ball != "Wood" && p.ball != "Stone" && p.ball != "Paper") {
+            throw std::invalid_argument("invalid ball in profile " + p.id);
+        }
+        p.sector = static_cast<int>(btk::core::json_int(obj, "sector").value_or(fallback ? fallback->sector : 1));
+        if (p.sector < 1 || p.sector > 64) {
+            throw std::invalid_argument("invalid sector in profile " + p.id);
+        }
+        p.frames = static_cast<int>(btk::core::json_int(obj, "frames").value_or(fallback ? fallback->frames : 6000));
+        if (p.frames < 60 || p.frames > 24000) {
+            throw std::invalid_argument("frames must be in 60..24000 for profile " + p.id);
+        }
+        p.require_checkpoints = static_cast<int>(
+            btk::core::json_int(obj, "require_checkpoints").value_or(default_cps));
+        if (p.require_checkpoints < 0 || p.require_checkpoints > 64) {
+            throw std::invalid_argument("require_checkpoints out of range for profile " + p.id);
+        }
+        p.goal = yyjson_obj_get(obj, "goal") ? parse_scene_goal(yyjson_obj_get(obj, "goal")) : default_goal;
+        p.tradeoff = std::string(btk::core::json_str(obj, "tradeoff").value_or(""));
+
+        if (is_baseline) {
+            p.expect = "baseline";
+            p.min_saved_frames = 0;
+        } else {
+            p.expect = std::string(btk::core::json_str(obj, "expect").value_or("faster"));
+            if (p.expect != "faster" && p.expect != "blocked") {
+                throw std::invalid_argument("expect must be faster or blocked for profile " + p.id);
+            }
+            const auto min_opt = btk::core::json_int(obj, "min_saved_frames")
+                                     ? btk::core::json_int(obj, "min_saved_frames")
+                                     : btk::core::json_int(obj, "minimum_saved_frames");
+            p.min_saved_frames = static_cast<int>(min_opt.value_or(p.expect == "faster" ? 1 : 0));
+            if (p.expect == "faster" && (p.min_saved_frames < 1 || p.min_saved_frames > 24000)) {
+                throw std::invalid_argument("faster shortcut requires min_saved_frames in 1..24000");
+            }
+            if (p.expect == "blocked" && (p.min_saved_frames < 0 || p.min_saved_frames > 24000)) {
+                throw std::invalid_argument("blocked shortcut min_saved_frames out of range");
+            }
+        }
+
+        const bool has_movie = yyjson_obj_get(obj, "movie") != nullptr;
+        const bool has_steer = yyjson_obj_get(obj, "steer") != nullptr;
+        if (int(has_movie) + int(has_steer) != 1) {
+            throw std::invalid_argument("profile " + p.id + " requires exactly one of movie or steer");
+        }
+        if (has_movie) {
+            auto mp = btk::core::json_str(obj, "movie");
+            if (!mp || mp->empty()) {
+                throw std::invalid_argument("profile " + p.id + " movie path must be non-empty");
+            }
+            std::filesystem::path resolved(*mp);
+            if (resolved.is_relative() && !spec_dir.empty()) {
+                resolved = spec_dir / resolved;
+            }
+            p.movie = std::move(resolved);
+        } else {
+            p.steer = parse_scene_steer(yyjson_obj_get(obj, "steer"));
+        }
+
+        yyjson_val* dep = yyjson_obj_get(obj, "departure");
+        yyjson_val* land = yyjson_obj_get(obj, "landing");
+        if (dep || land) {
+            if (!dep || !land) {
+                throw std::invalid_argument("profile " + p.id + " must set both departure and landing");
+            }
+            SceneShortcutProfileSpec::LandingCheck lc;
+            lc.departure = parse_scene_vec3(dep, "departure");
+            lc.landing = parse_scene_vec3(land, "landing");
+            if (lc.landing.y >= lc.departure.y - 1.0) {
+                throw std::invalid_argument("shortcut landing must descend below departure");
+            }
+            lc.radius = btk::core::json_num(obj, "landing_radius").value_or(3.0);
+            if (!std::isfinite(lc.radius) || lc.radius < 0.5 || lc.radius > 8.0) {
+                throw std::invalid_argument("landing_radius must be in [0.5, 8.0]");
+            }
+            p.landing = lc;
+        }
+        return p;
+    };
+
+    CompiledSceneShortcuts out;
+    out.baseline = parse_profile(yyjson_obj_get(spec_root, "baseline"), true, nullptr);
+
+    yyjson_val* arr = yyjson_obj_get(spec_root, "shortcuts");
+    if (!arr || !yyjson_is_arr(arr) || yyjson_arr_size(arr) < 1 || yyjson_arr_size(arr) > 16) {
+        throw std::invalid_argument("expected 1..16 shortcuts");
+    }
+    std::set<std::string> seen{out.baseline.id};
+    std::size_t i = 0, n = 0;
+    yyjson_val* item = nullptr;
+    yyjson_arr_foreach(arr, i, n, item) {
+        auto sc = parse_profile(item, false, &out.baseline);
+        if (!seen.insert(sc.id).second) {
+            throw std::invalid_argument("duplicate shortcut id: " + sc.id);
+        }
+        out.shortcuts.push_back(std::move(sc));
+    }
+    return out;
+}
+
 ShortcutSuiteReport run_shortcut_suite(
     const std::filesystem::path& source_dir,
     const std::filesystem::path& shortcuts_json,
@@ -679,6 +1203,13 @@ ShortcutSuiteReport run_shortcut_suite(
     const btk::core::Nmo& nmo,
     const std::filesystem::path& game_dir) {
     std::filesystem::create_directories(out_dir);
+    const bool is_route_project =
+        std::filesystem::is_directory(source_dir) &&
+        std::filesystem::is_regular_file(source_dir / "route.json");
+    if (!is_route_project) {
+        return run_scene_shortcut_suite(source_dir, shortcuts_json, out_dir, nmo, game_dir);
+    }
+
     ShortcutSuiteReport report;
     report.report_path = out_dir / "shortcuts.json";
 

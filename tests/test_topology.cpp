@@ -1,5 +1,7 @@
+#include <catch2/catch_approx.hpp>
 #include <catch2/catch_test_macros.hpp>
 
+#include "btk/verify/specialized.hpp"
 #include "btk/verify/topology.hpp"
 
 namespace {
@@ -204,4 +206,73 @@ TEST_CASE("analyze_space tracks triple-layer revisits and analyze_revisit_occlus
     CHECK(occ.visits[1].blind_spots > 0); // Pass 2 under SolidRoof is blind!
     CHECK(occ.visits[2].blind_spots == 0); // Pass 3 above SolidRoof is clear!
     CHECK(occ.visits[2].status == "passed");
+}
+
+TEST_CASE("compile_scene_shortcuts validates freeform movie, steer, landing, and blocked specs", "[topology][specialized]") {
+    using namespace btk::verify;
+    const std::string valid_json = R"({
+        "version": 1,
+        "require_checkpoints": 1,
+        "baseline": {
+            "ball": "Wood",
+            "sector": 1,
+            "frames": 4800,
+            "movie": "main.tas.json"
+        },
+        "shortcuts": [
+            {
+                "id": "upper_drop",
+                "expect": "faster",
+                "min_saved_frames": 30,
+                "tradeoff": "Timed drop from visit 2 onto finish deck",
+                "steer": [[10.0, 0.0], {"point": [18.0, 0.0], "drive": 15}],
+                "departure": [10.0, 10.0, 0.0],
+                "landing": [18.0, 0.0, 0.0],
+                "landing_radius": 3.5
+            },
+            {
+                "id": "blocked_skip",
+                "expect": "blocked",
+                "require_checkpoints": 2,
+                "movie": "skip.tas.json"
+            }
+        ]
+    })";
+    auto doc = btk::core::JsonDoc::parse(valid_json);
+    const auto spec = compile_scene_shortcuts(doc.root(), "/tmp/example_spec");
+    CHECK(spec.baseline.id == "normal");
+    CHECK(spec.baseline.require_checkpoints == 1);
+    REQUIRE(spec.baseline.movie.has_value());
+    CHECK(*spec.baseline.movie == std::filesystem::path("/tmp/example_spec/main.tas.json"));
+    REQUIRE(spec.shortcuts.size() == 2);
+    CHECK(spec.shortcuts[0].id == "upper_drop");
+    CHECK(spec.shortcuts[0].min_saved_frames == 30);
+    REQUIRE(spec.shortcuts[0].steer.size() == 2);
+    CHECK(spec.shortcuts[0].steer[1].is_drive);
+    CHECK(spec.shortcuts[0].steer[1].frames == 15);
+    REQUIRE(spec.shortcuts[0].landing.has_value());
+    CHECK(spec.shortcuts[0].landing->radius == Catch::Approx(3.5));
+    CHECK(spec.shortcuts[1].expect == "blocked");
+    CHECK(spec.shortcuts[1].require_checkpoints == 2);
+
+    const std::string bad_landing = R"({
+        "version": 1,
+        "baseline": {"steer": [[0, 0]]},
+        "shortcuts": [{
+            "id": "bad",
+            "steer": [[1, 0]],
+            "departure": [0, 5, 0],
+            "landing": [5, 5, 0]
+        }]
+    })";
+    auto bad_doc = btk::core::JsonDoc::parse(bad_landing);
+    CHECK_THROWS_AS(compile_scene_shortcuts(bad_doc.root(), ""), std::invalid_argument);
+
+    const std::string both_modes = R"({
+        "version": 1,
+        "baseline": {"movie": "a.json", "steer": [[0, 0]]},
+        "shortcuts": [{"id": "s1", "steer": [[1, 0]]}]
+    })";
+    auto both_doc = btk::core::JsonDoc::parse(both_modes);
+    CHECK_THROWS_AS(compile_scene_shortcuts(both_doc.root(), ""), std::invalid_argument);
 }

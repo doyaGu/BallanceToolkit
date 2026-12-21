@@ -145,7 +145,42 @@ std::vector<std::array<double, 2>> splice_shortcut_points(
     const std::vector<btk::core::Vec3d>& base_points,
     const std::vector<CompiledShortcut>& cuts);
 
-/// Runs normal, per-cut, and combined profiles and writes `<out>/shortcuts.json`.
+struct SceneShortcutProfileSpec {
+    std::string id;
+    std::string ball = "Wood";
+    int sector = 1;
+    int frames = 6000;
+    std::string expect = "faster"; // baseline | faster | blocked
+    int min_saved_frames = 1;
+    int require_checkpoints = 0;
+    std::string tradeoff;
+    std::optional<std::filesystem::path> movie;
+    std::vector<ShortcutWaypoint> steer;
+    struct LandingCheck {
+        btk::core::Vec3d departure{};
+        btk::core::Vec3d landing{};
+        double radius = 3.0;
+    };
+    std::optional<LandingCheck> landing;
+    struct GoalCheck {
+        btk::core::Vec3d point{};
+        double radius = 3.0;
+        double height_tolerance = 2.0;
+    };
+    std::optional<GoalCheck> goal;
+};
+
+struct CompiledSceneShortcuts {
+    SceneShortcutProfileSpec baseline;
+    std::vector<SceneShortcutProfileSpec> shortcuts;
+};
+
+/// Validates and compiles a v1 shortcuts specification for a freeform scene or `.nmo` level.
+CompiledSceneShortcuts compile_scene_shortcuts(
+    yyjson_val* spec_root,
+    const std::filesystem::path& spec_dir);
+
+/// Runs normal, per-cut, and combined profiles (or freeform scene profiles) and writes `<out>/shortcuts.json`.
 ShortcutSuiteReport run_shortcut_suite(
     const std::filesystem::path& source_dir,
     const std::filesystem::path& shortcuts_json,
