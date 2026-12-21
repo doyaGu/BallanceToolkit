@@ -229,3 +229,28 @@ TEST_CASE("Viewing gaps seal every strand even across the knot seam", "[p7]") {
     k.opening = .02;
     CHECK_THROWS(kit::SculptMesh().add_knot("A", "B", {}, {1, 0, 0}, k));
 }
+
+TEST_CASE("Swept floors leave real voids with capped lips and no floating path details", "[p7]") {
+    Studio w;
+    auto spec = [](std::string gaps) {
+        return R"("manifest":{"scenes":[{"objects":[{"name":"Jump","mesh":{"obj":"D.obj"}}]}]},
+        "meshes":{"D.obj":{"sweep":{"kind":"floor","segments":[{"line":[40,0,0]}],"step":3,
+                   "gaps":)" +
+               gaps + R"(,"width":6}},
+                  "C.obj":{"sculpt":[{"box":{"material":"Rail","center":[0,0,0],"half":[1,1,1]}}]}},
+        "details":[{"id":"Pin","mesh":"C.obj","along":"D.obj","spacing":5}])";
+    };
+    CHECK(w.build(spec("[[0.25,0.5],[0.6,0.8]]")).object_count == 7);
+    std::map<int, double> ends;
+    for (const auto& tri : core::read_obj(w.out / "D.obj")) {
+        auto [a, b, c] = tri.points;
+        auto lo = std::min({a.x, b.x, c.x}), hi = std::max({a.x, b.x, c.x});
+        CHECK((hi <= 10 || lo >= 20));
+        CHECK((hi <= 24 || lo >= 32));
+        if (hi == lo) ends[int(lo)] += v_cross(v_sub(b, a), v_sub(c, a)).x;
+    }
+    for (int x : {10, 24, 40}) CHECK(ends[x] > 0);
+    for (int x : {0, 20, 32}) CHECK(ends[x] < 0);
+    for (auto invalid : {"[[0,0.5]]", "[[0.2,0.1]]", "[[0.1,0.4],[0.3,0.6]]", "[[0.1,1]]", "3"})
+        CHECK_THROWS(w.build(spec(invalid)));
+}

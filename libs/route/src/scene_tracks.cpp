@@ -28,6 +28,7 @@ using kit::Ring;
 struct Station {
     Ring ring;
     double length, slope, width, depth;
+    bool gap_before = false;
 };
 
 struct Track {
@@ -156,7 +157,7 @@ Track read_sweep(yyjson_val* spec) {
         throw std::invalid_argument("sweep kind must be loft, floor, rail or beam");
     std::set<std::string_view> keys{"kind","origin","yaw","segments","step","tolerance","bank","twist","elevation"};
     if (loft) keys.insert({"section","scale_x","scale_y","material"});
-    if (floor) keys.insert({"section","width","depth","paving"});
+    if (floor) keys.insert({"section","width","depth","paving","gaps"});
     if (track.kind == "rail") keys.insert({"gauge","radius"});
     if (track.kind == "beam") keys.insert("radius");
     std::size_t field, count;
@@ -218,12 +219,44 @@ Track read_sweep(yyjson_val* spec) {
     const auto depth = series(loft ? "scale_y" : "depth", loft ? 1 : kit::kFloorWall);
     const auto gauge = series("gauge", kit::kRailGauge);
     const auto radius = series("radius", kit::kRailTube);
+    std::vector<std::pair<double,double>> gaps;
+    if (auto list = yyjson_obj_get(spec, "gaps")) {
+        if (!yyjson_is_arr(list) || yyjson_arr_size(list) > 128)
+            throw std::invalid_argument("expected at most 128 floor gaps");
+        size_t i, n;
+        yyjson_val* interval;
+        yyjson_arr_foreach(list, i, n, interval) {
+            double from = coord(interval, 0, 2), to = coord(interval, 1, 2);
+            if (from - (gaps.empty() ? 0 : gaps.back().second) <= 2e-5 ||
+                to - from <= 2e-5 || to >= 1 - 2e-5)
+                throw std::invalid_argument("floor gaps need ordered, separate interior intervals");
+            gaps.emplace_back(from, to);
+            knots.push_back(from);
+            knots.push_back(to);
+        }
+    }
     const auto samples = core::sample_path(yyjson_obj_get(spec, "segments"), number(spec, "step", 2),
                                            number(spec, "tolerance", 0.025), knots, yyjson_obj_get(spec, "elevation"));
     const auto edges = std::max(track.outline.size(), track.section.size());
     if (edges > 512 || edges * samples.size() > core::kMaxMeshVertices)
         throw std::invalid_argument("too many sweep samples or section points");
-    for (const auto& s : samples) {
+    // Use the same snapped stations as the path sampler, even next to an existing width knot.
+    std::vector<std::pair<size_t, size_t>> missing;
+    auto index = [&](double u) {
+        auto it = std::lower_bound(samples.begin(), samples.end(), u,
+                                   [](const auto& sample, double t) { return sample.u < t; });
+        if (it != samples.begin() && (it == samples.end() || u - (it-1)->u < it->u - u)) --it;
+        if (std::abs(it->u - u) > 1e-5) throw std::invalid_argument("unresolved floor gap");
+        return static_cast<size_t>(it - samples.begin());
+    };
+    for (auto [a,b] : gaps) missing.emplace_back(index(a), index(b));
+    size_t gap = 0;
+    for (size_t i = 0; i < samples.size(); ++i) {
+        bool gap_before = gap < missing.size() && i > missing[gap].first;
+        if (gap_before) {
+            i = missing[gap++].second;
+        }
+        const auto& s = samples[i];
         Ring r{origin.x + dx * s.fwd + dz * s.right, origin.y + s.up,
                origin.z + dz * s.fwd - dx * s.right, dx * s.dx + dz * s.dz,
                dz * s.dx - dx * s.dz, bank.at(s.u) + twist_at(angles, s.u),
@@ -231,7 +264,7 @@ Track read_sweep(yyjson_val* spec) {
         const auto w = width.at(s.u), d = depth.at(s.u);
         if (w < 0.001 || d < 0.001 || r.radius < 0.001 || (track.kind == "rail" && r.gauge <= 2 * r.radius + 1e-6))
             throw std::invalid_argument("invalid sweep dimensions or intersecting rails");
-        track.cuts.push_back({r, s.distance, s.slope, w, d});
+        track.cuts.push_back({r, s.distance, s.slope, w, d, gap_before});
     }
     auto& first = track.cuts.front();
     auto& last = track.cuts.back();
@@ -301,6 +334,7 @@ core::MeshBuilder render(const Track& track) {
         for (std::size_t k = 1; k < track.cuts.size(); ++k) {
             const auto& a = track.cuts[k-1];
             const auto& b = track.cuts[k];
+            if (b.gap_before) continue;
             const auto p = kit::section_points(a.ring, a.width, track.section);
             const auto q = kit::section_points(b.ring, b.width, track.section);
             for (std::size_t j = 0; j < p.size(); ++j) {
@@ -312,8 +346,9 @@ core::MeshBuilder render(const Track& track) {
             kit::add_sweep(mesh, a.ring, b.ring, a.width, b.width, track.section, track.section,
                            (track.offset + a.length * track.repeat_scale) / kit::kFloorRepeat,
                            (track.offset + b.length * track.repeat_scale) / kit::kFloorRepeat,
-                           a.depth, k == 1 && track.cap_start,
-                           k+1 == track.cuts.size() && track.cap_end, b.depth, track.material, track.paving_columns);
+                           a.depth, a.gap_before || (k == 1 && track.cap_start),
+                           k+1 == track.cuts.size() ? track.cap_end : track.cuts[k+1].gap_before,
+                           b.depth, track.material, track.paving_columns);
         }
     } else {
         kit::Rails rails;
@@ -559,6 +594,8 @@ std::vector<DetailFrame> detail_frames(yyjson_val* scene, yyjson_val* detail) {
         if (target > total - end + 1e-8 || (loop && start == 0 && target >= total - 1e-8)) break;
         auto it = std::lower_bound(distance.begin() + 1, distance.end(), std::min(target, total));
         size_t j = it - distance.begin();
+        if (track.cuts[j].gap_before && target > distance[j-1] + 1e-8 && target < distance[j] - 1e-8)
+            continue;
         double span = distance[j] - distance[j - 1];
         if (span < 1e-8) throw std::invalid_argument("degenerate detail path");
         double t = std::clamp((target - distance[j - 1]) / span, 0., 1.);
