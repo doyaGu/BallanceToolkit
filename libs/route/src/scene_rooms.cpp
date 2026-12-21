@@ -691,6 +691,16 @@ struct Builder : Writer {
                 qualify("port", pad.port);
                 auto name = scope + pad.sensor.name;
                 reference(name, at);
+                for (size_t k = 0; k < pad.holds.size(); ++k) {
+                    const auto& hold = pad.holds[k];
+                    auto sensor = yyjson_mut_arr_get(yyjson_mut_obj_get(v, "holds"), k);
+                    auto position = basis.world(hold.at);
+                    yyjson_mut_obj_remove_key(sensor, "at");
+                    yyjson_mut_obj_remove_key(sensor, "body");
+                    vec(sensor, "at", position);
+                    str(sensor, "body", scope + hold.body);
+                    reference(scope + hold.name, position);
+                }
                 if (pad.marker_offset) {
                     kit::SculptMesh marker;
                     auto material = pad.sensor.balls.size() == 1 ? "Floor_Trafo_" + pad.sensor.balls[0]

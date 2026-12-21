@@ -324,8 +324,7 @@ BuildRouteResult build_scene(yyjson_val* source, const fs::path& file_path, std:
                 if (!script_names.insert(p.id).second) throw std::invalid_argument("duplicate program " + p.id);
                 if (!p.analyze().valid()) throw std::invalid_argument("unsafe puzzle " + p.id + ", run check puzzle");
                 locks.insert(p.id);
-                for (const auto& pad : p.pads)
-                    if (!pad.sensor.player()) sensors.insert(pad.sensor.body);
+                sensors.merge(p.required_bodies());
                 auto item = yyjson_val_mut_copy(native.get(), entry);
                 if (!yyjson_obj_get(entry, "kind")) yyjson_mut_obj_add_str(native.get(), item, "kind", "puzzle");
                 yyjson_mut_arr_append(scripts, item);

@@ -220,8 +220,9 @@ struct Model {
                 for (auto& t : row) {
                     const auto& pad = p.pads[t.pad];
                     Edge e{p.event(from, t), pad.port, pad.port};
-                    e.action = pad.sensor.player() ? "press" : "place";
-                    e.automatic = pad.sensor.player();
+                    // A body placement is an abstract action. Only playback proves simultaneous contact.
+                    e.automatic = pad.sensor.player() && pad.holds.empty();
+                    e.action = e.automatic ? "press" : "place";
                     e.optional = true;
                     e.relay = p.id;
                     e.guard.need.insert(state(from));
@@ -450,8 +451,8 @@ core::JsonDoc analyze_puzzles(V scene) {
     each(get(src, "puzzles"), [&](V entry) {
         auto p = core::Puzzle::parse(entry);
         check(ids.insert(p.id).second, "duplicate puzzle " + p.id);
-        for (auto& pad : p.pads)
-            check(pad.sensor.player() || bodies.contains(pad.sensor.body), "invalid body " + pad.sensor.body);
+        for (const auto& body : p.required_bodies())
+            check(bodies.contains(body), "invalid body " + body);
         auto proof = p.analyze();
         auto o = yyjson_mut_arr_add_obj(d, list);
         yyjson_mut_obj_add_strcpy(d, o, "id", p.id.c_str());
@@ -466,6 +467,8 @@ core::JsonDoc analyze_puzzles(V scene) {
         emit("unreachable", proof.unreachable);
         emit("trapped", proof.trapped);
         emit("shortest_trap", proof.counterexample);
+        auto required = p.required_bodies();
+        emit("contact_bodies", std::vector<std::string>(required.begin(), required.end()));
         emit("unlocks", gates[p.id]);
         if (proof.valid()) {
             auto contract = yyjson_mut_obj_add_obj(d, o, "replay");

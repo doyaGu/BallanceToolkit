@@ -980,6 +980,14 @@ void attach_scripts_file(
                     first.try_emplace(state, probe.entry);
                     for (auto& pin : misses) link(graph, pin, probe.entry);
                     misses = std::move(probe.miss);
+                    // All contacts must hold in this same scan, without delayed links
+                    // or latched partial hits from earlier frames.
+                    for (const auto& hold : p.pads[t.pad].holds) {
+                        auto pressure = sense_pad(graph, hold, false);
+                        for (auto& pin : probe.hit) link(graph, pin, pressure.entry);
+                        misses.insert(misses.end(), pressure.miss.begin(), pressure.miss.end());
+                        probe.hit = std::move(pressure.hit);
+                    }
                     int press = notify(graph, p.event(state, t));
                     for (auto& pin : probe.hit) link(graph, pin, {press, "input:In", 0});
                     HandleRef next{press, "output:Out", 0};

@@ -145,24 +145,48 @@ TEST_CASE("Journey search forces pad contact and requires a real departure befor
 TEST_CASE("Replay contracts reject premature, duplicate and missing native signals", "[p6]") {
     using namespace verify;
     const std::string dst = "Script_Dispatcher";
-    Playback p{600, {{5,"Key.locked.Gate",dst},{260,"Key.armed",dst},{320,"Key.press.start.X",dst},
-                     {320,"Key.solved",dst},{321,"Gate_Fired",dst}}};
-    auto verdict = [&](bool solved=true) {
-        return check_puzzle_trace(p,600,"Key",{"start.X"},solved,{"Gate"}).status;
+    Playback p{600,
+               {{5, "Key.locked.Gate", dst},
+                {260, "Key.armed", dst},
+                {320, "Key.press.start.X", dst},
+                {320, "Key.solved", dst},
+                {321, "Gate_Fired", dst}}};
+    auto verdict = [&](bool solved = true) {
+        return check_puzzle_trace(p, 600, "Key", {"start.X"}, solved, {"Gate"}).status;
     };
-    CHECK(verdict()=="passed");
-    CHECK(verdict(false)=="failed");
-    std::swap(p.signals[3].name,p.signals[4].name);
-    CHECK(verdict()=="failed");
+    CHECK(verdict() == "passed");
+    CHECK(verdict(false) == "failed");
+    std::swap(p.signals[3].name, p.signals[4].name);
+    CHECK(verdict() == "failed");
     p.signals.resize(3);
-    CHECK(verdict(false)=="passed");
-    CHECK(verdict()=="failed");
+    CHECK(verdict(false) == "passed");
+    CHECK(verdict() == "failed");
     p.signals.push_back(p.signals.back());
-    CHECK(verdict(false)=="failed");
+    CHECK(verdict(false) == "failed");
     p.signals.pop_back();
-    p.frames=599;
-    CHECK(verdict(false)=="inconclusive");
-    p.frames=600;
-    p.signals.front().recipient="Elsewhere";
-    CHECK(verdict(false)=="inconclusive");
+    p.frames = 599;
+    CHECK(verdict(false) == "inconclusive");
+    p.frames = 600;
+    p.signals.front().recipient = "Elsewhere";
+    CHECK(verdict(false) == "inconclusive");
+}
+
+TEST_CASE("Pressure interlocks bind distinct mobile weights in the same room frame", "[p6]") {
+    PuzzleScene b;
+    b.build(R"("room_types":{"Cell":{"ports":{},"runs":[],
+        "machines":[{"id":"Lift","preset":"spring_lift"}],
+        "puzzles":[{"id":"Pair","mode":"any","pads":[{"id":"Player","at":[0,2,0],
+          "holds":[{"body":"Lift_Deck","at":[1,2,3],"radius":0.25}]}]}]}},
+        "rooms":[{"id":"R","type":"Cell","at":[4,0,0],"yaw":90}])");
+    auto doc = core::JsonDoc::parse_file(b.root / "out/scripts.json");
+    auto p = core::Puzzle::parse(yyjson_arr_get_first(yyjson_obj_get(doc.root(), "scripts")));
+    CHECK(p.required_bodies() == std::set<std::string>{"R_Lift_Deck"});
+    auto& hold = p.pads[0].holds.at(0);
+    CHECK(std::abs(hold.at.x - 7) < 1e-6);
+    CHECK(hold.name == "R_Pair_Pad_Player_Hold0");
+    CHECK_THROWS(b.build(R"("puzzles":[{"id":"Pair","mode":"any","pads":[{"id":"A","at":[0,0,0],
+          "holds":[{"body":"Missing","at":[0,0,0]}]}]}])"));
+    CHECK_THROWS(core::Puzzle::parse(core::JsonDoc::parse(R"({"id":"Pair","mode":"any","pads":[{"id":"A",
+        "body":"X","at":[0,0,0],"holds":[{"body":"X","at":[0,2,4]}]}]})")
+                                         .root()));
 }

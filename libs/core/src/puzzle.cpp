@@ -41,7 +41,24 @@ template <class F> void each(V a, size_t max, F f) {
     V v;
     yyjson_arr_foreach(a, i, n, v) f(v);
 }
+void read_sensor(V v, MachineSensor& s) {
+    auto coords = yyjson_obj_get(v, "at");
+    require(yyjson_arr_size(coords) == 3, "expected xyz");
+    s.at = {value(yyjson_arr_get(coords, 0)), value(yyjson_arr_get(coords, 1)),
+            value(yyjson_arr_get(coords, 2))};
+    s.radius = yyjson_obj_get(v, "radius") ? value(yyjson_obj_get(v, "radius"), 1000) : 3.;
+    require(s.radius > 0, "nonpositive radius");
+    if (yyjson_obj_get(v, "body")) s.body = name(v, "body");
+}
 } // namespace
+std::set<std::string> Puzzle::required_bodies() const {
+    std::set<std::string> bodies;
+    for (const auto& pad : pads) {
+        if (!pad.sensor.player()) bodies.insert(pad.sensor.body);
+        for (const auto& hold : pad.holds) bodies.insert(hold.body);
+    }
+    return bodies;
+}
 std::string Puzzle::event(const std::string& from, const PuzzleStep& step) const {
     return id + ".press." + from + "." + pads.at(step.pad).id;
 }
@@ -63,19 +80,25 @@ Puzzle Puzzle::parse(V spec) {
     fields(spec, keys);
     std::map<std::string, size_t> index;
     each(get("pads"), 16, [&](V v) {
-        fields(v, {"id", "port", "at", "radius", "balls", "body", "marker_offset"});
+        fields(v, {"id", "port", "at", "radius", "balls", "body", "marker_offset", "holds"});
         PuzzlePad pad;
         pad.id = name(v, "id");
         require(index.emplace(pad.id, p.pads.size()).second, "duplicate pad " + pad.id);
         auto& s = pad.sensor;
         s.name = p.id + "_Pad_" + pad.id;
-        auto coords = yyjson_obj_get(v, "at");
-        require(yyjson_arr_size(coords) == 3, "expected xyz");
-        s.at = {value(yyjson_arr_get(coords, 0)), value(yyjson_arr_get(coords, 1)),
-                value(yyjson_arr_get(coords, 2))};
-        s.radius = yyjson_obj_get(v, "radius") ? value(yyjson_obj_get(v, "radius"), 1000) : 3.;
-        require(s.radius > 0, "nonpositive radius");
-        if (yyjson_obj_get(v, "body")) s.body = name(v, "body");
+        read_sensor(v, s);
+        if (auto holds = yyjson_obj_get(v, "holds")) {
+            std::set<std::string> bodies{s.body};
+            each(holds, 4, [&](V item) {
+                fields(item, {"body", "at", "radius"});
+                MachineSensor hold;
+                hold.name = s.name + "_Hold" + std::to_string(pad.holds.size());
+                read_sensor(item, hold);
+                require(!hold.player() && bodies.insert(hold.body).second,
+                        "expected distinct pressure bodies");
+                pad.holds.push_back(hold);
+            });
+        }
         if (yyjson_obj_get(v, "port")) pad.port = name(v, "port");
         if (auto m = yyjson_obj_get(v, "marker_offset")) pad.marker_offset = value(m, 1000);
         if (auto balls = yyjson_obj_get(v, "balls")) {

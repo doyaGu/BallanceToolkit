@@ -7,6 +7,7 @@ namespace btk::core {
 struct PuzzlePad {
     std::string id, port;
     MachineSensor sensor;
+    std::vector<MachineSensor> holds;
     std::optional<double> marker_offset;
 };
 struct PuzzleStep {
@@ -22,6 +23,7 @@ struct Puzzle {
     std::vector<PuzzlePad> pads;
     std::map<std::string, std::vector<PuzzleStep>> states;
     std::string event(const std::string& from, const PuzzleStep& step) const;
+    std::set<std::string> required_bodies() const;
     PuzzleProof analyze() const;
     static Puzzle parse(yyjson_val* spec);
 };
