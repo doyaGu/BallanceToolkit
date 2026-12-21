@@ -472,6 +472,8 @@ std::vector<CommandSpec> build_command_tree() {
                 "btk check audit <source> [options]",
                 {
                     val("--route", "FILE", "Route JSON to cross-check against scene"),
+                    val("--gap-trace", "CSV", "Measure static floor gaps crossed by a single-ball trace"),
+                    val("--min-crossings", "N", "Require at least N floor crossings with --gap-trace"),
                     opt_nmo(), opt_json(),
                 },
                 {"btk check audit build/project --json"},

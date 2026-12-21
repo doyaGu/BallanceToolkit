@@ -30,6 +30,7 @@
 #include "btk/verify/compare.hpp"
 #include "btk/verify/geometry.hpp"
 #include "btk/verify/suites.hpp"
+#include "btk/verify/gaps.hpp"
 #include "btk/verify/traces.hpp"
 #include "btk/view/preview.hpp"
 #include "btk/view/render.hpp"
@@ -332,6 +333,9 @@ int cmd_audit(const std::vector<std::string>& raw) {
     auto args = parse_args(raw, {"--json"});
     const std::filesystem::path src = args.require_positional(0, "source");
     const bool logic = src.extension() == ".json" && std::filesystem::is_regular_file(src);
+    if (args.has_value("--min-crossings") && !args.has_value("--gap-trace"))
+        throw std::invalid_argument("--min-crossings requires --gap-trace");
+    if (logic && args.has_value("--gap-trace")) throw std::invalid_argument("gap trace requires a scene");
     const auto snapshot = std::filesystem::is_regular_file(src / "scene_checks.json")
         ? src / "scene_checks.json" : src / "route.json";
     auto path = args.get_or("--route", (logic ? src : snapshot).string());
@@ -358,6 +362,9 @@ int cmd_audit(const std::vector<std::string>& raw) {
     } else if (logic) throw std::invalid_argument("Logic-only check requires route.progression");
     if (!logic) {
         auto scene = btk::extract::load_scene(src, resolve_nmo(args), true);
+        if (auto file = args.get("--gap-trace"))
+            add("floor_gaps", btk::verify::inspect_floor_gaps(scene, btk::verify::read_trace_csv(*file),
+                                                             args.get_int("--min-crossings", 0)));
         add("surfaces", btk::extract::inspect_surfaces(scene, yyjson_obj_get(route.root(), "surface_checks"),
                                                        yyjson_obj_get(route.root(), "props")));
     }

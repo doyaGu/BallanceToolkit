@@ -1,4 +1,5 @@
 #include "btk/kit/sculpt.hpp"
+#include "btk/verify/gaps.hpp"
 #include <catch2/catch_test_macros.hpp>
 #include "btk/route/layout.hpp"
 #include "btk/core/project.hpp"
@@ -275,4 +276,47 @@ TEST_CASE("Independent signed floor edges can place an entire island beside a ba
     CHECK(right);
     for (auto bad : {"[[0,1,1],[1,-1,1]]", "[[0,-2,2],[0.8,-2,2]]", "[[0,-1,1],[1,-1,1]],\"width\":5"})
         CHECK_THROWS(w.build(spec(bad)));
+}
+
+TEST_CASE("A trace must cross real empty space and return to a floor without skipped samples", "[p7]") {
+    auto deck = [](double a, double b) {
+        extract::SceneObject o;
+        o.groups = {"Phys_Floors"};
+        core::Triangle t1, t2;
+        t1.points = {core::Vec3d{a, 0, -2}, {a, 0, 2}, {b, 0, 2}};
+        t2.points = {core::Vec3d{a, 0, -2}, {b, 0, 2}, {b, 0, -2}};
+        o.packed = core::pack_triangles({t1, t2});
+        return o;
+    };
+    std::vector scene{deck(-5, 0), deck(5, 10)};
+    std::vector<verify::TraceRow> path(17);
+    for (int i = 0; i < 17; ++i) {
+        path[i].frame = i;
+        path[i].pos = {i * .5 - 1, i >= 9 && i <= 13 ? 3. : 2., 0};
+    }
+    auto run = [&] { return verify::inspect_floor_gaps(scene, path, 1); };
+    auto report = run();
+    REQUIRE(report.crossings.size() == 1);
+    CHECK(report.crossings[0].first_void == 4);
+    CHECK(report.crossings[0].last_void == 11);
+    CHECK(report.crossings[0].landing == 14);
+    auto rim = deck(-2, 9);
+    for (size_t i = 2; i < rim.packed.positions.size(); i += 3) rim.packed.positions[i] += 2.5f;
+    scene.push_back(rim);
+    auto rolling = path;
+    for (auto& row : rolling) row.pos.y = 2;
+    CHECK(verify::inspect_floor_gaps(scene, rolling, 1).status == "failed");
+    scene.pop_back();
+    auto bridge = deck(0, 5);
+    bridge.visible = false;
+    scene.push_back(bridge);
+    CHECK(run().status == "failed");
+    scene.back().groups = {"Shadow"};
+    CHECK(run().status == "passed");
+    path.pop_back();
+    path.pop_back();
+    path.pop_back();
+    CHECK(run().status == "failed");
+    path.erase(path.begin() + 6);
+    CHECK_THROWS(run());
 }
