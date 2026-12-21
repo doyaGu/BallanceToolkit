@@ -375,6 +375,48 @@ void add_unique_sample(std::vector<PathSample>& out, const PathSample& s) {
     out.push_back(s);
 }
 
+// Elevation stations use normalized plan distance and physical grades dy/ds.
+// The same derivative is used on both sides of each station.
+struct VerticalCurve {
+    double u0, u1, run, a, b, c, d;
+
+    void apply(PathSample& p) const {
+        const double t = std::clamp((p.u-u0)/(u1-u0), 0., 1.);
+        p.up = ((a*t+b)*t+c)*t+d;
+        p.slope = ((3*a*t+2*b)*t+c)/run;
+    }
+};
+
+std::vector<VerticalCurve> vertical_curves(yyjson_val* elevation, double length,
+                                           double step, double tolerance, std::vector<double>& cuts) {
+    if (yyjson_arr_size(elevation) < 2 || yyjson_arr_size(elevation) > 512)
+        throw std::invalid_argument("elevation requires 2 to 512 [station,height,grade] entries");
+    auto prev = read_vec3_arr(yyjson_arr_get_first(elevation), "elevation");
+    if (prev[0] != 0 || prev[1] != 0)
+        throw std::invalid_argument("elevation must start at station and height zero");
+    std::vector<VerticalCurve> curves;
+    for (std::size_t i = 1; i < yyjson_arr_size(elevation); ++i) {
+        const auto next = read_vec3_arr(yyjson_arr_get(elevation,i), "elevation");
+        const double run = (next[0]-prev[0])*length;
+        if (run < 1e-5 || next[0] > 1)
+            throw std::invalid_argument("elevation stations must increase from 0 to 1");
+        const double rise = next[1]-prev[1], c = run*prev[2], end = run*next[2];
+        const double a = c+end-2*rise, b = 3*rise-2*c-end;
+        // Bound chord error by max |h''| / (8*n^2). Bound h' by its
+        // quadratic Bernstein controls to enforce the spatial step as well.
+        const double curvature = std::max(std::abs(2*b), std::abs(6*a+2*b));
+        const double speed = std::max({std::abs(c), std::abs(3*rise-c-end), std::abs(end)});
+        const double n = std::ceil(std::max(std::sqrt(curvature/(8*tolerance)), std::hypot(run,speed)/step));
+        if (!std::isfinite(n) || !std::isfinite(a+b) || cuts.size()+n > kMaxSamples)
+            throw std::invalid_argument("elevation exceeds path sampling budget");
+        for (int j = 1; j <= n; ++j) cuts.push_back(std::lerp(prev[0],next[0],j/n));
+        curves.push_back({prev[0],next[0],run,a,b,c,prev[1]});
+        prev = next;
+    }
+    if (prev[0] != 1) throw std::invalid_argument("elevation must end at station one");
+    return curves;
+}
+
 } // namespace
 
 StationSeries StationSeries::parse(yyjson_val* v, double default_val) {
@@ -453,7 +495,8 @@ std::vector<PathSample> sample_path(
     yyjson_val* segments,
     double step,
     double tolerance,
-    const std::vector<double>& extra_stations) {
+    const std::vector<double>& extra_stations,
+    yyjson_val* elevation) {
     if (!segments || !yyjson_is_arr(segments) || yyjson_arr_size(segments) == 0) {
         throw std::invalid_argument("path segments must be a non-empty array");
     }
@@ -716,22 +759,26 @@ std::vector<PathSample> sample_path(
     for (auto& s : raw) s.u = s.distance / total;
     raw.back().u = 1.0;
 
-    // Insert exact cuts at extra_stations if not already present
-    if (!extra_stations.empty()) {
-        std::vector<double> cuts;
-        for (double u : extra_stations) {
-            if (u > 1e-6 && u < 1.0 - 1e-6) cuts.push_back(u);
-        }
+    auto cuts = extra_stations;
+    std::vector<VerticalCurve> curves;
+    if (elevation) {
+        for (const auto& p : raw)
+            if (std::abs(p.up) > 1e-9 || std::abs(p.slope) > 1e-9)
+                throw std::invalid_argument("elevation requires a horizontal base path");
+        curves = vertical_curves(elevation,total,step,tolerance,cuts);
+    }
+
+    // Merge ordered cuts without repeatedly moving all subsequent samples.
+    if (!cuts.empty()) {
         std::sort(cuts.begin(), cuts.end());
+        std::vector<PathSample> merged;
+        auto it = raw.begin();
+        const double epsilon = elevation ? 1e-12 : 1e-5;
         for (double target_u : cuts) {
-            bool exists = false;
-            for (const auto& s : raw) {
-                if (std::abs(s.u - target_u) < 1e-5) { exists = true; break; }
-            }
-            if (exists) continue;
-            auto it = std::lower_bound(raw.begin(), raw.end(), target_u,
-                [](const PathSample& a, double v) { return a.u < v; });
-            if (it == raw.begin() || it == raw.end()) continue;
+            if (!(target_u > 0 && target_u < 1)) continue;
+            while (it != raw.end() && it->u < target_u) merged.push_back(*it++);
+            if (it == raw.begin() || it == raw.end() ||
+                it->u-target_u < epsilon || target_u-merged.back().u < epsilon) continue;
             const auto& a = *(it - 1);
             const auto& b = *it;
             const double span = b.u - a.u;
@@ -749,7 +796,23 @@ std::vector<PathSample> sample_path(
             mid.distance = a.distance + (b.distance - a.distance) * t;
             mid.slope = a.slope + (b.slope - a.slope) * t;
             mid.u = target_u;
-            raw.insert(it, mid);
+            merged.push_back(mid);
+            if (merged.size() > kMaxSamples) throw std::invalid_argument("excessive station cuts");
+        }
+        merged.insert(merged.end(), it, raw.end());
+        if (merged.size() > kMaxSamples) throw std::invalid_argument("excessive station cuts");
+        raw.swap(merged);
+    }
+    if (elevation) {
+        auto curve = curves.begin();
+        for (std::size_t i = 0; i < raw.size(); ++i) {
+            auto& p = raw[i];
+            while (p.u > curve->u1) ++curve;
+            curve->apply(p);
+            if (i) {
+                const auto& prev = raw[i-1];
+                p.distance = prev.distance + std::hypot(p.fwd-prev.fwd, p.right-prev.right, p.up-prev.up);
+            }
         }
     }
 

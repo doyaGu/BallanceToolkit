@@ -99,7 +99,7 @@ Track read_sweep(yyjson_val* spec) {
     const bool loft = track.kind == "loft", floor = track.kind == "floor";
     if (!loft && !floor && track.kind != "rail" && track.kind != "beam")
         throw std::invalid_argument("sweep kind must be loft, floor, rail or beam");
-    std::set<std::string_view> keys{"kind","origin","yaw","segments","step","tolerance","bank","twist"};
+    std::set<std::string_view> keys{"kind","origin","yaw","segments","step","tolerance","bank","twist","elevation"};
     if (loft) keys.insert({"section","scale_x","scale_y","material"});
     if (floor) keys.insert({"section","width","depth","paving"});
     if (track.kind == "rail") keys.insert({"gauge","radius"});
@@ -161,7 +161,7 @@ Track read_sweep(yyjson_val* spec) {
     const auto gauge = series("gauge", kit::kRailGauge);
     const auto radius = series("radius", kit::kRailTube);
     const auto samples = core::sample_path(yyjson_obj_get(spec, "segments"), number(spec, "step", 2),
-                                           number(spec, "tolerance", 0.025), knots);
+                                           number(spec, "tolerance", 0.025), knots, yyjson_obj_get(spec, "elevation"));
     const auto edges = std::max(track.outline.size(), track.section.size());
     if (edges > 512 || edges * samples.size() > core::kMaxMeshVertices)
         throw std::invalid_argument("too many sweep samples or section points");

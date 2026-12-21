@@ -40,7 +40,8 @@ std::vector<PathSample> sample_path(
     yyjson_val* segments,
     double step = 2.0,
     double tolerance = 0.025,
-    const std::vector<double>& extra_stations = {});
+    const std::vector<double>& extra_stations = {},
+    yyjson_val* elevation = nullptr);
 
 struct SolvedBezier {
     std::array<double, 3> p1{};
