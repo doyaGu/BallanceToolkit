@@ -2,6 +2,7 @@
 #include "scene_tracks.hpp"
 #include "scene_rooms.hpp"
 #include "btk/core/bridge.hpp"
+#include "btk/core/machine.hpp"
 #include "scene_graphs.hpp"
 #include "scene_evidence.hpp"
 #include "scene_transaction.hpp"
@@ -188,7 +189,7 @@ BuildRouteResult build_scene(yyjson_val* source, const fs::path& file_path, std:
     const auto root = opts.scene_asset_root.value_or(file_path.parent_path());
     SceneEvidence evidence(file_path, digest);
     RoomParts rooms;
-    if (yyjson_obj_get(source, "rooms")) {
+    if (yyjson_obj_get(source, "rooms") || yyjson_obj_get(source, "machines")) {
         rooms = expand_rooms(source);
         source = rooms.expanded.root();
     }
@@ -300,15 +301,30 @@ BuildRouteResult build_scene(yyjson_val* source, const fs::path& file_path, std:
             yyjson_arr_foreach(yyjson_obj_get(graphs.root(), "scripts"), i, n, graph)
                 physical_targets(graph, {}, targets, unresolved);
         }
-        if (auto programs = yyjson_obj_get(source, "room_programs")) {
+        auto programs = yyjson_obj_get(source, "room_programs");
+        auto machines = yyjson_obj_get(source, "machines");
+        if (programs || yyjson_arr_size(machines)) {
             core::JsonMutDoc native;
             auto data = yyjson_mut_obj(native.get());
             yyjson_mut_doc_set_root(native.get(), data);
-            yyjson_mut_obj_add_val(native.get(), data, "scripts", yyjson_val_mut_copy(native.get(), programs));
+            auto scripts = yyjson_mut_obj_add_arr(native.get(), data, "scripts");
+            std::set<std::string> script_names;
             yyjson_val* entry;
             yyjson_arr_foreach(programs, i, n, entry) {
                 auto p = core::BridgeProgram::parse(entry);
+                script_names.insert(p.id);
                 targets.insert({p.deck, p.gate, p.weight});
+                yyjson_mut_arr_append(scripts, yyjson_val_mut_copy(native.get(), entry));
+            }
+            yyjson_arr_foreach(machines, i, n, entry) {
+                auto m = core::Machine::parse(entry);
+                if (!script_names.insert(m.id).second) throw std::invalid_argument("duplicate program " + m.id);
+                for (const auto& body : m.bodies)
+                    if (!targets.insert(body.name).second)
+                        throw std::invalid_argument("multiple physics owners for " + body.name);
+                auto item = yyjson_val_mut_copy(native.get(), entry);
+                if (!yyjson_obj_get(entry, "kind")) yyjson_mut_obj_add_str(native.get(), item, "kind", "machine");
+                yyjson_mut_arr_append(scripts, item);
             }
             core::write_text_atomic(stage / "scripts.json", native.dump(YYJSON_WRITE_PRETTY));
             if (yyjson_arr_size(yyjson_obj_get(source, "graphs"))) {

@@ -1,5 +1,6 @@
 #include "scene_rooms.hpp"
 #include "btk/core/bridge.hpp"
+#include "btk/core/machine.hpp"
 #include "btk/core/shadow.hpp"
 #include "btk/game/catalog.hpp"
 #include "btk/kit/joints.hpp"
@@ -554,7 +555,27 @@ struct Builder : Writer {
                 bound = std::max(bound, v_dist(home, p));
         real("keep_out", bound + 2.1);
     }
+    void assembly(const core::Machine& m) {
+        for (const auto& body : m.bodies) {
+            kit::SculptMesh mesh;
+            auto half = v_scale(body.size, .5);
+            if (body.shape == "box")
+                mesh.add_box(body.material, {}, half, m.yaw);
+            else
+                mesh.add_cylinder(body.material, {0,-half.y,0}, {0,half.y,0}, half.x, {}, 20);
+            shape(body.name, body.center, std::move(mesh.mesh()), body.deck ? "moving_deck" : "dynamic",
+                  body.material == "Floor_Wood" ? "wood_floor" : "stone_floor");
+        }
+    }
     void expand(V src) {
+        Names machines;
+        if (auto specs = yyjson_obj_get(src, "machines")) each(specs, [&](V entry, size_t index) {
+            field = "/machines/" + std::to_string(index);
+            auto m = core::Machine::parse(entry);
+            require(machines.insert(m.id).second, "duplicate machine " + m.id);
+            assembly(m);
+        });
+        if (!yyjson_obj_get(src,"rooms")) return;
         auto types = yyjson_obj_get(src, "room_types");
         auto rooms = yyjson_obj_get(src, "rooms");
         Names ids;

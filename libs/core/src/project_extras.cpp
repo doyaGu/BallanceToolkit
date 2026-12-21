@@ -1,5 +1,6 @@
 #include "btk/core/embedded_assets.hpp"
 #include "btk/core/bridge.hpp"
+#include "btk/core/machine.hpp"
 #include "btk/core/json_util.hpp"
 #include "btk/core/nmo.hpp"
 #include "btk/core/project.hpp"
@@ -654,7 +655,9 @@ void attach_scripts_file(
                 throw std::invalid_argument("duplicate script_name '" + sname + "' in scripts.json");
             }
             const std::string kind(json_str(entry, "kind").value_or(""));
-            if (kind == "borrow_bridge") {
+            if (kind == "machine") {
+                for (auto& part : Machine::parse(entry).bodies) mesh_targets.insert(part.name);
+            } else if (kind == "borrow_bridge") {
                 auto p = BridgeProgram::parse(entry);
                 mesh_targets.insert({p.deck,p.gate,p.weight});
             } else if (kind == "latch") {
@@ -884,6 +887,37 @@ void attach_scripts_file(
         const std::string kind(json_str(spec, "kind").value_or(""));
         const std::string sname = default_script_name(spec);
 
+        if (kind == "machine") {
+            const auto machine = Machine::parse(spec);
+            auto graph = add_graph(dispatcher_id, machine.id);
+            set_script_activity(graph);
+            auto cursor = add_io(graph, "input", "Start", true);
+            auto object = [&](const std::string& name) {
+                return "object:" + std::to_string(resolve_script_target(by_name, name, "machine"));
+            };
+            auto bind = [&](int node, const std::string& name) {
+                set_val({node, "target", 0}, object(name));
+            };
+            for (const auto& body : machine.bodies) {
+                const auto& name = body.name;
+                if (!meshes_by_obj.contains(name)) throw std::invalid_argument("missing rigid mesh " + name);
+                int node = add_node(graph, g_physicalize, "Bind " + name, {
+                    {"Fixed ?", body.fixed ? "TRUE" : "FALSE"},
+                    {"Friction", format_num_clean(body.friction)},
+                    {"Elasticity", format_num_clean(body.elasticity)},
+                    {"Mass", format_num_clean(body.mass)},
+                    {"Start Frozen", "FALSE"}, {"Enable Collision", "TRUE"},
+                    {"Automatic Calculate Mass Center", "TRUE"},
+                    {"Linear Speed Dampening", format_num_clean(body.linear_damping)},
+                    {"Rot Speed Dampening", format_num_clean(body.angular_damping)},
+                    {"Collision Surface", name + "_Surf"},
+                    {"Convex", "object:" + std::to_string(meshes_by_obj.at(name))}});
+                bind(node, name);
+                link(graph, cursor, {node,"input:Physicalize",0});
+                cursor = {node,"output:Out1",0};
+            }
+            continue;
+        }
         if (kind == "borrow_bridge") {
             auto p = BridgeProgram::parse(spec);
             using S = BridgeState;
