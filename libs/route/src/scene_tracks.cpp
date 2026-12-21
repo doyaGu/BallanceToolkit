@@ -115,7 +115,7 @@ void read_surface(Deck& deck, yyjson_val* spec) {
     if (!surf) return;
     if (!yyjson_is_obj(surf)) throw std::invalid_argument("platform surface must be an object");
     deck.surface.enabled = true;
-    std::set<std::string_view> allowed{"step", "origin", "grade", "features"};
+    std::set<std::string_view> allowed{"step", "origin", "grade", "features", "points", "smoothness", "grid"};
     std::size_t idx, cnt;
     yyjson_val *k, *v;
     yyjson_obj_foreach(surf, idx, cnt, k, v) {
@@ -127,10 +127,71 @@ void read_surface(Deck& deck, yyjson_val* spec) {
         if (deck.surface.step < 0.25 || deck.surface.step > 20.0)
             throw std::invalid_argument("surface.step must be in [0.25, 20]");
     }
+    if (yyjson_obj_get(surf, "smoothness")) {
+        deck.surface.smoothness = number(surf, "smoothness", 0.0);
+        if (deck.surface.smoothness < 0.0 || deck.surface.smoothness > 1e6)
+            throw std::invalid_argument("surface.smoothness must be in [0, 1e6]");
+    }
     if (auto* orig = yyjson_obj_get(surf, "origin"))
         deck.surface.origin = {coord(orig, 0, 2), coord(orig, 1, 2)};
     if (auto* gr = yyjson_obj_get(surf, "grade"))
         deck.surface.grade = {coord(gr, 0, 2), coord(gr, 1, 2)};
+    if (auto* pts = yyjson_obj_get(surf, "points")) {
+        if (!yyjson_is_arr(pts) || yyjson_arr_size(pts) < 1 || yyjson_arr_size(pts) > 64)
+            throw std::invalid_argument("surface.points must list 1 to 64 [x, z, y] control points");
+        std::size_t pi, pn;
+        yyjson_val* pv;
+        yyjson_arr_foreach(pts, pi, pn, pv) {
+            deck.surface.points.push_back({coord(pv, 0, 3), coord(pv, 2, 3), coord(pv, 1, 3)});
+        }
+    }
+    if (auto* grid = yyjson_obj_get(surf, "grid")) {
+        if (!yyjson_is_obj(grid)) throw std::invalid_argument("surface.grid must be an object");
+        std::set<std::string_view> gkeys{"min", "max", "heights"};
+        yyjson_obj_foreach(grid, idx, cnt, k, v) {
+            if (!gkeys.erase({yyjson_get_str(k), yyjson_get_len(k)}) || yyjson_is_null(v))
+                throw std::invalid_argument("surface.grid has unknown or duplicate field");
+        }
+        auto* gmin = yyjson_obj_get(grid, "min");
+        auto* gmax = yyjson_obj_get(grid, "max");
+        auto* heights = yyjson_obj_get(grid, "heights");
+        if (!gmin || !gmax || !heights || !yyjson_is_arr(heights))
+            throw std::invalid_argument("surface.grid requires min, max and heights matrix");
+        deck.surface.grid.min = {coord(gmin, 0, 2), coord(gmin, 1, 2)};
+        deck.surface.grid.max = {coord(gmax, 0, 2), coord(gmax, 1, 2)};
+        if (deck.surface.grid.max.x <= deck.surface.grid.min.x + 1e-4 ||
+            deck.surface.grid.max.y <= deck.surface.grid.min.y + 1e-4)
+            throw std::invalid_argument("surface.grid max must exceed min");
+        const std::size_t rows = yyjson_arr_size(heights);
+        if (rows < 2 || rows > 65)
+            throw std::invalid_argument("surface.grid.heights needs 2 to 65 rows");
+        std::size_t cols = 0;
+        std::size_t ri, rn;
+        yyjson_val* row;
+        yyjson_arr_foreach(heights, ri, rn, row) {
+            if (!yyjson_is_arr(row))
+                throw std::invalid_argument("surface.grid.heights[" + std::to_string(ri) + "] must be an array");
+            const std::size_t rc = yyjson_arr_size(row);
+            if (ri == 0) {
+                cols = rc;
+                if (cols < 2 || cols > 65)
+                    throw std::invalid_argument("surface.grid.heights needs 2 to 65 columns");
+                deck.surface.grid.heights.reserve(rows * cols);
+            } else if (rc != cols) {
+                throw std::invalid_argument("surface.grid.heights must be rectangular");
+            }
+            std::size_t ci, cn;
+            yyjson_val* cell;
+            yyjson_arr_foreach(row, ci, cn, cell) {
+                if (!yyjson_is_num(cell) || !std::isfinite(yyjson_get_num(cell)))
+                    throw std::invalid_argument("surface.grid.heights entries must be finite numbers");
+                deck.surface.grid.heights.push_back(yyjson_get_num(cell));
+            }
+        }
+        deck.surface.grid.enabled = true;
+        deck.surface.grid.rows = rows;
+        deck.surface.grid.cols = cols;
+    }
     if (auto* feats = yyjson_obj_get(surf, "features")) {
         if (!yyjson_is_arr(feats) || yyjson_arr_size(feats) > 32)
             throw std::invalid_argument("surface.features must be an array of at most 32 items");

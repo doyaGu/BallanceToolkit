@@ -1299,6 +1299,79 @@ TEST_CASE("Variable-height rollable platforms seal concave bowls, holes, and mul
             CHECK(obj.has_group("Sound_RollID_02"));
         }
     }
+
+    SECTION("scattered TPS control points and bicubic height grids interpolate exact elevations") {
+        // 2D thin-plate spline control points at (-10,-10)=1, (10,-10)=-1, (10,10)=1.5, (-10,10)=0, (0,0)=-1.2
+        build_tracks(tmp, {
+            {"tps", R"({"platform":{
+                "outline":[[-10,-10],[10,-10],[10,10],[-10,10]],
+                "depth":3.0,
+                "surface":{
+                    "step":2.0,
+                    "points":[[-10,-10,1.0],[10,-10,-1.0],[10,10,1.5],[-10,10,0.0],[0,0,-1.2]]
+                }
+            }})"}});
+        auto tris = btk::core::read_obj(tmp.path / "out/tps.obj");
+        REQUIRE(tris.size() > 100);
+        auto check_height_at = [&](const std::vector<btk::core::Triangle>& mesh, double x, double z, double expected) {
+            bool found = false;
+            for (const auto& t : mesh) {
+                if (t.material != "Floor_Top_Boderless") continue;
+                for (const auto& p : t.points) {
+                    if (std::hypot(p.x - x, p.z - z) < 1e-4) {
+                        CHECK(std::abs(p.y - expected) < 1e-4);
+                        found = true;
+                    }
+                }
+            }
+            CHECK(found);
+        };
+        check_height_at(tris, -10, -10, 1.0);
+        check_height_at(tris, 10, -10, -1.0);
+        check_height_at(tris, 10, 10, 1.5);
+        check_height_at(tris, -10, 10, 0.0);
+        check_height_at(tris, 0, 0, -1.2);
+
+        // Collinear 1D wave control points + bicubic Catmull-Rom grid
+        build_tracks(tmp, {
+            {"wave", R"({"platform":{
+                "outline":[[-8,-6],[8,-6],[8,6],[-8,6]],
+                "depth":3.0,
+                "surface":{
+                    "step":2.0,
+                    "points":[[-8,0,0.0],[0,0,1.5],[8,0,0.0]]
+                }
+            }})"}});
+        auto wave_tris = btk::core::read_obj(tmp.path / "out/wave.obj");
+        check_height_at(wave_tris, -8, 0, 0.0);
+        check_height_at(wave_tris, 0, 0, 1.5);
+        check_height_at(wave_tris, 8, 0, 0.0);
+
+        build_tracks(tmp, {
+            {"grid", R"({"platform":{
+                "outline":[[-8,-8],[8,-8],[8,8],[-8,8]],
+                "depth":3.0,
+                "surface":{
+                    "step":2.0,
+                    "grid":{
+                        "min":[-8,-8],"max":[8,8],
+                        "heights":[[0.0,0.5,0.0],[0.5,-1.5,0.5],[0.0,1.0,0.0]]
+                    }
+                }
+            }})"}});
+        auto grid_tris = btk::core::read_obj(tmp.path / "out/grid.obj");
+        check_height_at(grid_tris, 0, 0, -1.5);
+        check_height_at(grid_tris, 0, 8, 1.0);
+        check_height_at(grid_tris, -8, 0, 0.5);
+
+        // Duplicate XZ points and non-rectangular grids fail cleanly
+        CHECK_THROWS(build_tracks(tmp, {{"bad_dup", R"({"platform":{
+            "outline":[[-8,-8],[8,-8],[8,8],[-8,8]],
+            "surface":{"points":[[0,0,1.0],[0,0,2.0]]}}})"}}));
+        CHECK_THROWS(build_tracks(tmp, {{"bad_grid", R"({"platform":{
+            "outline":[[-8,-8],[8,-8],[8,8],[-8,8]],
+            "surface":{"grid":{"min":[-8,-8],"max":[8,8],"heights":[[0,1],[0,1,2]]}}}})"}}));
+    }
 }
 
 TEST_CASE("Freeform scenes generate adaptive and layered fall boxes below low finishes and stacked decks",

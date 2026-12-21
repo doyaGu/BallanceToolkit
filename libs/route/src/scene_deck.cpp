@@ -213,12 +213,210 @@ SplitOutline attach_ports_to_outline(kit::Polygon2D outline, const std::vector<D
     return out;
 }
 
+std::vector<double> solve_linear_system(std::vector<std::vector<double>> a, std::vector<double> b) {
+    const std::size_t n = b.size();
+    for (std::size_t col = 0; col < n; ++col) {
+        std::size_t piv = col;
+        double best = std::abs(a[col][col]);
+        for (std::size_t r = col + 1; r < n; ++r) {
+            if (std::abs(a[r][col]) > best) {
+                best = std::abs(a[r][col]);
+                piv = r;
+            }
+        }
+        if (best < 1e-11 || !std::isfinite(best)) {
+            throw std::invalid_argument("degenerate control-point surface system");
+        }
+        if (piv != col) {
+            std::swap(a[piv], a[col]);
+            std::swap(b[piv], b[col]);
+        }
+        const double diag = a[col][col];
+        for (std::size_t r = col + 1; r < n; ++r) {
+            const double f = a[r][col] / diag;
+            if (f == 0.0) continue;
+            for (std::size_t c = col; c < n; ++c) a[r][c] -= f * a[col][c];
+            b[r] -= f * b[col];
+        }
+    }
+    std::vector<double> x(n, 0.0);
+    for (std::size_t i = n; i-- > 0;) {
+        double sum = b[i];
+        for (std::size_t c = i + 1; c < n; ++c) sum -= a[i][c] * x[c];
+        x[i] = sum / a[i][i];
+        if (!std::isfinite(x[i])) throw std::invalid_argument("non-finite control-point surface solution");
+    }
+    return x;
+}
+
+struct PreparedSpline {
+    enum class Mode { None, Constant, Line1D, Tps2D };
+    Mode mode = Mode::None;
+    double constant = 0.0;
+    core::Vec2d line_origin{};
+    core::Vec2d line_axis{};
+    std::vector<double> s_coords;
+    std::vector<core::Vec2d> pts;
+    std::vector<double> weights;
+    double c0 = 0.0, c1 = 0.0, c2 = 0.0;
+
+    static PreparedSpline build(const std::vector<core::Vec3d>& raw, double smoothness) {
+        PreparedSpline sp;
+        if (raw.empty()) return sp;
+        const std::size_t n = raw.size();
+        for (std::size_t i = 0; i < n; ++i) {
+            for (std::size_t j = i + 1; j < n; ++j) {
+                if (std::hypot(raw[i].x - raw[j].x, raw[i].z - raw[j].z) < 1e-3) {
+                    throw std::invalid_argument("surface.points must have distinct XZ coordinates");
+                }
+            }
+        }
+        if (n == 1) {
+            sp.mode = Mode::Constant;
+            sp.constant = raw[0].y;
+            return sp;
+        }
+        // Check if points are collinear in XZ
+        double max_cross = 0.0;
+        const double ux = raw[1].x - raw[0].x;
+        const double uz = raw[1].z - raw[0].z;
+        const double ulen = std::hypot(ux, uz);
+        const core::Vec2d axis{ux / ulen, uz / ulen};
+        for (std::size_t i = 2; i < n; ++i) {
+            const double cr = std::abs((raw[i].x - raw[0].x) * axis.y - (raw[i].z - raw[0].z) * axis.x);
+            max_cross = std::max(max_cross, cr);
+        }
+        if (n == 2 || max_cross < 1e-4) {
+            // 1D natural cubic thin-plate spline along `axis`: f(s) = c0 + c1*s + sum w_i |s - s_i|^3
+            sp.mode = Mode::Line1D;
+            sp.line_origin = {raw[0].x, raw[0].z};
+            sp.line_axis = axis;
+            sp.s_coords.reserve(n);
+            for (const auto& p : raw) {
+                sp.s_coords.push_back((p.x - sp.line_origin.x) * axis.x + (p.z - sp.line_origin.y) * axis.y);
+            }
+            const std::size_t m = n + 2;
+            std::vector<std::vector<double>> A(m, std::vector<double>(m, 0.0));
+            std::vector<double> rhs(m, 0.0);
+            for (std::size_t i = 0; i < n; ++i) {
+                rhs[i] = raw[i].y;
+                A[i][i] = smoothness;
+                for (std::size_t j = 0; j < n; ++j) {
+                    if (i == j) continue;
+                    const double d = std::abs(sp.s_coords[i] - sp.s_coords[j]);
+                    A[i][j] = d * d * d;
+                }
+                A[i][n] = 1.0;
+                A[i][n + 1] = sp.s_coords[i];
+                A[n][i] = 1.0;
+                A[n + 1][i] = sp.s_coords[i];
+            }
+            const auto sol = solve_linear_system(std::move(A), std::move(rhs));
+            sp.weights.assign(sol.begin(), sol.begin() + static_cast<std::ptrdiff_t>(n));
+            sp.c0 = sol[n];
+            sp.c1 = sol[n + 1];
+            return sp;
+        }
+        // 2D thin-plate spline: f(x,z) = c0 + c1*x + c2*z + sum w_i r_i^2 ln(r_i)
+        sp.mode = Mode::Tps2D;
+        sp.pts.reserve(n);
+        for (const auto& p : raw) sp.pts.push_back({p.x, p.z});
+        const std::size_t m = n + 3;
+        std::vector<std::vector<double>> A(m, std::vector<double>(m, 0.0));
+        std::vector<double> rhs(m, 0.0);
+        auto phi = [](double r2) { return r2 > 1e-24 ? 0.5 * r2 * std::log(r2) : 0.0; };
+        for (std::size_t i = 0; i < n; ++i) {
+            rhs[i] = raw[i].y;
+            A[i][i] = smoothness;
+            for (std::size_t j = 0; j < n; ++j) {
+                if (i == j) continue;
+                const double dx = sp.pts[i].x - sp.pts[j].x;
+                const double dz = sp.pts[i].y - sp.pts[j].y;
+                A[i][j] = phi(dx * dx + dz * dz);
+            }
+            A[i][n] = 1.0;
+            A[i][n + 1] = sp.pts[i].x;
+            A[i][n + 2] = sp.pts[i].y;
+            A[n][i] = 1.0;
+            A[n + 1][i] = sp.pts[i].x;
+            A[n + 2][i] = sp.pts[i].y;
+        }
+        const auto sol = solve_linear_system(std::move(A), std::move(rhs));
+        sp.weights.assign(sol.begin(), sol.begin() + static_cast<std::ptrdiff_t>(n));
+        sp.c0 = sol[n];
+        sp.c1 = sol[n + 1];
+        sp.c2 = sol[n + 2];
+        return sp;
+    }
+
+    double eval(core::Vec2d p) const noexcept {
+        if (mode == Mode::None) return 0.0;
+        if (mode == Mode::Constant) return constant;
+        if (mode == Mode::Line1D) {
+            const double s = (p.x - line_origin.x) * line_axis.x + (p.y - line_origin.y) * line_axis.y;
+            double v = c0 + c1 * s;
+            for (std::size_t i = 0; i < s_coords.size(); ++i) {
+                const double d = std::abs(s - s_coords[i]);
+                v += weights[i] * d * d * d;
+            }
+            return v;
+        }
+        double v = c0 + c1 * p.x + c2 * p.y;
+        for (std::size_t i = 0; i < pts.size(); ++i) {
+            const double dx = p.x - pts[i].x;
+            const double dz = p.y - pts[i].y;
+            const double r2 = dx * dx + dz * dz;
+            if (r2 > 1e-24) v += weights[i] * 0.5 * r2 * std::log(r2);
+        }
+        return v;
+    }
+};
+
+double catmull_rom(double p0, double p1, double p2, double p3, double t) noexcept {
+    const double t2 = t * t;
+    const double t3 = t2 * t;
+    return 0.5 * ((2.0 * p1) + (-p0 + p2) * t + (2.0 * p0 - 5.0 * p1 + 4.0 * p2 - p3) * t2 +
+                  (-p0 + 3.0 * p1 - 3.0 * p2 + p3) * t3);
+}
+
+double eval_surface_grid(const SurfaceGrid& g, core::Vec2d p) noexcept {
+    if (!g.enabled || g.rows < 2 || g.cols < 2) return 0.0;
+    const double u = std::clamp((p.x - g.min.x) / (g.max.x - g.min.x), 0.0, 1.0) * static_cast<double>(g.cols - 1);
+    const double v = std::clamp((p.y - g.min.y) / (g.max.y - g.min.y), 0.0, 1.0) * static_cast<double>(g.rows - 1);
+    const int c1 = std::min(static_cast<int>(std::floor(u)), static_cast<int>(g.cols) - 2);
+    const int r1 = std::min(static_cast<int>(std::floor(v)), static_cast<int>(g.rows) - 2);
+    const double tx = u - static_cast<double>(c1);
+    const double tz = v - static_cast<double>(r1);
+    auto at = [&](int r, int c) -> double {
+        auto get = [&](int rr, int cc) {
+            return g.heights[static_cast<std::size_t>(rr) * g.cols + static_cast<std::size_t>(cc)];
+        };
+        if (r < 0) return 2.0 * get(0, std::clamp(c, 0, static_cast<int>(g.cols) - 1)) -
+                          get(1, std::clamp(c, 0, static_cast<int>(g.cols) - 1));
+        if (r >= static_cast<int>(g.rows))
+            return 2.0 * get(static_cast<int>(g.rows) - 1, std::clamp(c, 0, static_cast<int>(g.cols) - 1)) -
+                   get(static_cast<int>(g.rows) - 2, std::clamp(c, 0, static_cast<int>(g.cols) - 1));
+        if (c < 0) return 2.0 * get(r, 0) - get(r, 1);
+        if (c >= static_cast<int>(g.cols))
+            return 2.0 * get(r, static_cast<int>(g.cols) - 1) - get(r, static_cast<int>(g.cols) - 2);
+        return get(r, c);
+    };
+    double row_vals[4];
+    for (int dr = -1; dr <= 2; ++dr) {
+        const int r = r1 + dr;
+        row_vals[dr + 1] = catmull_rom(at(r, c1 - 1), at(r, c1), at(r, c1 + 1), at(r, c1 + 2), tx);
+    }
+    return catmull_rom(row_vals[0], row_vals[1], row_vals[2], row_vals[3], tz);
+}
+
 std::pair<double, double> sample_platform_surface(
-    core::Vec2d p, const Deck& deck, const std::vector<PortRim>& rims) {
+    core::Vec2d p, const Deck& deck, const std::vector<PortRim>& rims, const PreparedSpline& spline) {
     double h0 = deck.center.y;
     if (deck.surface.enabled) {
         h0 += deck.surface.grade.x * (p.x - deck.surface.origin.x) +
               deck.surface.grade.y * (p.y - deck.surface.origin.y);
+        h0 += spline.eval(p);
+        h0 += eval_surface_grid(deck.surface.grid, p);
         for (const auto& f : deck.surface.features) {
             if (f.kind == SurfaceFeature::Kind::Bowl) {
                 const double ux = (p.x - f.a.x) / f.b.x;
@@ -303,7 +501,8 @@ Boundary plate(core::MeshBuilder& mesh, const Deck& deck, kit::Polygon2D outline
             step = needs_subdivision ? 2.0 : 0.0;
         }
         const auto domain = kit::tessellate_domain_mesh(split.outline, holes, step, 16000);
-        auto eval = [&](core::Vec2d p) { return sample_platform_surface(p, deck, split.rims); };
+        const auto spline = PreparedSpline::build(deck.surface.points, deck.surface.smoothness);
+        auto eval = [&](core::Vec2d p) { return sample_platform_surface(p, deck, split.rims, spline); };
 
         for (const auto& tri : domain.triangles) {
             const auto [ha, da] = eval(tri[0]);

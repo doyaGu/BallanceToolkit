@@ -24,11 +24,23 @@ struct SurfaceFeature {
     bool parabolic = false; // Bowl profile: false = smooth (1-u^2)^2, true = parabolic (1-u^2)
 };
 
+struct SurfaceGrid {
+    bool enabled = false;
+    core::Vec2d min{};
+    core::Vec2d max{};
+    std::size_t rows = 0; // along Z
+    std::size_t cols = 0; // along X
+    std::vector<double> heights; // row-major [r * cols + c]
+};
+
 struct DeckSurface {
     bool enabled = false;
     double step = 0.0;
     core::Vec2d origin{};
     core::Vec2d grade{};
+    double smoothness = 0.0;
+    std::vector<core::Vec3d> points; // (x, y_height, z)
+    SurfaceGrid grid;
     std::vector<SurfaceFeature> features;
 };
 
