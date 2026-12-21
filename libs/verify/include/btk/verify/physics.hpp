@@ -49,6 +49,38 @@ std::optional<MotionRange> measure_motion(std::istream& csv, const std::string& 
                                         core::Vec3d origin, core::Vec3d axis, std::optional<core::Vec3d> pivot,
                                         double low, double high);
 
+struct ResetCheckResult {
+    double peak_pos_dev = 0.0;
+    double peak_angle_deg = 0.0;
+    double reset_pos_dev = 0.0;
+    double reset_angle_deg = 0.0;
+    int actuate_frame = -1;
+    int settled_frame = -1;
+    int settled_streak = 0;
+    double reactuate_pos_dev = 0.0;
+    double reactuate_angle_deg = 0.0;
+    int reactuate_frame = -1;
+};
+std::optional<ResetCheckResult> measure_reset(
+    std::istream& csv, const std::string& body, core::Vec3d rest_pos,
+    int actuate_first, int actuate_last,
+    int reset_first, int reset_last,
+    double pos_tol, double angle_tol, int settle_frames,
+    std::optional<std::pair<int, int>> reactuate = std::nullopt);
+
+struct VanillaMachineCheck {
+    std::string id;
+    bool vanilla_compatible = true;
+    bool has_reset = false;
+    std::vector<std::string> findings;
+};
+struct VanillaScriptsAudit {
+    std::string status = "passed";
+    std::vector<VanillaMachineCheck> machines;
+    std::vector<std::string> findings;
+};
+VanillaScriptsAudit audit_vanilla_scripts(const std::filesystem::path& scripts_json);
+
 struct Approach {
     double frame, gap, error = 0;
 };

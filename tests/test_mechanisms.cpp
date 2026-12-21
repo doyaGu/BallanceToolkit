@@ -7,10 +7,12 @@
 #include "btk/extract/scene.hpp"
 #include "btk/extract/surfaces.hpp"
 #include "btk/route/layout.hpp"
+#include "btk/verify/physics.hpp"
 
 #include <chrono>
 #include <cmath>
 #include <filesystem>
+#include <sstream>
 
 using Catch::Approx;
 
@@ -164,4 +166,41 @@ TEST_CASE("Compound lever, balance lift, and bell-crank presets instantiate and 
     REQUIRE(lever_h != nullptr);
     CHECK(btk::core::json_num(lever_h, "rest_torque").value_or(0.0) > 10.0);
     CHECK(btk::core::json_bool(lever_h, "reverses_with_stone") == true);
+
+    // Vanilla compatibility audit passes cleanly on all 3 compound presets.
+    const auto audit = btk::verify::audit_vanilla_scripts(b.out / "scripts.json");
+    CHECK(audit.status == "passed");
+    REQUIRE(audit.machines.size() == 3);
+    for (const auto& mc : audit.machines) {
+        CHECK(mc.vanilla_compatible);
+        CHECK(mc.has_reset);
+        CHECK(mc.findings.empty());
+    }
+}
+
+TEST_CASE("measure_reset verifies actuation, rest settling, and post-reset re-actuation", "[mechanisms][reset]") {
+    auto pose = [](int f, double x, double y, double deg) {
+        const double r = deg * 3.14159265358979323846 / 180.0;
+        const double c = std::cos(r), s = std::sin(r);
+        std::ostringstream o;
+        o << f << ",7,\"Arm\"," << c << "," << s << ",0,0," << -s << "," << c << ",0,0,0,0,1,0,"
+          << x << "," << y << ",0,1\n";
+        return o.str();
+    };
+    std::string rows;
+    for (int f = 1; f <= 5; ++f) rows += pose(f, 0.0, 2.0, 0.0);
+    for (int f = 6; f <= 12; ++f) rows += pose(f, 0.0, 4.5, 18.0);  // actuated
+    for (int f = 13; f <= 20; ++f) rows += pose(f, 0.02, 2.01, 0.3); // reset & settled
+    for (int f = 21; f <= 26; ++f) rows += pose(f, 0.0, 4.2, 16.0);  // re-actuated
+
+    std::istringstream csv("frame,id,name,m0,...\n" + rows);
+    const auto res = btk::verify::measure_reset(
+        csv, "Arm", {0.0, 2.0, 0.0}, 1, 12, 13, 20, 0.1, 1.5, 6, std::pair{21, 26});
+    REQUIRE(res.has_value());
+    CHECK(res->peak_pos_dev == Approx(2.5).margin(1e-4));
+    CHECK(res->peak_angle_deg == Approx(18.0).margin(1e-3));
+    CHECK(res->settled_frame == 13);
+    CHECK(res->settled_streak == 8);
+    CHECK(res->reactuate_pos_dev == Approx(2.2).margin(1e-4));
+    CHECK(res->reactuate_angle_deg == Approx(16.0).margin(1e-3));
 }

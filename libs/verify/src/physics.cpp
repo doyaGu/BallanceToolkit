@@ -1,5 +1,7 @@
 #include "btk/verify/physics.hpp"
+#include "btk/core/embedded_assets.hpp"
 #include "btk/core/json_util.hpp"
+#include "btk/core/machine.hpp"
 #include "btk/core/process.hpp"
 #include "btk/core/project.hpp"
 #include "btk/runtime/harness.hpp"
@@ -191,6 +193,173 @@ std::optional<MotionRange> measure_motion(std::istream& csv, const std::string& 
     }
     if (next!=last+1 || !csv.eof()) return {};
     return out;
+}
+
+std::optional<ResetCheckResult> measure_reset(
+    std::istream& csv, const std::string& body, core::Vec3d rest_pos,
+    int actuate_first, int actuate_last,
+    int reset_first, int reset_last,
+    double pos_tol, double angle_tol, int settle_frames,
+    std::optional<std::pair<int, int>> reactuate) {
+    if (actuate_first < 0 || actuate_last <= actuate_first ||
+        reset_first < actuate_first || reset_last <= reset_first ||
+        pos_tol < 0.0 || angle_tol < 0.0 || settle_frames < 1)
+        throw std::invalid_argument("invalid reset verification parameters");
+    if (reactuate && (reactuate->first < reset_first || reactuate->second <= reactuate->first))
+        throw std::invalid_argument("invalid reactuate frame window");
+
+    std::string line;
+    if (!std::getline(csv, line) || !line.starts_with("frame,id,name,m0,")) return {};
+
+    const int min_f = actuate_first;
+    const int max_f = reactuate ? std::max(reset_last, reactuate->second) : reset_last;
+    ResetCheckResult out{};
+    out.actuate_frame = actuate_first;
+    out.reactuate_frame = reactuate ? reactuate->first : -1;
+
+    int expected = min_f;
+    long long owner = 0;
+    int cur_streak = 0;
+    double cur_max_pos = 0.0, cur_max_ang = 0.0;
+    bool settled = false;
+    constexpr double kDeg = 180.0 / std::numbers::pi;
+
+    while (std::getline(csv, line)) {
+        int frame;
+        long long id;
+        char sep;
+        std::string name;
+        std::istringstream row(line);
+        if (!(row >> frame >> sep) || sep != ',' || !(row >> id >> sep) || sep != ',' || !(row >> std::quoted(name)))
+            return {};
+        if (name != body || frame < min_f || frame > max_f) continue;
+        if (frame != expected++ || id <= 0 || (owner && id != owner)) return {};
+        owner = id;
+        double m[16];
+        for (auto& v : m)
+            if (!(row >> sep >> v) || sep != ',' || !std::isfinite(v)) return {};
+        if (m[3] != 0 || m[7] != 0 || m[11] != 0 || m[15] != 1) return {};
+        Axes basis{{{m[0], m[1], m[2]}, {m[4], m[5], m[6]}, {m[8], m[9], m[10]}}};
+        if (!rigid(basis)) return {};
+
+        const core::Vec3d center{m[12], m[13], m[14]};
+        const double pos_dev = v_dist(center, rest_pos);
+        const double trace = basis[0].x + basis[1].y + basis[2].z;
+        const double ang_deg = std::acos(std::clamp((trace - 1.0) * 0.5, -1.0, 1.0)) * kDeg;
+
+        if (frame >= actuate_first && frame <= actuate_last) {
+            if (pos_dev > out.peak_pos_dev || (pos_dev == out.peak_pos_dev && ang_deg > out.peak_angle_deg)) {
+                out.actuate_frame = frame;
+            }
+            out.peak_pos_dev = std::max(out.peak_pos_dev, pos_dev);
+            out.peak_angle_deg = std::max(out.peak_angle_deg, ang_deg);
+        }
+        if (frame >= reset_first && frame <= reset_last) {
+            if (pos_dev <= pos_tol && ang_deg <= angle_tol) {
+                if (cur_streak == 0) {
+                    cur_max_pos = pos_dev;
+                    cur_max_ang = ang_deg;
+                } else {
+                    cur_max_pos = std::max(cur_max_pos, pos_dev);
+                    cur_max_ang = std::max(cur_max_ang, ang_deg);
+                }
+                ++cur_streak;
+                if (cur_streak >= settle_frames && !settled) {
+                    settled = true;
+                    out.settled_frame = frame - settle_frames + 1;
+                    out.reset_pos_dev = cur_max_pos;
+                    out.reset_angle_deg = cur_max_ang;
+                }
+                out.settled_streak = std::max(out.settled_streak, cur_streak);
+            } else {
+                cur_streak = 0;
+            }
+        }
+        if (reactuate && frame >= reactuate->first && frame <= reactuate->second) {
+            if (pos_dev > out.reactuate_pos_dev ||
+                (pos_dev == out.reactuate_pos_dev && ang_deg > out.reactuate_angle_deg)) {
+                out.reactuate_frame = frame;
+            }
+            out.reactuate_pos_dev = std::max(out.reactuate_pos_dev, pos_dev);
+            out.reactuate_angle_deg = std::max(out.reactuate_angle_deg, ang_deg);
+        }
+    }
+    if (expected != max_f + 1 || !csv.eof()) return {};
+    return out;
+}
+
+VanillaScriptsAudit audit_vanilla_scripts(const std::filesystem::path& scripts_json) {
+    VanillaScriptsAudit audit;
+    auto rules_text = core::load_asset_text("specs/script_rules.json");
+    if (!rules_text) throw std::runtime_error("missing embedded script_rules.json");
+    auto rules = core::JsonDoc::parse(*rules_text);
+    std::set<std::string> retail_dlls;
+    size_t i = 0, n = 0;
+    yyjson_val* item = nullptr;
+    yyjson_arr_foreach(yyjson_obj_get(rules.root(), "retail_stock_dlls"), i, n, item) {
+        if (yyjson_is_str(item)) retail_dlls.emplace(yyjson_get_str(item), yyjson_get_len(item));
+    }
+    auto* bbs = yyjson_obj_get(rules.root(), "building_blocks");
+    auto check_bb = [&](const char* name, std::vector<std::string>& out_findings) {
+        auto* bb = bbs ? yyjson_obj_get(bbs, name) : nullptr;
+        auto dll = core::json_str(bb, "dll");
+        if (!bb || !dll || !retail_dlls.contains(std::string(*dll))) {
+            out_findings.push_back(std::string("non-retail building block: ") + name);
+            return false;
+        }
+        return true;
+    };
+
+    auto doc = core::JsonDoc::parse_file(scripts_json);
+    auto* list = yyjson_obj_get(doc.root(), "scripts");
+    if (!list || !yyjson_is_arr(list)) {
+        audit.status = "failed";
+        audit.findings.push_back("scripts.json missing scripts array");
+        return audit;
+    }
+
+    yyjson_arr_foreach(list, i, n, item) {
+        if (core::json_str(item, "kind") != "machine") continue;
+        const auto m = core::Machine::parse(item);
+        const auto analysis = core::analyze_machine(m);
+        VanillaMachineCheck chk;
+        chk.id = m.id;
+        chk.vanilla_compatible = analysis.vanilla_compatible;
+        chk.has_reset = analysis.has_reset;
+        chk.findings = analysis.findings;
+
+        bool bbs_ok = check_bb("Physicalize", chk.findings);
+        for (const auto& j : m.joints) {
+            if (j.kind == "hinge") {
+                bbs_ok &= check_bb("Set Physics Hinge", chk.findings);
+                bbs_ok &= check_bb("Set Orientation", chk.findings);
+            } else if (j.kind == "slider") {
+                bbs_ok &= check_bb("Set Physics Slider", chk.findings);
+            } else if (j.kind == "ball") {
+                bbs_ok &= check_bb("Set Physics Ball Joint", chk.findings);
+            }
+        }
+        if (!m.springs.empty()) bbs_ok &= check_bb("Set Physics Spring", chk.findings);
+        for (const auto& d : m.drives) {
+            bbs_ok &= check_bb("Physics WakeUp", chk.findings);
+            bbs_ok &= check_bb(d.kind == "force" ? "SetPhysicsForce" : "Physics Impulse", chk.findings);
+        }
+        if (m.trigger || m.reset) bbs_ok &= check_bb("Proximity", chk.findings);
+        if (m.reset || m.reset_on_death) {
+            bbs_ok &= check_bb("Identity", chk.findings);
+            bbs_ok &= check_bb("Set Position", chk.findings);
+            bbs_ok &= check_bb("Set Orientation", chk.findings);
+        }
+        if (m.reset_on_death) bbs_ok &= check_bb("Wait Message", chk.findings);
+
+        if (!bbs_ok || !analysis.disconnected_bodies.empty()) chk.vanilla_compatible = false;
+        if (!chk.vanilla_compatible) {
+            audit.status = "failed";
+            for (const auto& f : chk.findings) audit.findings.push_back(m.id + ": " + f);
+        }
+        audit.machines.push_back(std::move(chk));
+    }
+    return audit;
 }
 
 // Sweep the relative center trajectory. IVP poses are sampled after each step,
@@ -571,6 +740,65 @@ void motion(Checks& checks, Val* rule, const fs::path& folder, int frames) {
         checks.finish(o, "passed", "travel, axis and cycle checks passed");
 }
 
+void reset_check(Checks& checks, Val* rule, const fs::path& folder, int frames) {
+    fields(rule, {"body", "origin", "actuate", "reset", "reactuate", "min_travel", "min_angle",
+                  "pos_tol", "angle_tol", "settle_frames"});
+    auto name = required(rule, "body");
+    auto origin = vector3(rule, "origin");
+    auto read_win = [&](const char* key) -> std::pair<int, int> {
+        auto a = items(rule, key);
+        if (a.size() != 2 || !yyjson_is_int(a[0]) || !yyjson_is_int(a[1]))
+            throw std::invalid_argument(std::string(key) + " must be [first, last]");
+        int f0 = static_cast<int>(yyjson_get_int(a[0])), f1 = static_cast<int>(yyjson_get_int(a[1]));
+        if (f0 < 0 || f1 <= f0 || f1 > frames)
+            throw std::invalid_argument(std::string(key) + " frame range out of bounds");
+        return {f0, f1};
+    };
+    const auto act = read_win("actuate");
+    const auto rst = read_win("reset");
+    std::optional<std::pair<int, int>> react;
+    if (yyjson_obj_get(rule, "reactuate")) react = read_win("reactuate");
+    const double min_travel = yyjson_obj_get(rule, "min_travel") ? scalar(rule, "min_travel") : 0.0;
+    const double min_angle = yyjson_obj_get(rule, "min_angle") ? scalar(rule, "min_angle") : 0.0;
+    const double pos_tol = yyjson_obj_get(rule, "pos_tol") ? scalar(rule, "pos_tol") : 0.15;
+    const double angle_tol = yyjson_obj_get(rule, "angle_tol") ? scalar(rule, "angle_tol") : 2.0;
+    const int settle = yyjson_obj_get(rule, "settle_frames") ? number(rule, "settle_frames", 1, frames) : 10;
+    if (min_travel < 0.0 || min_angle < 0.0 || (min_travel == 0.0 && min_angle == 0.0))
+        throw std::invalid_argument("reset check requires positive min_travel or min_angle");
+
+    std::ifstream csv(folder / "physics.csv");
+    auto result = measure_reset(csv, name, origin, act.first, act.second, rst.first, rst.second,
+                                pos_tol, angle_tol, settle, react);
+    auto o = checks.add("reset", rule);
+    if (!result) return checks.finish(o, "inconclusive", "missing, ambiguous or discontinuous body poses");
+    const auto& r = *result;
+    yyjson_mut_obj_add_real(checks.doc, o, "peak_pos_dev", r.peak_pos_dev);
+    yyjson_mut_obj_add_real(checks.doc, o, "peak_angle_deg", r.peak_angle_deg);
+    yyjson_mut_obj_add_real(checks.doc, o, "reset_pos_dev", r.reset_pos_dev);
+    yyjson_mut_obj_add_real(checks.doc, o, "reset_angle_deg", r.reset_angle_deg);
+    yyjson_mut_obj_add_int(checks.doc, o, "actuate_frame", r.actuate_frame);
+    yyjson_mut_obj_add_int(checks.doc, o, "settled_frame", r.settled_frame);
+    yyjson_mut_obj_add_int(checks.doc, o, "settled_streak", r.settled_streak);
+    if (react) {
+        yyjson_mut_obj_add_real(checks.doc, o, "reactuate_pos_dev", r.reactuate_pos_dev);
+        yyjson_mut_obj_add_real(checks.doc, o, "reactuate_angle_deg", r.reactuate_angle_deg);
+        yyjson_mut_obj_add_int(checks.doc, o, "reactuate_frame", r.reactuate_frame);
+    }
+    const bool actuated = (min_travel <= 0.0 || r.peak_pos_dev >= min_travel) &&
+                          (min_angle <= 0.0 || r.peak_angle_deg >= min_angle);
+    const bool reset_ok = r.settled_frame >= 0 && r.settled_streak >= settle;
+    const bool react_ok = !react || ((min_travel <= 0.0 || r.reactuate_pos_dev >= min_travel) &&
+                                     (min_angle <= 0.0 || r.reactuate_angle_deg >= min_angle));
+    if (!actuated)
+        checks.finish(o, "failed", "body did not actuate before reset");
+    else if (!reset_ok)
+        checks.finish(o, "failed", "body did not return and settle at rest pose");
+    else if (!react_ok)
+        checks.finish(o, "failed", "body did not re-actuate after reset");
+    else
+        checks.finish(o, "passed", "actuation, reset settling and re-actuation checks passed");
+}
+
 std::vector<std::string> materials(Val* gate) {
     if (!gate) return {"Wood"};
     fields(gate, {"entry", "exit", "radius", "expect", "stall_frames"});
@@ -870,7 +1098,7 @@ PhysicsReport run_physics(const fs::path& level, const fs::path& suite, const fs
     std::set<std::string> ids;
     for (auto c : cases) {
         fields(c, {"id", "frames", "keys", "recording", "points", "points_file", "timing", "clearance", "motion",
-                   "passage", "shortcuts", "timeline", "puzzles"});
+                   "reset", "passage", "shortcuts", "timeline", "puzzles"});
         auto id = required(c, "id");
         if (!ids.insert(id).second) throw std::runtime_error("duplicate case: " + id);
         int frames = number(c, "frames", 1, 1000000);
@@ -878,13 +1106,14 @@ PhysicsReport run_physics(const fs::path& level, const fs::path& suite, const fs
         auto times = items(c, "timing");
         auto gaps = items(c, "clearance");
         auto motions = items(c, "motion");
+        auto resets = items(c, "reset");
         if (auto flag = yyjson_obj_get(c, "timeline"); flag && !yyjson_is_bool(flag))
             throw std::invalid_argument("expected boolean timeline");
         bool timeline = core::json_bool(c, "timeline").value_or(false);
         auto gate = yyjson_obj_get(c, "passage");
         auto guard = yyjson_obj_get(c, "shortcuts");
         auto recording = yyjson_obj_get(c, "recording");
-        if (puzzles.empty() && times.empty() && gaps.empty() && motions.empty() && !gate && !guard && !recording)
+        if (puzzles.empty() && times.empty() && gaps.empty() && motions.empty() && resets.empty() && !gate && !guard && !recording)
             throw std::runtime_error("case needs checks");
         auto points = yyjson_obj_get(c, "points");
         if (int(recording != nullptr) + int(points != nullptr) + int(yyjson_obj_get(c, "keys") != nullptr) +
@@ -934,7 +1163,8 @@ PhysicsReport run_physics(const fs::path& level, const fs::path& suite, const fs
             GuardHit baseline;
             auto trial = [&](const fs::path& path, const std::string& input, const Splice* splice) {
                 auto trace = replay(path, level, nmo, game, frames, ball, controls, input,
-                                    (!splice && (!gaps.empty() || !motions.empty())) || (timeline && !controls.edits.empty()));
+                                    (!splice && (!gaps.empty() || !motions.empty() || !resets.empty())) ||
+                                        (timeline && !controls.edits.empty()));
                 if (timeline) save_timeline(path, digest, trace, controls);
                 auto run = yyjson_mut_arr_add_obj(doc, runs);
                 put(doc, run, "id", id);
@@ -969,6 +1199,7 @@ PhysicsReport run_physics(const fs::path& level, const fs::path& suite, const fs
                     for (auto r : gaps)
                         clearance(checks, r, folder, frames);
                     for (auto r : motions) motion(checks, r, folder, frames);
+                    for (auto r : resets) reset_check(checks, r, folder, frames);
                     if (gate) passage(checks, gate, ball, folder, frames);
                 }
                 if (trace.frames != frames && checks.status == "passed") {
