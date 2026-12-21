@@ -191,7 +191,7 @@ BuildRouteResult build_scene(yyjson_val* source, const fs::path& file_path, std:
     const auto root = opts.scene_asset_root.value_or(file_path.parent_path());
     SceneEvidence evidence(file_path, digest);
     RoomParts rooms;
-    if (yyjson_obj_get(source, "rooms") || yyjson_obj_get(source, "machines") || yyjson_obj_get(source, "puzzles")) {
+    if (yyjson_obj_get(source, "details") || yyjson_obj_get(source, "rooms") || yyjson_obj_get(source, "machines") || yyjson_obj_get(source, "puzzles")) {
         rooms = expand_rooms(source);
         source = rooms.expanded.root();
     }

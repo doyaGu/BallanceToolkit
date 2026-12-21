@@ -515,6 +515,63 @@ void phase_tracks(std::map<std::string, Track>& tracks, const std::map<std::stri
 
 } // namespace
 
+std::vector<DetailFrame> detail_frames(yyjson_val* scene, yyjson_val* detail) {
+    std::string name(core::json_str(detail, "along").value_or(""));
+    auto spec = yyjson_obj_get(yyjson_obj_get(yyjson_obj_get(scene, "meshes"), name.c_str()), "sweep");
+    if (!spec) throw std::invalid_argument("expected a sweep for detail path " + name);
+    auto scenes = yyjson_obj_get(yyjson_obj_get(scene, "manifest"), "scenes");
+    auto src = placement(scenes, name);
+    if (src.scene != yyjson_arr_get_first(scenes))
+        throw std::invalid_argument("detail path outside first scene");
+    auto track = read_sweep(spec);
+    auto side = core::json_str(detail, "edge").value_or("center");
+    if (side != "center" && side != "left" && side != "right")
+        throw std::invalid_argument("invalid detail edge");
+    if (side != "center" && track.kind != "floor")
+        throw std::invalid_argument("only floors have placement edges");
+    auto upright = core::json_bool(detail, "upright").value_or(false);
+    // Use the length of the actual 3D polyline, including banking and taper at the chosen edge.
+    std::vector<DetailFrame> frames;
+    std::vector<double> distance;
+    for (auto& cut : track.cuts) {
+        auto ring = cut.ring;
+        auto [right, up] = ring.axes();
+        auto p = centre(ring);
+        if (side != "center") p = v_add(p, v_scale(right, (side == "right" ? .5 : -.5) * cut.width));
+        p = core::transform_point_vt(p, 1, src.yaw, src.position);
+        ring.frame_slope = upright ? 0 : cut.slope;
+        if (upright) ring.bank = 0;
+        auto [lateral, vertical] = ring.axes();
+        auto forward = v_cross(lateral, vertical);
+        distance.push_back(frames.empty() ? 0 : distance.back() + v_dist(p, frames.back().at));
+        frames.push_back({p, v_turn_y(forward, src.yaw), v_turn_y(vertical, src.yaw)});
+    }
+    double total = distance.back();
+    double start = number(detail, "start", 0), end = number(detail, "end", 0),
+           spacing = number(detail, "spacing", 0);
+    if (start < 0 || end < 0 || start + end > total || spacing < .01 ||
+        (total - start - end) / spacing >= 2048)
+        throw std::invalid_argument("invalid detail spacing, margins or instance count");
+    bool loop = v_dist(frames.front().at, frames.back().at) < 1e-6;
+    std::vector<DetailFrame> result;
+    for (size_t i = 0; i < 2048; ++i) {
+        double target = start + i * spacing;
+        if (target > total - end + 1e-8 || (loop && start == 0 && target >= total - 1e-8)) break;
+        auto it = std::lower_bound(distance.begin() + 1, distance.end(), std::min(target, total));
+        size_t j = it - distance.begin();
+        double span = distance[j] - distance[j - 1];
+        if (span < 1e-8) throw std::invalid_argument("degenerate detail path");
+        double t = std::clamp((target - distance[j - 1]) / span, 0., 1.);
+        const auto& a = frames[j - 1];
+        const auto& b = frames[j];
+        auto f = v_unit(v_lerp(a.forward, b.forward, t));
+        auto r = v_unit(v_cross(v_lerp(a.up, b.up, t), f));
+        if (v_len(r) < .99) throw std::invalid_argument("ambiguous detail orientation");
+        result.push_back({v_lerp(a.at, b.at, t), f, v_cross(f, r)});
+    }
+    return result;
+}
+
 SceneTracks build_scene_tracks(yyjson_val* meshes, yyjson_val* scenes, const std::filesystem::path& stage,
                                SceneEvidence& evidence, SceneTransaction& transaction) {
     std::map<std::string, Track> tracks;

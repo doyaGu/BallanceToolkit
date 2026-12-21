@@ -1,4 +1,5 @@
 #include "scene_rooms.hpp"
+#include "scene_tracks.hpp"
 #include "btk/core/bridge.hpp"
 #include "btk/core/machine.hpp"
 #include "btk/core/puzzle.hpp"
@@ -664,6 +665,70 @@ struct Builder : Writer {
         assembly(core::Machine::parse(expanded.root()));
         yyjson_mut_arr_append(ensure(root, "machines", true), yyjson_val_mut_copy(d, expanded.root()));
     }
+    std::map<std::string, std::string> originals;
+    void details(V src, V def, const Frame& basis) {
+        auto list = yyjson_obj_get(def, "details");
+        if (!list) return;
+        auto parent = field;
+        each(list, [&](V spec, size_t i) {
+            field = parent + "/details/" + std::to_string(i);
+            auto id = scope + identifier(text(spec, "id"));
+            auto file = text(spec, "mesh");
+            require(yyjson_obj_get(yyjson_obj_get(yyjson_obj_get(src, "meshes"), file.c_str()), "sculpt"),
+                    "expected a sculpt mesh for " + id);
+            bool along = yyjson_obj_get(spec, "along");
+            Names keys{"id", "mesh", "yaw", "offset"};
+            if (along)
+                keys.insert({"along", "edge", "spacing", "start", "end", "upright"});
+            else
+                keys.insert("at");
+            size_t n, m;
+            V key, value;
+            yyjson_obj_foreach(spec, n, m, key, value) {
+                std::string k(yyjson_get_str(key), yyjson_get_len(key));
+                require(keys.erase(k) && !yyjson_is_null(value), "bad detail field " + k);
+                if (k == "upright") require(yyjson_is_bool(value), "expected upright boolean");
+                if (k == "edge") require(yyjson_is_str(value), "expected edge name");
+            }
+            std::vector<DetailFrame> poses;
+            if (along) {
+                require(scope.empty(), "place sweep arrays at scene level");
+                poses = detail_frames(src, spec);
+            } else
+                poses.push_back({basis.world(point(spec, "at")), basis.forward, basis.up});
+            auto offset = point(spec, "offset");
+            auto yaw = number(spec, "yaw", 0);
+            for (size_t j = 0; j < poses.size(); ++j) {
+                const auto& pose = poses[j];
+                auto right = v_unit(v_cross(pose.up, pose.forward));
+                Frame local{pose.at, pose.forward, pose.up, right};
+                auto name = along ? id + "_" + std::to_string(j) : id;
+                require(names.insert(name).second, "duplicate detail " + name);
+                auto obj = yyjson_mut_arr_add_obj(d, objects);
+                str(obj, "class", "CK3dObject");
+                str(obj, "name", name);
+                auto mesh = ensure(obj, "mesh");
+                if (originals.contains(file))
+                    str(mesh, "of", originals.at(file));
+                else {
+                    str(mesh, "obj", file);
+                    originals[file] = name;
+                }
+                auto matrix = yyjson_mut_obj_add_arr(d, ensure(obj, "transform"), "matrix");
+                auto row = [&](P p, int w) {
+                    for (auto coord : {p.x, p.y, p.z}) yyjson_mut_arr_add_real(d, matrix, coord);
+                    yyjson_mut_arr_add_int(d, matrix, w);
+                };
+                row(local.rotate(core::v_turn_y({1, 0, 0}, yaw)), 0);
+                row(local.up, 0);
+                row(local.rotate(core::v_turn_y({0, 0, 1}, yaw)), 0);
+                row(local.world(offset), 1);
+                role(name, "decoration");
+                out.fields[name] = field;
+            }
+        });
+        field=parent;
+    }
     void puzzles(V def, const Frame& basis) {
         auto specs = yyjson_obj_get(def, "puzzles");
         if (!specs) return;
@@ -717,6 +782,7 @@ struct Builder : Writer {
     }
     void expand(V src) {
         yyjson_mut_obj_remove_key(root, "puzzles");
+        details(src, src, frame({}, {1, 0, 0}, {0, 1, 0}));
         puzzles(src, frame({}, {1, 0, 0}, {0, 1, 0}));
         yyjson_mut_obj_remove_key(root, "machines");
         if (auto specs = yyjson_obj_get(src, "machines"))
@@ -760,6 +826,7 @@ struct Builder : Writer {
                         run(spec);
                     });
                     field = "/rooms/" + std::to_string(index) + " -> /room_types/" + type;
+                    details(src, def, basis);
                     puzzles(def, basis);
                     machine(def, instance, basis, yaw * 180 / std::numbers::pi);
                     if (auto rigs=yyjson_obj_get(def,"machines")) {

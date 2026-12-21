@@ -22,6 +22,11 @@ struct SceneTracks {
     std::map<std::string, std::string> group_presets;
 };
 
+struct DetailFrame {
+    core::Vec3d at, forward, up;
+};
+std::vector<DetailFrame> detail_frames(yyjson_val* scene, yyjson_val* detail);
+
 class SceneEvidence;
 class SceneTransaction;
 SceneTracks build_scene_tracks(yyjson_val* meshes, yyjson_val* scenes, const std::filesystem::path& stage,

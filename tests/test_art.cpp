@@ -113,3 +113,31 @@ TEST_CASE("Sculpt sources resolve stock finishes, rotate grain, and invalidate o
     CHECK(core::sha256_file(w.out / "T.obj") == hash);
     CHECK(w.build(spec(R"({"material":"Rail","projection":"box"})")).rebuilt_meshes == 1);
 }
+
+TEST_CASE("Detail arrays measure 3D length and share one mesh across banked and upright frames", "[p7]") {
+    Studio w;
+    std::string src = R"("manifest":{"scenes":[{"objects":[{"name":"Deck","mesh":{"obj":"D.obj"},
+            "transform":{"position":[1,0,4],"rotation_euler_deg":[0,90,0]}}]}]},
+        "meshes":{"D.obj":{"sweep":{"kind":"floor","segments":[{"line":[12,0,5]}],"width":6,"bank":12}},
+                  "C.obj":{"sculpt":[{"box":{"material":"Rail","center":[0,0,0],"half":[1,1,1]}}]}},
+        "details":[{"id":"Tie","mesh":"C.obj","along":"D.obj","spacing":6.5},
+                   {"id":"Pier","mesh":"C.obj","along":"D.obj","edge":"left","spacing":6,"start":1,"end":1,"upright":true}])";
+    CHECK(w.build(src).object_count == 6);
+    auto doc = core::JsonDoc::parse_file(w.out / "manifest.json");
+    auto list = yyjson_obj_get(yyjson_arr_get_first(yyjson_obj_get(doc.root(), "scenes")), "objects");
+    auto obj = [&](size_t i) { return yyjson_arr_get(list, i); };
+    auto m = [&](int i, int k) {
+        return yyjson_get_num(
+            yyjson_arr_get(yyjson_obj_get(yyjson_obj_get(obj(i), "transform"), "matrix"), k));
+    };
+    CHECK(core::json_str(yyjson_obj_get(obj(1), "mesh"), "obj") == "C.obj");
+    CHECK(core::json_str(yyjson_obj_get(obj(5), "mesh"), "of") == "Tie_0");
+    CHECK(std::abs(m(2, 13) - 2.5) < 1e-6);
+    CHECK(std::abs(m(2, 14) + 2) < 1e-6);
+    CHECK(std::abs(m(2, 1) - 5. / 13) < 1e-6);
+    CHECK(m(4, 5) == 1);
+    CHECK(m(4, 12) > 3);
+    CHECK_FALSE(fs::exists(w.out / "scripts.json"));
+    src.replace(src.find("6.5"), 3, "0");
+    CHECK_THROWS(w.build(src));
+}
