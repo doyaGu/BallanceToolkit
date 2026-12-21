@@ -182,6 +182,25 @@ std::map<int, int> parse_scene_keys(yyjson_val *exp, const fs::path &spec_dir, i
     if (auto *inputs = yyjson_obj_get(root, "inputs"); inputs && yyjson_is_arr(inputs)) {
         std::size_t i = 0, n = 0;
         yyjson_val *item = nullptr;
+        auto *first_item = yyjson_arr_get_first(inputs);
+        if (first_item && yyjson_is_arr(first_item)) {
+            yyjson_arr_foreach(inputs, i, n, item) {
+                if (!yyjson_is_arr(item) || yyjson_arr_size(item) != 3)
+                    throw std::invalid_argument("invalid movie interval entry");
+                auto *a = yyjson_arr_get(item, 0);
+                auto *b = yyjson_arr_get(item, 1);
+                auto *m = yyjson_arr_get(item, 2);
+                if (!yyjson_is_int(a) || !yyjson_is_int(b) || !yyjson_is_int(m))
+                    throw std::invalid_argument("movie interval values must be integers");
+                const int from = static_cast<int>(yyjson_get_int(a));
+                const int to = static_cast<int>(yyjson_get_int(b));
+                const int mask = static_cast<int>(yyjson_get_int(m));
+                if (to < from || mask < 0 || mask > 15)
+                    throw std::invalid_argument("invalid movie interval range or mask");
+                for (int f = from; f <= to; ++f) rel[f] = mask;
+            }
+            return rel;
+        }
         int origin = std::numeric_limits<int>::max();
         yyjson_arr_foreach(inputs, i, n, item) {
             if (auto f = json_int(item, "frame")) origin = std::min(origin, static_cast<int>(*f));
