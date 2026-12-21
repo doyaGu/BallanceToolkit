@@ -1266,7 +1266,7 @@ int cmd_topology(const std::vector<std::string>& raw) {
     auto args = parse_args(raw, {"--strict", "--json"});
     const auto src = std::filesystem::absolute(args.require_positional(0, "source"));
     auto nmo = resolve_nmo(args);
-    const auto scene = btk::extract::load_scene(src, nmo, std::filesystem::is_directory(src));
+    const auto scene = btk::extract::load_scene(src, nmo, true);
 
     btk::verify::TopologyOptions opts;
     opts.cell_size = args.get_double("--cell-size", 10.0);

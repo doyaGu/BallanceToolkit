@@ -329,7 +329,7 @@ bool verify_scene_tolerance(const fs::path &source, const fs::path &spec, yyjson
     bool scene_loaded = false;
     auto ensure_scene = [&]() -> const std::vector<btk::extract::SceneObject> & {
         if (!scene_loaded) {
-            scene_objs = btk::extract::load_scene(source, nmo, fs::is_directory(source));
+            scene_objs = btk::extract::load_scene(source, nmo, true);
             scene_loaded = true;
         }
         return scene_objs;
