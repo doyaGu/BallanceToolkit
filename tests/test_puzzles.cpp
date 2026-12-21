@@ -5,6 +5,8 @@
 #include "btk/route/journey.hpp"
 #include "btk/route/progression.hpp"
 #include "btk/verify/physics.hpp"
+#include "native_scene.hpp"
+#include <cstdlib>
 #include <chrono>
 #include <filesystem>
 
@@ -189,4 +191,42 @@ TEST_CASE("Pressure interlocks bind distinct mobile weights in the same room fra
     CHECK_THROWS(core::Puzzle::parse(core::JsonDoc::parse(R"({"id":"Pair","mode":"any","pads":[{"id":"A",
         "body":"X","at":[0,0,0],"holds":[{"body":"X","at":[0,2,4]}]}]})")
                                          .root()));
+}
+
+TEST_CASE("Packed interlocks require current pressure and release before a repeated press", "[p6][ivp]") {
+    const auto* cli = std::getenv("NMO_TEST_CLI");
+    const auto* game = std::getenv("BALLANCE");
+    if (!cli || !game || !std::getenv("NMO_TEST_PHYSICS"))
+        SKIP("Requires NMO_TEST_CLI, BALLANCE and NMO_TEST_PHYSICS");
+    PuzzleScene b;
+    core::Nmo nmo{std::string(cli)};
+    // A guided weight reaches its lower stop well before the player activates.
+    // The upper position was occupied earlier, and the player never leaves the pad.
+    auto src = core::JsonDoc::parse(R"({"format":"btk.scene.v1","machines":[
+        {"id":"Lift","bodies":[{"id":"Anchor","at":[0,10,18],"size":[1,1,1],"fixed":true},
+            {"id":"Block","at":[0,6,18],"size":[2,1,1],"mass":2}],
+         "joints":[{"id":"Guide","kind":"slider","body":"Block","other":"Anchor",
+                    "pivot":[0,6,18],"axis":[0,1,0],"limits":[-2,0]}]},
+        {"id":"Open","at":[15,0,38],"preset":"sliding_gate","unlock":"Lower"},
+        {"id":"Shut","at":[30,0,38],"preset":"sliding_gate","unlock":"Upper"},
+        {"id":"Repeat","at":[45,0,38],"preset":"sliding_gate","unlock":"Twice"}],
+      "puzzles":[
+        {"id":"Lower","mode":"any","pads":[{"id":"A","at":[0,1,0],"balls":["Wood"],
+          "holds":[{"body":"Lift_Block","at":[0,4,18],"radius":0.15}]}]},
+        {"id":"Upper","mode":"any","pads":[{"id":"A","at":[0,1,0],
+          "holds":[{"body":"Lift_Block","at":[0,6,18],"radius":0.15}]}]},
+        {"id":"Twice","mode":"sequence","order":["A","A"],"pads":[{"id":"A","at":[0,1,0]}]}]})");
+    auto level = test::pack_native_scene(b.root, nmo, game, src.root());
+    auto suite = b.root / "suite.json";
+    core::write_text_atomic(suite, R"({"version":1,"cases":[{"id":"lock","frames":380,"keys":"Up@370-371",
+        "puzzles":[{"id":"Lower","presses":["start.A"],"solved":true,"drives":["Open"]},
+                   {"id":"Upper","presses":[],"solved":false,"drives":["Shut"]},
+                   {"id":"Twice","presses":["start.A"],"solved":false,"drives":["Repeat"]}],
+        "motion":[{"body":"Open_Door","first":220,"last":370,"axis":[0,1,0],"origin":[15,2.6,38],
+                   "min":-0.1,"max":6.1,"min_span":5.9,"max_drift":0.1,"max_tilt":0.1},
+                  {"body":"Shut_Door","first":220,"last":370,"axis":[0,1,0],"origin":[30,2.6,38],
+                   "min":-0.1,"max":0.1,"min_span":0,"max_drift":0.1,"max_tilt":0.1}]}]})");
+    auto report = verify::run_physics(level, suite, b.root / "results", nmo, game);
+    INFO(report.json);
+    REQUIRE(report.status == "passed");
 }
