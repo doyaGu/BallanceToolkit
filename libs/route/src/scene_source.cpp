@@ -439,6 +439,7 @@ void apply_scene_death_zones(
 
         auto* item = yyjson_mut_arr_add_obj(doc, objects);
         yyjson_mut_obj_add_strcpy(doc, item, "name", qname.c_str());
+        yyjson_mut_obj_add_str(doc, item, "class", "CK3dObject");
         yyjson_mut_obj_add_bool(doc, item, "visible", false);
         auto* g_arr = yyjson_mut_obj_add_arr(doc, item, "groups");
         yyjson_mut_arr_add_str(doc, g_arr, "DepthTestCubes");

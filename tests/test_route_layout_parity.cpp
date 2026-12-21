@@ -1339,6 +1339,15 @@ TEST_CASE("Freeform scenes generate adaptive and layered fall boxes below low fi
             CHECK(obj.packed.bbox_max.y <= -73.0);
         }
         CHECK(fall_count >= 2);
+        auto mdoc = btk::core::JsonDoc::parse_file(tmp.path / "out/manifest.json");
+        auto* mobjs = yyjson_obj_get(yyjson_arr_get_first(yyjson_obj_get(mdoc.root(), "scenes")), "objects");
+        std::size_t mi = 0, mn = 0;
+        yyjson_val* mobj = nullptr;
+        yyjson_arr_foreach(mobjs, mi, mn, mobj) {
+            if (btk::core::json_str(mobj, "name").value_or("").starts_with("Quader")) {
+                CHECK(btk::core::json_str(mobj, "class") == "CK3dObject");
+            }
+        }
 
         // Incremental rebuild reuses generated fall box meshes cleanly
         auto res2 = build_scene(scene_json);
