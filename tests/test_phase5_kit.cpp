@@ -76,6 +76,42 @@ TEST_CASE("kit::shapes, polygons, joints, and SculptMesh build_from_spec", "[pha
     const auto tris = tessellate_domain(outer, {hole});
     CHECK(tris.size() >= 8);
 
+    const Polygon2D concave = {{0, 0}, {16, 0}, {16, 6}, {8, 6}, {8, 16}, {0, 16}};
+    const Polygon2D inner_hole = {{2, 2}, {6, 2}, {6, 6}, {2, 6}};
+    const auto mesh = tessellate_domain_mesh(concave, {inner_hole}, 2.0, 16000);
+    REQUIRE(mesh.triangles.size() > 40);
+    double total_area = 0.0;
+    using PtKey = std::pair<int64_t, int64_t>;
+    auto qpt = [](btk::core::Vec2d p) -> PtKey {
+        return {static_cast<int64_t>(std::llround(p.x * 1e6)), static_cast<int64_t>(std::llround(p.y * 1e6))};
+    };
+    std::map<std::pair<PtKey, PtKey>, int> edge_counts;
+    for (const auto& tri : mesh.triangles) {
+        const double area2 = cross2d(tri[0], tri[1], tri[2]);
+        REQUIRE(area2 > 1e-9);
+        total_area += 0.5 * area2;
+        const btk::core::Vec2d mid{(tri[0].x + tri[1].x + tri[2].x) / 3.0, (tri[0].y + tri[1].y + tri[2].y) / 3.0};
+        CHECK(domain_contains(mid, concave, {inner_hole}));
+        for (int i = 0; i < 3; ++i) {
+            auto a = qpt(tri[i]), b = qpt(tri[(i + 1) % 3]);
+            edge_counts[std::minmax(a, b)]++;
+        }
+    }
+    // Area of concave L (16*6 + 8*10 = 176) minus hole (4*4 = 16) = 160
+    CHECK_THAT(total_area, WithinAbs(160.0, 1e-6));
+    auto count_boundary = [&](const std::vector<std::vector<btk::core::Vec2d>>& edges) {
+        for (const auto& poly : edges) {
+            REQUIRE(poly.size() >= 2);
+            for (std::size_t i = 1; i < poly.size(); ++i) {
+                edge_counts[std::minmax(qpt(poly[i - 1]), qpt(poly[i]))]++;
+            }
+        }
+    };
+    count_boundary(mesh.outline_edges);
+    REQUIRE(mesh.hole_edges.size() == 1);
+    count_boundary(mesh.hole_edges[0]);
+    for (const auto& [_, cnt] : edge_counts) REQUIRE(cnt == 2);
+
     const auto [inner_poly, patches] = bordered_outline(outer, 1.0, {{0, {0.3, 0.7}}});
     CHECK(inner_poly.size() >= 4);
     CHECK(!patches.empty());

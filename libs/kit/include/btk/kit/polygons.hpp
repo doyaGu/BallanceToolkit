@@ -23,4 +23,18 @@ std::pair<std::vector<Polygon2D>, std::vector<BorderPatch>> hole_borders(
 std::vector<std::array<btk::core::Vec2d, 3>> tessellate_domain(
     const Polygon2D& outline, const std::vector<Polygon2D>& holes);
 
+struct DomainMesh {
+    std::vector<std::array<btk::core::Vec2d, 3>> triangles;
+    std::vector<std::vector<btk::core::Vec2d>> outline_edges;
+    std::vector<std::vector<std::vector<btk::core::Vec2d>>> hole_edges;
+};
+
+/// Vertical slab tessellation with optional X/Y refinement (max_step > 0) and
+/// matched boundary polylines for every outline and hole edge (no T-junctions).
+DomainMesh tessellate_domain_mesh(
+    const Polygon2D& outline,
+    const std::vector<Polygon2D>& holes,
+    double max_step = 0.0,
+    std::size_t max_triangles = 16000);
+
 } // namespace btk::kit

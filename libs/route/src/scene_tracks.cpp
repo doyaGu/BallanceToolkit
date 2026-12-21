@@ -110,6 +110,112 @@ void read_openings(Deck& deck, yyjson_val* spec) {
     }
 }
 
+void read_surface(Deck& deck, yyjson_val* spec) {
+    auto* surf = yyjson_obj_get(spec, "surface");
+    if (!surf) return;
+    if (!yyjson_is_obj(surf)) throw std::invalid_argument("platform surface must be an object");
+    deck.surface.enabled = true;
+    std::set<std::string_view> allowed{"step", "origin", "grade", "features"};
+    std::size_t idx, cnt;
+    yyjson_val *k, *v;
+    yyjson_obj_foreach(surf, idx, cnt, k, v) {
+        if (!allowed.erase({yyjson_get_str(k), yyjson_get_len(k)}) || yyjson_is_null(v))
+            throw std::invalid_argument("unknown or duplicate platform surface field");
+    }
+    if (yyjson_obj_get(surf, "step")) {
+        deck.surface.step = number(surf, "step", 2.0);
+        if (deck.surface.step < 0.25 || deck.surface.step > 20.0)
+            throw std::invalid_argument("surface.step must be in [0.25, 20]");
+    }
+    if (auto* orig = yyjson_obj_get(surf, "origin"))
+        deck.surface.origin = {coord(orig, 0, 2), coord(orig, 1, 2)};
+    if (auto* gr = yyjson_obj_get(surf, "grade"))
+        deck.surface.grade = {coord(gr, 0, 2), coord(gr, 1, 2)};
+    if (auto* feats = yyjson_obj_get(surf, "features")) {
+        if (!yyjson_is_arr(feats) || yyjson_arr_size(feats) > 32)
+            throw std::invalid_argument("surface.features must be an array of at most 32 items");
+        std::size_t fi, fn;
+        yyjson_val* item;
+        yyjson_arr_foreach(feats, fi, fn, item) {
+            if (!yyjson_is_obj(item) || yyjson_obj_size(item) != 1)
+                throw std::invalid_argument("surface.features[" + std::to_string(fi) + "] requires one feature key");
+            SurfaceFeature f;
+            const std::string prefix = "surface.features[" + std::to_string(fi) + "]";
+            if (auto* b = yyjson_obj_get(item, "bowl")) {
+                if (!yyjson_is_obj(b)) throw std::invalid_argument(prefix + ".bowl must be an object");
+                std::set<std::string_view> bkeys{"center", "radius", "depth", "profile"};
+                yyjson_obj_foreach(b, idx, cnt, k, v) {
+                    if (!bkeys.erase({yyjson_get_str(k), yyjson_get_len(k)}) || yyjson_is_null(v))
+                        throw std::invalid_argument(prefix + ".bowl has unknown or duplicate field");
+                }
+                auto* c = yyjson_obj_get(b, "center");
+                auto* r = yyjson_obj_get(b, "radius");
+                if (!c || !r || !yyjson_obj_get(b, "depth"))
+                    throw std::invalid_argument(prefix + ".bowl requires center, radius and depth");
+                f.kind = SurfaceFeature::Kind::Bowl;
+                f.a = {coord(c, 0, 2), coord(c, 1, 2)};
+                if (yyjson_is_num(r)) {
+                    const double rad = yyjson_get_num(r);
+                    if (!std::isfinite(rad) || rad <= 0.0)
+                        throw std::invalid_argument(prefix + ".bowl.radius must be positive");
+                    f.b = {rad, rad};
+                } else if (yyjson_is_arr(r)) {
+                    f.b = {coord(r, 0, 2), coord(r, 1, 2)};
+                    if (f.b.x <= 0.0 || f.b.y <= 0.0)
+                        throw std::invalid_argument(prefix + ".bowl.radius components must be positive");
+                } else {
+                    throw std::invalid_argument(prefix + ".bowl.radius must be a number or [rx, rz]");
+                }
+                f.value = number(b, "depth", 0.0);
+                if (yyjson_obj_get(b, "profile")) {
+                    const auto ps = core::json_str(b, "profile");
+                    if (ps == "smooth") f.parabolic = false;
+                    else if (ps == "parabolic") f.parabolic = true;
+                    else throw std::invalid_argument(prefix + ".bowl.profile must be smooth or parabolic");
+                }
+            } else if (auto* t = yyjson_obj_get(item, "trough")) {
+                if (!yyjson_is_obj(t)) throw std::invalid_argument(prefix + ".trough must be an object");
+                std::set<std::string_view> tkeys{"from", "to", "width", "depth"};
+                yyjson_obj_foreach(t, idx, cnt, k, v) {
+                    if (!tkeys.erase({yyjson_get_str(k), yyjson_get_len(k)}) || yyjson_is_null(v))
+                        throw std::invalid_argument(prefix + ".trough has unknown or duplicate field");
+                }
+                auto* from = yyjson_obj_get(t, "from");
+                auto* to = yyjson_obj_get(t, "to");
+                if (!from || !to || !yyjson_obj_get(t, "width") || !yyjson_obj_get(t, "depth"))
+                    throw std::invalid_argument(prefix + ".trough requires from, to, width and depth");
+                f.kind = SurfaceFeature::Kind::Trough;
+                f.a = {coord(from, 0, 2), coord(from, 1, 2)};
+                f.b = {coord(to, 0, 2), coord(to, 1, 2)};
+                f.width = number(t, "width", 0.0);
+                f.value = number(t, "depth", 0.0);
+                if (std::hypot(f.b.x - f.a.x, f.b.y - f.a.y) <= 1e-4 || f.width <= 0.0)
+                    throw std::invalid_argument(prefix + ".trough requires distinct endpoints and positive width");
+            } else if (auto* rp = yyjson_obj_get(item, "ramp")) {
+                if (!yyjson_is_obj(rp)) throw std::invalid_argument(prefix + ".ramp must be an object");
+                std::set<std::string_view> rkeys{"from", "to", "rise"};
+                yyjson_obj_foreach(rp, idx, cnt, k, v) {
+                    if (!rkeys.erase({yyjson_get_str(k), yyjson_get_len(k)}) || yyjson_is_null(v))
+                        throw std::invalid_argument(prefix + ".ramp has unknown or duplicate field");
+                }
+                auto* from = yyjson_obj_get(rp, "from");
+                auto* to = yyjson_obj_get(rp, "to");
+                if (!from || !to || !yyjson_obj_get(rp, "rise"))
+                    throw std::invalid_argument(prefix + ".ramp requires from, to and rise");
+                f.kind = SurfaceFeature::Kind::Ramp;
+                f.a = {coord(from, 0, 2), coord(from, 1, 2)};
+                f.b = {coord(to, 0, 2), coord(to, 1, 2)};
+                f.value = number(rp, "rise", 0.0);
+                if (std::hypot(f.b.x - f.a.x, f.b.y - f.a.y) <= 1e-4)
+                    throw std::invalid_argument(prefix + ".ramp requires distinct endpoints");
+            } else {
+                throw std::invalid_argument(prefix + " must be bowl, trough or ramp");
+            }
+            deck.surface.features.push_back(f);
+        }
+    }
+}
+
 Vec3d centre(const Ring& r) { return {r.x, r.y, r.z}; }
 
 void check_span(Vec3d p, Vec3d q, const Ring& a, const Ring& b) {
@@ -705,16 +811,17 @@ SceneTracks build_scene_tracks(yyjson_val* meshes, yyjson_val* scenes, const std
     for (const auto& [name, spec] : junctions) {
         try {
             const bool platform = yyjson_obj_get(yyjson_obj_get(meshes, name.c_str()), "platform");
-            std::set<std::string_view> fields{"depth", "tolerance", "openings"};
+            std::set<std::string_view> fields{"depth", "tolerance", "openings", "max_grade"};
             if (platform)
-                fields.insert({"outline", "height"});
+                fields.insert({"outline", "height", "surface", "ports", "port_blend", "paving"});
             else
-                fields.insert({"center", "ports", "core_ratio", "max_grade"});
+                fields.insert({"center", "ports", "core_ratio"});
             std::size_t index, count;
             yyjson_val *field, *value;
             yyjson_obj_foreach(spec, index, count, field, value) {
-                if (!fields.erase({yyjson_get_str(field), yyjson_get_len(field)}))
-                    throw std::invalid_argument("unknown or duplicate junction field");
+                if (!fields.erase({yyjson_get_str(field), yyjson_get_len(field)}) || yyjson_is_null(value))
+                    throw std::invalid_argument(platform ? "unknown or duplicate platform field"
+                                                         : "unknown or duplicate junction field");
             }
             auto* center = yyjson_obj_get(spec, "center");
             auto* ports = yyjson_obj_get(spec, "ports");
@@ -724,33 +831,50 @@ SceneTracks build_scene_tracks(yyjson_val* meshes, yyjson_val* scenes, const std
             deck.depth = number(spec, "depth", kit::kFloorWall);
             deck.max_grade = number(spec, "max_grade", 1);
             deck.tolerance = number(spec, "tolerance", 0.025);
-            if (deck.tolerance < 0.001 || deck.tolerance > 0.5 || deck.depth < 0.001)
-                throw std::invalid_argument("invalid deck tolerance or depth");
+            deck.port_blend = number(spec, "port_blend", 6.0);
+            if (deck.tolerance < 0.001 || deck.tolerance > 0.5 || deck.depth < 0.001 ||
+                deck.max_grade <= 0 || deck.max_grade > 4.0 ||
+                deck.port_blend <= 0 || deck.port_blend > 200.0)
+                throw std::invalid_argument("invalid deck dimensions, grade or tolerance");
+            if (platform && yyjson_obj_get(spec, "paving")) {
+                const auto style = core::json_str(spec, "paving");
+                if (style == "stone") deck.material = "Floor_Top_Flat";
+                else if (style == "wood") deck.material = "Floor_Wood";
+                else if (style == "plain") deck.material = "Floor_Top_Boderless";
+                else throw std::invalid_argument("platform paving must be stone, wood or plain");
+            }
             read_openings(deck, spec);
             if (platform) {
-                deck.outline = polygon(yyjson_obj_get(spec, "outline"));
+                auto* out = yyjson_obj_get(spec, "outline");
+                if (!out || !yyjson_is_arr(out))
+                    throw std::invalid_argument("platform requires an outline polygon");
+                deck.outline = polygon(out);
                 deck.center = {0, number(spec, "height", 0), 0};
-                continue;
+                read_surface(deck, spec);
+                if (!ports) continue;
+                if (!yyjson_is_arr(ports) || yyjson_arr_size(ports) < 1 || yyjson_arr_size(ports) > 32)
+                    throw std::invalid_argument("platform ports must list 1 to 32 sweep ends");
+            } else {
+                deck.center = {coord(center, 0, 3), coord(center, 1, 3), coord(center, 2, 3)};
+                if (deck.core_ratio < 0.05 || deck.core_ratio > 0.95 ||
+                    yyjson_arr_size(ports) < 3 || yyjson_arr_size(ports) > 32)
+                    throw std::invalid_argument("junction needs 3 to 32 ports and valid dimensions");
             }
-            deck.center = {coord(center, 0, 3), coord(center, 1, 3), coord(center, 2, 3)};
-            if (deck.core_ratio < 0.05 || deck.core_ratio > 0.95 || deck.max_grade <= 0 ||
-                yyjson_arr_size(ports) < 3 || yyjson_arr_size(ports) > 32)
-                throw std::invalid_argument("junction needs 3 to 32 ports and valid dimensions");
             auto dest = placement(scenes, name);
             yyjson_arr_foreach(ports, index, count, value) {
                 const bool start = yyjson_obj_get(value, "start");
                 const std::string id(core::json_str(value, start ? "start" : "end").value_or(""));
                 if (yyjson_obj_size(value) != 1 || !tracks.contains(id) || joins.contains(id))
-                    throw std::invalid_argument("junction port must name a sweep start or end");
+                    throw std::invalid_argument("deck port must name a sweep start or end");
                 auto& track = tracks.at(id);
                 auto& cap = start ? track.cap_start : track.cap_end;
                 if (!cap || track.kind != "floor" || track.section != kit::flat_section())
-                    throw std::invalid_argument("junction requires an unoccupied flat floor port");
+                    throw std::invalid_argument("deck requires an unoccupied flat floor port");
                 const auto& cut = start ? track.cuts.front() : track.cuts.back();
                 auto src = placement(scenes, id);
                 auto r = relative_to(cut, src, dest).ring;
                 if (std::abs(std::remainder(r.bank, 360.)) > 1e-7 || std::abs(r.frame_slope) > 1e-7)
-                    throw std::invalid_argument("junction requires upright port rims");
+                    throw std::invalid_argument("deck requires upright port rims");
                 if (!start) {
                     r.dx = -r.dx;
                     r.dz = -r.dz;
@@ -799,7 +923,7 @@ SceneTracks build_scene_tracks(yyjson_val* meshes, yyjson_val* scenes, const std
         try {
             evidence.mesh_key(name, keys.at(name));
             if (decks.contains(name)) {
-                result.group_presets[name] = "stone_floor";
+                result.group_presets[name] = decks.at(name).material == "Floor_Wood" ? "wood_floor" : "stone_floor";
             } else {
                 const auto& track = tracks.at(name);
                 if (track.kind == "floor")

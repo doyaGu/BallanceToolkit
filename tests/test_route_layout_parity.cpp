@@ -1114,3 +1114,188 @@ TEST_CASE("Auto paving fits whole repeats across a graded or tapered chain", "[p
     CHECK_THROWS(build_tracks(tmp,{{"v",R"({"sweep":{"kind":"floor","paving":"auto",
         "section":"v","segments":[{"line":[10,0,0]}]}})"}}));
 }
+
+TEST_CASE("Variable-height rollable platforms seal concave bowls, holes, and multi-height road ports", "[p8][scene]") {
+    TempDirGuard tmp("p8_platform");
+
+    SECTION("standalone concave sloped bowl with eccentric hole is watertight and open through the shaft") {
+        build_tracks(tmp, {
+            {"bowl", R"({"platform":{
+                "outline":[[-14,-12],[14,-12],[14,12],[4,12],[4,6],[-4,6],[-4,12],[-14,12]],
+                "height":2.0,
+                "depth":3.0,
+                "paving":"stone",
+                "openings":[{"ellipse":[-4,-2,2.5,2.0]}],
+                "surface":{
+                    "step":2.0,
+                    "grade":[-0.05,0.03],
+                    "features":[
+                        {"bowl":{"center":[0,0],"radius":[13,11],"depth":1.8}},
+                        {"trough":{"from":[2,-8],"to":[10,-8],"width":3.0,"depth":0.4}},
+                        {"ramp":{"from":[-12,4],"to":[-6,4],"rise":0.6}}
+                    ]
+                }
+            }})"}});
+
+        const auto out = tmp.path / "out";
+        const auto tris = btk::core::read_obj(out / "bowl.obj");
+        REQUIRE(tris.size() > 200);
+
+        using Pt = std::array<int64_t, 3>;
+        auto q = [](btk::core::Vec3d v) -> Pt {
+            return {static_cast<int64_t>(std::llround(v.x * 1e4)),
+                    static_cast<int64_t>(std::llround(v.y * 1e4)),
+                    static_cast<int64_t>(std::llround(v.z * 1e4))};
+        };
+        std::map<std::pair<Pt, Pt>, int> directed;
+        double top_min_y = 1e9, top_max_y = -1e9;
+        int top_faces = 0, bottom_faces = 0, wall_faces = 0;
+        for (const auto& t : tris) {
+            const auto& p = t.points;
+            const auto n = v_cross(v_sub(p[1], p[0]), v_sub(p[2], p[0]));
+            REQUIRE(v_len(n) > 1e-8);
+            REQUIRE(t.normals.has_value());
+            for (int i = 0; i < 3; ++i) {
+                CHECK(v_dot(n, (*t.normals)[i]) > 0.0);
+                ++directed[{q(p[i]), q(p[(i + 1) % 3])}];
+            }
+            if (t.material == "Floor_Top_Flat") {
+                ++top_faces;
+                CHECK(n.y > 0.0);
+                for (const auto& v : p) {
+                    top_min_y = std::min(top_min_y, v.y);
+                    top_max_y = std::max(top_max_y, v.y);
+                }
+                const btk::core::Vec3d c{(p[0].x + p[1].x + p[2].x) / 3.0, 0.0, (p[0].z + p[1].z + p[2].z) / 3.0};
+                const double ux = (c.x + 4.0) / 2.5, uz = (c.z + 2.0) / 2.0;
+                CHECK(ux * ux + uz * uz >= 1.0 - 1e-3);
+            } else if (n.y < -1e-6) {
+                ++bottom_faces;
+                const btk::core::Vec3d c{(p[0].x + p[1].x + p[2].x) / 3.0, 0.0, (p[0].z + p[1].z + p[2].z) / 3.0};
+                const double ux = (c.x + 4.0) / 2.5, uz = (c.z + 2.0) / 2.0;
+                CHECK(ux * ux + uz * uz >= 1.0 - 1e-3);
+            } else {
+                ++wall_faces;
+                CHECK(std::abs(n.y) < 1e-6);
+            }
+        }
+        CHECK(top_faces == bottom_faces);
+        CHECK(wall_faces > 20);
+        CHECK(top_max_y - top_min_y > 1.5);
+        for (const auto& [edge, cnt] : directed) {
+            REQUIRE(cnt == 1);
+            REQUIRE(directed.contains({edge.second, edge.first}));
+        }
+
+        // Verify shadow receiver group and solid audit pass
+        auto world = btk::extract::load_scene(out, btk::core::Nmo("unused", false), true);
+        auto doc = btk::core::JsonDoc::parse_file(out / "scene_checks.json");
+        auto audit = btk::extract::inspect_surfaces(world, yyjson_obj_get(doc.root(), "surface_checks"));
+        CHECK(audit.status == "passed");
+        CHECK(audit.receivers == 1);
+    }
+
+    SECTION("multi-height road ports stitch seamlessly with verified perimeter joints and rollback on invalid edits") {
+        auto valid_scene = [&] {
+            return std::map<std::string, std::string>{
+                {"entry", R"({"sweep":{"kind":"floor","width":5,"depth":4,"origin":[-24,1.2,0],"segments":[{"line":[10,0,-0.4]}]}})"},
+                {"high_out", R"({"sweep":{"kind":"floor","width":5,"depth":3,"origin":[14,1.5,6],"segments":[{"line":[10,0,0.3]}]}})"},
+                {"low_out", R"({"sweep":{"kind":"floor","width":5,"depth":5,"origin":[14,-1.2,-6],"segments":[{"line":[10,0,-0.5]}]}})"},
+                {"bowl", R"({"platform":{
+                    "outline":[[-14,-14],[14,-14],[14,14],[-14,14]],
+                    "height":0.0,
+                    "depth":4.0,
+                    "port_blend":6.0,
+                    "openings":[{"ellipse":[-3,2,2.5,2.5]}],
+                    "ports":[{"end":"entry.obj"},{"start":"high_out.obj"},{"start":"low_out.obj"}],
+                    "surface":{"step":2.0,"features":[{"bowl":{"center":[0,0],"radius":13,"depth":1.5}}]}
+                }})"}};
+        };
+        build_tracks(tmp, valid_scene());
+        const auto out = tmp.path / "out";
+        auto doc = btk::core::JsonDoc::parse_file(out / "scene_checks.json");
+        auto world = btk::extract::load_scene(out, btk::core::Nmo("unused", false), true);
+        auto audit = btk::extract::inspect_surfaces(world, yyjson_obj_get(doc.root(), "surface_checks"));
+        INFO(audit.to_json());
+        REQUIRE(audit.status == "passed");
+        REQUIRE(audit.joints == 18);
+        REQUIRE(audit.findings.empty());
+
+        btk::route::BuildRouteOptions opts;
+        opts.incremental = true;
+        REQUIRE(btk::route::build_route_file(tmp.path / "scene.json", out, opts).reused_meshes == 4);
+
+        const auto prev_obj_sha = btk::core::sha256_file(out / "bowl.obj");
+        const auto prev_manifest_sha = btk::core::sha256_file(out / "manifest.json");
+
+        // Invalid inputs must fail with mesh locator and leave previous output intact
+        auto check_fails_cleanly = [&](std::map<std::string, std::string> bad, const std::string& expected_substr) {
+            bool threw = false;
+            try {
+                build_tracks(tmp, bad);
+            } catch (const std::exception& e) {
+                threw = true;
+                CHECK(std::string(e.what()).find(expected_substr) != std::string::npos);
+            }
+            CHECK(threw);
+            CHECK(btk::core::sha256_file(out / "bowl.obj") == prev_obj_sha);
+            CHECK(btk::core::sha256_file(out / "manifest.json") == prev_manifest_sha);
+        };
+
+        // 1. Steep grade exceeds max_grade
+        auto steep = valid_scene();
+        steep["bowl"] = R"({"platform":{
+            "outline":[[-14,-14],[14,-14],[14,14],[-14,14]],
+            "height":0.0,"depth":4.0,"max_grade":0.05,
+            "ports":[{"end":"entry.obj"},{"start":"high_out.obj"},{"start":"low_out.obj"}],
+            "surface":{"step":2.0,"features":[{"bowl":{"center":[0,0],"radius":13,"depth":2.0}}]}
+        }})";
+        check_fails_cleanly(steep, "meshes.bowl.obj");
+
+        // 2. Port not on outline edge
+        auto off_edge = valid_scene();
+        off_edge["high_out"] = R"({"sweep":{"kind":"floor","width":5,"depth":3,"origin":[16,1.5,6],"segments":[{"line":[10,0,0]}]}})";
+        check_fails_cleanly(off_edge, "meshes.bowl.obj");
+
+        // 3. Port facing inward instead of outward
+        auto inward = valid_scene();
+        inward["high_out"] = R"({"sweep":{"kind":"floor","width":5,"depth":3,"yaw":180,"origin":[14,1.5,6],"segments":[{"line":[10,0,0]}]}})";
+        check_fails_cleanly(inward, "meshes.bowl.obj");
+
+        // 4. Invalid surface step
+        auto bad_step = valid_scene();
+        bad_step["bowl"] = R"({"platform":{
+            "outline":[[-14,-14],[14,-14],[14,14],[-14,14]],
+            "surface":{"step":0.01}
+        }})";
+        check_fails_cleanly(bad_step, "meshes.bowl.obj");
+    }
+
+    SECTION("diagonal port on octagonal parabolic wood bowl passes joint and geometry checks") {
+        // Octagon with a 45-degree NE edge from (14, 6) to (6, 14), midpoint (10, 10), outward (1, 1)/sqrt(2) (yaw -45)
+        build_tracks(tmp, {
+            {"diag_out", R"({"sweep":{"kind":"floor","paving":"wood","width":5,"depth":4,"origin":[10,0.8,10],"yaw":-45,"segments":[{"line":[10,0,0]}]}})"},
+            {"oct", R"({"platform":{
+                "outline":[[-14,-6],[-6,-14],[6,-14],[14,-6],[14,6],[6,14],[-6,14],[-14,6]],
+                "height":0.0,
+                "depth":4.0,
+                "paving":"wood",
+                "openings":[{"rounded_rect":[-3,-3,4,4,0.8]}],
+                "ports":[{"start":"diag_out.obj"}],
+                "surface":{"step":2.0,"features":[{"bowl":{"center":[0,0],"radius":14,"depth":1.2,"profile":"parabolic"}}]}
+            }})"}});
+        const auto out = tmp.path / "out";
+        auto doc = btk::core::JsonDoc::parse_file(out / "scene_checks.json");
+        auto world = btk::extract::load_scene(out, btk::core::Nmo("unused", false), true);
+        auto audit = btk::extract::inspect_surfaces(world, yyjson_obj_get(doc.root(), "surface_checks"));
+        INFO(audit.to_json());
+        REQUIRE(audit.status == "passed");
+        REQUIRE(audit.joints == 6);
+        CHECK(world.size() == 2);
+        for (const auto& obj : world) {
+            CHECK(obj.has_group("Phys_Floors"));
+            CHECK(obj.has_group("Shadow"));
+            CHECK(obj.has_group("Sound_RollID_02"));
+        }
+    }
+}

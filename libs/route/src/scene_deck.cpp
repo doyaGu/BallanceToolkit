@@ -22,13 +22,254 @@ Vec3d below(Vec3d p, double depth) { return {p.x, p.y - depth, p.z}; }
 
 core::MeshCorner corner(Vec3d p) { return {p, {p.x / kit::kFloorRepeat, p.z / kit::kFloorRepeat}, {}}; }
 
-void panel(core::MeshBuilder& mesh, Vec3d a, Vec3d b, Vec3d c, bool top, double limit) {
+void panel(core::MeshBuilder& mesh, Vec3d a, Vec3d b, Vec3d c, bool top, double limit,
+           std::string_view top_material = "Floor_Top_Boderless") {
     auto n = v_cross(v_sub(b, a), v_sub(c, a));
     if (std::abs(n.y) < 1e-9 || (top && std::hypot(n.x, n.z) > limit * std::abs(n.y) + 1e-8))
         throw std::invalid_argument("degenerate or steep junction panel; spread "
                                     "ports or reduce height differences");
-    mesh.add_triangle(top ? "Floor_Top_Boderless" : "Floor_Side", {0, top ? 1. : -1., 0}, corner(a), corner(b),
+    mesh.add_triangle(top ? top_material : "Floor_Side", {0, top ? 1. : -1., 0}, corner(a), corner(b),
                       corner(c));
+}
+
+double snap10(double v) { return std::round(v * 1e10) / 1e10; }
+
+double dist_point_segment(core::Vec2d p, core::Vec2d a, core::Vec2d b) {
+    const double dx = b.x - a.x;
+    const double dy = b.y - a.y;
+    const double len2 = dx * dx + dy * dy;
+    if (len2 <= 1e-18) return std::hypot(p.x - a.x, p.y - a.y);
+    const double t = std::clamp(((p.x - a.x) * dx + (p.y - a.y) * dy) / len2, 0.0, 1.0);
+    return std::hypot(p.x - (a.x + dx * t), p.y - (a.y + dy * t));
+}
+
+double dist_segments(core::Vec2d a0, core::Vec2d a1, core::Vec2d b0, core::Vec2d b1) {
+    if (kit::segments_intersect(a0, a1, b0, b1)) return 0.0;
+    return std::min({
+        dist_point_segment(a0, b0, b1),
+        dist_point_segment(a1, b0, b1),
+        dist_point_segment(b0, a0, a1),
+        dist_point_segment(b1, a0, a1),
+    });
+}
+
+struct PortRim {
+    core::Vec2d a{};
+    core::Vec2d mid{};
+    core::Vec2d b{};
+    core::Vec2d inward{};
+    double y = 0.0;
+    double grade = 0.0;
+    double depth = 0.0;
+    double blend = 6.0;
+};
+
+struct SplitOutline {
+    kit::Polygon2D outline;
+    std::vector<int> edge_port; // -1 for closed wall, >= 0 for open port index
+    std::vector<PortRim> rims;
+};
+
+SplitOutline attach_ports_to_outline(kit::Polygon2D outline, const std::vector<DeckPort>& ports, double port_blend) {
+    SplitOutline out;
+    for (auto& p : outline) p.x = snap10(p.x);
+    outline = kit::validate_polygon(outline);
+
+    if (ports.empty()) {
+        out.edge_port.assign(outline.size(), -1);
+        out.outline = std::move(outline);
+        return out;
+    }
+
+    double area = 0.0;
+    for (std::size_t i = 0; i < outline.size(); ++i)
+        area += kit::cross2d({0, 0}, outline[i], outline[(i + 1) % outline.size()]);
+    const double sign = area > 0.0 ? 1.0 : -1.0;
+
+    struct EdgeAttachment {
+        double lo = 0.0;
+        double hi = 0.0;
+        core::Vec2d p_lo{};
+        core::Vec2d p_mid{};
+        core::Vec2d p_hi{};
+        int port_idx = -1;
+    };
+    std::vector<std::vector<EdgeAttachment>> by_edge(outline.size());
+
+    out.rims.reserve(ports.size());
+    for (std::size_t pi = 0; pi < ports.size(); ++pi) {
+        const auto& port = ports[pi];
+        const auto pts = kit::section_points(port.outward, port.width, kit::flat_section());
+        core::Vec2d pa{snap10(pts[0].x), pts[0].z};
+        core::Vec2d pm{snap10(pts[1].x), pts[1].z};
+        core::Vec2d pb{snap10(pts[2].x), pts[2].z};
+        const core::Vec2d pout{port.outward.dx, port.outward.dz};
+
+        int matched = -1;
+        EdgeAttachment att;
+        for (std::size_t e = 0; e < outline.size(); ++e) {
+            const auto v0 = outline[e];
+            const auto v1 = outline[(e + 1) % outline.size()];
+            const double ex = v1.x - v0.x;
+            const double ey = v1.y - v0.y;
+            const double len = std::hypot(ex, ey);
+            if (len < 1e-8) continue;
+            const core::Vec2d dir{ex / len, ey / len};
+            const core::Vec2d out_n{sign * dir.y, -sign * dir.x};
+            if (out_n.x * pout.x + out_n.y * pout.y < 0.999) continue;
+
+            const auto perp_dist = [&](core::Vec2d p) {
+                return std::abs((p.x - v0.x) * out_n.x + (p.y - v0.y) * out_n.y);
+            };
+            if (perp_dist(pa) > 1e-4 || perp_dist(pb) > 1e-4) continue;
+            const double ta = ((pa.x - v0.x) * dir.x + (pa.y - v0.y) * dir.y) / len;
+            const double tb = ((pb.x - v0.x) * dir.x + (pb.y - v0.y) * dir.y) / len;
+            if (std::min(ta, tb) < -1e-4 || std::max(ta, tb) > 1.0 + 1e-4) continue;
+
+            if (matched >= 0) throw std::invalid_argument("platform port matches multiple outline edges");
+            matched = static_cast<int>(e);
+            if (ta < tb) {
+                att = {std::clamp(ta, 0.0, 1.0), std::clamp(tb, 0.0, 1.0), pa, pm, pb, static_cast<int>(pi)};
+            } else {
+                att = {std::clamp(tb, 0.0, 1.0), std::clamp(ta, 0.0, 1.0), pb, pm, pa, static_cast<int>(pi)};
+            }
+        }
+        if (matched < 0) {
+            throw std::invalid_argument("platform port rim must lie on an outward outline edge");
+        }
+        by_edge[static_cast<std::size_t>(matched)].push_back(att);
+        out.rims.push_back({pa, pm, pb, {-pout.x, -pout.y}, port.outward.y, port.grade, port.depth, port_blend});
+    }
+
+    for (std::size_t i = 0; i < out.rims.size(); ++i) {
+        double min_sep = port_blend / 0.9;
+        for (std::size_t j = 0; j < out.rims.size(); ++j) {
+            if (i == j) continue;
+            const double d = dist_segments(out.rims[i].a, out.rims[i].b, out.rims[j].a, out.rims[j].b);
+            if (d <= 1e-4) throw std::invalid_argument("platform ports must be separated along the boundary");
+            min_sep = std::min(min_sep, d);
+        }
+        out.rims[i].blend = std::min(port_blend, 0.9 * min_sep);
+    }
+
+    for (auto& list : by_edge) {
+        std::sort(list.begin(), list.end(), [](const auto& x, const auto& y) { return x.lo < y.lo; });
+        for (std::size_t k = 1; k < list.size(); ++k) {
+            if (list[k - 1].hi + 1e-5 >= list[k].lo) {
+                throw std::invalid_argument("platform ports overlap on the same outline edge");
+            }
+        }
+    }
+
+    const std::size_t n = outline.size();
+    for (std::size_t e = 0; e < n; ++e) {
+        const auto& curr = by_edge[e];
+        const auto& next = by_edge[(e + 1) % n];
+        if (!curr.empty() && !next.empty() && curr.back().hi > 1.0 - 1e-4 && next.front().lo < 1e-4) {
+            throw std::invalid_argument("platform ports cannot touch at a shared outline corner");
+        }
+    }
+
+    // Snap original outline corners if a port touches a corner.
+    std::vector<core::Vec2d> corners = outline;
+    for (std::size_t e = 0; e < n; ++e) {
+        if (by_edge[e].empty()) continue;
+        if (std::hypot(by_edge[e].front().p_lo.x - corners[e].x, by_edge[e].front().p_lo.y - corners[e].y) <= 1e-4) {
+            corners[e] = by_edge[e].front().p_lo;
+        }
+        const std::size_t en = (e + 1) % n;
+        if (std::hypot(by_edge[e].back().p_hi.x - corners[en].x, by_edge[e].back().p_hi.y - corners[en].y) <= 1e-4) {
+            corners[en] = by_edge[e].back().p_hi;
+        }
+    }
+
+    for (std::size_t e = 0; e < n; ++e) {
+        const auto v0 = corners[e];
+        const auto v1 = corners[(e + 1) % n];
+        const auto& list = by_edge[e];
+        auto push_seg = [&](core::Vec2d start, int port_id) {
+            out.outline.push_back(start);
+            out.edge_port.push_back(port_id);
+        };
+        if (list.empty()) {
+            push_seg(v0, -1);
+            continue;
+        }
+        core::Vec2d cur = v0;
+        for (const auto& att : list) {
+            if (std::hypot(att.p_lo.x - cur.x, att.p_lo.y - cur.y) > 1e-4) {
+                push_seg(cur, -1);
+            }
+            push_seg(att.p_lo, att.port_idx);
+            push_seg(att.p_mid, att.port_idx);
+            cur = att.p_hi;
+        }
+        if (std::hypot(v1.x - cur.x, v1.y - cur.y) > 1e-4) {
+            push_seg(cur, -1);
+        }
+    }
+
+    out.outline = kit::validate_polygon(out.outline);
+    return out;
+}
+
+std::pair<double, double> sample_platform_surface(
+    core::Vec2d p, const Deck& deck, const std::vector<PortRim>& rims) {
+    double h0 = deck.center.y;
+    if (deck.surface.enabled) {
+        h0 += deck.surface.grade.x * (p.x - deck.surface.origin.x) +
+              deck.surface.grade.y * (p.y - deck.surface.origin.y);
+        for (const auto& f : deck.surface.features) {
+            if (f.kind == SurfaceFeature::Kind::Bowl) {
+                const double ux = (p.x - f.a.x) / f.b.x;
+                const double uz = (p.y - f.a.y) / f.b.y;
+                const double u2 = ux * ux + uz * uz;
+                if (f.parabolic) {
+                    h0 -= f.value * (1.0 - u2);
+                } else if (u2 < 1.0) {
+                    const double s = 1.0 - u2;
+                    h0 -= f.value * s * s;
+                }
+            } else if (f.kind == SurfaceFeature::Kind::Trough) {
+                const double d = dist_point_segment(p, f.a, f.b);
+                if (d < f.width) {
+                    const double u = d / f.width;
+                    const double s = 1.0 - u * u;
+                    h0 -= f.value * s * s;
+                }
+            } else if (f.kind == SurfaceFeature::Kind::Ramp) {
+                const double dx = f.b.x - f.a.x;
+                const double dy = f.b.y - f.a.y;
+                const double len2 = dx * dx + dy * dy;
+                const double t = std::clamp(((p.x - f.a.x) * dx + (p.y - f.a.y) * dy) / len2, 0.0, 1.0);
+                h0 += f.value * t * t * (3.0 - 2.0 * t);
+            }
+        }
+    }
+    if (rims.empty()) return {h0, deck.depth};
+
+    double weight_sum = 0.0;
+    double height_num = 0.0;
+    double depth_num = 0.0;
+    double prod_complement = 1.0;
+    for (const auto& rim : rims) {
+        const double d = dist_point_segment(p, rim.a, rim.b);
+        if (d <= 1e-6) return {rim.y, rim.depth};
+        if (d >= rim.blend) continue;
+        const double u = d / rim.blend;
+        const double w = (1.0 - u) * (1.0 - u) * (1.0 + 2.0 * u);
+        const double inward_dist = (p.x - rim.mid.x) * rim.inward.x + (p.y - rim.mid.y) * rim.inward.y;
+        const double target_y = rim.y - rim.grade * inward_dist;
+        weight_sum += w;
+        height_num += w * target_y;
+        depth_num += w * rim.depth;
+        prod_complement *= (1.0 - w);
+    }
+    if (weight_sum <= 0.0) return {h0, deck.depth};
+    const double alpha = 1.0 - prod_complement;
+    const double h = std::lerp(h0, height_num / weight_sum, alpha);
+    const double depth = std::lerp(deck.depth, depth_num / weight_sum, alpha);
+    return {h, depth};
 }
 
 // Match the slab tessellator's boundary subdivisions on both wall loops
@@ -39,18 +280,82 @@ Boundary plate(core::MeshBuilder& mesh, const Deck& deck, kit::Polygon2D outline
     // same abscissas for the slab triangulation and the side walls.
     auto holes = deck.openings;
     auto snap = [](kit::Polygon2D& loop) {
-        for (auto& p : loop) p.x = std::round(p.x * 1e10) / 1e10;
+        for (auto& p : loop) p.x = snap10(p.x);
         kit::validate_polygon(loop);
     };
-    snap(outline);
     for (auto& hole : holes) snap(hole);
+
+    const bool use_refined = standalone && (deck.surface.enabled || !deck.ports.empty());
+    if (use_refined) {
+        auto split = attach_ports_to_outline(std::move(outline), deck.ports, deck.port_blend);
+        double step = deck.surface.step;
+        if (step <= 0.0) {
+            bool needs_subdivision = deck.surface.enabled;
+            if (!needs_subdivision) {
+                for (const auto& rim : split.rims) {
+                    if (std::abs(rim.y - deck.center.y) > 1e-7 || std::abs(rim.grade) > 1e-7 ||
+                        std::abs(rim.depth - deck.depth) > 1e-7) {
+                        needs_subdivision = true;
+                        break;
+                    }
+                }
+            }
+            step = needs_subdivision ? 2.0 : 0.0;
+        }
+        const auto domain = kit::tessellate_domain_mesh(split.outline, holes, step, 16000);
+        auto eval = [&](core::Vec2d p) { return sample_platform_surface(p, deck, split.rims); };
+
+        for (const auto& tri : domain.triangles) {
+            const auto [ha, da] = eval(tri[0]);
+            const auto [hb, db] = eval(tri[1]);
+            const auto [hc, dc] = eval(tri[2]);
+            const Vec3d a{tri[0].x, ha, tri[0].y};
+            const Vec3d b{tri[1].x, hb, tri[1].y};
+            const Vec3d c{tri[2].x, hc, tri[2].y};
+            panel(mesh, a, b, c, true, deck.max_grade, deck.material);
+            panel(mesh, below(a, da), below(b, db), below(c, dc), false, deck.max_grade, deck.material);
+        }
+
+        auto emit_walls = [&](const kit::Polygon2D& loop, const std::vector<std::vector<core::Vec2d>>& edge_polys,
+                              bool inner, const std::vector<int>* edge_port) {
+            double area = 0.0;
+            for (std::size_t i = 0; i < loop.size(); ++i)
+                area += kit::cross2d({0, 0}, loop[i], loop[(i + 1) % loop.size()]);
+            const double sign = ((area > 0.0) != inner) ? 1.0 : -1.0;
+            double distance = 0.0;
+            for (std::size_t i = 0; i < edge_polys.size(); ++i) {
+                const auto& poly = edge_polys[i];
+                const bool open = edge_port && (*edge_port)[i] >= 0;
+                for (std::size_t j = 1; j < poly.size(); ++j) {
+                    const auto [hp, dp] = eval(poly[j - 1]);
+                    const auto [hq, dq] = eval(poly[j]);
+                    const Vec3d p{poly[j - 1].x, hp, poly[j - 1].y};
+                    const Vec3d q{poly[j].x, hq, poly[j].y};
+                    const double u = distance / kit::kFloorRepeat;
+                    distance += v_dist(p, q);
+                    if (open) continue;
+                    const double w = distance / kit::kFloorRepeat;
+                    const auto d = v_sub(q, p);
+                    mesh.add_quad("Floor_Side", {sign * d.z, 0, -sign * d.x}, {p, {u, 0}, {}}, {q, {w, 0}, {}},
+                                  {below(q, dq), {w, dq / kit::kFloorRepeat}, {}},
+                                  {below(p, dp), {u, dp / kit::kFloorRepeat}, {}});
+                }
+            }
+        };
+        for (std::size_t h = 0; h < holes.size(); ++h) emit_walls(holes[h], domain.hole_edges[h], true, nullptr);
+        emit_walls(split.outline, domain.outline_edges, false, &split.edge_port);
+        return {};
+    }
+
+    snap(outline);
     const auto tris = kit::tessellate_domain(outline, holes);
     if (tris.size() > 16000) throw std::invalid_argument("deck tessellation exceeds mesh budget");
     auto point = [&](core::Vec2d p) { return Vec3d{p.x, deck.center.y, p.y}; };
     for (const auto& tri : tris) {
         const auto a = point(tri[0]), b = point(tri[1]), c = point(tri[2]);
-        panel(mesh, a, b, c, true, deck.max_grade);
-        panel(mesh, below(a, deck.depth), below(b, deck.depth), below(c, deck.depth), false, deck.max_grade);
+        panel(mesh, a, b, c, true, deck.max_grade, deck.material);
+        panel(mesh, below(a, deck.depth), below(b, deck.depth), below(c, deck.depth), false, deck.max_grade,
+              deck.material);
     }
     std::set<double> cuts;
     for (const auto& p : outline) cuts.insert(p.x);
