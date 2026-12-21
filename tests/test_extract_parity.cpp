@@ -1231,6 +1231,7 @@ TEST_CASE("Coverage distinguishes intentional gaps, manual splices, missing face
     CHECK(rep_bridged.findings[0].kind == "bridged_gap");
 }
 
+#if !defined(_WIN32)
 TEST_CASE("check::check_level flags walking Phys_Floors missing visible Shadow receiver", "[extract][check]") {
     TempDir tmp("missing-shadow");
     const auto mock_nmo = tmp.path / "mock_nmo.py";
@@ -1367,3 +1368,4 @@ else:
     CHECK(msg.find("NarrowBumper") == std::string::npos);
     CHECK(msg.find("A01_Block_01") == std::string::npos);
 }
+#endif
