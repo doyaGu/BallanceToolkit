@@ -3,6 +3,7 @@
 #include "btk/core/project.hpp"
 #include "btk/route/layout.hpp"
 #include "btk/route/journey.hpp"
+#include "btk/route/progression.hpp"
 #include <chrono>
 #include <filesystem>
 
@@ -103,8 +104,39 @@ TEST_CASE("Puzzle reports link unreachable states to scoped gate outputs before 
         "puzzles":[{"id":"Key","mode":"custom","pads":[{"id":"A","at":[0,2,0]}],
         "transitions":[{"from":"start","pad":"A","to":"lost"}]}]})");
     auto report = route::analyze_puzzles(input.root());
-    CHECK(core::json_str(report.root(),"status")=="failed");
-    auto p = yyjson_arr_get_first(yyjson_obj_get(report.root(),"puzzles"));
-    CHECK(yyjson_arr_size(yyjson_obj_get(p,"trapped"))==2);
-    CHECK(yyjson_arr_size(yyjson_obj_get(p,"unlocks"))==1);
+    CHECK(core::json_str(report.root(), "status") == "failed");
+    auto p = yyjson_arr_get_first(yyjson_obj_get(report.root(), "puzzles"));
+    CHECK(yyjson_arr_size(yyjson_obj_get(p, "trapped")) == 2);
+    CHECK(yyjson_arr_size(yyjson_obj_get(p, "unlocks")) == 1);
+}
+
+namespace {
+auto path_with_pads(std::string order, std::string ball = "Wood", std::string via = "Door",
+                    bool back = false) {
+    auto scene = core::JsonDoc::parse(R"({"manifest":{"scenes":[{"objects":[]}]},
+        "room_types":{"Hall":{"ports":{"a":{},"b":{"at":[10,0,0]},"c":{"at":[20,0,0]}},"runs":[],
+        "passages":[{"id":"walk","from":"a","to":"b","both":)" +
+                                      std::string(back ? "true" : "false") + R"(},
+                    {"id":"out","from":"b","to":"c","through":")" +
+                                      via + R"("}],
+        "puzzles":[{"id":"Key","mode":"sequence","order":)" +
+                                      order + R"(,"pads":[
+            {"id":"A","at":[0,2,0],"port":"a","balls":["Wood"]},{"id":"B","at":[10,2,0],"port":"b"}]}],
+        "machines":[{"id":"Door","preset":"sliding_gate","unlock":"Key"}]}},
+        "rooms":[{"id":"R","type":"Hall"}],"journey":{"start":"R_a","finish":["R_c"],"ball":")" +
+                                      ball + R"("}})");
+    auto doc = route::compile_journey(scene.root());
+    return route::analyze_progression(yyjson_obj_get(doc.root(), "progression"));
+}
+} // namespace
+TEST_CASE("Journey search forces pad contact and requires a real departure before reentry", "[p6]") {
+    auto good = path_with_pads(R"(["A","B"])");
+    REQUIRE(good.status == "passed");
+    CHECK(good.shortest.value() ==
+          std::vector<std::string>{"R_Key.press.start.A", "R_walk", "R_Key.press.step1.B", "R_out"});
+    CHECK(path_with_pads(R"(["A","B"])", "Paper").finishes == 0);
+    CHECK(path_with_pads(R"(["A","A"])").finishes == 0);
+    CHECK(path_with_pads(R"(["B","A"])").trapped_states > 0);
+    CHECK(path_with_pads(R"(["B","A"])", "Wood", "Door", true).status == "passed");
+    CHECK_THROWS(path_with_pads(R"(["A","B"])", "Wood", "Ghost"));
 }

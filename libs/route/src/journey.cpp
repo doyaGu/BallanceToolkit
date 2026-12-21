@@ -66,7 +66,7 @@ struct Edge {
         : id(std::move(id)), from(std::move(from)), to(std::move(to)) {}
     Guard guard;
     Names add, remove;
-    bool optional = false;
+    bool optional = false, automatic = false;
     std::string action, relay;
     void ball(const std::string& b) {
         check(balls.contains(b), "unknown ball " + b);
@@ -85,6 +85,8 @@ struct Model {
     Names flags, custom, initial, used, ids;
     std::map<std::string, Port> ports;
     std::map<int, std::string> resets;
+    Names persistent;
+    std::map<std::string, std::string> held, locks;
     Model(V src) : scene(src), journey(get(scene, "journey")) {
         check(yyjson_is_obj(journey), "expected scene.journey");
         yyjson_mut_doc_set_root(d, root);
@@ -131,6 +133,7 @@ struct Model {
                 }
         };
         if (e.from != e.to) {
+            if (held.contains(e.from)) e.remove.insert(held.at(e.from));
             arrive(b.access);
             if (a.room != b.room) arrive(b.entry);
         }
@@ -142,6 +145,7 @@ struct Model {
         strings(m, "excludes", e.guard.block);
         strings(m, "set", e.add);
         strings(m, "clear", e.remove);
+        if (e.automatic) yyjson_mut_obj_add_bool(d, m, "automatic", true);
         if (e.optional) yyjson_mut_obj_add_bool(d, m, "optional", true);
         auto record = yyjson_mut_obj(d);
         yyjson_mut_obj_add(bindings, yyjson_mut_strcpy(d, e.id.c_str()), record);
@@ -161,6 +165,11 @@ struct Model {
         }
         Edge e{prefix + name(v, "id"), prefix + name(v, "from"), prefix + name(v, "to")};
         e.guard.read(v, room);
+        if (get(v, "through")) {
+            auto gate = prefix + name(v, "through");
+            check(locks.contains(gate), "expected puzzle-controlled machine " + gate);
+            e.guard.need.insert(locks.at(gate));
+        }
         if (run && core::json_str(v, "role") == "moving_deck") e.guard.block.insert(room + ".away");
         e.add = names(v, "set", room);
         e.remove = names(v, "clear", room);
@@ -179,6 +188,61 @@ struct Model {
             e.id += ".back";
             add(e);
         }
+    }
+    void puzzles() {
+        Names keys;
+        each(get(scene, "puzzles"), [&](V entry) {
+            auto p = core::Puzzle::parse(entry);
+            check(keys.insert(p.id).second, "duplicate puzzle " + p.id);
+            auto state = [&](const std::string& s) { return p.id + "." + s; };
+            for (auto& [s, row] : p.states) {
+                check(flags.insert(state(s)).second, "reserved puzzle state " + state(s));
+                persistent.insert(state(s));
+            }
+            initial.insert(state("start"));
+            for (auto& pad : p.pads) {
+                auto at = pad.port;
+                check(ports.contains(at), "bind pad to an interaction port " + pad.sensor.name);
+                auto latch = p.id + ".held." + pad.id;
+                check(held.emplace(at, latch).second, "ambiguous pad port " + at);
+                flags.insert(latch);
+                use(at);
+                if (pad.sensor.player()) {
+                    auto pos = get(get(get(get(scene, "surface_checks"), "ports"), at.c_str()), "at");
+                    auto coord = [&](size_t i) { return yyjson_get_num(yyjson_arr_get(pos, i)); };
+                    core::Vec3d center{coord(0), coord(1) + 2, coord(2)};
+                    check(yyjson_arr_size(pos) == 3 &&
+                              core::v_dist(center, pad.sensor.at) < pad.sensor.radius,
+                          "player port outside sensor " + pad.sensor.name);
+                }
+            }
+            for (auto& [from, row] : p.states) {
+                for (auto& t : row) {
+                    const auto& pad = p.pads[t.pad];
+                    Edge e{p.event(from, t), pad.port, pad.port};
+                    e.action = pad.sensor.player() ? "press" : "place";
+                    e.automatic = pad.sensor.player();
+                    e.optional = true;
+                    e.relay = p.id;
+                    e.guard.need.insert(state(from));
+                    e.guard.block.insert(held.at(pad.port));
+                    if (!pad.sensor.balls.empty())
+                        e.guard.allow(Names(pad.sensor.balls.begin(), pad.sensor.balls.end()));
+                    e.add.insert(held.at(pad.port));
+                    if (t.to != from) {
+                        e.remove.insert(state(from));
+                        e.add.insert(state(t.to));
+                    }
+                    add(e);
+                }
+            }
+        });
+        each(get(scene, "machines"), [&](V v) {
+            auto m = core::Machine::parse(v);
+            if (m.unlock.empty()) return;
+            check(keys.contains(m.unlock), "unknown puzzle " + m.unlock);
+            locks.emplace(m.id, m.unlock + ".solved");
+        });
     }
     void native(V def, const std::string& id, const core::BridgeProgram& p) {
         auto times = yyjson_mut_obj_get(root, "travel_ms");
@@ -281,7 +345,7 @@ struct Model {
             e.action = "respawn";
             e.optional = true;
             for (auto& f : flags) {
-                if (keep.contains(f) || f.starts_with("checkpoint.") || f.starts_with("ball.")) continue;
+                if (persistent.contains(f) || keep.contains(f) || f.starts_with("checkpoint.") || f.starts_with("ball.")) continue;
                 (initial.contains(f) ? e.add : e.remove).insert(f);
             }
             // By default the current ball survives. A declared reset ball
@@ -317,6 +381,7 @@ struct Model {
         strings(spec, "finish", finish);
         for (auto& f : finish)
             use(f);
+        puzzles();
         for (auto& [id, def] : defs) {
             each(get(def, "runs"), [&](V v) { passage(v, id, true); });
             each(get(def, "passages"), [&](V v) { passage(v, id, false); });

@@ -209,9 +209,9 @@ ProgressionReport analyze_progression(
     std::vector<std::vector<Edge>> adj(region_names.size());
     std::vector<std::string> edge_names;
     std::set<std::string> edge_name_set;
-    std::vector<bool> optional;
+    std::vector<bool> optional, automatic;
     static const std::set<std::string_view> kAllowedEdge = {
-        "id", "from", "to", "needs", "excludes", "set", "clear", "both", "optional",
+        "id", "from", "to", "needs", "excludes", "set", "clear", "both", "optional", "automatic",
     };
 
     std::size_t eidx, emax;
@@ -269,6 +269,9 @@ ProgressionReport analyze_progression(
         if (auto v = yyjson_obj_get(ev,"optional"); v && !yyjson_is_bool(v))
             throw std::invalid_argument("optional must be boolean");
         optional.push_back(yyjson_is_true(yyjson_obj_get(ev,"optional")));
+        auto forced = yyjson_obj_get(ev, "automatic");
+        if (forced && !yyjson_is_bool(forced)) throw std::invalid_argument("automatic must be boolean");
+        automatic.push_back(yyjson_is_true(forced));
         edge_names.emplace_back(*name_opt);
         adj[static_cast<std::size_t>(sit->second)].push_back(Edge{nidx, dit->second, need, block, add, remove});
         if (both) {
@@ -321,10 +324,19 @@ ProgressionReport analyze_progression(
             continue;
         }
         const FlagSet cur_flags = nodes[static_cast<std::size_t>(nid)].flags;
-        for (const auto& e : adj[static_cast<std::size_t>(reg)]) {
-            if (!contains_all(cur_flags, e.need) || intersects_any(cur_flags, e.block)) continue;
+        const auto& outgoing = adj[static_cast<std::size_t>(reg)];
+        auto enabled = [&](const Edge& e) {
+            return contains_all(cur_flags, e.need) && !intersects_any(cur_flags, e.block) &&
+                   !query.disabled.contains(edge_names[e.name_idx]);
+        };
+        // Forced contacts are evaluated before filtering for a requested action order.
+        // An incompatible observation cannot turn a mandatory pad into a bypass.
+        const bool forced = std::any_of(outgoing.begin(), outgoing.end(), [&](const Edge& e) {
+            return automatic[e.name_idx] && enabled(e);
+        });
+        for (const auto& e : outgoing) {
+            if ((forced && !automatic[e.name_idx]) || !enabled(e)) continue;
             const auto& op = edge_names[e.name_idx];
-            if (query.disabled.contains(op)) continue;
             auto matched = nodes[nid].matched;
             if (matched < query.order.size() && observed.contains(op)) {
                 if (op != query.order[matched]) continue;
