@@ -55,6 +55,58 @@ double coord(yyjson_val* point, int index, std::size_t size) {
     return yyjson_get_num(v);
 }
 
+kit::Polygon2D polygon(yyjson_val* points) {
+    kit::Polygon2D result;
+    std::size_t i, n;
+    yyjson_val* v;
+    yyjson_arr_foreach(points, i, n, v) result.push_back({coord(v, 0, 2), coord(v, 1, 2)});
+    return kit::validate_polygon(result);
+}
+
+kit::Polygon2D opening(yyjson_val* spec, double tolerance) {
+    if (yyjson_obj_size(spec) != 1) throw std::invalid_argument("expected one opening contour");
+    if (auto* poly = yyjson_obj_get(spec, "polygon")) return polygon(poly);
+    auto* ellipse = yyjson_obj_get(spec, "ellipse");
+    auto* v = ellipse ? ellipse : yyjson_obj_get(spec, "rounded_rect");
+    const auto n = ellipse ? 4 : 5;
+    const double x = coord(v, 0, n), z = coord(v, 1, n);
+    const double rx = coord(v, 2, n) / (ellipse ? 1 : 2), rz = coord(v, 3, n) / (ellipse ? 1 : 2);
+    const double r = ellipse ? std::max(rx, rz) : coord(v, 4, n);
+    if (std::min(rx, rz) <= 0 || r <= 0 || (!ellipse && r > std::min(rx, rz)))
+        throw std::invalid_argument("invalid opening dimensions");
+    const double step = 2 * std::acos(std::clamp(1 - tolerance / r, 0., 1.));
+    if (step < std::numbers::pi / 248) throw std::invalid_argument("opening exceeds contour budget");
+    const int cuts = std::max(3, static_cast<int>(std::ceil(std::numbers::pi / (2 * step))));
+    kit::Polygon2D points;
+    for (int quadrant = 0; quadrant < 4; ++quadrant) {
+        const double cx = ellipse ? x : x + (quadrant == 0 || quadrant == 3 ? rx - r : r - rx);
+        const double cz = ellipse ? z : z + (quadrant < 2 ? rz - r : r - rz);
+        for (int j = 0; j <= cuts; ++j) {
+            const double angle = (quadrant + double(j) / cuts) * std::numbers::pi / 2;
+            core::Vec2d p{cx + (ellipse ? rx : r) * std::cos(angle), cz + (ellipse ? rz : r) * std::sin(angle)};
+            if (std::abs(p.x - cx) < 1e-10) p.x = cx;
+            if (std::abs(p.y - cz) < 1e-10) p.y = cz;
+            auto near = [&](core::Vec2d a) { return std::hypot(a.x - p.x, a.y - p.y) < 1e-8; };
+            if (points.empty() || (!near(points.back()) && !near(points.front()))) points.push_back(p);
+        }
+    }
+    return kit::validate_polygon(points);
+}
+
+void read_openings(Deck& deck, yyjson_val* spec) {
+    auto* holes = yyjson_obj_get(spec, "openings");
+    if (!holes) return;
+    if (!yyjson_is_arr(holes) || yyjson_arr_size(holes) > 32)
+        throw std::invalid_argument("expected at most 32 deck openings");
+    std::size_t i, n, total = 0;
+    yyjson_val* v;
+    yyjson_arr_foreach(holes, i, n, v) {
+        deck.openings.push_back(opening(v, deck.tolerance));
+        total += deck.openings.back().size();
+        if (total > 512) throw std::invalid_argument("excessive opening complexity");
+    }
+}
+
 Vec3d centre(const Ring& r) { return {r.x, r.y, r.z}; }
 
 void check_span(Vec3d p, Vec3d q, const Ring& a, const Ring& b) {
@@ -451,6 +503,7 @@ SceneTracks build_scene_tracks(yyjson_val* meshes, yyjson_val* scenes, const std
         auto* sweep = yyjson_obj_get(spec, "sweep");
         auto* join = yyjson_obj_get(spec, "connect");
         auto* deck = yyjson_obj_get(spec, "junction");
+        if (!deck) deck = yyjson_obj_get(spec, "platform");
         if (!sweep && !join && !deck) continue;
         const std::string name(yyjson_get_str(key), yyjson_get_len(key));
         if (yyjson_obj_size(spec) != 1) throw std::invalid_argument(name + ": expected one mesh generator");
@@ -508,8 +561,12 @@ SceneTracks build_scene_tracks(yyjson_val* meshes, yyjson_val* scenes, const std
     std::map<std::string, Deck> decks;
     for (const auto& [name, spec] : junctions) {
         try {
-            std::set<std::string_view> fields{"ports", "center",    "core_ratio",
-                                              "depth", "tolerance", "max_grade"};
+            const bool platform = yyjson_obj_get(yyjson_obj_get(meshes, name.c_str()), "platform");
+            std::set<std::string_view> fields{"depth", "tolerance", "openings"};
+            if (platform)
+                fields.insert({"outline", "height"});
+            else
+                fields.insert({"center", "ports", "core_ratio", "max_grade"});
             std::size_t index, count;
             yyjson_val *field, *value;
             yyjson_obj_foreach(spec, index, count, field, value) {
@@ -519,14 +576,22 @@ SceneTracks build_scene_tracks(yyjson_val* meshes, yyjson_val* scenes, const std
             auto* center = yyjson_obj_get(spec, "center");
             auto* ports = yyjson_obj_get(spec, "ports");
             auto& deck = decks[name];
-            deck.center = {coord(center, 0, 3), coord(center, 1, 3), coord(center, 2, 3)};
+
             deck.core_ratio = number(spec, "core_ratio", 0.5);
             deck.depth = number(spec, "depth", kit::kFloorWall);
             deck.max_grade = number(spec, "max_grade", 1);
             deck.tolerance = number(spec, "tolerance", 0.025);
-            if (deck.core_ratio < 0.05 || deck.core_ratio > 0.95 || deck.depth < 0.001 || deck.max_grade <= 0 ||
-                deck.tolerance < 0.001 || deck.tolerance > 0.5 || yyjson_arr_size(ports) < 3 ||
-                yyjson_arr_size(ports) > 32)
+            if (deck.tolerance < 0.001 || deck.tolerance > 0.5 || deck.depth < 0.001)
+                throw std::invalid_argument("invalid deck tolerance or depth");
+            read_openings(deck, spec);
+            if (platform) {
+                deck.outline = polygon(yyjson_obj_get(spec, "outline"));
+                deck.center = {0, number(spec, "height", 0), 0};
+                continue;
+            }
+            deck.center = {coord(center, 0, 3), coord(center, 1, 3), coord(center, 2, 3)};
+            if (deck.core_ratio < 0.05 || deck.core_ratio > 0.95 || deck.max_grade <= 0 ||
+                yyjson_arr_size(ports) < 3 || yyjson_arr_size(ports) > 32)
                 throw std::invalid_argument("junction needs 3 to 32 ports and valid dimensions");
             auto dest = placement(scenes, name);
             yyjson_arr_foreach(ports, index, count, value) {

@@ -235,7 +235,8 @@ BuildRouteResult build_scene(yyjson_val* source, const fs::path& file_path, std:
             if (!transaction.reuse(name, key)) core::write_text_atomic(stage / name, bytes);
             continue;
         }
-        if (yyjson_obj_get(spec, "sweep") || yyjson_obj_get(spec, "connect") || yyjson_obj_get(spec, "junction")) continue;
+        if (yyjson_obj_get(spec, "sweep") || yyjson_obj_get(spec, "connect") ||
+            yyjson_obj_get(spec, "junction") || yyjson_obj_get(spec, "platform")) continue;
         try {
             emit_mesh(spec, root, opts, stage / path, evidence, transaction);
         } catch (const std::exception& e) {

@@ -1035,3 +1035,45 @@ TEST_CASE("Junctions share noncoplanar floor rims, including the underside", "[p
     }
     SECTION("outside the kernel") { CHECK_THROWS(build_tracks(tmp, crossroads(R"(,"core_ratio":1)"))); }
 }
+
+TEST_CASE("Deck cutouts have matched top, underside and shaft walls", "[p4][scene]") {
+    TempDirGuard tmp("openings");
+    auto plate = [&](std::string openings) {
+        build_tracks(tmp, {{"p", R"({"platform":{"outline":[[-9,-5],[9,-5],[9,5],[-9,5]],"height":1,"depth":2,
+                       "openings":)" +
+                                     openings + "}}"}});
+    };
+    SECTION("split slab edges share vertices and no triangle covers the hole centers") {
+        plate(R"([{"ellipse":[-5,0,2,1]},{"rounded_rect":[0,0,4,3,0.5]},
+                  {"polygon":[[3,-2],[7,-2],[7,2],[5,1],[3,2]]}])");
+        using Point = std::array<double, 3>;
+        std::map<std::pair<Point, Point>, int> counts;
+        for (const auto& t : btk::core::read_obj(tmp.path / "out/p.obj")) {
+            for (int i = 0; i < 3; ++i) {
+                auto a = t.points[i], b = t.points[(i + 1) % 3];
+                Point p{a.x, a.y, a.z}, q{b.x, b.y, b.z};
+                counts[std::minmax(p, q)]++;
+            }
+            auto [a, b, c] = t.points;
+            if (a.y != b.y || b.y != c.y) continue;
+            for (double x : {-5., 0., 5.}) {
+                btk::core::Vec3d p{x, a.y, 0};
+                const auto side = [&](auto r, auto s) { return v_cross(v_sub(r, p), v_sub(s, p)).y; };
+                CHECK(std::min({side(a, b), side(b, c), side(c, a)}) < -1e-8);
+                CHECK(std::max({side(a, b), side(b, c), side(c, a)}) > 1e-8);
+            }
+        }
+        REQUIRE_FALSE(counts.empty());
+        for (auto& [_, count] : counts) REQUIRE(count == 2);
+    }
+    SECTION("junction core") {
+        build_tracks(tmp, crossroads(R"(,"openings":[{"ellipse":[0,0,1.5,2]}])"));
+        CHECK_FALSE(btk::core::read_obj(tmp.path / "out/hub.obj").empty());
+    }
+    SECTION("touching or nested contours cannot publish") {
+        CHECK_THROWS(plate(R"([{"ellipse":[7,0,2,1]}])"));
+        CHECK_THROWS(plate(R"([{"ellipse":[0,0,2,2]},{"ellipse":[0,0,1,1]}])"));
+        CHECK_THROWS(plate(R"([{"rounded_rect":[0,0,3,1,1]}])"));
+        CHECK_THROWS(build_tracks(tmp, crossroads(R"(,"openings":[{"ellipse":[0,0,6,2]}])")));
+    }
+}
