@@ -135,3 +135,33 @@ TEST_CASE("analyze_machine verifies connectivity, counterweight torque balance, 
     CHECK(bad.disconnected_bodies.front() == "Broken_Floater");
     CHECK(bad.findings.size() >= 2);
 }
+
+TEST_CASE("Compound lever, balance lift, and bell-crank presets instantiate and export machine checks",
+          "[mechanisms]") {
+    MechBench b;
+    const auto built = b.build(R"([
+        {"id":"Lever", "preset":"counterweight_lever", "at":[0,0,0]},
+        {"id":"Lift",  "preset":"balance_lift",        "at":[30,0,0]},
+        {"id":"Gate",  "preset":"bell_crank_gate",     "at":[60,0,0]}
+    ])");
+    REQUIRE(built.object_count >= 11);
+
+    const auto checks = btk::core::JsonDoc::parse_file(b.out / "scene_checks.json");
+    auto* marr = yyjson_obj_get(checks.root(), "machines");
+    REQUIRE(yyjson_is_arr(marr));
+    REQUIRE(yyjson_arr_size(marr) == 3);
+
+    for (std::size_t i = 0; i < 3; ++i) {
+        auto* item = yyjson_arr_get(marr, i);
+        CHECK(btk::core::json_bool(item, "vanilla_compatible") == true);
+        CHECK(btk::core::json_bool(item, "has_reset") == true);
+        CHECK(btk::core::json_bool(item, "reset_on_death") == true);
+        CHECK(yyjson_arr_size(yyjson_obj_get(item, "findings")) == 0);
+    }
+
+    // Verify counterweight_lever static balance: rest torque lifts deck, Stone reverses it.
+    auto* lever_h = yyjson_arr_get_first(yyjson_obj_get(yyjson_arr_get(marr, 0), "hinges"));
+    REQUIRE(lever_h != nullptr);
+    CHECK(btk::core::json_num(lever_h, "rest_torque").value_or(0.0) > 10.0);
+    CHECK(btk::core::json_bool(lever_h, "reverses_with_stone") == true);
+}

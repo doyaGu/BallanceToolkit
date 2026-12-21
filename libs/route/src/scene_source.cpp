@@ -818,6 +818,7 @@ BuildRouteResult build_scene(yyjson_val* source, const fs::path& file_path, std:
                 if (!yyjson_obj_get(entry, "kind")) yyjson_mut_obj_add_str(native.get(), item, "kind", "puzzle");
                 yyjson_mut_arr_append(scripts, item);
             }
+            std::vector<core::MachineAnalysis> machine_reports;
             yyjson_arr_foreach(machines, i, n, entry) {
                 auto m = core::Machine::parse(entry);
                 if (!m.unlock.empty() && !locks.contains(m.unlock))
@@ -828,12 +829,43 @@ BuildRouteResult build_scene(yyjson_val* source, const fs::path& file_path, std:
                 for (const auto& body : m.bodies)
                     if (!targets.insert(body.name).second)
                         throw std::invalid_argument("multiple physics owners for " + body.name);
+                machine_reports.push_back(core::analyze_machine(m));
                 auto item = yyjson_val_mut_copy(native.get(), entry);
                 if (!yyjson_obj_get(entry, "kind")) yyjson_mut_obj_add_str(native.get(), item, "kind", "machine");
                 yyjson_mut_arr_append(scripts, item);
             }
             if (!sensors.empty()) throw std::invalid_argument("expected dynamic puzzle body " + *sensors.begin());
             core::write_text_atomic(stage / "scripts.json", native.dump(YYJSON_WRITE_PRETTY));
+            if (!machine_reports.empty()) {
+                auto* marr = yyjson_mut_obj_add_arr(doc.get(), value, "machines");
+                for (const auto& mr : machine_reports) {
+                    auto* item = yyjson_mut_arr_add_obj(doc.get(), marr);
+                    yyjson_mut_obj_add_strcpy(doc.get(), item, "id", mr.id.c_str());
+                    yyjson_mut_obj_add_bool(doc.get(), item, "vanilla_compatible", mr.vanilla_compatible);
+                    yyjson_mut_obj_add_bool(doc.get(), item, "has_reset", mr.has_reset);
+                    yyjson_mut_obj_add_bool(doc.get(), item, "reset_on_death", mr.reset_on_death);
+                    yyjson_mut_obj_add_int(doc.get(), item, "fixed_bodies", mr.fixed_bodies);
+                    yyjson_mut_obj_add_int(doc.get(), item, "mobile_bodies", mr.mobile_bodies);
+                    yyjson_mut_obj_add_int(doc.get(), item, "joints", mr.joints);
+                    yyjson_mut_obj_add_int(doc.get(), item, "springs", mr.springs);
+                    yyjson_mut_obj_add_int(doc.get(), item, "drives", mr.drives);
+                    auto* harr = yyjson_mut_obj_add_arr(doc.get(), item, "hinges");
+                    for (const auto& hb : mr.hinges) {
+                        auto* ho = yyjson_mut_arr_add_obj(doc.get(), harr);
+                        yyjson_mut_obj_add_strcpy(doc.get(), ho, "joint", hb.joint.c_str());
+                        yyjson_mut_obj_add_strcpy(doc.get(), ho, "body", hb.body.c_str());
+                        yyjson_mut_obj_add_real(doc.get(), ho, "rest_torque", hb.rest_torque);
+                        yyjson_mut_obj_add_real(doc.get(), ho, "deck_arm", hb.deck_arm);
+                        yyjson_mut_obj_add_real(doc.get(), ho, "wood_torque", hb.wood_torque);
+                        yyjson_mut_obj_add_real(doc.get(), ho, "stone_torque", hb.stone_torque);
+                        yyjson_mut_obj_add_real(doc.get(), ho, "paper_torque", hb.paper_torque);
+                        yyjson_mut_obj_add_bool(doc.get(), ho, "reverses_with_wood", hb.reverses_with_wood);
+                        yyjson_mut_obj_add_bool(doc.get(), ho, "reverses_with_stone", hb.reverses_with_stone);
+                    }
+                    auto* farr = yyjson_mut_obj_add_arr(doc.get(), item, "findings");
+                    for (const auto& f : mr.findings) yyjson_mut_arr_add_strcpy(doc.get(), farr, f.c_str());
+                }
+            }
             if (yyjson_arr_size(yyjson_obj_get(source, "graphs"))) {
                 result.warnings.push_back("Handwritten graph effects are not simulated; see scene_checks.json extension_effects");
                 auto effects = yyjson_obj_get(source, "extension_effects");

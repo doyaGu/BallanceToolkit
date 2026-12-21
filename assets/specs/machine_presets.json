@@ -43,5 +43,53 @@
     "trigger":{"at":[-6,2,0], "radius":3},
     "reset":{"at":[6,2,0], "radius":3},
     "drives":[{"id":"Open", "kind":"force", "body":"Door", "direction":[0,1,0], "magnitude":3}]
+  },
+  "counterweight_lever": {
+    "reset_on_death": true,
+    "bodies": [
+      {"id":"Base", "fixed":true, "at":[0,-2.0,0], "size":[1.0,2.2,4.6], "material":"Rail", "collision_group":"CounterLever"},
+      {"id":"Deck", "deck":true, "at":[2.0,-0.35,0], "size":[14.0,0.7,5.0], "mass":4.0, "angular_damping":0.35, "collision_group":"CounterLever"},
+      {"id":"Weight", "at":[-4.2,-0.5,0], "size":[2.0,2.0,4.2], "mass":5.5, "angular_damping":0.35, "collision_group":"CounterLever"}
+    ],
+    "joints": [
+      {"id":"Fulcrum", "kind":"hinge", "body":"Deck", "other":"Base", "pivot":[0,-0.35,0], "axis":[0,0,1], "limits":[-16,16]},
+      {"id":"Tie", "kind":"hinge", "body":"Weight", "other":"Deck", "pivot":[-4.2,-0.35,0], "axis":[0,0,1], "limits":[-2,2]}
+    ]
+  },
+  "balance_lift": {
+    "reset_on_death": true,
+    "bodies": [
+      {"id":"Tower", "fixed":true, "at":[0,3.0,-4.5], "size":[1.6,12.0,1.4], "material":"Rail", "collision_group":"BalanceLift"},
+      {"id":"Beam", "at":[0,8.5,-4.5], "size":[10.0,0.7,1.2], "mass":3.0, "angular_damping":0.35, "material":"Rail", "collision_group":"BalanceLift"},
+      {"id":"Platform", "deck":true, "at":[-4.0,0.0,0.0], "size":[6.0,0.8,6.0], "mass":3.5, "linear_damping":0.25, "collision_group":"BalanceLift"},
+      {"id":"Weight", "at":[4.0,2.0,-4.5], "size":[2.6,2.4,2.6], "mass":6.5, "linear_damping":0.25, "collision_group":"BalanceLift"}
+    ],
+    "joints": [
+      {"id":"BeamPivot", "kind":"hinge", "body":"Beam", "other":"Tower", "pivot":[0,8.5,-4.5], "axis":[0,0,1], "limits":[-35,35]},
+      {"id":"DeckGuide", "kind":"slider", "body":"Platform", "other":"Tower", "pivot":[-4.0,0.0,0.0], "axis":[0,1,0], "limits":[-2.0,6.0]},
+      {"id":"WeightGuide", "kind":"slider", "body":"Weight", "other":"Tower", "pivot":[4.0,2.0,-4.5], "axis":[0,1,0], "limits":[-6.0,2.0]}
+    ],
+    "springs": [
+      {"id":"DeckCable", "body":"Platform", "other":"Beam", "offset":[0,0.4,-2.5], "other_offset":[-4.0,0,0], "stiffness":160, "damping":10, "global_damping":0.2},
+      {"id":"WeightCable", "body":"Weight", "other":"Beam", "offset":[0,1.2,0], "other_offset":[4.0,0,0], "stiffness":160, "damping":10, "global_damping":0.2}
+    ]
+  },
+  "bell_crank_gate": {
+    "reset_on_death": true,
+    "bodies": [
+      {"id":"Frame", "fixed":true, "at":[4.0,5.0,-3.5], "size":[1.2,11.0,1.2], "material":"Rail", "collision_group":"BellCrank"},
+      {"id":"Treadle", "deck":true, "at":[-2.0,-0.35,0.0], "size":[10.0,0.7,4.5], "mass":4.0, "angular_damping":0.30, "collision_group":"BellCrank"},
+      {"id":"Link", "shape":"rod", "from":[3.0,-0.35,0.0], "to":[5.5,2.5,0.0], "radius":0.28, "mass":1.0, "collide":false, "material":"Rail", "collision_group":"BellCrank"},
+      {"id":"Gate", "at":[5.5,2.5,0.0], "size":[1.0,5.0,6.0], "mass":2.5, "linear_damping":0.20, "collision_group":"BellCrank"}
+    ],
+    "joints": [
+      {"id":"TreadlePivot", "kind":"hinge", "body":"Treadle", "other":"Frame", "pivot":[0.0,-0.35,0.0], "axis":[0,0,1], "limits":[-22,22]},
+      {"id":"LowerPin", "kind":"ball", "body":"Link", "other":"Treadle", "pivot":[3.0,-0.35,0.0]},
+      {"id":"UpperPin", "kind":"ball", "body":"Link", "other":"Gate", "pivot":[5.5,2.5,0.0]},
+      {"id":"GateGuide", "kind":"slider", "body":"Gate", "other":"Frame", "pivot":[5.5,2.5,0.0], "axis":[0,1,0], "limits":[-0.5,4.5]}
+    ],
+    "springs": [
+      {"id":"Return", "body":"Gate", "other":"Frame", "offset":[0,0,0], "other_offset":[1.5,-5.0,3.5], "stiffness":12, "damping":2, "global_damping":0.15}
+    ]
   }
 }
