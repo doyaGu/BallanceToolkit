@@ -9,6 +9,7 @@
 #include <charconv>
 #include <fstream>
 #include <map>
+#include <numbers>
 #include <array>
 #include <limits>
 #include <regex>
@@ -127,6 +128,71 @@ std::optional<Approach> sweep_box(core::Vec3d p, core::Vec3d q, const Axes& from
 }
 } // namespace
 
+// Machine meshes bake yaw into vertices. The resting entity basis is identity.
+// Measure translation in world units, or signed twist in degrees if pivot is set.
+std::optional<MotionRange> measure_motion(std::istream& csv, const std::string& body, int first, int last,
+                                        core::Vec3d origin, core::Vec3d axis, std::optional<core::Vec3d> pivot,
+                                        double low, double high) {
+    if (first<0 || last<=first || v_len(axis)<1e-6 || !std::isfinite(v_len(axis)) || !(low<high))
+        throw std::invalid_argument("invalid mechanism axis, frame window or cycle thresholds");
+    axis=v_unit(axis);
+    std::string line;
+    if (!std::getline(csv,line) || !line.starts_with("frame,id,name,m0,")) return {};
+    MotionRange out{};
+    out.minimum=std::numeric_limits<double>::infinity();
+    out.maximum=-out.minimum;
+    out.drift_frame=out.tilt_frame=first;
+    int next=first;
+    long long owner=0;
+    bool armed=false, raised=false;
+    constexpr double degrees=180./std::numbers::pi;
+    while (std::getline(csv,line)) {
+        int frame;
+        long long id;
+        char sep;
+        std::string name;
+        std::istringstream row(line);
+        if (!(row>>frame>>sep) || sep!=',' || !(row>>id>>sep) || sep!=',' || !(row>>std::quoted(name))) return {};
+        if (name!=body || frame<first || frame>last) continue;
+        if (frame!=next++ || id<=0 || (owner && id!=owner)) return {};
+        owner=id;
+        double m[16];
+        for (auto& v:m) if (!(row>>sep>>v) || sep!=',' || !std::isfinite(v)) return {};
+        if (m[3]!=0 || m[7]!=0 || m[11]!=0 || m[15]!=1) return {};
+        Axes basis{{{m[0],m[1],m[2]},{m[4],m[5],m[6]},{m[8],m[9],m[10]}}};
+        if (!rigid(basis)) return {};
+        auto rotate=[&](core::Vec3d p) {
+            return v_add(v_scale(basis[0],p.x),v_add(v_scale(basis[1],p.y),v_scale(basis[2],p.z)));
+        };
+        core::Vec3d center{m[12],m[13],m[14]};
+        auto delta=v_sub(center,origin);
+        double value=v_dot(delta,axis);
+        double drift=v_len(v_sub(delta,v_scale(axis,value)));
+        double trace=basis[0].x+basis[1].y+basis[2].z;
+        double cosine=(trace-1)*.5;
+        if (pivot) {
+            drift=v_dist(v_add(center,rotate(v_sub(*pivot,origin))),*pivot);
+            cosine=v_dot(axis,rotate(axis));
+            core::Vec3d skew{basis[1].z-basis[2].y,basis[2].x-basis[0].z,basis[0].y-basis[1].x};
+            if (cosine < -0.999999) return {};
+            value=std::atan2(v_dot(axis,skew),trace-cosine)*degrees;
+        }
+        double tilt=std::acos(std::clamp(cosine,-1.,1.))*degrees;
+        if (!std::isfinite(value) || !std::isfinite(drift)) return {};
+        if (value<out.minimum) {out.minimum=value;out.min_frame=frame;}
+        if (value>out.maximum) {out.maximum=value;out.max_frame=frame;}
+        if (drift>out.drift) {out.drift=drift;out.drift_frame=frame;}
+        if (tilt>out.tilt) {out.tilt=tilt;out.tilt_frame=frame;}
+        if (value<=low) {
+            if (raised) ++out.cycles;
+            armed=true;
+            raised=false;
+        } else if (armed && value>=high) raised=true;
+    }
+    if (next!=last+1 || !csv.eof()) return {};
+    return out;
+}
+
 // Sweep the relative center trajectory. IVP poses are sampled after each step,
 // so a crossing between two non-overlapping endpoint samples still counts.
 std::optional<Approach> closest_approach(std::istream& csv, const std::string& a, const std::string& b,
@@ -169,8 +235,7 @@ std::optional<Approach> closest_approach(std::istream& csv, const std::string& a
         for (auto& value : m)
             if (!(row >> sep >> value) || sep != ',' || !std::isfinite(value)) return {};
         if (k == 1 && half_box) {
-            for (size_t i = 0; i < 3; ++i)
-                axes[i] = {m[4 * i], m[4 * i + 1], m[4 * i + 2]};
+            for (size_t i = 0; i < 3; ++i) axes[i] = {m[4 * i], m[4 * i + 1], m[4 * i + 2]};
             if (!rigid(axes)) return {};
         }
         centers[k] = core::Vec3d{m[12], m[13], m[14]};
@@ -379,6 +444,53 @@ core::Vec3d vector3(Val* obj, const char* key) {
         throw std::runtime_error("expected XYZ coordinates");
     return {yyjson_get_num(a[0]), yyjson_get_num(a[1]), yyjson_get_num(a[2])};
 }
+void motion(Checks& checks, Val* rule, const fs::path& folder, int frames) {
+    fields(rule, {"body", "first", "last", "axis", "origin", "pivot", "min", "max", "min_span", "max_drift",
+                  "max_tilt", "cycles"});
+    auto name = required(rule, "body");
+    auto first = number(rule, "first", 0, frames), last = number(rule, "last", first + 1, frames);
+    auto axis = vector3(rule, "axis"), origin = vector3(rule, "origin");
+    std::optional<core::Vec3d> pivot;
+    if (yyjson_obj_get(rule, "pivot")) pivot = vector3(rule, "pivot");
+    double min = scalar(rule, "min"), max = scalar(rule, "max"), span = scalar(rule, "min_span");
+    double drift = scalar(rule, "max_drift"), tilt = scalar(rule, "max_tilt");
+    if (!(min < max) || span < 0 || span > max - min || drift < 0 || tilt < 0 || tilt > 180)
+        throw std::invalid_argument("invalid motion limits");
+    int cycles = 0;
+    double low = min, high = max;
+    if (auto range = yyjson_obj_get(rule, "cycles")) {
+        fields(range, {"low", "high", "min"});
+        low = scalar(range, "low");
+        high = scalar(range, "high");
+        cycles = number(range, "min", 1, frames);
+        if (low < min || high > max || low >= high) throw std::invalid_argument("invalid cycle thresholds");
+    }
+    std::ifstream csv(folder / "physics.csv");
+    auto result = measure_motion(csv, name, first, last, origin, axis, pivot, low, high);
+    auto o = checks.add(pivot ? "hinge" : "slider", rule);
+    if (!result) return checks.finish(o, "inconclusive", "missing, ambiguous or discontinuous body poses");
+    auto& r = *result;
+    yyjson_mut_obj_add_real(checks.doc, o, "min", r.minimum);
+    yyjson_mut_obj_add_real(checks.doc, o, "max", r.maximum);
+    yyjson_mut_obj_add_real(checks.doc, o, "drift", r.drift);
+    yyjson_mut_obj_add_real(checks.doc, o, "tilt", r.tilt);
+    yyjson_mut_obj_add_int(checks.doc, o, "min_frame", r.min_frame);
+    yyjson_mut_obj_add_int(checks.doc, o, "max_frame", r.max_frame);
+    yyjson_mut_obj_add_int(checks.doc, o, "drift_frame", r.drift_frame);
+    yyjson_mut_obj_add_int(checks.doc, o, "tilt_frame", r.tilt_frame);
+    yyjson_mut_obj_add_int(checks.doc, o, "cycles", r.cycles);
+    if (r.minimum < min || r.maximum > max)
+        checks.finish(o, "failed", "travel outside limits");
+    else if (r.maximum - r.minimum < span)
+        checks.finish(o, "failed", "insufficient travel");
+    else if (r.drift > drift || r.tilt > tilt)
+        checks.finish(o, "failed", "off-axis motion");
+    else if (r.cycles < cycles)
+        checks.finish(o, "failed", "missing complete cycles");
+    else
+        checks.finish(o, "passed", "travel, axis and cycle checks passed");
+}
+
 std::vector<std::string> materials(Val* gate) {
     if (!gate) return {"Wood"};
     fields(gate, {"entry", "exit", "radius", "expect", "stall_frames"});
@@ -677,20 +789,21 @@ PhysicsReport run_physics(const fs::path& level, const fs::path& suite, const fs
     size_t next_run = 1;
     std::set<std::string> ids;
     for (auto c : cases) {
-        fields(c, {"id", "frames", "keys", "recording", "points", "points_file", "timing", "clearance",
+        fields(c, {"id", "frames", "keys", "recording", "points", "points_file", "timing", "clearance", "motion",
                    "passage", "shortcuts", "timeline"});
         auto id = required(c, "id");
         if (!ids.insert(id).second) throw std::runtime_error("duplicate case: " + id);
         int frames = number(c, "frames", 1, 1000000);
         auto times = items(c, "timing");
         auto gaps = items(c, "clearance");
+        auto motions = items(c, "motion");
         if (auto flag = yyjson_obj_get(c, "timeline"); flag && !yyjson_is_bool(flag))
             throw std::invalid_argument("expected boolean timeline");
         bool timeline = core::json_bool(c, "timeline").value_or(false);
         auto gate = yyjson_obj_get(c, "passage");
         auto guard = yyjson_obj_get(c, "shortcuts");
         auto recording = yyjson_obj_get(c, "recording");
-        if (times.empty() && gaps.empty() && !gate && !guard && !recording)
+        if (times.empty() && gaps.empty() && motions.empty() && !gate && !guard && !recording)
             throw std::runtime_error("case needs checks");
         auto points = yyjson_obj_get(c, "points");
         if (int(recording != nullptr) + int(points != nullptr) + int(yyjson_obj_get(c, "keys") != nullptr) +
@@ -740,7 +853,7 @@ PhysicsReport run_physics(const fs::path& level, const fs::path& suite, const fs
             GuardHit baseline;
             auto trial = [&](const fs::path& path, const std::string& input, const Splice* splice) {
                 auto trace = replay(path, level, nmo, game, frames, ball, controls, input,
-                                    (!splice && !gaps.empty()) || (timeline && !controls.edits.empty()));
+                                    (!splice && (!gaps.empty() || !motions.empty())) || (timeline && !controls.edits.empty()));
                 if (timeline) save_timeline(path, digest, trace, controls);
                 auto run = yyjson_mut_arr_add_obj(doc, runs);
                 put(doc, run, "id", id);
@@ -773,6 +886,7 @@ PhysicsReport run_physics(const fs::path& level, const fs::path& suite, const fs
                         timing(checks, r, trace, frames);
                     for (auto r : gaps)
                         clearance(checks, r, folder, frames);
+                    for (auto r : motions) motion(checks, r, folder, frames);
                     if (gate) passage(checks, gate, ball, folder, frames);
                 }
                 if (trace.frames != frames && checks.status == "passed") {

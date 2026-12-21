@@ -600,6 +600,7 @@ std::vector<CommandSpec> build_command_tree() {
                  "Set timeline to true on a case to export steer.csv and result.json for btk view trace.",
                  "Use points (XZ pairs) or points_file relative to the suite instead of keys for steering.",
                  R"(Use recording: {"file":"Inputs.json","track":"viewer"} for long arrow traces pinned to map SHA-256, seed 1 and 16.667 ms.)",
+                 R"(Optional motion: [{"body":"Lift_Deck","first":10,"last":500,"axis":[0,1,0],"origin":[0,2,0],"min":-3,"max":1,"min_span":2,"max_drift":0.05,"max_tilt":1,"cycles":{"low":-2,"high":0,"min":1}}]. Add pivot XYZ for signed hinge degrees. Resting entity rotation is identity.)",
                  R"(Optional clearance: [{"a":"Ball_Wood","b":"Cargo","first":300,"last":500,"radius_a":2,"radius_b":2,"min_gap":-0.1,"max_gap":0.1}] (swept spheres). Replace radius_b with "half_box_b":[4,1,0.5] for a centered rotating box.)",
                  R"(Optional passage: {"entry":[0,2,0],"exit":[20,2,0],"radius":2,"stall_frames":60,"expect":{"Paper":"pass","Stone":"blocked","Wood":"pass"}})",
                  R"(Optional shortcuts: {"before":"Door","target":"Checkpoint reached","occurrence":1,"max_gain":30,"splices":[[2,6]]} (zero-based retained endpoints).)"},

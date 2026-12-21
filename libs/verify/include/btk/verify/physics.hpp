@@ -33,6 +33,14 @@ struct Passage {
 };
 Passage measure_passage(const std::vector<TraceRow>& rows, const std::string& ball, core::Vec3d entry,
                         core::Vec3d exit, double radius, int stall_frames);
+struct MotionRange {
+    double minimum, maximum, drift, tilt;
+    int min_frame, max_frame, drift_frame, tilt_frame, cycles;
+};
+std::optional<MotionRange> measure_motion(std::istream& csv, const std::string& body, int first, int last,
+                                        core::Vec3d origin, core::Vec3d axis, std::optional<core::Vec3d> pivot,
+                                        double low, double high);
+
 struct Approach {
     double frame, gap, error = 0;
 };

@@ -4,6 +4,8 @@
 #include "btk/route/layout.hpp"
 #include "btk/extract/surfaces.hpp"
 
+#include "btk/verify/physics.hpp"
+#include <sstream>
 #include <chrono>
 #include <filesystem>
 
@@ -171,4 +173,29 @@ TEST_CASE("Nested room mechanisms inherit translation, yaw and object scope", "[
     CHECK(part.name == "North_Rig_Box");
     CHECK(std::abs(part.center.z - 1) < 1e-6);
     CHECK(part.center.y == 2);
+}
+
+TEST_CASE("Measure actual travel, complete cycles and signed hinge rotation from IVP matrices", "[p5]") {
+    auto pose = [](int f, int id, double x, double y) {
+        return std::to_string(f) + "," + std::to_string(id) + ",\"M\",1,0,0,0,0,1,0,0,0,0,1,0," +
+               std::to_string(x) + "," + std::to_string(y) + ",0,1\n";
+    };
+    auto inspect = [](std::string rows, int last = 4, bool angular = false) {
+        std::istringstream csv("frame,id,name,m0,...\n" + rows);
+        return verify::measure_motion(csv, "M", 1, last, {1, 0, 0},
+                                      angular ? core::Vec3d{0, 0, 1} : core::Vec3d{0, 1, 0},
+                                      angular ? std::optional<core::Vec3d>({0, 0, 0}) : std::nullopt, .1, 1.8);
+    };
+    auto slide = inspect(pose(1, 7, 1, 0) + pose(2, 7, 1, 2) + pose(3, 7, 1.5, 2) + pose(4, 7, 1, 0));
+    REQUIRE(slide);
+    CHECK(slide->cycles == 1);
+    CHECK(slide->drift == .5);
+    CHECK(slide->drift_frame == 3);
+    auto turn = inspect(pose(1, 7, 1, 0) + "2,7,\"M\",0,-1,0,0,1,0,0,0,0,0,1,0,0,-1,0,1\n", 2, true);
+    REQUIRE(turn);
+    CHECK(turn->minimum == -90);
+    CHECK(turn->drift == 0);
+    CHECK_FALSE(inspect(pose(1, 7, 1, 0) + pose(3, 7, 1, 0), 3));
+    CHECK_FALSE(inspect(pose(1, 7, 1, 0) + pose(2, 8, 1, 0), 2));
+    CHECK_FALSE(inspect(pose(1, 7, 1, 0) + pose(1, 7, 1, 0), 2));
 }
