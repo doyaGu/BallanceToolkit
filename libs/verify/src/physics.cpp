@@ -259,6 +259,60 @@ std::optional<Approach> closest_approach(std::istream& csv, const std::string& a
     return best;
 }
 
+PuzzleTrace check_puzzle_trace(const Playback& trace, int frames, const std::string& id,
+                               const std::vector<std::string>& presses, bool solved,
+                               const std::vector<std::string>& drives) {
+    PuzzleTrace out;
+    auto finish = [&](std::string status, std::string why) {
+        out.status = status;
+        out.reason = why;
+        return out;
+    };
+    std::map<std::string, std::string> targets;
+    std::set<std::string> locked, fired;
+    for (const auto& name : drives)
+        if (!targets.emplace(name + "_Fired", name).second || name.empty())
+            throw std::invalid_argument("empty or duplicate puzzle drive");
+    auto lock = id + ".locked.", press = id + ".press.";
+    size_t index = 0;
+    int last = -1;
+    for (const auto& event : trace.signals) {
+        if (event.recipient != "Script_Dispatcher") continue;
+        const auto& name = event.name;
+        if (!name.starts_with(id + ".") && !targets.contains(name)) continue;
+        out.events.push_back(event);
+        if (event.frame < last || event.frame < 0 || event.frame > frames)
+            return finish("inconclusive", "invalid event timeline");
+        last = event.frame;
+        if (name.starts_with(lock)) {
+            if (!locked.insert(name.substr(lock.size())).second || out.solved >= 0)
+                return finish("failed", "unexpected relock");
+        } else if (name == id + ".armed") {
+            if (out.armed >= 0) return finish("failed", "duplicate activation");
+            out.armed = last;
+        } else if (name.starts_with(press)) {
+            if (out.armed < 0 || out.solved >= 0 || index >= presses.size() || name != press + presses[index])
+                return finish("failed", "unexpected press " + name);
+            ++index;
+        } else if (name == id + ".solved") {
+            if (!solved || out.solved >= 0 || out.armed < 0 || index != presses.size() || !index)
+                return finish("failed", "premature or unexpected solution");
+            out.solved = last;
+        } else if (targets.contains(name)) {
+            auto& gate = targets.at(name);
+            if (out.solved < 0 || !locked.contains(gate) || !fired.insert(gate).second)
+                return finish("failed", "unexpected drive " + gate);
+        }
+    }
+    if (trace.frames != frames || out.armed < 0)
+        return finish("inconclusive", "missing activation or incomplete trace");
+    for (const auto& gate : drives)
+        if (!locked.contains(gate)) return finish("inconclusive", "missing lock " + gate);
+    if (index != presses.size() || solved != (out.solved >= 0) || (solved && fired.size() != drives.size()))
+        return finish("failed", "incomplete press, solution or drive sequence");
+    return finish("passed", "observed expected presses, solution and drive state");
+}
+
 Playback read_playback(std::istream& log) {
     Playback trace;
     std::string line;
@@ -355,6 +409,32 @@ struct Checks {
         if (status == "passed" || result == "failed") status = result;
     }
 };
+void puzzle(Checks& checks, Val* rule, const Playback& trace, int frames) {
+    fields(rule, {"id", "presses", "solved", "drives"});
+    auto list = [&](const char* key) {
+        auto arr = yyjson_obj_get(rule, key);
+        if (!yyjson_is_arr(arr)) throw std::invalid_argument(std::string("expected array ") + key);
+        std::vector<std::string> values;
+        size_t i, n;
+        Val* v;
+        yyjson_arr_foreach(arr, i, n, v) {
+            if (!yyjson_is_str(v) || !yyjson_get_len(v)) throw std::invalid_argument("empty puzzle event");
+            values.emplace_back(yyjson_get_str(v), yyjson_get_len(v));
+        }
+        return values;
+    };
+    auto solved = core::json_bool(rule, "solved");
+    if (!solved) throw std::invalid_argument("expected solved boolean");
+    auto r = check_puzzle_trace(trace, frames, required(rule, "id"), list("presses"), *solved, list("drives"));
+    auto o = checks.add("puzzle", rule);
+    auto events = yyjson_mut_obj_add_arr(checks.doc, o, "events");
+    for (auto& e : r.events) {
+        auto v = yyjson_mut_arr_add_obj(checks.doc, events);
+        yyjson_mut_obj_add_int(checks.doc, v, "frame", e.frame);
+        put(checks.doc, v, "name", e.name);
+    }
+    checks.finish(o, r.status, r.reason);
+}
 void timing(Checks& checks, Val* rule, const Playback& trace, int frames) {
     fields(rule, {"from", "to", "min", "max", "recipient"});
     auto from = required(rule, "from"), to = required(rule, "to");
@@ -790,10 +870,11 @@ PhysicsReport run_physics(const fs::path& level, const fs::path& suite, const fs
     std::set<std::string> ids;
     for (auto c : cases) {
         fields(c, {"id", "frames", "keys", "recording", "points", "points_file", "timing", "clearance", "motion",
-                   "passage", "shortcuts", "timeline"});
+                   "passage", "shortcuts", "timeline", "puzzles"});
         auto id = required(c, "id");
         if (!ids.insert(id).second) throw std::runtime_error("duplicate case: " + id);
         int frames = number(c, "frames", 1, 1000000);
+        auto puzzles = items(c, "puzzles");
         auto times = items(c, "timing");
         auto gaps = items(c, "clearance");
         auto motions = items(c, "motion");
@@ -803,7 +884,7 @@ PhysicsReport run_physics(const fs::path& level, const fs::path& suite, const fs
         auto gate = yyjson_obj_get(c, "passage");
         auto guard = yyjson_obj_get(c, "shortcuts");
         auto recording = yyjson_obj_get(c, "recording");
-        if (times.empty() && gaps.empty() && motions.empty() && !gate && !guard && !recording)
+        if (puzzles.empty() && times.empty() && gaps.empty() && motions.empty() && !gate && !guard && !recording)
             throw std::runtime_error("case needs checks");
         auto points = yyjson_obj_get(c, "points");
         if (int(recording != nullptr) + int(points != nullptr) + int(yyjson_obj_get(c, "keys") != nullptr) +
@@ -882,6 +963,7 @@ PhysicsReport run_physics(const fs::path& level, const fs::path& suite, const fs
                 }
                 if (!splice) {
                     if (track) recorded_events(checks, track, trace, frames);
+                    for (auto r : puzzles) puzzle(checks, r, trace, frames);
                     for (auto r : times)
                         timing(checks, r, trace, frames);
                     for (auto r : gaps)

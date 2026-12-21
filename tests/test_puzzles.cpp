@@ -4,6 +4,7 @@
 #include "btk/route/layout.hpp"
 #include "btk/route/journey.hpp"
 #include "btk/route/progression.hpp"
+#include "btk/verify/physics.hpp"
 #include <chrono>
 #include <filesystem>
 
@@ -139,4 +140,29 @@ TEST_CASE("Journey search forces pad contact and requires a real departure befor
     CHECK(path_with_pads(R"(["B","A"])").trapped_states > 0);
     CHECK(path_with_pads(R"(["B","A"])", "Wood", "Door", true).status == "passed");
     CHECK_THROWS(path_with_pads(R"(["A","B"])", "Wood", "Ghost"));
+}
+
+TEST_CASE("Replay contracts reject premature, duplicate and missing native signals", "[p6]") {
+    using namespace verify;
+    const std::string dst = "Script_Dispatcher";
+    Playback p{600, {{5,"Key.locked.Gate",dst},{260,"Key.armed",dst},{320,"Key.press.start.X",dst},
+                     {320,"Key.solved",dst},{321,"Gate_Fired",dst}}};
+    auto verdict = [&](bool solved=true) {
+        return check_puzzle_trace(p,600,"Key",{"start.X"},solved,{"Gate"}).status;
+    };
+    CHECK(verdict()=="passed");
+    CHECK(verdict(false)=="failed");
+    std::swap(p.signals[3].name,p.signals[4].name);
+    CHECK(verdict()=="failed");
+    p.signals.resize(3);
+    CHECK(verdict(false)=="passed");
+    CHECK(verdict()=="failed");
+    p.signals.push_back(p.signals.back());
+    CHECK(verdict(false)=="failed");
+    p.signals.pop_back();
+    p.frames=599;
+    CHECK(verdict(false)=="inconclusive");
+    p.frames=600;
+    p.signals.front().recipient="Elsewhere";
+    CHECK(verdict(false)=="inconclusive");
 }

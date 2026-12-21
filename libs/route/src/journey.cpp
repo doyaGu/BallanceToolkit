@@ -467,6 +467,24 @@ core::JsonDoc analyze_puzzles(V scene) {
         emit("trapped", proof.trapped);
         emit("shortest_trap", proof.counterexample);
         emit("unlocks", gates[p.id]);
+        if (proof.valid()) {
+            auto contract = yyjson_mut_obj_add_obj(d, o, "replay");
+            yyjson_mut_obj_add_strcpy(d, contract, "id", p.id.c_str());
+            yyjson_mut_obj_add_bool(d, contract, "solved", true);
+            auto presses = yyjson_mut_obj_add_arr(d, contract, "presses");
+            std::string state = "start";
+            for (auto& id : proof.solution) {
+                yyjson_mut_arr_add_strcpy(d, presses, (state + "." + id).c_str());
+                for (const auto& step : p.states.at(state)) {
+                    if (p.pads[step.pad].id == id) {
+                        state = step.to;
+                        break;
+                    }
+                }
+            }
+            auto drives = yyjson_mut_obj_add_arr(d, contract, "drives");
+            for (auto& id : gates[p.id]) yyjson_mut_arr_add_strcpy(d, drives, id.c_str());
+        }
         ok &= proof.valid();
     });
     for (auto& [key, targets] : gates) check(ids.contains(key), "missing puzzle " + key);

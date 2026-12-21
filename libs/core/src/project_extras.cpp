@@ -965,10 +965,12 @@ void attach_scripts_file(
             set_val({ready, "input_param:Message", 0}, "Counter active", true);
             wire(by_name_op(graph, "All_Gameplay", t_beobj), {ready, "target", 0});
             link(graph, start, {ready, "input:In", 0});
+            int armed = notify(graph, p.id + ".armed");
+            link(graph, {ready, "output:Out", 0}, {armed, "input:In", 0});
             // Exactly one active scan chain. A hit commits a transition, then waits for
             // physical release before another input can be accepted, even on self-loops.
             std::map<std::string, HandleRef> first;
-            std::vector<std::pair<HandleRef, std::string>> pending{{{ready, "output:Out", 0}, "start"}};
+            std::vector<std::pair<HandleRef, std::string>> pending{{{armed, "output:Out", 0}, "start"}};
             int solved = notify(graph, p.id + ".solved");
             for (const auto& [state, row] : p.states) {
                 std::vector<HandleRef> misses;
@@ -1107,7 +1109,9 @@ void attach_scripts_file(
                 int wait = add_node(graph, g_wait_msg, "Wait " + event);
                 set_val({wait, "input_param:Message", 0}, event, true);
                 set_val({wait, "target", 0}, "object:" + std::to_string(dispatcher_id));
-                link(graph, cursor, {wait, "input:In", 0});
+                int locked = notify(graph, machine.unlock + ".locked." + machine.id);
+                link(graph, cursor, {locked, "input:In", 0});
+                link(graph, {locked, "output:Out", 0}, {wait, "input:In", 0});
                 int fired = notify(graph, machine.id + "_Fired");
                 link(graph, {wait, "output:Out", 0}, {fired, "input:In", 0});
                 cursor = {fired, "output:Out", 0};

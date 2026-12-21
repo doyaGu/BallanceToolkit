@@ -17,6 +17,14 @@ struct Playback {
     int frames = 0;
     std::vector<Signal> signals;
 };
+struct PuzzleTrace {
+    std::string status, reason;
+    int armed = -1, solved = -1;
+    std::vector<Signal> events;
+};
+PuzzleTrace check_puzzle_trace(const Playback& trace, int frames, const std::string& id,
+                               const std::vector<std::string>& presses, bool solved,
+                               const std::vector<std::string>& drives);
 struct GuardHit {
     int prerequisite = -1, target = -1;
 };
