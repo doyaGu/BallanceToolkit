@@ -209,6 +209,7 @@ void mirror_piece_mut(yyjson_mut_doc* doc, yyjson_mut_val* pc) {
                     if (!yyjson_mut_is_obj(sg)) continue;
                     negate_index1(yyjson_mut_obj_get(sg, "line"));
                     negate_point_list_index1(yyjson_mut_obj_get(sg, "bezier"));
+                    negate_point_list_index1(yyjson_mut_obj_get(sg, "spline"));
                     if (yyjson_mut_val* arc = yyjson_mut_obj_get(sg, "arc"); arc && yyjson_mut_is_obj(arc)) {
                         if (yyjson_mut_val* av = yyjson_mut_obj_get(arc, "angle"); av && yyjson_mut_is_num(av)) {
                             negate_mut_num(av);

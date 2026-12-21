@@ -518,7 +518,8 @@ void lay_floor_path_spec(
     for (double u : depths.station_us()) stations.push_back(u);
     for (double u : banks.station_us()) stations.push_back(u);
 
-    const auto samples = btk::core::sample_path(yyjson_obj_get(spec, "segments"), step, tol, stations);
+    const auto samples = btk::core::sample_path(yyjson_obj_get(spec, "segments"), step, tol, stations,
+                                                yyjson_obj_get(spec, "elevation"));
     validate_freeform_port_continuity(
         tr, "floor", samples.front().slope,
         banks.start(), widths.start(), depths.start(), start_prof,
@@ -634,7 +635,8 @@ void lay_rail_path_spec(
     for (double u : radii.station_us()) stations.push_back(u);
     for (double u : banks.station_us()) stations.push_back(u);
 
-    const auto samples = btk::core::sample_path(yyjson_obj_get(spec, "segments"), step, tol, stations);
+    const auto samples = btk::core::sample_path(yyjson_obj_get(spec, "segments"), step, tol, stations,
+                                                yyjson_obj_get(spec, "elevation"));
     validate_freeform_port_continuity(
         tr, "rail", samples.front().slope,
         banks.start(), btk::kit::kFloorNarrow, btk::kit::kFloorWall, btk::kit::v_section(),
@@ -744,7 +746,8 @@ void lay_beam_path_spec(
     for (const auto& [u, _] : stops) stations.push_back(u);
     for (double u : radii.station_us()) stations.push_back(u);
     for (double u : banks.station_us()) stations.push_back(u);
-    const auto samples = btk::core::sample_path(yyjson_obj_get(spec, "segments"), step, tol, stations);
+    const auto samples = btk::core::sample_path(yyjson_obj_get(spec, "segments"), step, tol, stations,
+                                                yyjson_obj_get(spec, "elevation"));
 
     const double x0 = tr.x, z0 = tr.z, h0 = tr.h;
     const auto d0 = snap_cardinal(tr.d);
@@ -806,6 +809,11 @@ void lay_connector_spec(
     yyjson_mut_obj_add_real(jdoc.get(), path_spec, "step", step);
     yyjson_mut_obj_add_real(jdoc.get(), path_spec, "tolerance", tol);
 
+    if (auto* elevation = yyjson_obj_get(spec, "elevation")) {
+        if (yyjson_obj_get(spec, "endpoint"))
+            throw std::invalid_argument("endpoint connector already specifies its grade");
+        yyjson_mut_obj_add_val(jdoc.get(), path_spec, "elevation", yyjson_val_mut_copy(jdoc.get(), elevation));
+    }
     bool has_endpoint = false;
     bool rail_to_floor_split = false;
     double end_slope = 0.0;

@@ -853,3 +853,27 @@ TEST_CASE("pieces (lay_log, lay_spiral) and vertical parity", "[pieces][vertical
         CHECK(layout.vertical_corridors.size() >= 3);
     }
 }
+
+TEST_CASE("Route templates reflect spline waypoints without reflecting the longitudinal grade", "[p4]") {
+    auto doc = btk::core::JsonDoc::parse(R"({
+        "schema_version":1,"name":"MirrorSpline","start":{"x":0,"z":0,"heading":"+x"},
+        "definitions":{"rise":[{"floor_path":{
+            "segments":[{"spline":[[12,3,0],[26,0,0],[36,0,0]]}],
+            "elevation":[[0,0,0],[0.5,3,0],[1,0,0]]}}]},
+        "sectors":[[{"use":"rise","mirror":true}]]
+    })");
+    auto expanded = btk::core::JsonDoc::parse(btk::route::expand_route_templates(doc.root()));
+    const auto layout = btk::route::layout_route(expanded.root());
+    auto tris = btk::core::read_obj_text(layout.sectors.at(0).extras_mesh.to_obj_text());
+    double high = 0, left = 0, right = 0;
+    for (const auto& tri : tris) {
+        for (auto p : tri.points) {
+            high = std::max(high, p.y);
+            left = std::max(left, p.z);
+            right = std::min(right, p.z);
+        }
+    }
+    CHECK(high > 2.99);
+    CHECK(left > 5.4);
+    CHECK(right > -4);
+}
