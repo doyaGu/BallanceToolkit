@@ -31,6 +31,7 @@ add_executable(btk_tests
     test_client.cpp
     test_constraints.cpp
     test_physics.cpp
+    test_topology.cpp
     test_specialized.cpp
 )
 
