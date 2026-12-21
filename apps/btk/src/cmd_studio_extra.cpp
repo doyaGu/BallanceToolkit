@@ -1284,6 +1284,7 @@ int cmd_topology(const std::vector<std::string>& raw) {
             btk::verify::TopologyBranchSpec br;
             br.id = std::string(*id);
             if (auto b = btk::core::json_str(item, "ball")) br.required_ball = std::string(*b);
+            if (auto r = btk::core::json_num(item, "radius")) br.radius = *r;
             std::size_t wi = 0, wn = 0;
             yyjson_val* wp = nullptr;
             yyjson_arr_foreach(wps, wi, wn, wp) {

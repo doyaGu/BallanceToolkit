@@ -557,7 +557,7 @@ std::vector<CommandSpec> build_command_tree() {
     cmds.push_back(CommandSpec{
         "verify", CommandGroup::CheckVerify,
         "Run physics and runtime verification gates, fuzzers, and specialized suites",
-        "btk verify <level|1..13> [options]\n  btk verify <shadow|physics|fuzz|scenarios|shortcuts|tolerance|motion|pool|penetration|models|visual|client> ...",
+        "btk verify <level|1..13> [options]\n  btk verify <acceptance|shadow|physics|fuzz|scenarios|shortcuts|tolerance|motion|pool|penetration|models|visual|client> ...",
         {
             OptionSpec{"--play", "", "FRAMES", "Also run live headless play or autoplay solve", "", true},
             val("--sector", "N", "Starting sector", "", "1"),
@@ -572,6 +572,27 @@ std::vector<CommandSpec> build_command_tree() {
             "btk verify motion --resources Pusher -o out/motion",
         },
         {
+            CommandSpec{
+                "acceptance", CommandGroup::CheckVerify,
+                "Run integrated playtest, difficulty/repetition, branch coverage, and frame-by-frame physics & shadow acceptance",
+                "btk verify acceptance <level|project> [options]",
+                {
+                    val("--branches", "FILE", "JSON array of branch waypoint specs"),
+                    val("--areas", "FILE", "JSON array of named 3D areas for per-visit occlusion"),
+                    val("--trace", "SPEC", "Played trace CSV (repeatable: PATH, id=PATH, or native:id=PATH)"),
+                    flag("--play", "Run integrated autoplay playtest and verified IVP replay"),
+                    val("--sector", "N", "Starting sector for --play", "", "1"),
+                    val("--tries", "N", "Autoplay try budget per sector", "", "600"),
+                    opt_workers("2"),
+                    val("--cell-size", "U", "Spatial column cell size in units", "", "10"),
+                    val("--start-ball", "BALL", "Starting ball (Wood|Stone|Paper)", "", "Wood"),
+                    flag("--strict", "Treat review findings as failures"),
+                    opt_out("Output directory for acceptance.json and solve scratch", "DIR"),
+                    opt_nmo(), opt_game(), opt_json(),
+                },
+                {"btk verify acceptance build/level.nmo --branches branches.json --trace main.csv --json"},
+                {}, cmd_verify_acceptance,
+            },
             CommandSpec{
                 "shadow", CommandGroup::CheckVerify,
                 "Compare headless shadow rendering against a shadow-off control or audit gaps",

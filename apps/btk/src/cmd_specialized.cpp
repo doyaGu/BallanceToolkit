@@ -13,6 +13,7 @@
 #include "btk/extract/scene.hpp"
 #include "btk/runtime/control.hpp"
 #include "btk/runtime/harness.hpp"
+#include "btk/verify/acceptance.hpp"
 #include "btk/verify/physics.hpp"
 #include "btk/verify/room_trials.hpp"
 #include "btk/verify/readability.hpp"
@@ -788,6 +789,123 @@ int cmd_verify_pool_search(const std::vector<std::string>& raw) {
         if (!rep.error.empty()) std::cerr << "error: " << rep.error << "\n";
     }
     return rep.passed ? 0 : 1;
+}
+
+int cmd_verify_acceptance(const std::vector<std::string>& raw) {
+    auto args = parse_args(raw, {"--play", "--strict", "--json"}, {{"-o", "--out"}});
+    const auto game = resolve_game(args);
+    const auto level = resolve_level(args.require_positional(0, "level"), game);
+
+    btk::verify::AcceptanceSuiteOptions opts;
+    opts.nmo = resolve_nmo(args);
+    opts.game = game;
+    if (auto out = args.get("--out")) opts.out_dir = std::filesystem::absolute(*out);
+    opts.run_play = args.has_flag("--play");
+    opts.strict = args.has_flag("--strict");
+    opts.sector = args.get_int("--sector", 1);
+    opts.tries = args.get_int("--tries", 600);
+    opts.workers = args.get_int("--workers", 2);
+    opts.cell_size = args.get_double("--cell-size", 10.0);
+    opts.start_ball = args.get_or("--start-ball", "Wood");
+
+    if (auto bpath = args.get("--branches")) {
+        auto bdoc = btk::core::JsonDoc::parse_file(*bpath);
+        if (!yyjson_is_arr(bdoc.root())) throw std::invalid_argument("--branches must be a JSON array");
+        std::size_t i = 0, n = 0;
+        yyjson_val* item = nullptr;
+        yyjson_arr_foreach(bdoc.root(), i, n, item) {
+            auto id = btk::core::json_str(item, "id");
+            auto* wps = yyjson_obj_get(item, "waypoints");
+            if (!id || !wps || !yyjson_is_arr(wps)) {
+                throw std::invalid_argument("each branch requires id and waypoints array");
+            }
+            btk::verify::TopologyBranchSpec br;
+            br.id = std::string(*id);
+            if (auto b = btk::core::json_str(item, "ball")) br.required_ball = std::string(*b);
+            if (auto r = btk::core::json_num(item, "radius")) br.radius = *r;
+            std::size_t wi = 0, wn = 0;
+            yyjson_val* wp = nullptr;
+            yyjson_arr_foreach(wps, wi, wn, wp) {
+                if (!yyjson_is_arr(wp) || yyjson_arr_size(wp) != 3) {
+                    throw std::invalid_argument("branch waypoint must be [x, y, z]");
+                }
+                br.waypoints.push_back({yyjson_get_num(yyjson_arr_get(wp, 0)),
+                                        yyjson_get_num(yyjson_arr_get(wp, 1)),
+                                        yyjson_get_num(yyjson_arr_get(wp, 2))});
+            }
+            opts.branches.push_back(std::move(br));
+        }
+    }
+
+    if (auto apath = args.get("--areas")) {
+        opts.areas = btk::verify::read_trace_areas(*apath);
+    }
+
+    int trace_idx = 0;
+    for (const auto& spec : args.get_all("--trace")) {
+        ++trace_idx;
+        std::string runtime = "libnmo";
+        std::string rest = spec;
+        if (rest.rfind("native:", 0) == 0) {
+            runtime = "native_client";
+            rest = rest.substr(7);
+        } else if (rest.rfind("libnmo:", 0) == 0) {
+            runtime = "libnmo";
+            rest = rest.substr(7);
+        }
+        std::string tid;
+        std::filesystem::path tpath;
+        if (const auto eq = rest.find('='); eq != std::string::npos) {
+            tid = rest.substr(0, eq);
+            tpath = rest.substr(eq + 1);
+        } else {
+            tpath = rest;
+            tid = tpath.stem().string();
+            if (tid.empty()) tid = "trace_" + std::to_string(trace_idx);
+        }
+        tpath = std::filesystem::absolute(tpath);
+
+        bool is_motion_csv = false;
+        {
+            std::ifstream in(tpath);
+            std::string hdr;
+            if (std::getline(in, hdr) && hdr.rfind("frame,id,name,m0,", 0) == 0) {
+                is_motion_csv = true;
+            }
+        }
+        auto rows = btk::verify::read_trace_csv(tpath);
+        if (is_motion_csv) {
+            std::vector<btk::verify::TraceRow> ball_rows;
+            ball_rows.reserve(rows.size());
+            for (auto& r : rows) {
+                if (r.object_name == "Ball_Wood" || r.object_name == "Ball_Stone" || r.object_name == "Ball_Paper") {
+                    ball_rows.push_back(std::move(r));
+                }
+            }
+            rows = std::move(ball_rows);
+        }
+        btk::verify::BranchTraceInput bt;
+        bt.id = std::move(tid);
+        bt.runtime = std::move(runtime);
+        bt.rows = std::move(rows);
+        bt.finished = true;
+        bt.falls = 0;
+        if (is_motion_csv) bt.motion_csv = tpath;
+        opts.traces.push_back(std::move(bt));
+    }
+
+    auto rep = btk::verify::run_acceptance_suite(level.path, opts);
+    if (opts.strict && rep.status == "review") rep.status = "failed";
+
+    if (args.has_flag("--json")) {
+        std::cout << rep.to_json(true) << "\n";
+    } else {
+        std::cout << rep.to_text_summary();
+        if (!rep.report_path.empty()) {
+            std::cout << "report: " << rep.report_path.string() << "\n";
+        }
+    }
+    return rep.status == "passed" ? 0 : rep.status == "review" ? 3 : 1;
 }
 
 } // namespace btk::cli

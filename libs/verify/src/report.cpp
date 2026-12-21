@@ -20,6 +20,7 @@
 #include "btk/verify/camera_occlusion.hpp"
 #include "btk/verify/geometry.hpp"
 #include "btk/verify/shadow_render.hpp"
+#include "btk/verify/topology.hpp"
 #include "btk/verify/traces.hpp"
 
 #include <algorithm>
@@ -1294,6 +1295,28 @@ VerificationReport verify_level(
         (cam_rep.transitions_tested ? std::to_string(cam_rep.forced_switches) + " forced switches"
                               : "switches unchecked (no contiguous path)"),
     });
+
+    if (!scene.empty() && !layout.has_value()) {
+        try {
+            const auto topo = analyze_topology(scene);
+            const bool missing_markers = std::any_of(
+                topo.findings.begin(), topo.findings.end(),
+                [](const std::string& f) { return f.find("missing start or finish marker") != std::string::npos; });
+            if (missing_markers) {
+                rep.gates.push_back(VerifyGateResult{"topology", "skipped", "Start or finish marker absent."});
+            } else {
+                rep.gates.push_back(VerifyGateResult{
+                    "topology",
+                    topo.status,
+                    std::to_string(topo.nodes) + " nodes, max_layers=" + std::to_string(topo.max_layers) +
+                    ", traps=" + std::to_string(topo.traps.size()) +
+                    ", drop_shortcuts=" + std::to_string(topo.drop_shortcuts.size()),
+                });
+            }
+        } catch (const std::exception& ex) {
+            rep.gates.push_back(VerifyGateResult{"topology", "skipped", ex.what()});
+        }
+    }
 
     auto gate_status = [&](std::string_view id) -> std::string_view {
         for (const auto& g : rep.gates) {

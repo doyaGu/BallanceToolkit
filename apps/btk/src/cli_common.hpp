@@ -158,6 +158,7 @@ int cmd_verify_scenarios(const std::vector<std::string>& raw);
 int cmd_verify_shortcuts(const std::vector<std::string>& raw);
 int cmd_verify_native_motion(const std::vector<std::string>& raw);
 int cmd_verify_pool_search(const std::vector<std::string>& raw);
+int cmd_verify_acceptance(const std::vector<std::string>& raw);
 
 int cmd_new(const std::vector<std::string>& raw);
 int cmd_unpack(const std::vector<std::string>& raw);
