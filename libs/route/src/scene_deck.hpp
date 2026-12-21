@@ -48,6 +48,9 @@ struct Deck {
     core::Vec3d center;
     double core_ratio, depth, tolerance, max_grade;
     double port_blend = 6.0;
+    double flare = 0.35;
+    bool is_platform = false;
+    bool auto_height = false;
     std::string material = "Floor_Top_Boderless";
     std::vector<DeckPort> ports;
     kit::Polygon2D outline;

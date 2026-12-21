@@ -1372,6 +1372,54 @@ TEST_CASE("Variable-height rollable platforms seal concave bowls, holes, and mul
             "outline":[[-8,-8],[8,-8],[8,8],[-8,8]],
             "surface":{"grid":{"min":[-8,-8],"max":[8,8],"heights":[[0,1],[0,1,2]]}}}})"}}));
     }
+
+    SECTION("auto-outlined split and merge platforms flare smoothly between angled multi-height ports") {
+        // Y-split: entry at (-16, 0, 0) splits into north (+25 deg, y=+1.5) and south (-25 deg, y=-1.2)
+        build_tracks(tmp, {
+            {"entry", R"({"sweep":{"kind":"floor","paving":"stone","width":6,"depth":4,"origin":[-28,0,0],"segments":[{"line":[12,0,0]}]}})"},
+            {"north", R"({"sweep":{"kind":"floor","paving":"wood","width":5,"depth":4,"origin":[16,1.5,10],"yaw":-25,"segments":[{"line":[12,0,0]}]}})"},
+            {"south", R"({"sweep":{"kind":"floor","paving":"stone","width":5,"depth":4,"origin":[16,-1.2,-10],"yaw":25,"segments":[{"line":[12,0,0]}]}})"},
+            {"fork", R"({"platform":{
+                "depth":4.0,
+                "flare":0.35,
+                "openings":[{"ellipse":[2,0,2.0,2.0]}],
+                "ports":[{"end":"entry.obj"},{"start":"north.obj"},{"start":"south.obj"}]
+            }})"}});
+        const auto out = tmp.path / "out";
+        auto doc = btk::core::JsonDoc::parse_file(out / "scene_checks.json");
+        auto world = btk::extract::load_scene(out, btk::core::Nmo("unused", false), true);
+        auto audit = btk::extract::inspect_surfaces(world, yyjson_obj_get(doc.root(), "surface_checks"));
+        INFO(audit.to_json());
+        REQUIRE(audit.status == "passed");
+        REQUIRE(audit.joints == 18);
+        CHECK(audit.checked_splices == 3);
+        CHECK(audit.uncovered_splices.empty());
+        CHECK(audit.open_shells.empty());
+
+        // Parallel Y-merge without manual outline
+        build_tracks(tmp, {
+            {"in_a", R"({"sweep":{"kind":"floor","paving":"wood","width":5,"depth":4,"origin":[-26,1.0,7],"segments":[{"line":[10,0,0]}]}})"},
+            {"in_b", R"({"sweep":{"kind":"floor","paving":"stone","width":5,"depth":4,"origin":[-26,-1.0,-7],"segments":[{"line":[10,0,0]}]}})"},
+            {"out_c", R"({"sweep":{"kind":"floor","paving":"stone","width":6,"depth":4,"origin":[14,0.0,0],"segments":[{"line":[10,0,0]}]}})"},
+            {"merge", R"({"platform":{
+                "depth":4.0,
+                "flare":0.4,
+                "ports":[{"end":"in_a.obj"},{"end":"in_b.obj"},{"start":"out_c.obj"}]
+            }})"}});
+        auto doc2 = btk::core::JsonDoc::parse_file(out / "scene_checks.json");
+        auto world2 = btk::extract::load_scene(out, btk::core::Nmo("unused", false), true);
+        auto audit2 = btk::extract::inspect_surfaces(world2, yyjson_obj_get(doc2.root(), "surface_checks"));
+        INFO(audit2.to_json());
+        REQUIRE(audit2.status == "passed");
+        REQUIRE(audit2.joints == 18);
+        CHECK(audit2.checked_splices == 3);
+        CHECK(audit2.open_shells.empty());
+
+        // Invalid auto-outline requests fail cleanly
+        CHECK_THROWS(build_tracks(tmp, {
+            {"solo", R"({"sweep":{"kind":"floor","width":5,"origin":[-10,0,0],"segments":[{"line":[10,0,0]}]}})"},
+            {"bad", R"({"platform":{"ports":[{"end":"solo.obj"}]}})"}}));
+    }
 }
 
 TEST_CASE("Freeform scenes generate adaptive and layered fall boxes below low finishes and stacked decks",

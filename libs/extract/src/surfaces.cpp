@@ -177,18 +177,33 @@ double dist_seg_seg_3d(Vec3d p1, Vec3d q1, Vec3d p2, Vec3d q2) {
     return btk::core::v_dist(c1, c2);
 }
 
-bool edge_on_segment(Vec3d a, Vec3d b, Vec3d st, Vec3d en, double eps) {
-    const double len = btk::core::v_dist(st, en);
-    if (len <= eps) return false;
-    const Vec3d unit = btk::core::v_scale(btk::core::v_sub(en, st), 1.0 / len);
-    const Vec3d va = btk::core::v_sub(a, st);
-    const Vec3d vb = btk::core::v_sub(b, st);
-    const double ta = btk::core::v_dot(va, unit);
-    const double tb = btk::core::v_dot(vb, unit);
-    if (std::min(ta, tb) < -eps || std::max(ta, tb) > len + eps) return false;
-    const double da = btk::core::v_len(btk::core::v_cross(va, unit));
-    const double db = btk::core::v_len(btk::core::v_cross(vb, unit));
-    return std::max(da, db) <= eps;
+bool edge_covered_by_segments(
+    Vec3d a, Vec3d b, const std::vector<std::pair<Vec3d, Vec3d>>& segs, double eps) {
+    const double len = btk::core::v_dist(a, b);
+    if (len <= eps) return true;
+    const Vec3d unit = btk::core::v_scale(btk::core::v_sub(b, a), 1.0 / len);
+    std::vector<std::pair<double, double>> ivs;
+    for (const auto& [st, en] : segs) {
+        if (btk::core::v_dist(st, en) <= eps) continue;
+        const Vec3d vs = btk::core::v_sub(st, a);
+        const Vec3d ve = btk::core::v_sub(en, a);
+        const double ds = btk::core::v_len(btk::core::v_cross(vs, unit));
+        const double de = btk::core::v_len(btk::core::v_cross(ve, unit));
+        if (std::max(ds, de) > eps) continue;
+        const double ts = btk::core::v_dot(vs, unit);
+        const double te = btk::core::v_dot(ve, unit);
+        const double lo = std::max(0.0, std::min(ts, te));
+        const double hi = std::min(len, std::max(ts, te));
+        if (hi > lo + 1e-9) ivs.emplace_back(lo, hi);
+    }
+    if (ivs.empty()) return false;
+    std::sort(ivs.begin(), ivs.end());
+    double cur = 0.0;
+    for (const auto& [lo, hi] : ivs) {
+        if (lo > cur + eps) return false;
+        cur = std::max(cur, hi);
+    }
+    return cur + eps >= len;
 }
 
 bool point_in_tri_xz(double x, double z, Vec3d a, Vec3d b, Vec3d c, double& y_out) {
@@ -933,14 +948,7 @@ SurfaceReport inspect_surfaces(
             if (cnt == 2) continue;
             if (cnt == 1 && pjit != perimeter_joints_by_obj.end()) {
                 const auto& seg = edge_pts.at(k);
-                bool on_port = false;
-                for (const auto& [st, en] : pjit->second) {
-                    if (edge_on_segment(seg.first, seg.second, st, en, eps)) {
-                        on_port = true;
-                        break;
-                    }
-                }
-                if (on_port) continue;
+                if (edge_covered_by_segments(seg.first, seg.second, pjit->second, eps)) continue;
             }
             ++open_edges;
         }

@@ -470,6 +470,90 @@ std::pair<double, double> sample_platform_surface(
     return {h, depth};
 }
 
+kit::Polygon2D synthesize_port_outline(const std::vector<DeckPort>& ports, double flare, double tolerance) {
+    if (ports.size() < 2) {
+        throw std::invalid_argument("auto-outlined split/merge platform requires at least 2 ports");
+    }
+    struct OrientedPort {
+        core::Vec2d start{};
+        core::Vec2d mid{};
+        core::Vec2d end{};
+        core::Vec2d inward{};
+        double angle = 0.0;
+    };
+    core::Vec2d centroid{0.0, 0.0};
+    std::vector<OrientedPort> items;
+    items.reserve(ports.size());
+    for (const auto& port : ports) {
+        const auto pts = kit::section_points(port.outward, port.width, kit::flat_section());
+        core::Vec2d pa{snap10(pts[0].x), pts[0].z};
+        core::Vec2d pm{snap10(pts[1].x), pts[1].z};
+        core::Vec2d pb{snap10(pts[2].x), pts[2].z};
+        const core::Vec2d pout{port.outward.dx, port.outward.dz};
+        // For CCW outer loop (area > 0), outward normal is (+dir.y, -dir.x), so CCW tangent is (-out.y, +out.x).
+        const core::Vec2d ccw_tan{-pout.y, pout.x};
+        const double proj = (pb.x - pa.x) * ccw_tan.x + (pb.y - pa.y) * ccw_tan.y;
+        if (proj < 0.0) std::swap(pa, pb);
+        centroid.x += pm.x;
+        centroid.y += pm.y;
+        items.push_back({pa, pm, pb, {-pout.x, -pout.y}, 0.0});
+    }
+    centroid.x /= static_cast<double>(items.size());
+    centroid.y /= static_cast<double>(items.size());
+    for (auto& it : items) {
+        it.angle = std::atan2(it.mid.y - centroid.y, it.mid.x - centroid.x);
+    }
+    std::sort(items.begin(), items.end(), [](const auto& a, const auto& b) { return a.angle < b.angle; });
+
+    kit::Polygon2D poly;
+    for (std::size_t k = 0; k < items.size(); ++k) {
+        const auto& cur = items[k];
+        const auto& nxt = items[(k + 1) % items.size()];
+        auto push_pt = [&](core::Vec2d p) {
+            p.x = snap10(p.x);
+            if (poly.empty() || std::hypot(poly.back().x - p.x, poly.back().y - p.y) > 1e-5) {
+                poly.push_back(p);
+            }
+        };
+        push_pt(cur.start);
+        push_pt(cur.end);
+
+        const double chord = std::hypot(nxt.start.x - cur.end.x, nxt.start.y - cur.end.y);
+        if (chord <= 1e-4) {
+            throw std::invalid_argument("adjacent split/merge ports touch at boundary");
+        }
+        if (flare <= 1e-6) continue;
+
+        const double handle = flare * chord;
+        const core::Vec2d b0 = cur.end;
+        const core::Vec2d b1{b0.x + cur.inward.x * handle, b0.y + cur.inward.y * handle};
+        const core::Vec2d b3 = nxt.start;
+        const core::Vec2d b2{b3.x + nxt.inward.x * handle, b3.y + nxt.inward.y * handle};
+
+        // Estimate cubic Bezier flatness for adaptive subdivision count
+        const double d1 = std::hypot(b1.x - (2.0 * b0.x + b3.x) / 3.0, b1.y - (2.0 * b0.y + b3.y) / 3.0);
+        const double d2 = std::hypot(b2.x - (b0.x + 2.0 * b3.x) / 3.0, b2.y - (b0.y + 2.0 * b3.y) / 3.0);
+        const double dev = std::max(d1, d2);
+        const int segs = std::clamp(
+            static_cast<int>(std::ceil(std::sqrt(std::max(0.0, 3.0 * dev / std::max(tolerance, 0.01))))),
+            4, 24);
+        for (int s = 1; s < segs; ++s) {
+            const double t = static_cast<double>(s) / static_cast<double>(segs);
+            const double u = 1.0 - t;
+            const double w0 = u * u * u;
+            const double w1 = 3.0 * u * u * t;
+            const double w2 = 3.0 * u * t * t;
+            const double w3 = t * t * t;
+            push_pt({w0 * b0.x + w1 * b1.x + w2 * b2.x + w3 * b3.x,
+                     w0 * b0.y + w1 * b1.y + w2 * b2.y + w3 * b3.y});
+        }
+    }
+    if (poly.size() >= 2 && std::hypot(poly.front().x - poly.back().x, poly.front().y - poly.back().y) <= 1e-5) {
+        poly.pop_back();
+    }
+    return kit::validate_polygon(poly);
+}
+
 // Match the slab tessellator's boundary subdivisions on both wall loops
 // and the first strip of each graded approach.
 using Boundary = std::vector<std::vector<Vec3d>>;
@@ -596,8 +680,17 @@ Boundary plate(core::MeshBuilder& mesh, const Deck& deck, kit::Polygon2D outline
 
 core::MeshBuilder build_deck(const Deck& deck) {
     core::MeshBuilder mesh;
-    if (!deck.outline.empty()) {
-        plate(mesh, deck, deck.outline, true);
+    if (deck.is_platform || !deck.outline.empty()) {
+        Deck eff = deck;
+        if (eff.outline.empty()) {
+            eff.outline = synthesize_port_outline(eff.ports, eff.flare, eff.tolerance);
+            if (eff.auto_height && !eff.ports.empty()) {
+                double sum_y = 0.0;
+                for (const auto& p : eff.ports) sum_y += p.outward.y;
+                eff.center.y = sum_y / static_cast<double>(eff.ports.size());
+            }
+        }
+        plate(mesh, eff, eff.outline, true);
         return mesh;
     }
     auto ports = deck.ports;

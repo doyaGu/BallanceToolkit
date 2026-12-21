@@ -892,7 +892,7 @@ SceneTracks build_scene_tracks(yyjson_val* meshes, yyjson_val* scenes, const std
             const bool platform = yyjson_obj_get(yyjson_obj_get(meshes, name.c_str()), "platform");
             std::set<std::string_view> fields{"depth", "tolerance", "openings", "max_grade"};
             if (platform)
-                fields.insert({"outline", "height", "surface", "ports", "port_blend", "paving"});
+                fields.insert({"outline", "height", "surface", "ports", "port_blend", "paving", "flare"});
             else
                 fields.insert({"center", "ports", "core_ratio"});
             std::size_t index, count;
@@ -905,16 +905,20 @@ SceneTracks build_scene_tracks(yyjson_val* meshes, yyjson_val* scenes, const std
             auto* center = yyjson_obj_get(spec, "center");
             auto* ports = yyjson_obj_get(spec, "ports");
             auto& deck = decks[name];
+            deck.is_platform = platform;
 
             deck.core_ratio = number(spec, "core_ratio", 0.5);
             deck.depth = number(spec, "depth", kit::kFloorWall);
             deck.max_grade = number(spec, "max_grade", 1);
             deck.tolerance = number(spec, "tolerance", 0.025);
-            deck.port_blend = number(spec, "port_blend", 6.0);
+            const bool has_outline = yyjson_obj_get(spec, "outline") != nullptr;
+            deck.port_blend = number(spec, "port_blend", (platform && !has_outline) ? 12.0 : 6.0);
+            deck.flare = number(spec, "flare", 0.35);
             if (deck.tolerance < 0.001 || deck.tolerance > 0.5 || deck.depth < 0.001 ||
                 deck.max_grade <= 0 || deck.max_grade > 4.0 ||
-                deck.port_blend <= 0 || deck.port_blend > 200.0)
-                throw std::invalid_argument("invalid deck dimensions, grade or tolerance");
+                deck.port_blend <= 0 || deck.port_blend > 200.0 ||
+                deck.flare < 0.0 || deck.flare > 0.8)
+                throw std::invalid_argument("invalid deck dimensions, grade, flare or tolerance");
             if (platform && yyjson_obj_get(spec, "paving")) {
                 const auto style = core::json_str(spec, "paving");
                 if (style == "stone") deck.material = "Floor_Top_Flat";
@@ -925,9 +929,14 @@ SceneTracks build_scene_tracks(yyjson_val* meshes, yyjson_val* scenes, const std
             read_openings(deck, spec);
             if (platform) {
                 auto* out = yyjson_obj_get(spec, "outline");
-                if (!out || !yyjson_is_arr(out))
-                    throw std::invalid_argument("platform requires an outline polygon");
-                deck.outline = polygon(out);
+                if (out) {
+                    if (!yyjson_is_arr(out))
+                        throw std::invalid_argument("platform outline must be a polygon array");
+                    deck.outline = polygon(out);
+                } else if (!ports || !yyjson_is_arr(ports) || yyjson_arr_size(ports) < 2) {
+                    throw std::invalid_argument("platform requires an outline polygon or at least 2 ports");
+                }
+                deck.auto_height = yyjson_obj_get(spec, "height") == nullptr;
                 deck.center = {0, number(spec, "height", 0), 0};
                 read_surface(deck, spec);
                 if (!ports) continue;
