@@ -6,8 +6,10 @@
 #include "btk/extract/surfaces.hpp"
 #include "btk/game/ballistics.hpp"
 #include "btk/route/layout.hpp"
+#include "btk/verify/specialized.hpp"
 
 #include <cmath>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <sstream>
@@ -295,6 +297,70 @@ TEST_CASE("scene jump generator builds stitched watertight ramps, registers gaps
         return ss.str();
     }();
     CHECK(after_fail == saved_manifest);
+
+    fs::remove_all(base);
+}
+
+TEST_CASE("verify_tolerance validates freeform scene tolerance specs cleanly", "[ballistics][tolerance]") {
+    namespace fs = std::filesystem;
+    const auto base = fs::temp_directory_path() / "btk-test-scene-tol";
+    fs::remove_all(base);
+    fs::create_directories(base);
+
+    // Dummy .nmo file to test spec validation paths without invoking nmo.
+    const auto fake_nmo = base / "fake.nmo";
+    { std::ofstream f(fake_nmo); f << "dummy"; }
+    const auto out = base / "out";
+    btk::core::Nmo unused_nmo("unused", false);
+
+    auto write_spec = [&](const std::string& json) {
+        const auto p = base / "tol.json";
+        std::ofstream f(p);
+        f << json;
+        return p;
+    };
+
+    // Missing goal and gap requirements must throw.
+    const auto s1 = write_spec(R"({
+        "version": 1,
+        "experiments": [{
+            "id": "Jump1",
+            "ball": "Wood",
+            "spawn": [0, 2, 0],
+            "heading": [1, 0],
+            "axes": {"entry_speed":[0], "lateral_offset":[0], "timing_frames":[0], "phase_frames":[0]}
+        }]
+    })");
+    CHECK_THROWS_AS(btk::verify::verify_tolerance(fake_nmo, s1, out, unused_nmo, base, std::nullopt), std::invalid_argument);
+
+    // Negative speed delta exceeding base_speed must throw.
+    const auto s2 = write_spec(R"({
+        "version": 1,
+        "experiments": [{
+            "id": "Jump2",
+            "ball": "Wood",
+            "spawn": [0, 2, 0],
+            "heading": [1, 0],
+            "base_speed": 2.0,
+            "goal": {"point": [20, 0, 0], "radius": 3.0},
+            "axes": {"entry_speed":[-5.0, 0], "lateral_offset":[0], "timing_frames":[0], "phase_frames":[0]}
+        }]
+    })");
+    CHECK_THROWS_AS(btk::verify::verify_tolerance(fake_nmo, s2, out, unused_nmo, base, std::nullopt), std::invalid_argument);
+
+    // Unknown declared gap in require_gaps must throw.
+    const auto s3 = write_spec(R"({
+        "version": 1,
+        "experiments": [{
+            "id": "Jump3",
+            "ball": "Wood",
+            "spawn": [0, 2, 0],
+            "heading": [1, 0],
+            "require_gaps": ["Missing/jump_0"],
+            "axes": {"entry_speed":[0], "lateral_offset":[0], "timing_frames":[0], "phase_frames":[0]}
+        }]
+    })");
+    CHECK_THROWS_AS(btk::verify::verify_tolerance(fake_nmo, s3, out, unused_nmo, base, std::nullopt), std::invalid_argument);
 
     fs::remove_all(base);
 }
