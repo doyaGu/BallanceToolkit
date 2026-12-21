@@ -992,3 +992,46 @@ TEST_CASE("Twisted sweeps rotate about their spatial tangent even on sparse grad
     CHECK_THROWS(build_tracks(tmp, {{"x", R"({"sweep":{"kind":"rail","twist":1e9,
         "segments":[{"line":[20,0,0]}]}})"}}));
 }
+
+namespace {
+auto crossroads(std::string fields = "") {
+    return std::map<std::string, std::string>{
+        {"west", R"({"sweep":{"kind":"floor","width":5,"origin":[-20,0,0],"segments":[{"line":[10,0,1]}]}})"},
+        {"east", R"({"sweep":{"kind":"floor","width":8,"origin":[10,-1,0],"segments":[{"line":[12,0,0]}]}})"},
+        {"north",
+         R"({"sweep":{"kind":"floor","depth":2,"yaw":90,"origin":[0,0,-10],"segments":[{"line":[10,0,0]}]}})"},
+        {"south", R"({"sweep":{"kind":"floor","yaw":-90,"origin":[0,0,10],"segments":[{"line":[10,0,0]}]}})"},
+        {"hub",
+         R"({"junction":{"center":[0,0,0],"ports":[{"end":"west.obj"},{"start":"south.obj"},
+             {"start":"north.obj"},{"start":"east.obj"}])" +
+             fields + "}}"}};
+}
+} // namespace
+TEST_CASE("Junctions share noncoplanar floor rims, including the underside", "[p4][scene]") {
+    TempDirGuard tmp("junction");
+    auto spec = crossroads();
+    SECTION("each attachment is open and shares the entire ring") {
+        build_tracks(tmp, spec);
+        const auto out = tmp.path / "out";
+        auto doc = btk::core::JsonDoc::parse_file(out / "scene_checks.json");
+        auto world = btk::extract::load_scene(out, btk::core::Nmo("unused", false), true);
+        auto audit = btk::extract::inspect_surfaces(world, yyjson_obj_get(doc.root(), "surface_checks"));
+        REQUIRE(audit.joints == 24);
+        REQUIRE(audit.findings.empty());
+        for (const auto& t : btk::core::read_obj(out / "hub.obj")) {
+            const auto& p = t.points;
+            CHECK_FALSE((p[0].x == -10 && p[1].x == -10 && p[2].x == -10));
+        }
+        btk::route::BuildRouteOptions opts;
+        opts.incremental = true;
+        REQUIRE(btk::route::build_route_file(tmp.path / "scene.json", out, opts).reused_meshes == 5);
+    }
+    SECTION("steep transitions fail closed") {
+        CHECK_THROWS(build_tracks(tmp, crossroads(R"(,"max_grade":0.04)")));
+    }
+    SECTION("double claim") {
+        spec["other"] = spec["hub"];
+        CHECK_THROWS(build_tracks(tmp, spec));
+    }
+    SECTION("outside the kernel") { CHECK_THROWS(build_tracks(tmp, crossroads(R"(,"core_ratio":1)"))); }
+}

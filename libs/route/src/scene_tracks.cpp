@@ -1,4 +1,5 @@
 #include "scene_tracks.hpp"
+#include "scene_deck.hpp"
 #include "scene_transaction.hpp"
 #include <fstream>
 
@@ -443,17 +444,19 @@ SceneTracks build_scene_tracks(yyjson_val* meshes, yyjson_val* scenes, const std
     std::map<std::string, Track> tracks;
     std::map<std::string, std::string> next;
     SceneTracks result;
-    std::map<std::string, yyjson_val*> joins;
+    std::map<std::string, yyjson_val*> joins, junctions;
     std::size_t i, n;
     yyjson_val *key, *spec;
     yyjson_obj_foreach(meshes, i, n, key, spec) {
         auto* sweep = yyjson_obj_get(spec, "sweep");
         auto* join = yyjson_obj_get(spec, "connect");
-        if (!sweep && !join) continue;
+        auto* deck = yyjson_obj_get(spec, "junction");
+        if (!sweep && !join && !deck) continue;
         const std::string name(yyjson_get_str(key), yyjson_get_len(key));
         if (yyjson_obj_size(spec) != 1) throw std::invalid_argument(name + ": expected one mesh generator");
         try {
-            if (join) joins.emplace(name, join);
+            if (deck) junctions.emplace(name, deck);
+            else if (join) joins.emplace(name, join);
             else tracks.emplace(name, read_sweep(sweep));
         } catch (const std::exception& e) {
             throw std::invalid_argument("meshes." + name + ": " + e.what());
@@ -502,7 +505,61 @@ SceneTracks build_scene_tracks(yyjson_val* meshes, yyjson_val* scenes, const std
         adjacent[from].insert(to);
         adjacent[to].insert(from);
     }
+    std::map<std::string, Deck> decks;
+    for (const auto& [name, spec] : junctions) {
+        try {
+            std::set<std::string_view> fields{"ports", "center",    "core_ratio",
+                                              "depth", "tolerance", "max_grade"};
+            std::size_t index, count;
+            yyjson_val *field, *value;
+            yyjson_obj_foreach(spec, index, count, field, value) {
+                if (!fields.erase({yyjson_get_str(field), yyjson_get_len(field)}))
+                    throw std::invalid_argument("unknown or duplicate junction field");
+            }
+            auto* center = yyjson_obj_get(spec, "center");
+            auto* ports = yyjson_obj_get(spec, "ports");
+            auto& deck = decks[name];
+            deck.center = {coord(center, 0, 3), coord(center, 1, 3), coord(center, 2, 3)};
+            deck.core_ratio = number(spec, "core_ratio", 0.5);
+            deck.depth = number(spec, "depth", kit::kFloorWall);
+            deck.max_grade = number(spec, "max_grade", 1);
+            deck.tolerance = number(spec, "tolerance", 0.025);
+            if (deck.core_ratio < 0.05 || deck.core_ratio > 0.95 || deck.depth < 0.001 || deck.max_grade <= 0 ||
+                deck.tolerance < 0.001 || deck.tolerance > 0.5 || yyjson_arr_size(ports) < 3 ||
+                yyjson_arr_size(ports) > 32)
+                throw std::invalid_argument("junction needs 3 to 32 ports and valid dimensions");
+            auto dest = placement(scenes, name);
+            yyjson_arr_foreach(ports, index, count, value) {
+                const bool start = yyjson_obj_get(value, "start");
+                const std::string id(core::json_str(value, start ? "start" : "end").value_or(""));
+                if (yyjson_obj_size(value) != 1 || !tracks.contains(id) || joins.contains(id))
+                    throw std::invalid_argument("junction port must name a sweep start or end");
+                auto& track = tracks.at(id);
+                auto& cap = start ? track.cap_start : track.cap_end;
+                if (!cap || track.kind != "floor" || track.section != kit::flat_section())
+                    throw std::invalid_argument("junction requires an unoccupied flat floor port");
+                const auto& cut = start ? track.cuts.front() : track.cuts.back();
+                auto src = placement(scenes, id);
+                auto r = relative_to(cut, src, dest).ring;
+                if (std::abs(std::remainder(r.bank, 360.)) > 1e-7 || std::abs(r.frame_slope) > 1e-7)
+                    throw std::invalid_argument("junction requires upright port rims");
+                if (!start) {
+                    r.dx = -r.dx;
+                    r.dz = -r.dz;
+                }
+                deck.ports.push_back({r, start ? cut.slope : -cut.slope, cut.width, cut.depth});
+                add_joint(result, track, cut, src, dest);
+                cap = false;
+                adjacent[id].insert(name);
+                adjacent[name].insert(id);
+            }
+        } catch (const std::exception& e) {
+            throw std::invalid_argument("meshes." + name + ": " + e.what());
+        }
+    }
     std::map<std::string, std::string> inputs, keys;
+    for (const auto& [name, deck] : decks)
+        inputs[name] = core::canonical_json_sha256(yyjson_obj_get(meshes, name.c_str()));
     for (const auto& [name, track] : tracks)
         inputs[name] = core::canonical_json_sha256(yyjson_obj_get(meshes, name.c_str()));
     yyjson_val* scene;
@@ -515,7 +572,7 @@ SceneTracks build_scene_tracks(yyjson_val* meshes, yyjson_val* scenes, const std
                 inputs[std::string(*name)] += core::canonical_json_sha256(obj);
         }
     }
-    for (const auto& [name, track] : tracks) {
+    for (const auto& [name, input] : inputs) {
         if (keys.contains(name)) continue;
         std::set<std::string> component;
         std::vector<std::string> pending{name};
@@ -530,13 +587,18 @@ SceneTracks build_scene_tracks(yyjson_val* meshes, yyjson_val* scenes, const std
         auto key = core::sha256_text(run);
         for (const auto& id : component) keys[id] = key;
     }
-    for (const auto& [name, track] : tracks) {
+    for (const auto& [name, input] : inputs) {
         try {
             evidence.mesh_key(name, keys.at(name));
-            if (track.kind == "floor")
-                result.group_presets[name] = track.material == "Floor_Wood" ? "wood_floor" : "stone_floor";
-            else if (track.kind == "beam" || track.kind == "rail")
-                result.group_presets[name] = "rail";
+            if (decks.contains(name)) {
+                result.group_presets[name] = "stone_floor";
+            } else {
+                const auto& track = tracks.at(name);
+                if (track.kind == "floor")
+                    result.group_presets[name] = track.material == "Floor_Wood" ? "wood_floor" : "stone_floor";
+                else if (track.kind == "beam" || track.kind == "rail")
+                    result.group_presets[name] = "rail";
+            }
             if (transaction.reuse(name, keys.at(name))) {
                 std::ifstream file(stage / name);
                 std::string line;
@@ -544,7 +606,9 @@ SceneTracks build_scene_tracks(yyjson_val* meshes, yyjson_val* scenes, const std
                     if (line.starts_with("usemtl ")) result.materials.insert(line.substr(7));
                 if (!file.eof()) throw std::runtime_error("cannot read cached materials");
             } else {
-                auto mesh = render(track);
+                auto mesh = decks.contains(name) ? build_deck(decks.at(name)) : render(tracks.at(name));
+                if (!mesh.face_count() || mesh.vertex_count() > core::kMaxMeshVertices)
+                    throw std::invalid_argument("empty or oversized track mesh");
                 for (const auto& face : core::extract_faces(mesh))
                     if (face.material) result.materials.insert(*face.material);
                 mesh.write_obj(stage / name);
