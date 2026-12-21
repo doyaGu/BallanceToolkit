@@ -892,7 +892,7 @@ SceneTracks build_scene_tracks(yyjson_val* meshes, yyjson_val* scenes, const std
             const bool platform = yyjson_obj_get(yyjson_obj_get(meshes, name.c_str()), "platform");
             std::set<std::string_view> fields{"depth", "tolerance", "openings", "max_grade"};
             if (platform)
-                fields.insert({"outline", "height", "surface", "ports", "port_blend", "paving", "flare"});
+                fields.insert({"outline", "height", "surface", "ports", "port_blend", "paving", "flare", "cuts"});
             else
                 fields.insert({"center", "ports", "core_ratio"});
             std::size_t index, count;
@@ -939,7 +939,53 @@ SceneTracks build_scene_tracks(yyjson_val* meshes, yyjson_val* scenes, const std
                 deck.auto_height = yyjson_obj_get(spec, "height") == nullptr;
                 deck.center = {0, number(spec, "height", 0), 0};
                 read_surface(deck, spec);
-                if (!ports) continue;
+                if (auto* cuts = yyjson_obj_get(spec, "cuts")) {
+                    if (!yyjson_is_arr(cuts) || yyjson_arr_size(cuts) < 1 || yyjson_arr_size(cuts) > 16)
+                        throw std::invalid_argument("platform cuts must list 1 to 16 cut bands");
+                    std::size_t ci = 0, cn = 0;
+                    yyjson_val* cv = nullptr;
+                    yyjson_arr_foreach(cuts, ci, cn, cv) {
+                        if (!yyjson_is_obj(cv))
+                            throw std::invalid_argument("platform cuts[" + std::to_string(ci) + "] must be an object");
+                        std::set<std::string_view> ckeys{"from", "to", "width", "drop"};
+                        std::size_t ck = 0, cm = 0;
+                        yyjson_val *kf = nullptr, *vf = nullptr;
+                        yyjson_obj_foreach(cv, ck, cm, kf, vf) {
+                            if (!ckeys.erase({yyjson_get_str(kf), yyjson_get_len(kf)}) || yyjson_is_null(vf))
+                                throw std::invalid_argument("platform cuts[" + std::to_string(ci) + "] has unknown field");
+                        }
+                        auto* from = yyjson_obj_get(cv, "from");
+                        auto* to = yyjson_obj_get(cv, "to");
+                        if (!from || !to || !yyjson_obj_get(cv, "width"))
+                            throw std::invalid_argument("platform cuts[" + std::to_string(ci) + "] requires from, to and width");
+                        DeckCut dc;
+                        dc.from = {coord(from, 0, 2), coord(from, 1, 2)};
+                        dc.to = {coord(to, 0, 2), coord(to, 1, 2)};
+                        dc.width = number(cv, "width", 0.0);
+                        dc.drop = number(cv, "drop", 0.0);
+                        if (std::hypot(dc.to.x - dc.from.x, dc.to.y - dc.from.y) <= 1e-4 || dc.width <= 1e-4)
+                            throw std::invalid_argument("platform cuts[" + std::to_string(ci) + "] requires distinct endpoints and positive width");
+                        deck.cuts.push_back(dc);
+                    }
+                }
+                if (!ports) {
+                    if (!deck.cuts.empty()) {
+                        auto dest = placement(scenes, name);
+                        auto world = [&](Vec3d p) { return core::transform_point_vt(p, 1, dest.yaw, dest.position); };
+                        for (std::size_t ci = 0; ci < deck.cuts.size(); ++ci) {
+                            const auto [a, b] = deck_cut_gap(deck, ci);
+                            const auto& c = deck.cuts[ci];
+                            result.gaps.push_back({
+                                dest.name + "/cut_" + std::to_string(ci),
+                                dest.name,
+                                world(a),
+                                world(b),
+                                std::hypot(c.to.x - c.from.x, c.to.y - c.from.y),
+                            });
+                        }
+                    }
+                    continue;
+                }
                 if (!yyjson_is_arr(ports) || yyjson_arr_size(ports) < 1 || yyjson_arr_size(ports) > 32)
                     throw std::invalid_argument("platform ports must list 1 to 32 sweep ends");
             } else {
@@ -972,6 +1018,20 @@ SceneTracks build_scene_tracks(yyjson_val* meshes, yyjson_val* scenes, const std
                 cap = false;
                 adjacent[id].insert(name);
                 adjacent[name].insert(id);
+            }
+            if (platform && !deck.cuts.empty()) {
+                auto world = [&](Vec3d p) { return core::transform_point_vt(p, 1, dest.yaw, dest.position); };
+                for (std::size_t ci = 0; ci < deck.cuts.size(); ++ci) {
+                    const auto [a, b] = deck_cut_gap(deck, ci);
+                    const auto& c = deck.cuts[ci];
+                    result.gaps.push_back({
+                        dest.name + "/cut_" + std::to_string(ci),
+                        dest.name,
+                        world(a),
+                        world(b),
+                        std::hypot(c.to.x - c.from.x, c.to.y - c.from.y),
+                    });
+                }
             }
         } catch (const std::exception& e) {
             throw std::invalid_argument("meshes." + name + ": " + e.what());

@@ -37,4 +37,24 @@ DomainMesh tessellate_domain_mesh(
     double max_step = 0.0,
     std::size_t max_triangles = 16000);
 
+struct CutBand {
+    btk::core::Vec2d from{};
+    btk::core::Vec2d to{};
+    double width = 0.0;
+};
+
+struct SlicedDomainMesh {
+    std::vector<std::array<btk::core::Vec2d, 3>> triangles;
+    /// Oriented CCW boundary edges (u -> v) around every surviving shard (outer, holes, and cut walls).
+    std::vector<std::pair<btk::core::Vec2d, btk::core::Vec2d>> boundary_edges;
+};
+
+/// Slices a polygon with holes by one or more straight cut bands into watertight shards (no T-junctions).
+SlicedDomainMesh tessellate_sliced_domain(
+    const Polygon2D& outline,
+    const std::vector<Polygon2D>& holes,
+    const std::vector<CutBand>& cuts,
+    double max_step = 0.0,
+    std::size_t max_triangles = 16000);
+
 } // namespace btk::kit

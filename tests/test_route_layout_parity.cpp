@@ -1420,6 +1420,89 @@ TEST_CASE("Variable-height rollable platforms seal concave bowls, holes, and mul
             {"solo", R"({"sweep":{"kind":"floor","width":5,"origin":[-10,0,0],"segments":[{"line":[10,0,0]}]}})"},
             {"bad", R"({"platform":{"ports":[{"end":"solo.obj"}]}})"}}));
     }
+
+    SECTION("sliced and fractured platforms split bowls into watertight shards with intentional gap checks") {
+        // Cross-fractured sloped bowl with fault drop and inner opening
+        build_tracks(tmp, {
+            {"shattered", R"({"platform":{
+                "outline":[[-14,-14],[14,-14],[14,14],[-14,14]],
+                "height":1.0,
+                "depth":3.0,
+                "openings":[{"ellipse":[-7,-7,2.0,2.0]}],
+                "surface":{"step":2.0,"features":[{"bowl":{"center":[0,0],"radius":14,"depth":1.5}}]},
+                "cuts":[
+                    {"from":[0,-14],"to":[0,14],"width":3.0,"drop":-0.8},
+                    {"from":[-14,0],"to":[14,0],"width":2.5}
+                ]
+            }})"}});
+        const auto out = tmp.path / "out";
+        const auto tris = btk::core::read_obj(out / "shattered.obj");
+        REQUIRE(tris.size() > 120);
+        using Pt = std::array<int64_t, 3>;
+        auto q = [](btk::core::Vec3d v) -> Pt {
+            return {static_cast<int64_t>(std::llround(v.x * 1e4)),
+                    static_cast<int64_t>(std::llround(v.y * 1e4)),
+                    static_cast<int64_t>(std::llround(v.z * 1e4))};
+        };
+        std::map<std::pair<Pt, Pt>, int> directed;
+        for (const auto& t : tris) {
+            const auto& p = t.points;
+            const auto c = btk::core::Vec3d{(p[0].x + p[1].x + p[2].x) / 3.0, 0.0,
+                                            (p[0].z + p[1].z + p[2].z) / 3.0};
+            const auto n = v_cross(v_sub(p[1], p[0]), v_sub(p[2], p[0]));
+            if (std::abs(n.y) > 1e-6) {
+                CHECK(std::abs(c.x) >= 1.5 - 1e-4);
+                CHECK(std::abs(c.z) >= 1.25 - 1e-4);
+            }
+            for (int i = 0; i < 3; ++i) ++directed[{q(p[i]), q(p[(i + 1) % 3])}];
+        }
+        for (const auto& [edge, cnt] : directed) {
+            REQUIRE(cnt == 1);
+            REQUIRE(directed.contains({edge.second, edge.first}));
+        }
+        auto doc = btk::core::JsonDoc::parse_file(out / "scene_checks.json");
+        auto world = btk::extract::load_scene(out, btk::core::Nmo("unused", false), true);
+        auto audit = btk::extract::inspect_surfaces(world, yyjson_obj_get(doc.root(), "surface_checks"));
+        INFO(audit.to_json());
+        REQUIRE(audit.status == "passed");
+        CHECK(audit.gaps == 2);
+        CHECK(audit.open_shells.empty());
+
+        // Fractured platform with connected entry/exit ports on opposite shards
+        build_tracks(tmp, {
+            {"in_road", R"({"sweep":{"kind":"floor","paving":"stone","width":5,"depth":4,"origin":[-24,0,0],"segments":[{"line":[10,0,0]}]}})"},
+            {"out_road", R"({"sweep":{"kind":"floor","paving":"stone","width":5,"depth":4,"origin":[14,0,0],"segments":[{"line":[10,0,0]}]}})"},
+            {"chasm", R"({"platform":{
+                "outline":[[-14,-10],[14,-10],[14,10],[-14,10]],
+                "height":0.0,
+                "depth":4.0,
+                "ports":[{"end":"in_road.obj"},{"start":"out_road.obj"}],
+                "cuts":[{"from":[0,-10],"to":[0,10],"width":4.0}]
+            }})"}});
+        auto doc2 = btk::core::JsonDoc::parse_file(out / "scene_checks.json");
+        auto world2 = btk::extract::load_scene(out, btk::core::Nmo("unused", false), true);
+        auto audit2 = btk::extract::inspect_surfaces(world2, yyjson_obj_get(doc2.root(), "surface_checks"));
+        INFO(audit2.to_json());
+        REQUIRE(audit2.status == "passed");
+        CHECK(audit2.joints == 12);
+        CHECK(audit2.gaps == 1);
+        CHECK(audit2.checked_splices == 2);
+        CHECK(audit2.open_shells.empty());
+
+        // Cut hitting a connected port or erasing entire platform fails cleanly
+        CHECK_THROWS(build_tracks(tmp, {
+            {"in_road", R"({"sweep":{"kind":"floor","paving":"stone","width":5,"depth":4,"origin":[-24,0,0],"segments":[{"line":[10,0,0]}]}})"},
+            {"bad_cut", R"({"platform":{
+                "outline":[[-14,-10],[14,-10],[14,10],[-14,10]],
+                "ports":[{"end":"in_road.obj"}],
+                "cuts":[{"from":[-14,0],"to":[14,0],"width":2.0}]
+            }})"}}));
+        CHECK_THROWS(build_tracks(tmp, {
+            {"gone", R"({"platform":{
+                "outline":[[-10,-10],[10,-10],[10,10],[-10,10]],
+                "cuts":[{"from":[0,-10],"to":[0,10],"width":40.0}]
+            }})"}}));
+    }
 }
 
 TEST_CASE("Freeform scenes generate adaptive and layered fall boxes below low finishes and stacked decks",

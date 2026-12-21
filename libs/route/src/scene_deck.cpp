@@ -567,7 +567,7 @@ Boundary plate(core::MeshBuilder& mesh, const Deck& deck, kit::Polygon2D outline
     };
     for (auto& hole : holes) snap(hole);
 
-    const bool use_refined = standalone && (deck.surface.enabled || !deck.ports.empty());
+    const bool use_refined = standalone && (deck.surface.enabled || !deck.ports.empty() || !deck.cuts.empty());
     if (use_refined) {
         auto split = attach_ports_to_outline(std::move(outline), deck.ports, deck.port_blend);
         double step = deck.surface.step;
@@ -584,8 +584,84 @@ Boundary plate(core::MeshBuilder& mesh, const Deck& deck, kit::Polygon2D outline
             }
             step = needs_subdivision ? 2.0 : 0.0;
         }
-        const auto domain = kit::tessellate_domain_mesh(split.outline, holes, step, 16000);
         const auto spline = PreparedSpline::build(deck.surface.points, deck.surface.smoothness);
+        auto eval_with_cuts = [&](core::Vec2d p) {
+            auto [h, d] = sample_platform_surface(p, deck, split.rims, spline);
+            for (const auto& c : deck.cuts) {
+                if (c.drop == 0.0) continue;
+                const double dx = c.to.x - c.from.x;
+                const double dz = c.to.y - c.from.y;
+                const double len = std::hypot(dx, dz);
+                const core::Vec2d n{-dz / len, dx / len};
+                const double signed_d = (p.x - c.from.x) * n.x + (p.y - c.from.y) * n.y;
+                if (signed_d > 0.0) h += c.drop;
+            }
+            return std::make_pair(h, d);
+        };
+
+        if (!deck.cuts.empty()) {
+            std::vector<kit::CutBand> bands;
+            bands.reserve(deck.cuts.size());
+            for (const auto& c : deck.cuts) {
+                const double dx = c.to.x - c.from.x;
+                const double dz = c.to.y - c.from.y;
+                const double len = std::hypot(dx, dz);
+                if (len <= 1e-4 || c.width <= 1e-4) {
+                    throw std::invalid_argument("platform cut requires distinct endpoints and positive width");
+                }
+                const core::Vec2d n{-dz / len, dx / len};
+                const double hw = 0.5 * c.width;
+                for (const auto& rim : split.rims) {
+                    const double da = (rim.a.x - c.from.x) * n.x + (rim.a.y - c.from.y) * n.y;
+                    const double db = (rim.b.x - c.from.x) * n.x + (rim.b.y - c.from.y) * n.y;
+                    if (std::min(std::abs(da), std::abs(db)) <= hw + 1e-4 || (da * db < 0.0)) {
+                        throw std::invalid_argument("platform cut cannot intersect a connected port rim");
+                    }
+                    if (c.drop != 0.0 && da > 0.0) {
+                        throw std::invalid_argument("platform cut drop cannot shift a connected port rim");
+                    }
+                }
+                bands.push_back({c.from, c.to, c.width});
+            }
+            const auto sliced = kit::tessellate_sliced_domain(split.outline, holes, bands, step, 16000);
+            if (sliced.triangles.empty()) {
+                throw std::invalid_argument("platform cuts leave no rollable surface");
+            }
+            for (const auto& tri : sliced.triangles) {
+                const auto [ha, da] = eval_with_cuts(tri[0]);
+                const auto [hb, db] = eval_with_cuts(tri[1]);
+                const auto [hc, dc] = eval_with_cuts(tri[2]);
+                const Vec3d a{tri[0].x, ha, tri[0].y};
+                const Vec3d b{tri[1].x, hb, tri[1].y};
+                const Vec3d c{tri[2].x, hc, tri[2].y};
+                panel(mesh, a, b, c, true, deck.max_grade, deck.material);
+                panel(mesh, below(a, da), below(b, db), below(c, dc), false, deck.max_grade, deck.material);
+            }
+            auto on_open_port = [&](core::Vec2d u, core::Vec2d v) {
+                for (const auto& rim : split.rims) {
+                    if (dist_point_segment(u, rim.a, rim.b) <= 1e-4 &&
+                        dist_point_segment(v, rim.a, rim.b) <= 1e-4) {
+                        return true;
+                    }
+                }
+                return false;
+            };
+            for (const auto& [u2, v2] : sliced.boundary_edges) {
+                if (on_open_port(u2, v2)) continue;
+                const auto [hp, dp] = eval_with_cuts(u2);
+                const auto [hq, dq] = eval_with_cuts(v2);
+                const Vec3d p{u2.x, hp, u2.y};
+                const Vec3d q{v2.x, hq, v2.y};
+                const auto d = v_sub(q, p);
+                const double w = v_dist(p, q) / kit::kFloorRepeat;
+                mesh.add_quad("Floor_Side", {d.z, 0, -d.x}, {p, {0, 0}, {}}, {q, {w, 0}, {}},
+                              {below(q, dq), {w, dq / kit::kFloorRepeat}, {}},
+                              {below(p, dp), {0, dp / kit::kFloorRepeat}, {}});
+            }
+            return {};
+        }
+
+        const auto domain = kit::tessellate_domain_mesh(split.outline, holes, step, 16000);
         auto eval = [&](core::Vec2d p) { return sample_platform_surface(p, deck, split.rims, spline); };
 
         for (const auto& tri : domain.triangles) {
@@ -778,5 +854,31 @@ core::MeshBuilder build_deck(const Deck& deck) {
         prev = std::move(next);
     }
     return mesh;
+}
+
+std::pair<core::Vec3d, core::Vec3d> deck_cut_gap(const Deck& deck, std::size_t cut_index) {
+    const auto& c = deck.cuts.at(cut_index);
+    const double dx = c.to.x - c.from.x;
+    const double dz = c.to.y - c.from.y;
+    const double len = std::hypot(dx, dz);
+    const core::Vec2d n{-dz / len, dx / len};
+    const core::Vec2d mid{0.5 * (c.from.x + c.to.x), 0.5 * (c.from.y + c.to.y)};
+    const double hw = 0.5 * c.width;
+    const core::Vec2d a{mid.x - n.x * hw, mid.y - n.y * hw};
+    const core::Vec2d b{mid.x + n.x * hw, mid.y + n.y * hw};
+    Deck eff = deck;
+    if (eff.outline.empty() && eff.ports.size() >= 2) {
+        eff.outline = synthesize_port_outline(eff.ports, eff.flare, eff.tolerance);
+        if (eff.auto_height) {
+            double sum_y = 0.0;
+            for (const auto& p : eff.ports) sum_y += p.outward.y;
+            eff.center.y = sum_y / static_cast<double>(eff.ports.size());
+        }
+    }
+    const auto split = attach_ports_to_outline(eff.outline, eff.ports, eff.port_blend);
+    const auto spline = PreparedSpline::build(eff.surface.points, eff.surface.smoothness);
+    const double ha = sample_platform_surface(a, eff, split.rims, spline).first;
+    const double hb = sample_platform_surface(b, eff, split.rims, spline).first + c.drop;
+    return {{a.x, ha, a.y}, {b.x, hb, b.y}};
 }
 } // namespace btk::route::detail

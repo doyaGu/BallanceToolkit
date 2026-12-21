@@ -44,6 +44,13 @@ struct DeckSurface {
     std::vector<SurfaceFeature> features;
 };
 
+struct DeckCut {
+    core::Vec2d from{};
+    core::Vec2d to{};
+    double width = 0.0;
+    double drop = 0.0;
+};
+
 struct Deck {
     core::Vec3d center;
     double core_ratio, depth, tolerance, max_grade;
@@ -55,8 +62,10 @@ struct Deck {
     std::vector<DeckPort> ports;
     kit::Polygon2D outline;
     std::vector<kit::Polygon2D> openings;
+    std::vector<DeckCut> cuts;
     DeckSurface surface;
 };
 
 core::MeshBuilder build_deck(const Deck& deck);
+std::pair<core::Vec3d, core::Vec3d> deck_cut_gap(const Deck& deck, std::size_t cut_index);
 } // namespace btk::route::detail
