@@ -1,6 +1,7 @@
 #include "scene_rooms.hpp"
 #include "btk/core/bridge.hpp"
 #include "btk/core/machine.hpp"
+#include "btk/core/embedded_assets.hpp"
 #include "btk/core/shadow.hpp"
 #include "btk/game/catalog.hpp"
 #include "btk/kit/joints.hpp"
@@ -577,20 +578,89 @@ struct Builder : Writer {
             if (body.shape == "box")
                 mesh.add_box(body.material, {}, half, m.yaw);
             else
-                mesh.add_cylinder(body.material, {0,-half.y,0}, {0,half.y,0}, half.x, {}, 20);
+                mesh.add_cylinder(body.material, {0, -half.y, 0}, {0, half.y, 0}, half.x, {}, 20);
             shape(body.name, body.center, std::move(mesh.mesh()), body.deck ? "moving_deck" : "dynamic",
                   body.material == "Floor_Wood" ? "wood_floor" : "stone_floor");
         }
     }
+    Names machines;
+    core::JsonDoc presets;
+    void instantiate(V source, V spec, const Frame& basis, double yaw) {
+        core::JsonMutDoc copy;
+        auto doc = copy.get();
+        auto id = scope + identifier(text(spec, "id"));
+        require(machines.insert(id).second, "duplicate machine " + id);
+        auto at = basis.world(point(spec, "at"));
+        auto instance = yyjson_mut_obj(doc);
+        yyjson_mut_doc_set_root(doc, instance);
+        auto merge = [&](M dest, V data, bool placement) {
+            Names seen;
+            size_t i, n;
+            V key, value;
+            yyjson_obj_foreach(data, i, n, key, value) {
+                auto field = identifier(std::string(yyjson_get_str(key), yyjson_get_len(key)));
+                require(seen.insert(field).second, "duplicate machine field " + field);
+                if (placement && (field == "id" || field == "at" || field == "yaw" || field == "type" ||
+                                  field == "preset" || field == "overrides"))
+                    continue;
+                require(field != "id", "cannot rename a machine part");
+                yyjson_mut_obj_put(dest, yyjson_mut_strcpy(doc, field.c_str()),
+                                   yyjson_val_mut_copy(doc, value));
+            }
+        };
+        auto builtin = yyjson_obj_get(spec, "preset");
+        if (builtin || yyjson_obj_get(spec, "type")) {
+            require(!builtin || !yyjson_obj_get(spec, "type"), "choose one machine template");
+            if (builtin && !presets) {
+                auto asset = core::load_asset_text("specs/machine_presets.json");
+                require(asset.has_value(), "missing machine presets");
+                presets = core::JsonDoc::parse(*asset);
+            }
+            auto name = identifier(text(spec, builtin ? "preset" : "type"));
+            auto types = builtin ? presets.root() : yyjson_obj_get(source, "machine_types");
+            auto base = yyjson_obj_get(types, name.c_str());
+            require(yyjson_is_obj(base), "unknown machine template " + name);
+            merge(instance, base, false);
+        }
+        merge(instance, spec, true);
+        yyjson_mut_obj_add_strcpy(doc, instance, "id", id.c_str());
+        auto position = yyjson_mut_obj_add_arr(doc, instance, "at");
+        for (double x : {at.x, at.y, at.z}) yyjson_mut_arr_add_real(doc, position, x);
+        yyjson_mut_obj_add_real(doc, instance, "yaw", yaw + number(spec, "yaw", 0));
+        // Apply edits to an isolated copy. The expanded scripts.json remains
+        // independent of the catalog used to author the scene.
+        if (auto overrides = yyjson_obj_get(spec, "overrides")) {
+            require(yyjson_is_obj(overrides), "expected part overrides");
+            std::map<std::string, M> parts;
+            for (auto list : {"bodies", "joints", "springs", "drives"}) {
+                size_t i, n;
+                M v;
+                yyjson_mut_arr_foreach(yyjson_mut_obj_get(instance, list), i, n, v) {
+                    auto name = yyjson_mut_obj_get(v, "id");
+                    if (yyjson_mut_is_str(name)) parts[yyjson_mut_get_str(name)] = v;
+                }
+            }
+            size_t i, n;
+            V key, value;
+            yyjson_obj_foreach(overrides, i, n, key, value) {
+                auto name = identifier(std::string(yyjson_get_str(key), yyjson_get_len(key)));
+                require(parts.contains(name) && yyjson_is_obj(value), "unknown or duplicate override " + name);
+                merge(parts.at(name), value, false);
+                parts.erase(name);
+            }
+        }
+        auto expanded = core::JsonDoc::parse(copy.dump());
+        assembly(core::Machine::parse(expanded.root()));
+        yyjson_mut_arr_append(ensure(root, "machines", true), yyjson_val_mut_copy(d, expanded.root()));
+    }
     void expand(V src) {
-        Names machines;
-        if (auto specs = yyjson_obj_get(src, "machines")) each(specs, [&](V entry, size_t index) {
-            field = "/machines/" + std::to_string(index);
-            auto m = core::Machine::parse(entry);
-            require(machines.insert(m.id).second, "duplicate machine " + m.id);
-            assembly(m);
-        });
-        if (!yyjson_obj_get(src,"rooms")) return;
+        yyjson_mut_obj_remove_key(root, "machines");
+        if (auto specs = yyjson_obj_get(src, "machines"))
+            each(specs, [&](V entry, size_t index) {
+                field = "/machines/" + std::to_string(index);
+                instantiate(src, entry, frame({}, {1, 0, 0}, {0, 1, 0}), 0);
+            });
+        if (!yyjson_obj_get(src, "rooms")) return;
         auto types = yyjson_obj_get(src, "room_types");
         auto rooms = yyjson_obj_get(src, "rooms");
         Names ids;
@@ -627,6 +697,14 @@ struct Builder : Writer {
                     });
                     field = "/rooms/" + std::to_string(index) + " -> /room_types/" + type;
                     machine(def, instance, basis, yaw * 180 / std::numbers::pi);
+                    if (auto rigs=yyjson_obj_get(def,"machines")) {
+                        auto parent=field;
+                        each(rigs,[&](V rig,size_t k){
+                            field=parent+"/machines/"+std::to_string(k);
+                            instantiate(src,rig,basis,number(instance,"yaw",0));
+                        });
+                        field=parent;
+                    }
                     if (auto crossings = yyjson_obj_get(def, "overpasses"))
                         each(crossings, [&](V x, size_t) {
                             overpass(scope + text(x, "upper"), scope + text(x, "lower"));

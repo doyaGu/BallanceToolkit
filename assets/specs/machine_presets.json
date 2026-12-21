@@ -1,0 +1,47 @@
+{
+  "seesaw": {
+    "bodies": [
+      {"id":"Deck", "deck":true, "at":[0,-0.35,0], "size":[16,0.7,5], "mass":6, "angular_damping":0.32},
+      {"id":"Base", "fixed":true, "at":[0,-2,0], "size":[1,2,4.6], "material":"Rail"}
+    ],
+    "joints": [
+      {"id":"Hinge", "kind":"hinge", "body":"Deck", "other":"Base", "pivot":[0,-0.35,0], "axis":[0,0,1], "limits":[-18,18]}
+    ]
+  },
+  "pendulum": {
+    "bodies": [
+      {"id":"Arm", "at":[0,-4.5,0], "size":[1.2,8,2], "mass":4, "angular_damping":0.025},
+      {"id":"Axle", "at":[0,0,0], "fixed":true, "size":[0.55,0.55,3], "material":"Rail"}
+    ],
+    "joints": [
+      {"id":"Hinge", "kind":"hinge", "body":"Arm", "other":"Axle", "pivot":[0,0,0], "axis":[0,0,1], "limits":[-65,65]}
+    ],
+    "drives": [
+      {"id":"Kick", "kind":"impulse", "body":"Arm", "direction":[1,0,0], "offset":[0,-3.5,0], "magnitude":22}
+    ]
+  },
+  "spring_lift": {
+    "bodies": [
+      {"id":"Deck", "at":[0,-0.4,0], "size":[7,0.8,7], "deck":true, "mass":2},
+      {"id":"Foot", "at":[0,-5.4,0], "size":[2,1,2], "shape":"cylinder", "material":"Rail", "fixed":true}
+    ],
+    "joints": [
+      {"id":"Guide", "kind":"slider", "body":"Deck", "other":"Foot", "pivot":[0,-0.4,0], "axis":[0,1,0], "limits":[-3.5,0.5]}
+    ],
+    "springs": [
+      {"id":"Return", "body":"Deck", "other":"Foot", "length":6, "stiffness":40, "damping":4, "global_damping":0.1}
+    ]
+  },
+  "sliding_gate": {
+    "bodies": [
+      {"id":"Door", "at":[0,2.6,0], "size":[1,5,7], "mass":4},
+      {"id":"Header", "at":[0,12.5,0], "size":[1.4,1,9], "material":"Rail", "fixed":true}
+    ],
+    "joints": [
+      {"id":"Guide", "kind":"slider", "body":"Door", "other":"Header", "pivot":[0,2.6,0], "axis":[0,1,0], "limits":[0,6]}
+    ],
+    "trigger":{"at":[-6,2,0], "radius":3},
+    "reset":{"at":[6,2,0], "radius":3},
+    "drives":[{"id":"Open", "kind":"force", "body":"Door", "direction":[0,1,0], "magnitude":3}]
+  }
+}

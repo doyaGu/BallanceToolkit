@@ -5,6 +5,7 @@ set(BTK_EMBEDDED_ASSET_SPECS
     "templates/graph.json|assets/templates/graph.json"
     "specs/game_rules.json|assets/specs/game_rules.json"
     "specs/gltf_rules.json|assets/specs/gltf_rules.json"
+    "specs/machine_presets.json|assets/specs/machine_presets.json"
     "specs/mechanism_rules.json|assets/specs/mechanism_rules.json"
     "specs/physics_calibration.json|assets/specs/physics_calibration.json"
     "specs/piece_catalog.json|assets/specs/piece_catalog.json"

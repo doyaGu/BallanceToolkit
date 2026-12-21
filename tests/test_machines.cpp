@@ -137,3 +137,38 @@ TEST_CASE("Reset regions are scoped and cannot race an overlapping trigger", "[p
     CHECK_THROWS(machine(spec + R"(,"trigger":{"at":[2,0,0]},"reset":{"at":[3,0,0]},
         "drives":[{"id":"Up","kind":"force","body":"Beam","direction":[0,1,0],"magnitude":2}]})"));
 }
+
+TEST_CASE("Machine presets instantiate independently and expand into portable scripts", "[p5]") {
+    Bench b;
+    b.build(R"([{"id":"A","preset":"seesaw","overrides":{"Deck":{"mass":12},"Hinge":{"limits":[-8,8]}}},
+        {"id":"B","preset":"seesaw"},{"id":"C","preset":"pendulum"},{"id":"D","preset":"spring_lift"},
+        {"id":"E","preset":"sliding_gate"}])");
+    auto doc = core::JsonDoc::parse_file(b.out / "scripts.json");
+    auto list = yyjson_obj_get(doc.root(), "scripts");
+    REQUIRE(yyjson_arr_size(list) == 5);
+    auto get = [&](int i) { return core::Machine::parse(yyjson_arr_get(list, i)); };
+    CHECK(get(0).bodies[0].mass == 12);
+    CHECK(get(1).bodies[0].mass == 6);
+    CHECK(get(0).joints[0].upper == 8);
+    CHECK(get(2).drives[0].kind == "impulse");
+    CHECK(get(3).springs.size() == 1);
+    CHECK(get(4).reset.has_value());
+    CHECK_THROWS(b.build(R"([{"id":"A","preset":"pendulum","overrides":{"Typo":{"mass":1}}}])"));
+    CHECK_THROWS(b.build(R"([{"id":"A","preset":"unknown"}])"));
+}
+TEST_CASE("Nested room mechanisms inherit translation, yaw and object scope", "[p5]") {
+    Bench b;
+    core::write_text_atomic(b.root / "scene.json",
+                            R"({"format":"btk.scene.v1","manifest":{"scenes":[{"objects":[]}]},
+    "machine_types":{"crate":{"bodies":[{"id":"Box","at":[1,0,0],"size":[1,1,1]}]}},
+    "room_types":{"room":{"ports":{},"runs":[],"machines":[{"type":"crate","id":"Rig","at":[2,0,0]}]}},
+    "rooms":[{"id":"North","type":"room","at":[0,2,4],"yaw":90},{"id":"South","type":"room","yaw":180}]})");
+    route::build_route_file(b.root / "scene.json", b.out);
+    auto doc = core::JsonDoc::parse_file(b.out / "scripts.json");
+    auto list = yyjson_obj_get(doc.root(), "scripts");
+    REQUIRE(yyjson_arr_size(list) == 2);
+    auto part = core::Machine::parse(yyjson_arr_get_first(list)).bodies[0];
+    CHECK(part.name == "North_Rig_Box");
+    CHECK(std::abs(part.center.z - 1) < 1e-6);
+    CHECK(part.center.y == 2);
+}
