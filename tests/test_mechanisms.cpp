@@ -4,13 +4,16 @@
 #include "btk/core/json_util.hpp"
 #include "btk/core/machine.hpp"
 #include "btk/core/project.hpp"
+#include "btk/extract/check.hpp"
 #include "btk/extract/scene.hpp"
 #include "btk/extract/surfaces.hpp"
 #include "btk/route/layout.hpp"
 #include "btk/verify/physics.hpp"
+#include "native_scene.hpp"
 
 #include <chrono>
 #include <cmath>
+#include <cstdlib>
 #include <filesystem>
 #include <sstream>
 
@@ -47,11 +50,11 @@ TEST_CASE("Machine parses rod links, collision groups, and reset_on_death with w
         "yaw": 90,
         "reset_on_death": true,
         "bodies": [
-            {"id": "Frame", "at": [0, 0, 0], "size": [2, 2, 2], "fixed": true, "collision_group": "CrankRig"},
-            {"id": "Lever", "at": [4, 0, 0], "size": [8, 0.7, 4], "deck": true, "mass": 4, "collision_group": "CrankRig"},
+            {"id": "Frame", "at": [0, 0, 0], "size": [2, 2, 2], "fixed": true, "collision_group": "Crank"},
+            {"id": "Lever", "at": [4, 0, 0], "size": [8, 0.7, 4], "deck": true, "mass": 4, "collision_group": "Crank"},
             {"id": "Link", "shape": "rod", "from": [6, 0, 0], "to": [8, 4, 0], "radius": 0.3,
-             "mass": 1.2, "collide": false, "collision_group": "CrankRig"},
-            {"id": "Gate", "at": [8, 6, 0], "size": [1, 4, 4], "mass": 3, "collision_group": "CrankRig"}
+             "mass": 1.2, "collide": false, "collision_group": "Crank"},
+            {"id": "Gate", "at": [8, 6, 0], "size": [1, 4, 4], "mass": 3, "collision_group": "Crank"}
         ],
         "joints": [
             {"id": "Pivot", "kind": "hinge", "body": "Lever", "other": "Frame", "pivot": [0, 0, 0], "axis": [0, 0, 1], "limits": [-25, 25]},
@@ -69,7 +72,7 @@ TEST_CASE("Machine parses rod links, collision groups, and reset_on_death with w
     const auto m = btk::core::Machine::parse(entry);
     CHECK(m.reset_on_death);
     REQUIRE(m.bodies.size() == 4);
-    CHECK(m.bodies[0].collision_group == "CrankRig");
+    CHECK(m.bodies[0].collision_group == "Crank");
     CHECK(m.bodies[2].shape == "rod");
     CHECK_FALSE(m.bodies[2].collide);
     REQUIRE(m.bodies[2].span.has_value());
@@ -79,7 +82,11 @@ TEST_CASE("Machine parses rod links, collision groups, and reset_on_death with w
     const auto link_tris = btk::core::read_obj(b.out / "Crank_Link.obj");
     CHECK(link_tris.size() >= 24);
 
-    // Reject invalid rod specs cleanly.
+    // Reject invalid rod specs and >7-char IVP collision groups cleanly.
+    CHECK_THROWS_AS(
+        btk::core::Machine::parse(btk::core::JsonDoc::parse(
+            R"({"id":"BadGrp","bodies":[{"id":"B","at":[0,0,0],"size":[1,1,1],"collision_group":"TooLongName"}]})").root()),
+        std::invalid_argument);
     CHECK_THROWS_AS(
         btk::core::Machine::parse(btk::core::JsonDoc::parse(
             R"({"id":"Bad","bodies":[{"id":"R","shape":"rod","at":[0,0,0],"size":[1,1,1]}]})").root()),
@@ -203,4 +210,165 @@ TEST_CASE("measure_reset verifies actuation, rest settling, and post-reset re-ac
     CHECK(res->settled_streak == 8);
     CHECK(res->reactuate_pos_dev == Approx(2.2).margin(1e-4));
     CHECK(res->reactuate_angle_deg == Approx(16.0).margin(1e-3));
+}
+
+TEST_CASE("Native IVP verifies counterweight lever, balance lift, and bell-crank linkage actuation and reset",
+          "[mechanisms][ivp]") {
+    const auto* cli = std::getenv("NMO_TEST_CLI");
+    const auto* game = std::getenv("BALLANCE");
+    if (!cli || !game || !std::getenv("NMO_TEST_PHYSICS"))
+        SKIP("Requires NMO_TEST_CLI, BALLANCE and NMO_TEST_PHYSICS");
+
+    btk::core::Nmo nmo{std::string(cli)};
+
+    SECTION("counterweight_lever tips under counterweight, resets cleanly, and re-actuates") {
+        MechBench b;
+        auto spec = btk::core::JsonDoc::parse(R"({"format":"btk.scene.v1","machines":[{
+            "id": "Lever",
+            "preset": "counterweight_lever",
+            "at": [0, 6, 22],
+            "reset": {"body": "Weight", "at": [-4.2, -1.75, 0], "radius": 0.30}
+        }]})");
+        auto level = btk::test::pack_native_scene(b.root, nmo, game, spec.root());
+        REQUIRE(btk::verify::audit_vanilla_scripts(b.root / "out/scripts.json").status == "passed");
+
+        auto suite = b.root / "suite.json";
+        btk::core::write_text_atomic(suite, R"({"version":1,"cases":[{
+            "id": "lever_cycle",
+            "frames": 240,
+            "keys": "Up@220-222",
+            "motion": [{
+                "body": "Lever_Deck",
+                "first": 10, "last": 235,
+                "axis": [0, 0, 1], "origin": [2, 5.65, 22], "pivot": [0, 5.65, 22],
+                "min": -18.5, "max": 18.5, "min_span": 10.0, "max_drift": 0.15, "max_tilt": 0.5,
+                "cycles": {"low": 2.0, "high": 10.0, "min": 2}
+            }],
+            "reset": [{
+                "body": "Lever_Deck",
+                "origin": [2, 5.65, 22],
+                "actuate": [10, 80],
+                "reset": [30, 120],
+                "reactuate": [90, 220],
+                "min_angle": 10.0,
+                "pos_tol": 0.15,
+                "angle_tol": 2.0,
+                "settle_frames": 2
+            }]
+        }]})");
+        auto report = btk::verify::run_physics(level, suite, b.root / "res", nmo, game);
+        INFO(report.json);
+        REQUIRE(report.status == "passed");
+    }
+
+    SECTION("balance_lift lifts platform via counterweight and overhead beam, then resets repeatedly") {
+        MechBench b;
+        auto spec = btk::core::JsonDoc::parse(R"({"format":"btk.scene.v1","machines":[{
+            "id": "Lift",
+            "preset": "balance_lift",
+            "at": [0, 8, 28],
+            "reset": {"body": "Weight", "at": [4.0, -1.5, -4.5], "radius": 0.6}
+        }]})");
+        auto level = btk::test::pack_native_scene(b.root, nmo, game, spec.root());
+        REQUIRE(btk::verify::audit_vanilla_scripts(b.root / "out/scripts.json").status == "passed");
+
+        auto suite = b.root / "suite.json";
+        btk::core::write_text_atomic(suite, R"({"version":1,"cases":[{
+            "id": "lift_cycle",
+            "frames": 260,
+            "keys": "Up@240-242",
+            "motion": [
+                {
+                    "body": "Lift_Weight",
+                    "first": 10, "last": 255,
+                    "axis": [0, 1, 0], "origin": [4, 10, 23.5],
+                    "min": -6.5, "max": 2.5, "min_span": 2.5, "max_drift": 0.15, "max_tilt": 0.5,
+                    "cycles": {"low": -2.8, "high": -0.3, "min": 2}
+                },
+                {
+                    "body": "Lift_Platform",
+                    "first": 10, "last": 255,
+                    "axis": [0, 1, 0], "origin": [-4, 8, 28],
+                    "min": -2.5, "max": 6.5, "min_span": 1.8, "max_drift": 0.15, "max_tilt": 0.5,
+                    "cycles": {"low": 0.3, "high": 2.0, "min": 2}
+                }
+            ]
+        }]})");
+        auto report = btk::verify::run_physics(level, suite, b.root / "res", nmo, game);
+        INFO(report.json);
+        REQUIRE(report.status == "passed");
+    }
+
+    SECTION("bell_crank_gate drives sliding gate through rigid coupler rod and resets cleanly") {
+        MechBench b;
+        auto spec = btk::core::JsonDoc::parse(R"({"format":"btk.scene.v1","machines":[{
+            "id": "Crank",
+            "preset": "bell_crank_gate",
+            "at": [0, 6, 26],
+            "drives": [{"id": "Press", "kind": "force", "body": "Treadle", "offset": [-4.0, 0, 0], "direction": [0, -1, 0], "magnitude": 75}],
+            "reset": {"body": "Gate", "at": [5.5, 3.65, 0], "radius": 0.45}
+        }]})");
+        auto level = btk::test::pack_native_scene(b.root, nmo, game, spec.root());
+        REQUIRE(btk::verify::audit_vanilla_scripts(b.root / "out/scripts.json").status == "passed");
+
+        auto suite = b.root / "suite.json";
+        btk::core::write_text_atomic(suite, R"({"version":1,"cases":[{
+            "id": "crank_cycle",
+            "frames": 240,
+            "keys": "Up@220-222",
+            "motion": [
+                {
+                    "body": "Crank_Treadle",
+                    "first": 10, "last": 235,
+                    "axis": [0, 0, 1], "origin": [-2, 5.65, 26], "pivot": [0, 5.65, 26],
+                    "min": -24.0, "max": 24.0, "min_span": 12.0, "max_drift": 0.25, "max_tilt": 0.5,
+                    "cycles": {"low": 4.0, "high": 14.0, "min": 2}
+                },
+                {
+                    "body": "Crank_Gate",
+                    "first": 10, "last": 235,
+                    "axis": [0, 1, 0], "origin": [5.5, 8.5, 26],
+                    "min": -0.8, "max": 4.8, "min_span": 0.85, "max_drift": 0.15, "max_tilt": 0.5,
+                    "cycles": {"low": 0.15, "high": 0.90, "min": 2}
+                }
+            ]
+        }]})");
+        auto report = btk::verify::run_physics(level, suite, b.root / "res", nmo, game);
+        INFO(report.json);
+        REQUIRE(report.status == "passed");
+    }
+
+    SECTION("reset_on_death resets compound counterweight lever when player falls off") {
+        MechBench b;
+        auto spec = btk::core::JsonDoc::parse(R"({"format":"btk.scene.v1","machines":[{
+            "id": "Lever",
+            "preset": "counterweight_lever",
+            "at": [0, 6, 22]
+        }]})");
+        auto level = btk::test::pack_native_scene(b.root, nmo, game, spec.root());
+        REQUIRE(btk::verify::audit_vanilla_scripts(b.root / "out/scripts.json").status == "passed");
+
+        auto suite = b.root / "suite.json";
+        // Roll off the road after Counter active (~frame 276) to trigger retail "Ball Off" death reset.
+        btk::core::write_text_atomic(suite, R"({"version":1,"cases":[{
+            "id": "death_reset",
+            "frames": 560,
+            "keys": "Left@280-380",
+            "timing": [{"from": "Ball Off", "to": "Lever_DeathReset", "min": 0, "max": 2}],
+            "reset": [{
+                "body": "Lever_Deck",
+                "origin": [2, 5.65, 22],
+                "actuate": [10, 120],
+                "reset": [280, 520],
+                "reactuate": [380, 555],
+                "min_angle": 12.0,
+                "pos_tol": 0.15,
+                "angle_tol": 2.0,
+                "settle_frames": 2
+            }]
+        }]})");
+        auto report = btk::verify::run_physics(level, suite, b.root / "res", nmo, game);
+        INFO(report.json);
+        REQUIRE(report.status == "passed");
+    }
 }

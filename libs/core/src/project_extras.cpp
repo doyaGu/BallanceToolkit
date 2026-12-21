@@ -1108,14 +1108,16 @@ void attach_scripts_file(
                 return HandleRef{send, "output:Out", 0};
             };
             // Arm independently of the binding chain, which is reused on reset.
-            auto armed = start;
+            // Player sensors and Ball Off listeners wait for "Counter active";
+            // body-only sensors arm immediately at script Start.
+            auto player_armed = start;
             if ((machine.trigger && machine.trigger->player()) || (machine.reset && machine.reset->player()) ||
                 machine.reset_on_death) {
                 int ready = add_node(graph, g_wait_msg, "Wait for active player");
                 set_val({ready, "input_param:Message", 0}, "Counter active", true);
                 wire(by_name_op(graph, "All_Gameplay", t_beobj), {ready, "target", 0});
                 link(graph, start, {ready, "input:In", 0});
-                armed = {ready, "output:Out", 0};
+                player_armed = {ready, "output:Out", 0};
             }
             if (!machine.unlock.empty()) {
                 auto event = machine.unlock + ".solved";
@@ -1129,7 +1131,10 @@ void attach_scripts_file(
                 link(graph, {wait, "output:Out", 0}, {fired, "input:In", 0});
                 cursor = {fired, "output:Out", 0};
             }
-            if (machine.trigger) cursor = sensor(*machine.trigger, armed, machine.id + "_Fired");
+            if (machine.trigger) {
+                cursor = sensor(*machine.trigger, machine.trigger->player() ? player_armed : start,
+                                machine.id + "_Fired");
+            }
             for (const auto& drive : machine.drives) {
                 const bool force = drive.kind == "force";
                 auto guid = force ? g_force : lookup_bb_guid(rules_doc.root(), "Physics Impulse");
@@ -1151,14 +1156,16 @@ void attach_scripts_file(
                 HandleRef reset_cursor{reset_entry, "output:Out", 0};
 
                 if (machine.reset) {
-                    auto pad_out = sensor(*machine.reset, machine.trigger ? cursor : armed, machine.id + "_Reset");
+                    const HandleRef reset_src =
+                        machine.trigger ? cursor : (machine.reset->player() ? player_armed : start);
+                    auto pad_out = sensor(*machine.reset, reset_src, machine.id + "_Reset");
                     link(graph, pad_out, {reset_entry, "input:In", 0});
                 }
                 if (machine.reset_on_death) {
                     int wait_death = add_node(graph, g_wait_msg, "Wait Ball Off " + machine.id);
                     set_val({wait_death, "input_param:Message", 0}, "Ball Off", true);
                     wire(by_name_op(graph, "All_Gameplay", t_beobj), {wait_death, "target", 0});
-                    link(graph, armed, {wait_death, "input:In", 0});
+                    link(graph, player_armed, {wait_death, "input:In", 0});
                     int death_evt = notify(graph, machine.id + "_DeathReset");
                     link(graph, {wait_death, "output:Out", 0}, {death_evt, "input:In", 0});
                     link(graph, {death_evt, "output:Out", 0}, {reset_entry, "input:In", 0});

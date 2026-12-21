@@ -114,6 +114,8 @@ Machine Machine::parse(V spec) {
         part.collide = flag(v, "collide", true);
         if (yyjson_obj_get(v, "collision_group")) {
             part.collision_group = word(v, "collision_group");
+            check(part.collision_group.size() <= 7,
+                  "collision_group must be at most 7 characters for IVP compatibility");
         }
         part.material = word(v, "material", part.deck ? "Floor_Wood" : "Floor_Stopper_Wood");
         part.mass = number(v, "mass", 1, .001, 100000);
