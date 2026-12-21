@@ -6,6 +6,7 @@ add_executable(btk_tests
     test_route_layout_parity.cpp
     test_scene_rooms.cpp
     test_machines.cpp
+    test_puzzles.cpp
     test_advanced_geometry.cpp
     test_journey.cpp
     test_native_evidence.cpp

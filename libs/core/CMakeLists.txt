@@ -1,6 +1,7 @@
 add_library(btk_core ${BTK_LIB_TYPE}
     src/bridge.cpp
     src/machine.cpp
+    src/puzzle.cpp
     src/config.cpp
     src/embedded_assets_loader.cpp
     src/gltf.cpp
