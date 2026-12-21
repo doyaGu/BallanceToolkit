@@ -2,6 +2,7 @@
 
 #include "btk/core/json_util.hpp"
 #include "btk/core/types.hpp"
+#include "btk/game/ballistics.hpp"
 
 #include <filesystem>
 #include <map>
@@ -22,9 +23,28 @@ struct DeclaredGap {
     double width = 5.0;
 };
 
+struct SolvedJumpRecord {
+    std::string id, object, ball;
+    core::Vec3d lip{}, target{}, landing{};
+    double ramp_length = 0.0;
+    double entry_grade = 0.0;
+    double lip_grade = 0.0;
+    double entry_speed = 0.0;
+    double takeoff_speed = 0.0;
+    double flight_frames = 0.0;
+    double apex_y = 0.0;
+    double miss_distance = 0.0;
+    double speed_min = 0.0;
+    double speed_max = 0.0;
+    int bounces = 0;
+    int wind_steps = 0;
+    std::vector<game::BallJumpCheck> ball_checks;
+};
+
 struct SceneTracks {
     std::vector<AttachmentEdge> joints;
     std::vector<DeclaredGap> gaps;
+    std::vector<SolvedJumpRecord> jumps;
     std::set<std::string> materials;
     std::map<std::string, std::string> group_presets;
 };

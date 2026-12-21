@@ -1,9 +1,16 @@
 #include <catch2/catch_approx.hpp>
 #include <catch2/catch_test_macros.hpp>
 
+#include "btk/core/json_util.hpp"
+#include "btk/extract/scene.hpp"
+#include "btk/extract/surfaces.hpp"
 #include "btk/game/ballistics.hpp"
+#include "btk/route/layout.hpp"
 
 #include <cmath>
+#include <filesystem>
+#include <fstream>
+#include <sstream>
 
 using Catch::Approx;
 
@@ -166,4 +173,128 @@ TEST_CASE("bounce reflection and solve_bounce_normal deflect flight onto target"
     REQUIRE(sim.bounces == 1);
     REQUIRE(sim.crossed_stop_y);
     CHECK(std::hypot(sim.end.pos.x - target_pos.x, sim.end.pos.z - target_pos.z) < 0.25);
+}
+
+TEST_CASE("scene jump generator builds stitched watertight ramps, registers gaps, and enforces ball gating",
+          "[ballistics][scene][jump]") {
+    namespace fs = std::filesystem;
+    const auto base = fs::temp_directory_path() / "btk-test-jump-scene";
+    fs::remove_all(base);
+    fs::create_directories(base);
+    const auto out = base / "out";
+
+    auto build_scene = [&](const std::string& body) {
+        const auto src = base / "scene.json";
+        std::ofstream f(src);
+        f << R"({"format":"btk.scene.v1",)" << body << "}";
+        f.close();
+        btk::route::BuildRouteOptions opts;
+        return btk::route::build_route_file(src, out, opts);
+    };
+
+    // 1. Approach sweep + inverse-solved Wood jump ramp + landing pad.
+    const std::string valid_scene = R"(
+        "manifest":{"scenes":[{"objects":[
+            {"name":"Approach","mesh":{"obj":"approach.obj"}},
+            {"name":"Ramp","mesh":{"obj":"ramp.obj"}},
+            {"name":"Landing","mesh":{"obj":"landing.obj"}}
+        ]}]},
+        "meshes":{
+            "approach.obj":{"sweep":{"kind":"floor","paving":"wood","width":6,"depth":3,"segments":[{"line":[15,0,0]}]}},
+            "ramp.obj":{"jump":{
+                "ball":"Wood",
+                "from":"approach.obj",
+                "target":[36.5,-3.5,0],
+                "length":10,
+                "entry_speed":0.44,
+                "target_radius":2.5,
+                "allow_balls":["Wood"]
+            }},
+            "landing.obj":{"sweep":{"kind":"floor","paving":"wood","width":7,"depth":3,"origin":[33,-3.5,0],"segments":[{"line":[12,0,0]}]}}
+        })";
+
+    const auto built = build_scene(valid_scene);
+    REQUIRE(built.object_count == 3);
+    const auto checks = btk::core::JsonDoc::parse_file(out / "scene_checks.json");
+    auto* jumps = yyjson_obj_get(checks.root(), "jumps");
+    REQUIRE(yyjson_is_arr(jumps));
+    REQUIRE(yyjson_arr_size(jumps) == 1);
+    auto* j0 = yyjson_arr_get(jumps, 0);
+    CHECK(btk::core::json_str(j0, "id") == "Ramp/jump_0");
+    CHECK(btk::core::json_str(j0, "ball") == "Wood");
+    CHECK(btk::core::json_num(j0, "miss_distance").value_or(99.0) < 0.25);
+    CHECK(btk::core::json_num(j0, "speed_min").value_or(1.0) < 0.44);
+    CHECK(btk::core::json_num(j0, "speed_max").value_or(0.0) > 0.44);
+
+    auto* sc = yyjson_obj_get(checks.root(), "surface_checks");
+    auto* gaps = yyjson_obj_get(sc, "gaps");
+    REQUIRE(yyjson_is_arr(gaps));
+    REQUIRE(yyjson_arr_size(gaps) == 1);
+    CHECK(btk::core::json_str(yyjson_arr_get(gaps, 0), "id") == "Ramp/jump_0");
+
+    auto scene_objs = btk::extract::load_scene(out, btk::core::Nmo("unused", false), true);
+    auto audit = btk::extract::inspect_surfaces(scene_objs, sc);
+    INFO(audit.to_json());
+    CHECK(audit.status == "passed");
+    CHECK(audit.joints > 0);
+    CHECK(audit.open_shells.empty());
+    CHECK(audit.gaps == 1);
+
+    // 2. Wind-assisted Paper ramp enforcing Paper pass & Wood/Stone rejection.
+    const std::string wind_scene = R"(
+        "manifest":{"scenes":[{"objects":[
+            {"name":"PaperRamp","mesh":{"obj":"pramp.obj"}},
+            {"name":"HighDeck","mesh":{"obj":"high.obj"}}
+        ]}]},
+        "meshes":{
+            "pramp.obj":{"jump":{
+                "ball":"Paper",
+                "origin":[0,0,0],
+                "yaw":0,
+                "target":[28,4.5,0],
+                "length":8,
+                "width":5,
+                "paving":"stone",
+                "section":"u",
+                "entry_speed":0.36,
+                "target_radius":3.0,
+                "wind":[{"center":[16,-4,0],"half_width":5.5,"height":20,"accel":[0,0.040,0],"max_up_speed":0.28,"ball":"Paper"}],
+                "require_wind":true,
+                "allow_balls":["Paper"],
+                "reject_balls":["Wood","Stone"]
+            }},
+            "high.obj":{"sweep":{"kind":"floor","paving":"stone","width":7,"depth":3,"origin":[25,4.5,0],"segments":[{"line":[10,0,0]}]}}
+        })";
+    REQUIRE(build_scene(wind_scene).object_count == 2);
+    const auto wind_checks = btk::core::JsonDoc::parse_file(out / "scene_checks.json");
+    const std::string saved_manifest = [&] {
+        std::ifstream f(out / "manifest.json");
+        std::ostringstream ss;
+        ss << f.rdbuf();
+        return ss.str();
+    }();
+    auto* wj = yyjson_arr_get(yyjson_obj_get(wind_checks.root(), "jumps"), 0);
+    CHECK(btk::core::json_int(wj, "wind_steps").value_or(0) > 0);
+
+    // 3. Infeasible jump fails cleanly without clobbering the previous valid output.
+    const std::string bad_scene = R"(
+        "manifest":{"scenes":[{"objects":[{"name":"BadRamp","mesh":{"obj":"bad.obj"}}]}]},
+        "meshes":{
+            "bad.obj":{"jump":{
+                "ball":"Stone",
+                "target":[95,14,0],
+                "length":10,
+                "entry_speed":0.35
+            }}
+        })";
+    CHECK_THROWS_AS(build_scene(bad_scene), std::invalid_argument);
+    const std::string after_fail = [&] {
+        std::ifstream f(out / "manifest.json");
+        std::ostringstream ss;
+        ss << f.rdbuf();
+        return ss.str();
+    }();
+    CHECK(after_fail == saved_manifest);
+
+    fs::remove_all(base);
 }

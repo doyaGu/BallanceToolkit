@@ -6,6 +6,7 @@
 #include "btk/core/obj.hpp"
 #include "btk/core/gltf.hpp"
 #include "btk/core/path.hpp"
+#include "btk/game/ballistics.hpp"
 #include "btk/kit/rails.hpp"
 #include "btk/kit/shapes.hpp"
 
@@ -843,6 +844,110 @@ void phase_tracks(std::map<std::string, Track>& tracks, const std::map<std::stri
     for (const auto& [name, _] : tracks) if (!seen.contains(name)) flow(name, true);
 }
 
+std::vector<game::WindColumn> parse_jump_winds(yyjson_val* arr) {
+    std::vector<game::WindColumn> out;
+    if (!arr) return out;
+    if (!yyjson_is_arr(arr) || yyjson_arr_size(arr) > 16)
+        throw std::invalid_argument("jump.wind must be an array of at most 16 wind columns");
+    std::size_t i = 0, n = 0;
+    yyjson_val* item = nullptr;
+    yyjson_arr_foreach(arr, i, n, item) {
+        if (!yyjson_is_obj(item))
+            throw std::invalid_argument("jump.wind[" + std::to_string(i) + "] must be an object");
+        std::set<std::string_view> allowed{"center", "half_width", "height", "min", "max", "accel", "max_up_speed", "ball"};
+        std::size_t fi = 0, fn = 0;
+        yyjson_val *fk = nullptr, *fv = nullptr;
+        yyjson_obj_foreach(item, fi, fn, fk, fv) {
+            if (!allowed.erase({yyjson_get_str(fk), yyjson_get_len(fk)}) || yyjson_is_null(fv))
+                throw std::invalid_argument("jump.wind[" + std::to_string(i) + "] has unknown or duplicate field");
+        }
+        game::WindColumn col;
+        auto* center_v = yyjson_obj_get(item, "center");
+        auto* min_v = yyjson_obj_get(item, "min");
+        auto* max_v = yyjson_obj_get(item, "max");
+        if (center_v && (min_v || max_v))
+            throw std::invalid_argument("jump.wind entry cannot specify both center and min/max");
+        if (center_v) {
+            const Vec3d c{coord(center_v, 0, 3), coord(center_v, 1, 3), coord(center_v, 2, 3)};
+            const double hw = number(item, "half_width", 4.5);
+            const double h = number(item, "height", 18.0);
+            if (hw <= 0.1 || h <= 0.1) throw std::invalid_argument("jump.wind half_width and height must be positive");
+            col = game::make_fan_column(c, hw, h);
+        } else if (min_v && max_v) {
+            col.min = {coord(min_v, 0, 3), coord(min_v, 1, 3), coord(min_v, 2, 3)};
+            col.max = {coord(max_v, 0, 3), coord(max_v, 1, 3), coord(max_v, 2, 3)};
+            if (col.max.x <= col.min.x || col.max.y <= col.min.y || col.max.z <= col.min.z)
+                throw std::invalid_argument("jump.wind max must exceed min");
+        } else {
+            throw std::invalid_argument("jump.wind entry requires center or min/max");
+        }
+        if (auto* acc = yyjson_obj_get(item, "accel")) {
+            col.accel = {coord(acc, 0, 3), coord(acc, 1, 3), coord(acc, 2, 3)};
+        }
+        if (yyjson_obj_get(item, "max_up_speed")) {
+            col.max_up_speed = number(item, "max_up_speed", 0.28);
+        }
+        if (auto b = core::json_str(item, "ball")) {
+            if (*b == "all") col.affected_ball.clear();
+            else if (*b == "Wood" || *b == "Stone" || *b == "Paper") col.affected_ball = std::string(*b);
+            else throw std::invalid_argument("jump.wind ball must be Wood, Stone, Paper or all");
+        }
+        out.push_back(std::move(col));
+    }
+    return out;
+}
+
+std::vector<game::BounceSurface> parse_jump_bounces(yyjson_val* arr) {
+    std::vector<game::BounceSurface> out;
+    if (!arr) return out;
+    if (!yyjson_is_arr(arr) || yyjson_arr_size(arr) > 8)
+        throw std::invalid_argument("jump.bounce must be an array of at most 8 surfaces");
+    std::size_t i = 0, n = 0;
+    yyjson_val* item = nullptr;
+    yyjson_arr_foreach(arr, i, n, item) {
+        if (!yyjson_is_obj(item))
+            throw std::invalid_argument("jump.bounce[" + std::to_string(i) + "] must be an object");
+        std::set<std::string_view> allowed{"point", "normal", "radius", "restitution", "tangential_retain"};
+        std::size_t fi = 0, fn = 0;
+        yyjson_val *fk = nullptr, *fv = nullptr;
+        yyjson_obj_foreach(item, fi, fn, fk, fv) {
+            if (!allowed.erase({yyjson_get_str(fk), yyjson_get_len(fk)}) || yyjson_is_null(fv))
+                throw std::invalid_argument("jump.bounce[" + std::to_string(i) + "] has unknown or duplicate field");
+        }
+        auto* pt = yyjson_obj_get(item, "point");
+        auto* nm = yyjson_obj_get(item, "normal");
+        if (!pt || !nm) throw std::invalid_argument("jump.bounce requires point and normal");
+        game::BounceSurface s;
+        s.point = {coord(pt, 0, 3), coord(pt, 1, 3), coord(pt, 2, 3)};
+        s.normal = {coord(nm, 0, 3), coord(nm, 1, 3), coord(nm, 2, 3)};
+        if (std::hypot(s.normal.x, s.normal.y, s.normal.z) < 1e-6)
+            throw std::invalid_argument("jump.bounce normal cannot be zero");
+        s.radius = number(item, "radius", 6.0);
+        s.restitution = number(item, "restitution", 0.55);
+        s.tangential_retain = number(item, "tangential_retain", 0.90);
+        if (s.restitution < 0.0 || s.restitution > 1.0 || s.tangential_retain < 0.0 || s.tangential_retain > 1.0)
+            throw std::invalid_argument("jump.bounce restitution and tangential_retain must be in [0, 1]");
+        out.push_back(s);
+    }
+    return out;
+}
+
+std::set<std::string> parse_ball_list(yyjson_val* arr, const char* field) {
+    std::set<std::string> out;
+    if (!arr) return out;
+    if (!yyjson_is_arr(arr)) throw std::invalid_argument(std::string(field) + " must be an array of ball names");
+    std::size_t i = 0, n = 0;
+    yyjson_val* v = nullptr;
+    yyjson_arr_foreach(arr, i, n, v) {
+        if (!yyjson_is_str(v)) throw std::invalid_argument(std::string(field) + " entries must be strings");
+        const std::string_view b(yyjson_get_str(v), yyjson_get_len(v));
+        if (b != "Wood" && b != "Stone" && b != "Paper")
+            throw std::invalid_argument(std::string(field) + " entry must be Wood, Stone or Paper");
+        out.emplace(b);
+    }
+    return out;
+}
+
 } // namespace
 
 std::vector<DetailFrame> detail_frames(yyjson_val* scene, yyjson_val* detail) {
@@ -909,20 +1014,22 @@ SceneTracks build_scene_tracks(yyjson_val* meshes, yyjson_val* scenes, const std
     std::map<std::string, Track> tracks;
     std::map<std::string, std::string> next;
     SceneTracks result;
-    std::map<std::string, yyjson_val*> joins, junctions;
+    std::map<std::string, yyjson_val*> joins, junctions, jumps;
     std::size_t i, n;
     yyjson_val *key, *spec;
     yyjson_obj_foreach(meshes, i, n, key, spec) {
         auto* sweep = yyjson_obj_get(spec, "sweep");
         auto* join = yyjson_obj_get(spec, "connect");
+        auto* jump = yyjson_obj_get(spec, "jump");
         auto* deck = yyjson_obj_get(spec, "junction");
         if (!deck) deck = yyjson_obj_get(spec, "platform");
-        if (!sweep && !join && !deck) continue;
+        if (!sweep && !join && !jump && !deck) continue;
         const std::string name(yyjson_get_str(key), yyjson_get_len(key));
         if (yyjson_obj_size(spec) != 1) throw std::invalid_argument(name + ": expected one mesh generator");
         try {
             if (deck) junctions.emplace(name, deck);
             else if (join) joins.emplace(name, join);
+            else if (jump) jumps.emplace(name, jump);
             else tracks.emplace(name, read_sweep(sweep));
         } catch (const std::exception& e) {
             throw std::invalid_argument("meshes." + name + ": " + e.what());
@@ -966,6 +1073,180 @@ SceneTracks build_scene_tracks(yyjson_val* meshes, yyjson_val* scenes, const std
             add_joint(result, to, to.cuts.front(), b, dest);
             tracks.emplace(name, connect(join, start, end, from));
             from.cap_end = to.cap_start = false;
+        } catch (const std::exception& e) {
+            throw std::invalid_argument("meshes." + name + ": " + e.what());
+        }
+    }
+    for (const auto& [name, jspec] : jumps) {
+        try {
+            if (!yyjson_is_obj(jspec)) throw std::invalid_argument("jump spec must be an object");
+            std::set<std::string_view> allowed{
+                "ball", "from", "origin", "yaw", "target", "length", "width", "depth", "step",
+                "paving", "section", "entry_speed", "entry_grade", "min_grade", "max_grade",
+                "thrust_scale", "sag", "target_radius", "drive_compensation",
+                "wind", "bounce", "require_wind", "require_bounce", "allow_balls", "reject_balls"};
+            std::size_t idx = 0, cnt = 0;
+            yyjson_val *fk = nullptr, *fv = nullptr;
+            yyjson_obj_foreach(jspec, idx, cnt, fk, fv) {
+                if (!allowed.erase({yyjson_get_str(fk), yyjson_get_len(fk)}) || yyjson_is_null(fv))
+                    throw std::invalid_argument("unknown or duplicate jump field");
+            }
+            const auto ball_opt = core::json_str(jspec, "ball");
+            if (!ball_opt || (*ball_opt != "Wood" && *ball_opt != "Stone" && *ball_opt != "Paper"))
+                throw std::invalid_argument("jump.ball must be Wood, Stone or Paper");
+            auto* target_v = yyjson_obj_get(jspec, "target");
+            if (!target_v) throw std::invalid_argument("jump requires world-space target [x, y, z]");
+            const Vec3d target{coord(target_v, 0, 3), coord(target_v, 1, 3), coord(target_v, 2, 3)};
+
+            const auto dest = placement(scenes, name);
+            const auto from_opt = core::json_str(jspec, "from");
+            if (from_opt && (yyjson_obj_get(jspec, "origin") || yyjson_obj_get(jspec, "yaw")))
+                throw std::invalid_argument("jump cannot combine from with origin or yaw");
+
+            Track track;
+            track.kind = "floor";
+            track.section = kit::flat_section();
+            track.cap_start = true;
+            track.cap_end = true;
+
+            Vec3d local_origin{};
+            double local_dx = 1.0, local_dz = 0.0;
+            double width = kit::kFloorNarrow;
+            double depth = kit::kFloorWall;
+            double entry_grade = 0.0;
+            double bank = 0.0;
+
+            if (from_opt) {
+                const std::string from_id(*from_opt);
+                if (!tracks.contains(from_id) || joins.contains(from_id) || jumps.contains(from_id))
+                    throw std::invalid_argument("jump.from must name a floor sweep mesh");
+                auto& from = tracks.at(from_id);
+                if (from.kind != "floor") throw std::invalid_argument("jump.from must be a floor sweep");
+                if (!from.cap_end) throw std::invalid_argument("jump.from end port already occupied");
+                const auto src = placement(scenes, from_id);
+                const Station start = relative_to(from.cuts.back(), src, dest);
+                local_origin = centre(start.ring);
+                local_dx = start.ring.dx;
+                local_dz = start.ring.dz;
+                bank = start.ring.bank;
+                width = start.width;
+                depth = start.depth;
+                entry_grade = start.slope;
+                track.section = start.section.empty() ? from.section : start.section;
+                track.material = from.material;
+                track.auto_paving = from.auto_paving;
+                track.cap_start = false;
+                from.cap_end = false;
+                next.emplace(from_id, name);
+                add_joint(result, from, from.cuts.back(), src, dest);
+            } else {
+                if (auto* orig = yyjson_obj_get(jspec, "origin"))
+                    local_origin = {coord(orig, 0, 3), coord(orig, 1, 3), coord(orig, 2, 3)};
+                const double yaw = number(jspec, "yaw", 0.0) * std::numbers::pi / 180.0;
+                local_dx = std::cos(yaw);
+                local_dz = -std::sin(yaw);
+            }
+
+            if (yyjson_obj_get(jspec, "width")) {
+                if (from_opt) throw std::invalid_argument("jump width is inherited when using from");
+                width = number(jspec, "width", kit::kFloorNarrow);
+            }
+            if (yyjson_obj_get(jspec, "depth")) {
+                if (from_opt) throw std::invalid_argument("jump depth is inherited when using from");
+                depth = number(jspec, "depth", kit::kFloorWall);
+            }
+            if (yyjson_obj_get(jspec, "entry_grade")) {
+                entry_grade = number(jspec, "entry_grade", entry_grade);
+            }
+            if (yyjson_obj_get(jspec, "paving")) {
+                const auto style = core::json_str(jspec, "paving");
+                track.auto_paving = false;
+                if (style == "stone") track.material = "Floor_Top_Flat";
+                else if (style == "wood") track.material = "Floor_Wood";
+                else if (style == "plain") track.material = "Floor_Top_Boderless";
+                else if (style == "auto") track.auto_paving = true;
+                else throw std::invalid_argument("jump.paving must be stone, wood, plain or auto");
+            }
+            if (auto* sec = yyjson_obj_get(jspec, "section")) {
+                if (from_opt) throw std::invalid_argument("jump section is inherited when using from");
+                track.section = parse_floor_section(sec);
+            }
+            if (track.auto_paving && track.section != kit::flat_section())
+                throw std::invalid_argument("automatic paving requires a flat jump section");
+            if (width < 0.001 || depth < 0.001) throw std::invalid_argument("invalid jump width or depth");
+
+            const double ramp_length = number(jspec, "length", 10.0);
+            const double step = number(jspec, "step", 1.0);
+            if (step < 0.25 || step > 5.0) throw std::invalid_argument("jump.step must be in [0.25, 5]");
+
+            game::JumpRampQuery q;
+            q.ball = std::string(*ball_opt);
+            q.origin = core::transform_point_vt(local_origin, 1.0, dest.yaw, dest.position);
+            q.forward = core::transform_point_vt({local_dx, 0.0, local_dz}, 1.0, dest.yaw, {});
+            q.target = target;
+            q.ramp_length = ramp_length;
+            q.entry_speed = number(jspec, "entry_speed", 0.0);
+            q.entry_grade = entry_grade;
+            q.min_lip_grade = number(jspec, "min_grade", -0.35);
+            q.max_lip_grade = number(jspec, "max_grade", 0.55);
+            q.thrust_scale = number(jspec, "thrust_scale", game::kDefaultAirThrustScale);
+            q.sag = number(jspec, "sag", 0.0);
+            q.target_radius = number(jspec, "target_radius", 2.5);
+            q.drive_compensation = number(jspec, "drive_compensation", 0.55);
+            q.winds = parse_jump_winds(yyjson_obj_get(jspec, "wind"));
+            q.bounces = parse_jump_bounces(yyjson_obj_get(jspec, "bounce"));
+            q.require_wind = core::json_bool(jspec, "require_wind").value_or(false);
+            q.require_bounce = core::json_bool(jspec, "require_bounce").value_or(false);
+            if (q.thrust_scale < 0.0 || q.thrust_scale > 1.0)
+                throw std::invalid_argument("jump.thrust_scale must be in [0, 1]");
+
+            const auto sol = game::solve_jump_ramp(q);
+            if (!sol.feasible) {
+                throw std::invalid_argument("infeasible jump ramp: " + sol.reason +
+                                            " (miss=" + std::to_string(sol.miss_distance) + ")");
+            }
+
+            const auto allow = parse_ball_list(yyjson_obj_get(jspec, "allow_balls"), "jump.allow_balls");
+            const auto reject = parse_ball_list(yyjson_obj_get(jspec, "reject_balls"), "jump.reject_balls");
+            for (const auto& b : allow) {
+                if (reject.contains(b)) throw std::invalid_argument("ball cannot appear in both allow_balls and reject_balls");
+            }
+            for (const auto& chk : sol.ball_checks) {
+                if (allow.contains(chk.ball) && !chk.feasible) {
+                    throw std::invalid_argument("jump allow_balls check failed for " + chk.ball +
+                                                " (miss=" + std::to_string(chk.miss_distance) + ")");
+                }
+                if (reject.contains(chk.ball) && chk.feasible) {
+                    throw std::invalid_argument("jump reject_balls check failed: " + chk.ball + " cleared gap");
+                }
+            }
+
+            const int segs = std::max(4, static_cast<int>(std::ceil(ramp_length / step)));
+            double arc_len = 0.0;
+            double prev_s = 0.0, prev_y = 0.0;
+            for (int k = 0; k <= segs; ++k) {
+                const double u = static_cast<double>(k) / static_cast<double>(segs);
+                const double s = u * ramp_length;
+                const double y_off = entry_grade * s + 0.5 * (sol.lip_grade - entry_grade) * s * u;
+                const double slope = entry_grade + (sol.lip_grade - entry_grade) * u;
+                if (k > 0) arc_len += std::hypot(s - prev_s, y_off - prev_y);
+                prev_s = s;
+                prev_y = y_off;
+                Ring r{local_origin.x + local_dx * s, local_origin.y + y_off, local_origin.z + local_dz * s,
+                       local_dx, local_dz, bank, kit::kRailGauge, kit::kRailTube, 0.0};
+                track.cuts.push_back({r, arc_len, slope, width, depth, false, track.section});
+            }
+
+            const std::string jump_id = dest.name + "/jump_0";
+            result.gaps.push_back({jump_id, dest.name, sol.lip_pos, target, width});
+            result.jumps.push_back({
+                jump_id, dest.name, sol.ball, sol.lip_pos, target, sol.landing_pos,
+                sol.ramp_length, sol.entry_grade, sol.lip_grade,
+                sol.entry_speed, sol.takeoff_speed, sol.flight_frames, sol.apex_y,
+                sol.miss_distance, sol.speed_min, sol.speed_max,
+                sol.bounces, sol.wind_steps, sol.ball_checks,
+            });
+            tracks.emplace(name, std::move(track));
         } catch (const std::exception& e) {
             throw std::invalid_argument("meshes." + name + ": " + e.what());
         }

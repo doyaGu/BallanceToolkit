@@ -725,7 +725,8 @@ BuildRouteResult build_scene(yyjson_val* source, const fs::path& file_path, std:
             continue;
         }
         if (yyjson_obj_get(spec, "sweep") || yyjson_obj_get(spec, "connect") ||
-            yyjson_obj_get(spec, "junction") || yyjson_obj_get(spec, "platform")) continue;
+            yyjson_obj_get(spec, "jump") || yyjson_obj_get(spec, "junction") ||
+            yyjson_obj_get(spec, "platform")) continue;
         try {
             emit_mesh(spec, root, opts, stage / path, evidence, transaction);
         } catch (const std::exception& e) {
@@ -892,6 +893,45 @@ BuildRouteResult build_scene(yyjson_val* source, const fs::path& file_path, std:
                 };
                 point("start", gap.start);
                 point("end", gap.end);
+            }
+        }
+        if (!tracks.jumps.empty()) {
+            auto* jarr = yyjson_mut_obj_add_arr(doc.get(), value, "jumps");
+            auto add_vec = [&](yyjson_mut_val* obj, const char* key, core::Vec3d p) {
+                auto* arr = yyjson_mut_obj_add_arr(doc.get(), obj, key);
+                for (auto x : {p.x, p.y, p.z}) yyjson_mut_arr_add_real(doc.get(), arr, x);
+            };
+            for (const auto& j : tracks.jumps) {
+                auto* item = yyjson_mut_arr_add_obj(doc.get(), jarr);
+                yyjson_mut_obj_add_strcpy(doc.get(), item, "id", j.id.c_str());
+                yyjson_mut_obj_add_strcpy(doc.get(), item, "object", j.object.c_str());
+                yyjson_mut_obj_add_strcpy(doc.get(), item, "ball", j.ball.c_str());
+                add_vec(item, "lip", j.lip);
+                add_vec(item, "target", j.target);
+                add_vec(item, "landing", j.landing);
+                yyjson_mut_obj_add_real(doc.get(), item, "ramp_length", j.ramp_length);
+                yyjson_mut_obj_add_real(doc.get(), item, "entry_grade", j.entry_grade);
+                yyjson_mut_obj_add_real(doc.get(), item, "lip_grade", j.lip_grade);
+                yyjson_mut_obj_add_real(doc.get(), item, "entry_speed", j.entry_speed);
+                yyjson_mut_obj_add_real(doc.get(), item, "takeoff_speed", j.takeoff_speed);
+                yyjson_mut_obj_add_real(doc.get(), item, "flight_frames", j.flight_frames);
+                yyjson_mut_obj_add_real(doc.get(), item, "apex_y", j.apex_y);
+                yyjson_mut_obj_add_real(doc.get(), item, "miss_distance", j.miss_distance);
+                yyjson_mut_obj_add_real(doc.get(), item, "speed_min", j.speed_min);
+                yyjson_mut_obj_add_real(doc.get(), item, "speed_max", j.speed_max);
+                yyjson_mut_obj_add_int(doc.get(), item, "bounces", j.bounces);
+                yyjson_mut_obj_add_int(doc.get(), item, "wind_steps", j.wind_steps);
+                auto* bcs = yyjson_mut_obj_add_arr(doc.get(), item, "ball_checks");
+                for (const auto& chk : j.ball_checks) {
+                    auto* bc = yyjson_mut_arr_add_obj(doc.get(), bcs);
+                    yyjson_mut_obj_add_strcpy(doc.get(), bc, "ball", chk.ball.c_str());
+                    yyjson_mut_obj_add_bool(doc.get(), bc, "feasible", chk.feasible);
+                    yyjson_mut_obj_add_real(doc.get(), bc, "entry_speed", chk.entry_speed);
+                    yyjson_mut_obj_add_real(doc.get(), bc, "takeoff_speed", chk.takeoff_speed);
+                    yyjson_mut_obj_add_real(doc.get(), bc, "miss_distance", chk.miss_distance);
+                    yyjson_mut_obj_add_int(doc.get(), bc, "bounces", chk.bounces);
+                    yyjson_mut_obj_add_int(doc.get(), bc, "wind_steps", chk.wind_steps);
+                }
             }
         }
         btk::core::write_text_atomic(stage / "scene_checks.json", doc.dump(true));
