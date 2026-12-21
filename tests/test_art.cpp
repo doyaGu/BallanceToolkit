@@ -1,5 +1,8 @@
 #include "btk/kit/sculpt.hpp"
 #include <catch2/catch_test_macros.hpp>
+#include "btk/route/layout.hpp"
+#include "btk/core/project.hpp"
+#include <chrono>
 #include <map>
 #include <cmath>
 
@@ -61,4 +64,52 @@ TEST_CASE("Concave panels have a continuous bevel, separate rim material and no 
     CHECK_THROWS(add({0, 1, 0}, .1));
     CHECK_THROWS(add({1, 0, 0}, .6));
     CHECK_THROWS(add({1, 0, 0}, 2));
+}
+
+namespace {
+namespace fs = std::filesystem;
+struct Studio {
+    fs::path root =
+        fs::temp_directory_path() /
+        ("btk-model-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    fs::path out = root / "out";
+    Studio() { fs::create_directory(root); }
+    ~Studio() {
+        std::error_code ec;
+        fs::remove_all(root, ec);
+    }
+    auto build(std::string src) {
+        core::write_text_atomic(root / "scene.json", R"({"format":"btk.scene.v1",)" + src + "}");
+        route::BuildRouteOptions opts;
+        opts.incremental = true;
+        return route::build_route_file(root / "scene.json", out, opts);
+    }
+};
+} // namespace
+TEST_CASE("Sculpt sources resolve stock finishes, rotate grain, and invalidate only their own mesh", "[p7]") {
+    Studio w;
+    auto spec = [](std::string finish) {
+        return R"("manifest":{"scenes":[{"objects":[{"name":"Timber","mesh":{"obj":"T.obj"}}]}]},
+        "meshes":{"T.obj":{"sculpt":[{"box":{"center":[0,0,0],"half":[1,1,1],"material":"beam"}}],
+        "finishes":{"beam":)" +
+               finish + "}}}";
+    };
+    auto src = spec(R"({"material":"Floor_Wood","projection":"box","tile":[2,4],"angle":90,"offset":[1,0]})");
+    CHECK(w.build(src).rebuilt_meshes == 1);
+    auto mesh = core::read_obj(w.out / "T.obj");
+    REQUIRE(mesh.size() == 12);
+    for (auto& face : mesh) {
+        CHECK(face.material == "Floor_Wood");
+        for (auto uv : *face.uvs) {
+            CHECK(std::abs(uv.x - 1) == .5);
+            CHECK(std::abs(uv.y) == .25);
+        }
+    }
+    CHECK(w.build(src).reused_meshes == 1);
+    auto hash = core::sha256_file(w.out / "T.obj");
+    CHECK_THROWS(w.build(spec(R"({"projection":"xz","material":"Rail"})")));
+    CHECK_THROWS(w.build(spec(R"({"tile":[1,0]})")));
+    CHECK_THROWS(w.build(spec(R"({"material":"NotAStockMaterial"})")));
+    CHECK(core::sha256_file(w.out / "T.obj") == hash);
+    CHECK(w.build(spec(R"({"material":"Rail","projection":"box"})")).rebuilt_meshes == 1);
 }

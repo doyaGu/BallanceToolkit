@@ -1,5 +1,6 @@
 #include "layout_internal.hpp"
 #include "scene_tracks.hpp"
+#include "scene_art.hpp"
 #include "scene_rooms.hpp"
 #include "btk/core/bridge.hpp"
 #include "btk/core/machine.hpp"
@@ -180,7 +181,7 @@ void fill_track_materials(yyjson_mut_doc* doc, yyjson_mut_val* manifest, std::se
         if (needed.erase(std::string(core::json_str(item, "name").value_or(""))))
             yyjson_mut_arr_append(materials, yyjson_val_mut_copy(doc, item));
     }
-    if (!needed.empty()) throw std::invalid_argument("unknown sweep material: " + *needed.begin());
+    if (!needed.empty()) throw std::invalid_argument("unknown scene material: " + *needed.begin());
 }
 
 } // namespace
@@ -230,6 +231,17 @@ BuildRouteResult build_scene(yyjson_val* source, const fs::path& file_path, std:
         if (path.has_parent_path() || path.extension() != ".obj" || name.find('\0') != std::string::npos)
             throw std::invalid_argument("invalid scene mesh name: " + name);
         auto* spec = yyjson_obj_get(meshes, name.c_str());
+        if (yyjson_obj_get(spec, "sculpt")) {
+            try {
+                auto key = core::sha256_text("sculpt-v1:" + core::canonical_json_sha256(spec));
+                evidence.mesh_key(name, key);
+                if (!transaction.reuse(name, key)) sculpt_model(spec).write_obj(stage / name);
+                for (const auto& tri : core::read_obj(stage / name)) rooms.materials.insert(tri.material.value());
+            } catch (const std::exception& e) {
+                throw std::invalid_argument("meshes." + name + ": " + e.what());
+            }
+            continue;
+        }
         if (auto part = rooms.shapes.find(name); part != rooms.shapes.end()) {
             auto bytes = part->second.to_obj_text();
             auto key = core::sha256_text("room-v1:" + bytes);
