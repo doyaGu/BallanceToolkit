@@ -916,6 +916,43 @@ void attach_scripts_file(
                 link(graph, cursor, {node,"input:Physicalize",0});
                 cursor = {node,"output:Out1",0};
             }
+            // Physicalize both endpoints before handing the pair to IVP.
+            for (const auto& j : machine.joints) {
+                const bool hinge = j.kind == "hinge";
+                std::vector<std::pair<std::string, std::string>> values{{"Object2", object(j.other)}};
+                std::string guid = g_slider;
+                if (j.kind == "ball") {
+                    guid = lookup_bb_guid(rules_doc.root(), "Set Physics Ball Joint");
+                    values.emplace_back("Position 1", format_vec3(j.pivot));
+                } else {
+                    auto pivot = j.name + "_Pivot";
+                    if (hinge) {
+                        guid = lookup_bb_guid(rules_doc.root(), "Set Physics Hinge");
+                        Vec3d up = std::abs(j.axis.y) < .9 ? Vec3d{0,1,0} : Vec3d{1,0,0};
+                        up = v_unit(v_sub(up, v_scale(j.axis, v_dot(up,j.axis))));
+                        int orient = add_node(graph, g_set_ori, "Axis " + j.name,
+                                              {{"Dir",format_vec3(j.axis)},{"Up",format_vec3(up)}});
+                        bind(orient,pivot);
+                        link(graph,cursor,{orient,"input:In",0});
+                        cursor = {orient,"output:Out",0};
+                        values.emplace_back("Joint Referential",object(pivot));
+                    } else {
+                        values.emplace_back("Axis first Point",object(pivot));
+                        values.emplace_back("Axis second Point",object(j.name + "_End"));
+                    }
+                    values.emplace_back(hinge ? "Limitations (-180 to 180 degree)" : "Limitations (meter)",
+                                        j.limited ? "TRUE" : "FALSE");
+                    if (j.limited) {
+                        // The constraint limits describe object 2 relative to the driven body.
+                        values.emplace_back("Lower Limit",format_num_clean(-j.upper));
+                        values.emplace_back("Upper Limit",format_num_clean(-j.lower));
+                    }
+                }
+                int joint = add_node(graph,guid,j.name,values);
+                bind(joint,j.body);
+                link(graph,cursor,{joint,"input:Create",0});
+                cursor = {joint,"output:Out1",0};
+            }
             continue;
         }
         if (kind == "borrow_bridge") {

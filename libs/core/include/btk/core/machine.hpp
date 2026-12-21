@@ -14,11 +14,20 @@ struct RigidPart {
     double mass, friction, elasticity, linear_damping, angular_damping;
 };
 
+struct MachineJoint {
+    std::string name, kind, body, other;
+    Vec3d pivot{}, axis{};
+    bool limited = false;
+    double lower = 0, upper = 0;
+};
+
 struct Machine {
     std::string id;
     Vec3d origin;
     double yaw;
     std::vector<RigidPart> bodies;
+    std::vector<MachineJoint> joints;
+    const RigidPart& part(const std::string& name) const;
 
     Vec3d point(Vec3d local) const;
     Vec3d direction(Vec3d local) const;

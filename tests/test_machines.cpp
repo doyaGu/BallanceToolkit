@@ -59,3 +59,27 @@ TEST_CASE("Reject ambiguous, nonphysical or mistyped bodies before publishing", 
     CHECK_FALSE(fs::exists(b.out));
     CHECK_THROWS(machine(R"({"id":"Empty","bodies":[]})"));
 }
+
+namespace {
+std::string rig(std::string joint) {
+    return R"({"id":"Tip","yaw":90,"at":[10,0,0],"bodies":[
+        {"id":"Beam","size":[6,1,2],"at":[0,0,0]},
+        {"id":"Base","size":[1,1,2],"at":[0,-1,0],"fixed":true}],
+        "joints":[{"id":"Axle","body":"Beam","other":"Base","pivot":[1,0,0],)" +
+           joint + "}]}";
+}
+} // namespace
+TEST_CASE("Spatial joints transform anchors, normalize axes and reject unsatisfied constraints", "[p5]") {
+    auto m = machine(rig(R"("kind":"hinge","axis":[0,0,2],"limits":[-20,30])"));
+    auto& j = m.joints.at(0);
+    CHECK(std::abs(j.pivot.z + 1) < 1e-6);
+    CHECK(std::abs(j.axis.x - 1) < 1e-6);
+    CHECK(j.lower == -20);
+    Bench b;
+    CHECK(b.build("[" + rig(R"("kind":"slider","axis":[0,1,0])") + "]").object_count == 4);
+    CHECK(b.build("[" + rig(R"("kind":"ball")") + "]").object_count == 2);
+    CHECK_THROWS(machine(rig(R"("kind":"hinge","axis":[0,0,0])")));
+    CHECK_THROWS(machine(rig(R"("kind":"hinge","axis":[0,1,0],"limits":[-200,0])")));
+    CHECK_THROWS(machine(rig(R"("kind":"slider","axis":[0,1,0],"limits":[2,5])")));
+    CHECK_THROWS(machine(rig(R"("kind":"ball","axis":[0,1,0])")));
+}

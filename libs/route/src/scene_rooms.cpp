@@ -555,7 +555,20 @@ struct Builder : Writer {
                 bound = std::max(bound, v_dist(home, p));
         real("keep_out", bound + 2.1);
     }
+    void reference(const std::string& name, P at) {
+        require(names.insert(name).second, "duplicate reference " + name);
+        auto o = yyjson_mut_arr_add_obj(d, objects);
+        str(o, "name", name);
+        str(o, "class", "CK3dObject");
+        vec(ensure(o, "transform"), "position", at);
+        yyjson_mut_obj_add_bool(d, o, "visible", false);
+        out.fields[name] = field;
+    }
     void assembly(const core::Machine& m) {
+        for (const auto& j : m.joints) {
+            if (j.kind == "hinge" || j.kind == "slider") reference(j.name + "_Pivot", j.pivot);
+            if (j.kind == "slider") reference(j.name + "_End", v_add(j.pivot, j.axis));
+        }
         for (const auto& body : m.bodies) {
             kit::SculptMesh mesh;
             auto half = v_scale(body.size, .5);

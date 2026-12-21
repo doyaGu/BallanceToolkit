@@ -105,6 +105,16 @@
       "dll": "physics_RT.dll",
       "category": "physics"
     },
+    "Set Physics Hinge": {
+      "guid": "41CD3653-0DE60C1D",
+      "dll": "physics_RT.dll",
+      "category": "physics"
+    },
+    "Set Physics Ball Joint": {
+      "guid": "5E624F0A-35160450",
+      "dll": "physics_RT.dll",
+      "category": "physics"
+    },
     "Set Physics Slider": {
       "guid": "2973360E-23D31AA7",
       "dll": "physics_RT.dll",

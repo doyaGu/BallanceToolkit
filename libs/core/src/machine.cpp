@@ -56,8 +56,14 @@ Vec3d vector(V obj, const char* key, bool optional = false) {
 Vec3d Machine::point(Vec3d local) const { return transform_point_vt(local, 1, yaw, origin); }
 Vec3d Machine::direction(Vec3d local) const { return transform_point_vt(local, 1, yaw, {}); }
 
+const RigidPart& Machine::part(const std::string& name) const {
+    for (const auto& p : bodies)
+        if (p.name == name) return p;
+    throw std::invalid_argument("machine: unknown body " + name);
+}
+
 Machine Machine::parse(V spec) {
-    fields(spec, {"kind", "id", "at", "yaw", "bodies"});
+    fields(spec, {"kind", "id", "at", "yaw", "bodies", "joints"});
     check(word(spec, "kind", "machine") == "machine", "invalid kind");
     Machine m;
     m.id = word(spec, "id");
@@ -91,6 +97,42 @@ Machine Machine::parse(V spec) {
         part.linear_damping = number(v, "linear_damping", .1, 0, 1);
         part.angular_damping = number(v, "angular_damping", .1, 0, 1);
         m.bodies.push_back(part);
+    }
+    auto joints = yyjson_obj_get(spec, "joints");
+    check(!joints || (yyjson_is_arr(joints) && yyjson_arr_size(joints) <= 128), "expected at most 128 joints");
+    yyjson_arr_foreach(joints, i, n, v) {
+        MachineJoint j;
+        auto id = word(v, "id");
+        check(ids.insert(id).second, "duplicate joint " + id);
+        j.name = m.id + "_" + id;
+        j.kind = word(v, "kind");
+        j.body = m.id + "_" + word(v, "body");
+        j.other = m.id + "_" + word(v, "other");
+        check(j.body != j.other && !m.part(j.body).fixed, "joint requires a mobile body and a distinct anchor");
+        m.part(j.other);
+        j.pivot = m.point(vector(v, "pivot"));
+        if (j.kind == "ball") {
+            fields(v, {"kind", "id", "body", "other", "pivot"});
+        } else {
+            check(j.kind == "hinge" || j.kind == "slider", "unsupported joint " + j.kind);
+            fields(v, {"kind", "id", "body", "other", "pivot", "axis", "limits"});
+            auto axis = m.direction(vector(v, "axis"));
+            check(v_len(axis) > .0001, "zero joint axis");
+            j.axis = v_unit(axis);
+            if (auto limits = yyjson_obj_get(v, "limits")) {
+                auto a = yyjson_arr_get(limits, 0), b = yyjson_arr_get(limits, 1);
+                check(yyjson_arr_size(limits) == 2 && yyjson_is_num(a) && yyjson_is_num(b),
+                      "expected [lower,upper] limits");
+                j.limited = true;
+                j.lower = yyjson_get_num(a);
+                j.upper = yyjson_get_num(b);
+                const double bound = j.kind == "hinge" ? 180. : 10000.;
+                check(j.lower >= -bound && j.upper <= bound && j.lower <= 0 && j.upper >= 0 &&
+                          j.upper - j.lower >= .001,
+                      "limits must include the rest pose and allow movement");
+            }
+        }
+        m.joints.push_back(j);
     }
     return m;
 }
