@@ -175,3 +175,27 @@ TEST_CASE("Inlays retain their outline across sloped triangles without creating 
     REQUIRE(yyjson_arr_size(groups) == 1);
     CHECK(std::string(yyjson_get_str(yyjson_arr_get_first(groups))) == "Shadow");
 }
+
+TEST_CASE("Twisted torus knots weld both seams with independent UVs and periodic normals", "[p7]") {
+    auto m = model(R"({"knot":{"material":"Rail","trim":"TowerRoof","center":[1,2,3],"axis":[1,2,-3],
+        "major":7,"orbit":2,"width":0.5,"height":0.3,"phase":37,"twists":-2,"segments":64,"sides":8}})");
+    CHECK(m.face_count() == 1024);
+    CHECK(m.materials().size() == 2);
+    closed(m);
+    auto tris = core::read_obj_text(m.mesh().to_obj_text());
+    auto seam = tris[63 * 16 + 1];
+    CHECK(tris.front().points[0] == seam.points[2]);
+    CHECK(tris.front().normals->at(0) == seam.normals->at(2));
+    CHECK(seam.uvs->at(2).x == 12);
+    CHECK(tris[14].uvs->at(1).y == 1);
+    kit::TorusKnot k{8, 2, .5, .3};
+    auto make = [&] { kit::SculptMesh().add_knot("A", "B", {}, {1, 0, 0}, k); };
+    k.q = 4;
+    CHECK_THROWS(make());
+    k.q = 3;
+    k.width = 2.1;
+    CHECK_THROWS(make());
+    k.width = .5;
+    k.segments = 10;
+    CHECK_THROWS(make());
+}

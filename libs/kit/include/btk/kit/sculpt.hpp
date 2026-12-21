@@ -19,6 +19,12 @@ namespace btk::kit {
 using SculptProfile = std::vector<std::pair<double, double>>;
 using SculptBox = std::array<double, 6>; // xmin, xmax, ymin, ymax, zmin, zmax
 
+struct TorusKnot {
+    double major, orbit, width, height; // radii of the torus and elliptic section
+    int p = 2, q = 3, twists = 0, segments = 144, sides = 12, repeats = 12;
+    double phase = 0; // degrees
+};
+
 /// Eight-point beveled rectangular cross section centred at the origin.
 SculptProfile beveled_rect(double rx, double ry, double chamfer = 0.35);
 
@@ -47,6 +53,9 @@ public:
     void add_lathe(std::string_view material, core::Vec3d center, core::Vec3d axis,
                    const SculptProfile& profile, int sides, int repeats, double crease,
                    const std::vector<std::string>& bands = {});
+
+    void add_knot(std::string_view material, std::string_view trim, core::Vec3d center,
+                  core::Vec3d axis, const TorusKnot& knot);
 
     void add_panel(std::string_view material, std::string_view edge, core::Vec3d center,
                    core::Vec3d normal, core::Vec3d right, const std::vector<core::Vec2d>& outline,

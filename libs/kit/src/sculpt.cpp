@@ -569,7 +569,20 @@ SculptMesh build_sculpt_from_spec(yyjson_val* parts_arr, double uv_scale) {
         }
         const std::string_view mat = *mat_opt;
 
-        if (kind == "panel") {
+        if (kind == "knot") {
+            const double width = req_num(cfg, "width", "knot.width");
+            TorusKnot knot{req_num(cfg, "major", "knot.major"), req_num(cfg, "orbit", "knot.orbit"),
+                           width, opt_num(cfg, "height", width, "knot.height")};
+            knot.p = opt_int(cfg, "p", knot.p, "knot.p");
+            knot.q = opt_int(cfg, "q", knot.q, "knot.q");
+            knot.twists = opt_int(cfg, "twists", knot.twists, "knot.twists");
+            knot.segments = opt_int(cfg, "segments", knot.segments, "knot.segments");
+            knot.sides = opt_int(cfg, "sides", knot.sides, "knot.sides");
+            knot.repeats = opt_int(cfg, "repeats", knot.repeats, "knot.repeats");
+            knot.phase = opt_num(cfg, "phase", 0, "knot.phase");
+            mesh.add_knot(mat, core::json_str(cfg, "trim").value_or(mat),
+                          json_vec3(cfg, "center", "knot.center"), json_vec3(cfg, "axis", "knot.axis"), knot);
+        } else if (kind == "panel") {
             std::vector<core::Vec2d> points;
             size_t i, n;
             yyjson_val* item;

@@ -2,6 +2,7 @@ add_library(btk_kit ${BTK_LIB_TYPE}
     src/architecture.cpp
     src/floors.cpp
     src/joints.cpp
+    src/knot.cpp
     src/layer.cpp
     src/pieces.cpp
     src/polygons.cpp
