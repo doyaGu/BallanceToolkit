@@ -58,8 +58,39 @@ Vec3d centre(const Ring& r) { return {r.x, r.y, r.z}; }
 
 void check_span(Vec3d p, Vec3d q, const Ring& a, const Ring& b) {
     const auto delta = v_sub(q, p);
-    if (v_dot(delta, {a.dx + b.dx, 0, a.dz + b.dz}) <= 1e-8)
+    if (v_dot(delta, {a.dx + b.dx, a.frame_slope + b.frame_slope, a.dz + b.dz}) <= 1e-8)
         throw std::invalid_argument("sweep folds back on itself; increase bend radius or reduce width");
+}
+
+// A scalar twist is the total turn. Station values are unwrapped angles,
+// so a full turn survives interpolation even with identical end frames.
+StationSeries twist_profile(yyjson_val* value, std::vector<double>& cuts) {
+    auto angles = StationSeries::parse(value, 0);
+    if (!value) return angles;
+    if (yyjson_is_num(value)) angles.knots.front().second = 0;
+    for (std::size_t i = 1; i < angles.knots.size(); ++i) {
+        auto [a, start] = angles.knots[i-1];
+        auto [b, end] = angles.knots[i];
+        // Smoothstep has peak derivative 1.5. Limit rotation per span to 6 degrees.
+        const double count = std::max(1., std::ceil(std::abs(end-start)/4));
+        if (std::abs(start) > 36000 || std::abs(end) > 36000 ||
+            cuts.size()+count > 20000 || b-a <= count*1e-5)
+            throw std::invalid_argument("excessive or unresolved sweep twist");
+        for (int j = 1; j <= count; ++j) cuts.push_back(std::lerp(a,b,j/count));
+    }
+    return angles;
+}
+
+double twist_at(const StationSeries& angles, double u) {
+    for (std::size_t i = 1; i < angles.knots.size(); ++i) {
+        const auto [a, start] = angles.knots[i-1];
+        const auto [b, end] = angles.knots[i];
+        if (u <= b) {
+            const double t = (u-a)/(b-a);
+            return std::lerp(start, end, t*t*(3-2*t));
+        }
+    }
+    return angles.end();
 }
 
 Track read_sweep(yyjson_val* spec) {
@@ -68,7 +99,7 @@ Track read_sweep(yyjson_val* spec) {
     const bool loft = track.kind == "loft", floor = track.kind == "floor";
     if (!loft && !floor && track.kind != "rail" && track.kind != "beam")
         throw std::invalid_argument("sweep kind must be loft, floor, rail or beam");
-    std::set<std::string_view> keys{"kind","origin","yaw","segments","step","tolerance","bank"};
+    std::set<std::string_view> keys{"kind","origin","yaw","segments","step","tolerance","bank","twist"};
     if (loft) keys.insert({"section","scale_x","scale_y","material"});
     if (floor) keys.insert({"section","width","depth","paving"});
     if (track.kind == "rail") keys.insert({"gauge","radius"});
@@ -123,6 +154,8 @@ Track read_sweep(yyjson_val* spec) {
         return s;
     };
     const auto bank = series("bank", 0);
+    auto* twist = yyjson_obj_get(spec, "twist");
+    const auto angles = twist_profile(twist, knots);
     const auto width = series(loft ? "scale_x" : "width", loft ? 1 : kit::kFloorNarrow);
     const auto depth = series(loft ? "scale_y" : "depth", loft ? 1 : kit::kFloorWall);
     const auto gauge = series("gauge", kit::kRailGauge);
@@ -135,7 +168,8 @@ Track read_sweep(yyjson_val* spec) {
     for (const auto& s : samples) {
         Ring r{origin.x + dx * s.fwd + dz * s.right, origin.y + s.up,
                origin.z + dz * s.fwd - dx * s.right, dx * s.dx + dz * s.dz,
-               dz * s.dx - dx * s.dz, bank.at(s.u), gauge.at(s.u), radius.at(s.u)};
+               dz * s.dx - dx * s.dz, bank.at(s.u) + twist_at(angles, s.u),
+               gauge.at(s.u), radius.at(s.u), twist ? s.slope : 0};
         const auto w = width.at(s.u), d = depth.at(s.u);
         if (w < 0.001 || d < 0.001 || r.radius < 0.001 || (track.kind == "rail" && r.gauge <= 2 * r.radius + 1e-6))
             throw std::invalid_argument("invalid sweep dimensions or intersecting rails");
@@ -146,7 +180,7 @@ Track read_sweep(yyjson_val* spec) {
     if (v_dist(centre(first.ring), centre(last.ring)) < 1e-6) {
         auto same = [](double a, double b) { return std::abs(a - b) < 1e-6; };
         if (!same(first.ring.dx,last.ring.dx) || !same(first.ring.dz,last.ring.dz) ||
-            !same(first.slope,last.slope) || !same(first.ring.bank,last.ring.bank) ||
+            !same(first.slope,last.slope) || !same(std::remainder(first.ring.bank-last.ring.bank, 360.),0) ||
             !same(first.width,last.width) || !same(first.depth,last.depth) ||
             !same(first.ring.gauge,last.ring.gauge) || !same(first.ring.radius,last.ring.radius))
             throw std::invalid_argument("closed sweep requires matching end frames and dimensions");
@@ -181,7 +215,7 @@ void loft(core::MeshBuilder& mesh, const Track& track) {
                 check_span(prev[i], row[i], last.ring, r);
                 const auto j = (i+1) % row.size();
                 const auto edge = v_sub(row[j], row[i]);
-                const auto out = v_scale(v_cross(edge, {r.dx, 0, r.dz}), area > 0 ? 1 : -1);
+                const auto out = v_scale(v_cross(edge, {r.dx, r.frame_slope, r.dz}), area > 0 ? 1 : -1);
                 const double u = perimeter[i]/5, w = perimeter[i+1]/5;
                 const double a = last.length * track.repeat_scale / kit::kFloorRepeat;
                 const double b = s.length * track.repeat_scale / kit::kFloorRepeat;
@@ -194,7 +228,7 @@ void loft(core::MeshBuilder& mesh, const Track& track) {
                 return {row[i], {shape[i].x*s.width/5, shape[i].y*s.depth/5}, {}};
             };
             for (const auto& [a,b,c] : caps)
-                mesh.add_triangle(track.material, core::v_scale({r.dx,0,r.dz}, k ? 1 : -1),
+                mesh.add_triangle(track.material, core::v_scale({r.dx,r.frame_slope,r.dz}, k ? 1 : -1),
                                   corner(a), corner(b), corner(c));
         }
         prev = std::move(row);
@@ -211,7 +245,12 @@ core::MeshBuilder render(const Track& track) {
             const auto& b = track.cuts[k];
             const auto p = kit::section_points(a.ring, a.width, track.section);
             const auto q = kit::section_points(b.ring, b.width, track.section);
-            for (std::size_t j = 0; j < p.size(); ++j) check_span(p[j], q[j], a.ring, b.ring);
+            for (std::size_t j = 0; j < p.size(); ++j) {
+                check_span(p[j], q[j], a.ring, b.ring);
+                if (a.ring.frame_slope || b.ring.frame_slope)
+                    check_span(v_sub(p[j], v_scale(a.ring.axes().second, a.depth)),
+                               v_sub(q[j], v_scale(b.ring.axes().second, b.depth)), a.ring, b.ring);
+            }
             kit::add_sweep(mesh, a.ring, b.ring, a.width, b.width, track.section, track.section,
                            (track.offset + a.length * track.repeat_scale) / kit::kFloorRepeat,
                            (track.offset + b.length * track.repeat_scale) / kit::kFloorRepeat,
@@ -287,7 +326,7 @@ Station relative_to(Station s, const Placement& src, const Placement& dest) {
     const auto offset = core::transform_point_vt(v_sub(src.position, dest.position), 1, -dest.yaw, {});
     const auto pos = core::transform_point_vt(centre(r), 1, src.yaw - dest.yaw, offset);
     const auto dir = core::transform_point_vt({r.dx,0,r.dz}, 1, src.yaw - dest.yaw, {});
-    r = {pos.x, pos.y, pos.z, dir.x, dir.z, r.bank, r.gauge, r.radius};
+    r = {pos.x, pos.y, pos.z, dir.x, dir.z, r.bank, r.gauge, r.radius, r.frame_slope};
     return s;
 }
 
@@ -344,7 +383,12 @@ Track connect(yyjson_val* spec, const Station& start, const Station& end, const 
         for (double v : p) yyjson_mut_arr_add_real(doc.get(), point, v);
     }
     auto json = core::JsonDoc::parse(doc.dump());
-    const auto samples = core::sample_path(json.root(), number(spec, "step", 1), number(spec, "tolerance", 0.01));
+    const double turn = std::remainder(b.bank-a.bank, 360.);
+    if (!std::isfinite(turn)) throw std::invalid_argument("invalid connector turn");
+    std::vector<double> cuts;
+    const int steps = std::max(1, static_cast<int>(std::ceil(std::abs(turn)/4)));
+    for (int j = 1; j < steps; ++j) cuts.push_back(double(j)/steps);
+    const auto samples = core::sample_path(json.root(), number(spec, "step", 1), number(spec, "tolerance", 0.01), cuts);
     Track track;
     track.kind = source.kind;
     track.section = source.section;
@@ -354,7 +398,8 @@ Track connect(yyjson_val* spec, const Station& start, const Station& end, const 
         const double u = s.u*s.u*(3-2*s.u);
         Ring r{a.x + a.dx*s.fwd + a.dz*s.right, a.y + s.up, a.z + a.dz*s.fwd - a.dx*s.right,
                a.dx*s.dx + a.dz*s.dz, a.dz*s.dx - a.dx*s.dz,
-               std::lerp(a.bank,b.bank,u), std::lerp(a.gauge,b.gauge,u), std::lerp(a.radius,b.radius,u)};
+               a.bank + turn*u, std::lerp(a.gauge,b.gauge,u), std::lerp(a.radius,b.radius,u),
+               std::lerp(a.frame_slope, b.frame_slope, u)};
         track.cuts.push_back({r, s.distance, s.slope, std::lerp(start.width,end.width,u),
                               std::lerp(start.depth,end.depth,u)});
     }
@@ -480,7 +525,7 @@ SceneTracks build_scene_tracks(yyjson_val* meshes, yyjson_val* scenes, const std
             if (!component.insert(id).second) continue;
             for (const auto& neighbor : adjacent[id]) pending.push_back(neighbor);
         }
-        std::string run = "tracks-v1";
+        std::string run = "tracks-v2";
         for (const auto& id : component) run += core::sha256_text(id) + core::sha256_text(inputs.at(id));
         auto key = core::sha256_text(run);
         for (const auto& id : component) keys[id] = key;

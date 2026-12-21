@@ -25,6 +25,7 @@ struct Ring {
     double bank = 0.0;
     double gauge = kRailGauge;
     double radius = kRailTube;
+    double frame_slope = 0.0; // Pitch of the section normal, dy per horizontal unit.
 
     /// Returns banked `(right, up)` unit vectors; positive bank raises the right tube.
     std::pair<btk::core::Vec3d, btk::core::Vec3d> axes() const noexcept;

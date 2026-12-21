@@ -19,6 +19,7 @@ std::vector<Ring> clean_run(const std::vector<Ring>& run) {
             if (btk::core::v_dist({p.x, p.y, p.z}, {r.x, r.y, r.z}) <= 1e-9 &&
                 std::abs(p.dx - r.dx) <= 1e-9 &&
                 std::abs(p.dz - r.dz) <= 1e-9 &&
+                std::abs(p.frame_slope - r.frame_slope) <= 1e-9 &&
                 std::abs(p.bank - r.bank) <= 1e-9 &&
                 std::abs(p.gauge - r.gauge) <= 1e-9 &&
                 std::abs(p.radius - r.radius) <= 1e-9) {
@@ -185,9 +186,11 @@ void emit_beam(btk::core::MeshBuilder& mesh, const RailRun& path) {
 std::pair<btk::core::Vec3d, btk::core::Vec3d> Ring::axes() const noexcept {
     const double c = std::cos(bank * kDeg2Rad);
     const double s = std::sin(bank * kDeg2Rad);
+    const double y = 1 / std::hypot(1., frame_slope);
+    const double f = -frame_slope * y;
     return {
-        btk::core::Vec3d{dz * c, s, -dx * c},
-        btk::core::Vec3d{-dz * s, c, dx * s},
+        btk::core::Vec3d{dz*c + dx*f*s, y*s, -dx*c + dz*f*s},
+        btk::core::Vec3d{-dz*s + dx*f*c, y*c, dx*s + dz*f*c},
     };
 }
 

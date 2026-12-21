@@ -972,3 +972,23 @@ TEST_CASE("Generated track groups follow the stock presets unless explicitly aut
     CHECK(groups(3).empty());
     CHECK(yyjson_arr_size(yyjson_obj_get(doc.root(),"groups")) == 9);
 }
+
+TEST_CASE("Twisted sweeps rotate about their spatial tangent even on sparse grades", "[p4][sweep]") {
+    TempDirGuard tmp("twist");
+    build_tracks(tmp, {{"deck", R"({"sweep":{"kind":"floor","width":4,"step":10,"twist":360,
+        "paving":"plain","segments":[{"line":[20,0,10]}]}})"}});
+    const auto mesh = btk::core::read_obj(tmp.path / "out" / "deck.obj");
+    REQUIRE(mesh.size() >= 90*8);
+    bool inverted = false, pitched = false;
+    for (const auto& tri : mesh) {
+        for (auto p : tri.points) {
+            if (std::abs(p.x + 0.5*p.y - 12.5) < 1e-5 && p.y > 5.1) inverted = true;
+            if (p.x < 10 && std::abs(p.x + 0.5*p.y - 25.*22/90) < 1e-5 &&
+                std::abs(p.y - 2.5) > 0.5) pitched = true;
+        }
+    }
+    CHECK(inverted);
+    CHECK(pitched);
+    CHECK_THROWS(build_tracks(tmp, {{"x", R"({"sweep":{"kind":"rail","twist":1e9,
+        "segments":[{"line":[20,0,0]}]}})"}}));
+}
