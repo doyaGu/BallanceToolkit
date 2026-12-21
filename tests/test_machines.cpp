@@ -2,11 +2,13 @@
 #include "btk/core/machine.hpp"
 #include "btk/core/project.hpp"
 #include "btk/route/layout.hpp"
+#include "btk/extract/elements.hpp"
 #include "btk/extract/surfaces.hpp"
 
 #include "btk/verify/physics.hpp"
 #include <sstream>
 #include <chrono>
+#include <cstdlib>
 #include <filesystem>
 
 namespace {
@@ -198,4 +200,59 @@ TEST_CASE("Measure actual travel, complete cycles and signed hinge rotation from
     CHECK_FALSE(inspect(pose(1, 7, 1, 0) + pose(3, 7, 1, 0), 3));
     CHECK_FALSE(inspect(pose(1, 7, 1, 0) + pose(2, 8, 1, 0), 2));
     CHECK_FALSE(inspect(pose(1, 7, 1, 0) + pose(1, 7, 1, 0), 2));
+}
+
+TEST_CASE("Native physics keeps a driven slider alive across repeated resets", "[p5][ivp]") {
+    const auto* cli = std::getenv("NMO_TEST_CLI");
+    const auto* game = std::getenv("BALLANCE");
+    if (!cli || !game || !std::getenv("NMO_TEST_PHYSICS"))
+        SKIP("Requires NMO_TEST_CLI, BALLANCE and NMO_TEST_PHYSICS");
+
+    Bench b;
+    core::Nmo nmo{std::string(cli)};
+    // Generate the minimum playable environment so the fixture needs no authored level or recording.
+    route::BuildRouteOptions options;
+    options.elements_dir = extract::cached_elements(game, nmo);
+    auto road = core::JsonDoc::parse(R"({"schema_version":1,"start":{"x":0,"z":0,"heading":"+x"},
+        "sectors":[[{"road":25}],[{"road":25}]]})");
+    auto base = route::build_route_doc(road.root(), b.root / "base", options);
+    auto manifest = core::JsonDoc::parse_file(base.manifest_path);
+    auto machine_scene = core::JsonDoc::parse(R"({"format":"btk.scene.v1","machines":[
+        {"id":"Lift","bodies":[{"id":"Base","at":[0,10,18],"size":[1,1,1],"fixed":true},
+            {"id":"Weight","at":[2,6,18],"size":[3,0.8,1],"mass":2}],
+        "joints":[{"id":"Guide","kind":"slider","body":"Weight","other":"Base",
+                   "pivot":[0,6,18],"axis":[0,1,0],"limits":[-1,2]}],
+        "drives":[{"id":"Push","kind":"force","body":"Weight","direction":[0,1,0],"magnitude":100}],
+        "trigger":{"body":"Weight","at":[2,5,18],"radius":0.2},
+        "reset":{"body":"Weight","at":[2,8,18],"radius":0.15}}]})");
+    core::JsonMutDoc scene;
+    auto* doc = scene.get();
+    auto* root = yyjson_val_mut_copy(doc, machine_scene.root());
+    yyjson_mut_doc_set_root(doc, root);
+    yyjson_mut_obj_add_val(doc, root, "manifest", yyjson_val_mut_copy(doc, manifest.root()));
+    auto* meshes = yyjson_mut_obj_add_obj(doc, root, "meshes");
+    auto* objects = yyjson_obj_get(yyjson_arr_get_first(yyjson_obj_get(manifest.root(), "scenes")), "objects");
+    size_t i, n;
+    yyjson_val* object;
+    yyjson_arr_foreach(objects, i, n, object) {
+        auto file = core::json_str(yyjson_obj_get(object, "mesh"), "obj");
+        if (!file) continue;
+        std::string name(*file);
+        if (yyjson_mut_obj_get(meshes, name.c_str())) continue;
+        auto* mesh = yyjson_mut_obj(doc);
+        yyjson_mut_obj_add_strcpy(doc, mesh, "source", ("base/" + name).c_str());
+        yyjson_mut_obj_add(meshes, yyjson_mut_strcpy(doc, name.c_str()), mesh);
+    }
+    core::write_text_atomic(b.root / "scene.json", scene.dump());
+    route::build_route_file(b.root / "scene.json", b.out);
+    auto level = b.root / "level.nmo";
+    core::pack_project_release(b.out, level, nmo);
+    auto suite = b.root / "suite.json";
+    core::write_text_atomic(suite, R"({"version":1,"cases":[{"id":"lift","frames":240,"keys":"Up@230-232","motion":[
+        {"body":"Lift_Weight","first":10,"last":235,"axis":[0,1,0],"origin":[2,6,18],
+         "min":-1.1,"max":2.1,"min_span":2.4,"max_drift":0.08,"max_tilt":0.1,
+         "cycles":{"low":-0.6,"high":1.65,"min":8}}]}]})");
+    auto report = verify::run_physics(level, suite, b.root / "results", nmo, game);
+    INFO(report.json);
+    REQUIRE(report.status == "passed");
 }
