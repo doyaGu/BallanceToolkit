@@ -2827,6 +2827,115 @@ BuildRouteResult build_route_doc(
     if (!layout.modules.empty()) needed_materials.insert("Floor_Stopper_Wood");
 
     // Module floors & supports
+    auto emit_layered_module_floor = [&](
+        const std::string& label,
+        const std::string& file,
+        const btk::core::Vec3d& pos,
+        double yaw,
+        const std::string& part_name,
+        const std::vector<std::string>& groups) -> bool {
+        if (part_name != "Floor_FanTower" && part_name != "Modul11") return false;
+        if (std::find(groups.begin(), groups.end(), "Phys_Floors") == groups.end()) return false;
+        if (std::find(groups.begin(), groups.end(), "Shadow") != groups.end()) return false;
+        const auto src_path = out_dir / file;
+        if (!std::filesystem::is_regular_file(src_path)) return false;
+        const auto tris = btk::core::read_obj(src_path);
+        if (tris.empty()) return false;
+
+        const bool is_ft = (part_name == "Floor_FanTower");
+        auto tri_ny = [](const btk::core::Triangle& t) {
+            const auto cr = btk::core::v_cross(
+                btk::core::v_sub(t.points[1], t.points[0]),
+                btk::core::v_sub(t.points[2], t.points[0]));
+            const double ln = btk::core::v_len(cr);
+            return (ln > 1e-6) ? (cr.y / ln) : 0.0;
+        };
+        auto band_of = [](const btk::core::Triangle& t) {
+            const double lo = std::min({t.points[0].y, t.points[1].y, t.points[2].y});
+            return static_cast<int>(std::floor(lo / 1.25));
+        };
+
+        std::vector<std::optional<int>> tri_band(tris.size(), std::nullopt);
+        std::vector<std::size_t> cand_idx;
+        for (std::size_t i = 0; i < tris.size(); ++i) {
+            const auto& mat = tris[i].material.value_or("");
+            const double ny = tri_ny(tris[i]);
+            const bool is_walk = is_ft
+                ? (mat.rfind("Floor_Top", 0) == 0 && ny >= 0.70)
+                : (mat.rfind("Modul_11_Wood", 0) == 0 && ny > 0.15);
+            if (is_walk) {
+                tri_band[i] = band_of(tris[i]);
+                cand_idx.push_back(i);
+            }
+        }
+        if (cand_idx.empty()) return false;
+
+        // Exclude any upper candidate face whose XZ projection would bleed over a lower band.
+        if (!is_ft) {
+            for (std::size_t ui : cand_idx) {
+                const int ub = *tri_band[ui];
+                for (std::size_t li : cand_idx) {
+                    if (*tri_band[li] >= ub) continue;
+                    auto poly = btk::core::xz_tri_intersection(tris[ui].points, tris[li].points, 1e-3);
+                    if (!poly.empty() && btk::core::tris_bleed_upward(
+                            poly, tris[ui].points, tris[li].points, static_cast<double>(ub) * 1.25)) {
+                        tri_band[ui] = std::nullopt;
+                        break;
+                    }
+                }
+            }
+        }
+
+        std::map<int, btk::core::MeshBuilder> shadow_bands;
+        btk::core::MeshBuilder wall_mesh;
+        auto append_tri_mb = [](btk::core::MeshBuilder& mb, const btk::core::Triangle& t) {
+            const auto cr = btk::core::v_cross(
+                btk::core::v_sub(t.points[1], t.points[0]),
+                btk::core::v_sub(t.points[2], t.points[0]));
+            const auto facing = btk::core::obj_unit(cr);
+            auto mk = [&](std::size_t k) -> btk::core::MeshCorner {
+                return {
+                    t.points[k],
+                    t.uvs ? (*t.uvs)[k] : btk::core::Vec2d{0.0, 0.0},
+                    t.normals ? std::optional<btk::core::Vec3d>((*t.normals)[k]) : std::nullopt,
+                };
+            };
+            mb.add_triangle(t.material.value_or("Floor_Side"), facing, mk(0), mk(1), mk(2));
+        };
+        for (std::size_t i = 0; i < tris.size(); ++i) {
+            if (tri_band[i].has_value()) {
+                append_tri_mb(shadow_bands[*tri_band[i]], tris[i]);
+            } else {
+                append_tri_mb(wall_mesh, tris[i]);
+            }
+        }
+        if (shadow_bands.empty()) return false;
+
+        // Hidden collider preserves exact collision mesh, sound groups, and underside.
+        add_obj(label, file, pos, groups, false, yaw);
+        underside(label, file, pos, yaw);
+
+        int view_idx = 0;
+        const std::vector<std::string> sh_groups = {"Shadow"};
+        for (const auto& [_, mb] : shadow_bands) {
+            char vbuf[96];
+            std::snprintf(vbuf, sizeof(vbuf), "%s_View%02d", label.c_str(), ++view_idx);
+            const std::string vname(vbuf);
+            const std::string vfile = vname + ".obj";
+            mb.write_obj(out_dir / vfile);
+            add_obj(vname, vfile, pos, sh_groups, true, yaw);
+        }
+        if (wall_mesh.face_count() > 0) {
+            char vbuf[96];
+            std::snprintf(vbuf, sizeof(vbuf), "%s_View%02d", label.c_str(), ++view_idx);
+            const std::string vname(vbuf);
+            const std::string vfile = vname + ".obj";
+            wall_mesh.write_obj(out_dir / vfile);
+            add_obj(vname, vfile, pos, {}, true, yaw);
+        }
+        return true;
+    };
+
     for (const auto& mf : layout.module_floors) {
         auto it = mf_specs.find(mf.kind);
         if (it == mf_specs.end()) continue;
@@ -2835,6 +2944,9 @@ BuildRouteResult build_route_doc(
             const auto file = resolve_mesh(sp.name);
             if (file.empty()) continue;
             const std::string label = fmt_a_sec(mf.sector, sp.name.c_str(), ++elem_counts[sp.name]);
+            if (sp.visible && emit_layered_module_floor(label, file, mf.position, mf.turn, sp.name, sp.groups)) {
+                continue;
+            }
             add_obj(label, file, mf.position, sp.groups, sp.visible, mf.turn);
             if (sp.visible && std::find(sp.groups.begin(), sp.groups.end(), "Phys_Floors") != sp.groups.end()) {
                 underside(label, file, mf.position, mf.turn);
