@@ -29,6 +29,7 @@ struct TorusKnot {
     double major, orbit, width, height; // radii of the torus and elliptic section
     int p = 2, q = 3, twists = 0, segments = 144, sides = 12, repeats = 12;
     double phase = 0; // degrees
+    double opening = 0, opening_angle = 180; // optional angular gap in every winding
 };
 
 /// Eight-point beveled rectangular cross section centred at the origin.

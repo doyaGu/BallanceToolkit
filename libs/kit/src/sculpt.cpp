@@ -594,6 +594,8 @@ SculptMesh build_sculpt_from_spec(yyjson_val* parts_arr, double uv_scale) {
             knot.sides = opt_int(cfg, "sides", knot.sides, "knot.sides");
             knot.repeats = opt_int(cfg, "repeats", knot.repeats, "knot.repeats");
             knot.phase = opt_num(cfg, "phase", 0, "knot.phase");
+            knot.opening = opt_num(cfg, "opening", 0, "knot.opening");
+            knot.opening_angle = opt_num(cfg, "opening_angle", 180, "knot.opening_angle");
             mesh.add_knot(mat, core::json_str(cfg, "trim").value_or(mat),
                           json_vec3(cfg, "center", "knot.center"), json_vec3(cfg, "axis", "knot.axis"), knot);
         } else if (kind == "panel") {

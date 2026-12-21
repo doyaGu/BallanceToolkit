@@ -22,6 +22,9 @@ void SculptMesh::add_knot(std::string_view material, std::string_view trim, Vec3
           std::isfinite(k.phase) && std::isfinite(v_len(axis)) && v_len(axis) > 1e-6 &&
           std::isfinite(v_len(center))))
         throw std::invalid_argument("invalid knot dimensions, position or axis");
+    if (!(k.opening >= 0 && k.opening <= 300 && std::isfinite(k.opening_angle)) ||
+        (k.opening && (m % k.p || k.opening < 360. * k.p / m)))
+        throw std::invalid_argument("knot opening needs at least one segment and equal sampling per winding");
     axis = v_unit(axis);
     auto x = v_unit(v_cross(axis, std::abs(axis.z) < .9 ? Vec3d{0, 0, 1} : Vec3d{1, 0, 0}));
     auto y = v_cross(axis, x);
@@ -58,7 +61,15 @@ void SculptMesh::add_knot(std::string_view material, std::string_view trim, Vec3
         }
     }
     auto uv = [&](int i, int j) { return Vec2d{distance[i] / distance.back() * k.repeats, double(j) / n}; };
-    for (int i = 0; i < m; ++i)
+    // Snap the cut to section boundaries, including across the periodic UV seam.
+    auto cut = [&](int i) {
+        double angle = 360. * k.p * (i + .5) / m;
+        double delta = std::remainder(angle - std::remainder(k.opening_angle, 360.), 360.);
+        return delta >= -.5 * k.opening && delta < .5 * k.opening;
+    };
+    for (int i = 0; i < m; ++i) {
+        if (cut(i)) continue;
+        bool start = cut((i + m - 1) % m), end = cut((i + 1) % m);
         for (int j = 0; j < n; ++j) {
             auto face = [&](int a, int b, int c, Vec2d u, Vec2d v, Vec2d w) {
                 auto out = v_cross(v_sub(points[b], points[a]), v_sub(points[c], points[a]));
@@ -72,6 +83,14 @@ void SculptMesh::add_knot(std::string_view material, std::string_view trim, Vec3
             int a = id(i, j), b = id(i, j + 1), c = id(i + 1, j + 1), d = id(i + 1, j);
             face(a, b, c, uv(i, j), uv(i, j + 1), uv(i + 1, j + 1));
             face(a, c, d, uv(i, j), uv(i + 1, j + 1), uv(i + 1, j));
+            auto cap = [&](int row, int left, int right) {
+                auto mid = spine[row % m];
+                auto normal = v_cross(v_sub(points[left], mid), v_sub(points[right], mid));
+                add_triangle(trim, mid, points[left], points[right], normal);
+            };
+            if (start) cap(i, b, a);
+            if (end) cap(i + 1, d, c);
         }
+    }
 }
 } // namespace btk::kit

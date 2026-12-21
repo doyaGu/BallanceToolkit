@@ -218,3 +218,14 @@ TEST_CASE("Warped cages have closed window reveals and an optional full-length o
     c.wave = 1;
     CHECK_THROWS(kit::SculptMesh().add_cage("A", "B", {}, {0, 0, 1}, c));
 }
+
+TEST_CASE("Viewing gaps seal every strand even across the knot seam", "[p7]") {
+    auto m = model(R"({"knot":{"material":"Rail","trim":"TowerRoof","center":[0,0,0],"axis":[1,0,0],
+       "major":10,"orbit":3,"width":0.6,"segments":80,"sides":8,"opening":90,"opening_angle":0}})");
+    CHECK(m.face_count() == (60 * 2 + 4) * 8);
+    closed(m);
+    for (const auto& box : m.boxes()) CHECK(box[2] > -10);
+    kit::TorusKnot k{8, 2, .5, .3};
+    k.opening = .02;
+    CHECK_THROWS(kit::SculptMesh().add_knot("A", "B", {}, {1, 0, 0}, k));
+}
