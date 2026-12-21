@@ -3,6 +3,7 @@
 #include "btk/core/json_util.hpp"
 #include "btk/core/types.hpp"
 
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -31,6 +32,13 @@ struct MachineDrive {
     Vec3d offset, direction;
     double magnitude;
 };
+struct MachineSensor {
+    std::string name, body;
+    Vec3d at;
+    double radius;
+    std::vector<std::string> balls;
+    bool player() const { return body.empty(); }
+};
 struct Machine {
     std::string id;
     Vec3d origin;
@@ -39,6 +47,7 @@ struct Machine {
     std::vector<MachineJoint> joints;
     std::vector<MachineSpring> springs;
     std::vector<MachineDrive> drives;
+    std::optional<MachineSensor> trigger;
     const RigidPart& part(const std::string& name) const;
 
     Vec3d point(Vec3d local) const;

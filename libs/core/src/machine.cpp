@@ -63,7 +63,7 @@ const RigidPart& Machine::part(const std::string& name) const {
 }
 
 Machine Machine::parse(V spec) {
-    fields(spec, {"kind", "id", "at", "yaw", "bodies", "joints", "springs", "drives"});
+    fields(spec, {"kind", "id", "at", "yaw", "bodies", "joints", "springs", "drives", "trigger"});
     check(word(spec, "kind", "machine") == "machine", "invalid kind");
     Machine m;
     m.id = word(spec, "id");
@@ -178,6 +178,28 @@ Machine Machine::parse(V spec) {
         d.magnitude = number(v, "magnitude", 0, .0001, 1000000);
         check(d.magnitude > 0, "drive requires positive magnitude");
         m.drives.push_back(d);
+    }
+    if (auto sensor = yyjson_obj_get(spec, "trigger")) {
+        check(!m.drives.empty(), "trigger requires a drive");
+        fields(sensor, {"at", "radius", "body", "balls"});
+        MachineSensor s;
+        s.name = m.id + "_Trigger";
+        s.at = m.point(vector(sensor, "at"));
+        s.radius = number(sensor, "radius", 3, .01, 1000);
+        if (yyjson_obj_get(sensor, "body")) {
+            s.body = m.id + "_" + word(sensor, "body");
+            check(!m.part(s.body).fixed, "sensor requires a mobile body");
+        }
+        if (auto balls = yyjson_obj_get(sensor, "balls")) {
+            check(s.player() && yyjson_arr_size(balls) > 0, "ball filter requires a player sensor");
+            std::set<std::string> available{"Wood", "Stone", "Paper"};
+            yyjson_arr_foreach(balls, i, n, v) {
+                check(yyjson_is_str(v) && available.erase(std::string(yyjson_get_str(v), yyjson_get_len(v))),
+                      "invalid or duplicate ball");
+                s.balls.emplace_back(yyjson_get_str(v));
+            }
+        }
+        m.trigger = s;
     }
     return m;
 }

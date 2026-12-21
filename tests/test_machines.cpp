@@ -105,3 +105,24 @@ TEST_CASE("Spring anchors and off-center drives follow the assembly frame", "[p5
         CHECK_THROWS(machine(bad));
     }
 }
+
+TEST_CASE("Drive triggers distinguish the active player from a moving body", "[p5]") {
+    auto parse = [](std::string trigger) {
+        auto base = rig(R"("kind":"ball")");
+        base.pop_back();
+        return machine(
+            base +
+            R"(,"drives":[{"kind":"force","id":"Load","direction":[1,0,0],"magnitude":3,"body":"Beam"}],"trigger":{"at":[2,0,0],)" +
+            trigger + "}}");
+    };
+    auto s = parse(R"("balls":["Wood","Paper"])").trigger;
+    REQUIRE(s);
+    CHECK(s->player());
+    CHECK(s->balls.size() == 2);
+    CHECK(std::abs(s->at.z + 2) < 1e-6);
+    CHECK(parse(R"("body":"Beam")").trigger->body == "Tip_Beam");
+    CHECK_THROWS(parse(R"("body":"Base")"));
+    CHECK_THROWS(parse(R"("body":"Beam","balls":["Paper"])"));
+    CHECK_THROWS(parse(R"("balls":["Wood","Wood"])"));
+    CHECK_THROWS(parse(R"("radius":-1)"));
+}

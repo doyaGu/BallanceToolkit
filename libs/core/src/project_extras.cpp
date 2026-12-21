@@ -965,6 +965,62 @@ void attach_scripts_file(
                 link(graph,cursor,{node,"input:Create",0});
                 cursor = {node,"output:Out1",0};
             }
+            // A sensor is polled once per frame until the first valid hit.
+            // Inactive player meshes retain their last positions after a transformation.
+            auto sensor = [&](const MachineSensor& s, HandleRef source, const std::string& event) {
+                auto sense = add_node(graph, g_proximity, "Sense " + s.name, {
+                    {"Object B",object(s.name)},{"Distance",format_num_clean(s.radius)},{"Barycenter","FALSE"}});
+                HandleRef entry{sense,"input:In",0}, player;
+                if (s.player()) {
+                    int read = add_node(graph,g_get_cell,"Current player for " + s.name,
+                                        {{"Row Index","0"},{"Column Index","1"}});
+                    player = {read,"output_param:Cell Value",0};
+                    auto type = yyjson_mut_obj(pdoc.get());
+                    yyjson_mut_obj_add_str(pdoc.get(),type,"op","set_parameter_type");
+                    add_ref_fields(pdoc.get(),type,"parameter",player);
+                    yyjson_mut_obj_add_strcpy(pdoc.get(),type,"type_guid",t_entity.c_str());
+                    push_op(type);
+                    wire(by_name_op(graph,"CurrentLevel",t_array),{read,"target",0});
+                    wire(player,{sense,"input_param:Object A",0});
+                    link(graph,{read,"output:Found",0},entry);
+                    entry = {read,"input:In",0};
+                    link(graph,{read,"output:Not Found",0},entry,1);
+                } else {
+                    set_val({sense,"input_param:Object A",0},object(s.body));
+                }
+                link(graph,source,entry,1);
+                std::vector<HandleRef> hit{{sense,"output:In Range",0},{sense,"output:Enter Range",0}};
+                for (auto pin : {"output:Out Range","output:Exit Range"}) link(graph,{sense,pin,0},entry,1);
+                if (!s.balls.empty()) {
+                    auto name = add_op(graph,lookup_op_guid(rules_doc.root(),"Get Name"),t_string,"Active ball",player);
+                    auto pending = hit;
+                    hit.clear();
+                    for (auto& ball : s.balls) {
+                        auto test = add_op(graph,op_equal,t_bool,"Is " + ball,name,
+                                           add_local(graph,t_string,"Allowed ball","Ball_" + ball));
+                        int pass = add_node(graph,g_bin_switch,"Allow " + ball);
+                        wire(test,{pass,"input_param:Condition",0});
+                        for (auto& p : pending) link(graph,p,{pass,"input:In",0});
+                        hit.push_back({pass,"output:True",0});
+                        pending = {{pass,"output:False",0}};
+                    }
+                    link(graph,pending.front(),entry,1);
+                }
+                auto dest = "object:" + std::to_string(dispatcher_id);
+                int send = add_node(graph,g_send_msg,event,{{"Dest",dest}});
+                set_val({send,"target",0},dest);
+                set_val({send,"input_param:Message",0},event,true);
+                for (auto& pin : hit) link(graph,pin,{send,"input:In",0});
+                return HandleRef{send,"output:Out",0};
+            };
+            if (machine.trigger && machine.trigger->player()) {
+                int ready = add_node(graph,g_wait_msg,"Wait for active player");
+                set_val({ready,"input_param:Message",0},"Counter active",true);
+                wire(by_name_op(graph,"All_Gameplay",t_beobj),{ready,"target",0});
+                link(graph,cursor,{ready,"input:In",0});
+                cursor={ready,"output:Out",0};
+            }
+            if (machine.trigger) cursor=sensor(*machine.trigger,cursor,machine.id+"_Fired");
             for (const auto& drive : machine.drives) {
                 const bool force = drive.kind == "force";
                 auto guid = force ? g_force : lookup_bb_guid(rules_doc.root(), "Physics Impulse");
