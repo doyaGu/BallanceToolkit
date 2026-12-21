@@ -146,3 +146,62 @@ TEST_CASE("analyze_topology detects one-way dead ends, ball-lock softlocks, and 
         CHECK(saw_cp_lock);
     }
 }
+
+TEST_CASE("analyze_space tracks triple-layer revisits and analyze_revisit_occlusion isolates occluded passes",
+          "[topology][occlusion]") {
+    using namespace btk::verify;
+
+    // A 3-story tower where a wide solid canopy roof covers the ground pass (y=0) completely
+    // from all 4 overhead camera angles, while the top pass (y=18) above the roof is completely clear.
+    std::vector<btk::extract::SceneObject> scene = {
+        make_floor_slab("Ground", -10, 30, -10, 10, 0),
+        make_floor_slab("MidDeck", -10, 30, -10, 10, 9),
+        // Huge solid roof covering Ground & MidDeck at y=16
+        make_floor_slab("SolidRoof", -60, 80, -60, 60, 16),
+        make_floor_slab("TopDeck", -10, 30, -10, 10, 24),
+    };
+
+    // Build a continuous-per-segment trace visiting the central tower volume 3 times at y=2, 11, 26
+    // (ball center = floor + 2). Separate visits with a frame break to represent distinct passes.
+    std::vector<TraceRow> trace;
+    int f = 1;
+    // Pass 1: Ground floor (y=2, under SolidRoof -> occluded!)
+    for (int i = 0; i <= 10; ++i) {
+        trace.push_back({f++, {double(i * 2), 2.0, 0.0}, 1, "Ball_Wood", "", 1});
+    }
+    f += 100; // travel outside tower
+    // Pass 2: MidDeck (y=11, under SolidRoof -> occluded!)
+    for (int i = 0; i <= 10; ++i) {
+        trace.push_back({f++, {double(20 - i * 2), 11.0, 0.0}, 1, "Ball_Paper", "", 1});
+    }
+    f += 100;
+    // Pass 3: TopDeck (y=26, above SolidRoof -> completely clear!)
+    for (int i = 0; i <= 10; ++i) {
+        trace.push_back({f++, {double(i * 2), 26.0, 0.0}, 1, "Ball_Wood", "", 1});
+    }
+
+    std::vector<TraceArea> areas = {
+        {"Tower", {-5, -2, -8}, {25, 30, 8}, "hub"},
+    };
+    PacingOptions pace;
+    pace.cell_size = 10.0;
+    pace.areas = areas;
+
+    const auto sp_doc = btk::core::JsonDoc::parse(analyze_space(trace, pace));
+    CHECK(btk::core::json_int(sp_doc.root(), "max_column_layers").value_or(0) == 3);
+    CHECK(btk::core::json_int(sp_doc.root(), "triple_visit_columns").value_or(0) >= 1);
+    auto* a0 = yyjson_arr_get_first(yyjson_obj_get(sp_doc.root(), "areas"));
+    REQUIRE(a0 != nullptr);
+    CHECK(btk::core::json_int(a0, "visit_count").value_or(0) == 3);
+    CHECK(btk::core::json_int(a0, "distinct_layers").value_or(0) == 3);
+
+    const auto occ = analyze_revisit_occlusion(scene, trace, areas);
+    INFO(occ.to_json());
+    CHECK(occ.areas_checked == 1);
+    CHECK(occ.multi_visit_areas == 1);
+    REQUIRE(occ.visits.size() == 3);
+    CHECK(occ.visits[0].blind_spots > 0); // Pass 1 under SolidRoof is blind!
+    CHECK(occ.visits[1].blind_spots > 0); // Pass 2 under SolidRoof is blind!
+    CHECK(occ.visits[2].blind_spots == 0); // Pass 3 above SolidRoof is clear!
+    CHECK(occ.visits[2].status == "passed");
+}

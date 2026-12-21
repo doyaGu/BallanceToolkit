@@ -114,25 +114,48 @@ std::string analyze_space(const std::vector<TraceRow>& rows, const PacingOptions
         auto o = yyjson_mut_arr_add_obj(d, areas);
         yyjson_mut_obj_add_strcpy(d, o, "name", opts.areas[k].name.c_str());
         yyjson_mut_obj_add_strcpy(d, o, "role", opts.areas[k].role.c_str());
+        yyjson_mut_obj_add_uint(d, o, "visit_count", named[k].size());
+        std::vector<double> visit_ys;
+        visit_ys.reserve(named[k].size());
         auto a = yyjson_mut_obj_add_arr(d, o, "visits");
         const Visit* prev = nullptr;
         for (auto& now : named[k]) {
             if (prev && prev->chain != now.chain) prev = nullptr;
             add(a, now, prev, prev ? "return" : "entry");
+            visit_ys.push_back(rows[(now.begin + now.end) / 2].pos.y);
             prev = &now;
         }
+        std::sort(visit_ys.begin(), visit_ys.end());
+        size_t distinct_layers = 0;
+        double last_y = -1e30;
+        for (double y : visit_ys) {
+            if (distinct_layers == 0 || y - last_y >= 5.0) {
+                ++distinct_layers;
+                last_y = y;
+            }
+        }
+        yyjson_mut_obj_add_uint(d, o, "distinct_layers", distinct_layers);
     }
     auto returns = yyjson_mut_obj_add_arr(d, root, "returns");
     size_t stacked = 0, revisited = 0, reverse = 0;
+    size_t max_column_layers = 0, triple_visit_columns = 0;
     for (auto& [key, col] : grid) {
         // Ignore grid-line jitter. Require two cells of intervening travel
         // and compare actual 3D samples instead of quantized height bins.
         std::vector<const Visit*> history;
+        std::vector<double> col_layer_ys;
         for (auto& now : col.visits) {
             if (!history.empty() && history.back()->chain != now.chain) history.clear();
             const Visit* layer = nullptr;
             const Visit* same = nullptr;
             auto mid = [&](const Visit& v) { return rows[(v.begin + v.end) / 2].pos; };
+            const double now_y = mid(now).y;
+            bool new_layer = true;
+            for (double ly : col_layer_ys) {
+                if (std::abs(now_y - ly) < 5.0) { new_layer = false; break; }
+            }
+            if (new_layer) col_layer_ys.push_back(now_y);
+
             for (auto it = history.rbegin(); it != history.rend(); ++it) {
                 auto& old = **it;
                 if (now.distance - old.distance < 2 * size) continue;
@@ -142,7 +165,7 @@ std::string analyze_space(const std::vector<TraceRow>& rows, const PacingOptions
                 if (std::abs(delta.y) <= 3 && !same) same = &old;
                 if (layer && same) break;
             }
-            if (layer && !col.stacked) {
+            if (layer) {
                 col.stacked = true;
                 add(returns, now, layer, "stacked");
             }
@@ -159,6 +182,8 @@ std::string analyze_space(const std::vector<TraceRow>& rows, const PacingOptions
             }
             history.push_back(&now);
         }
+        max_column_layers = std::max(max_column_layers, col_layer_ys.size());
+        if (col_layer_ys.size() >= 3) ++triple_visit_columns;
         stacked += col.stacked;
         revisited += col.revisited;
     }
@@ -166,6 +191,8 @@ std::string analyze_space(const std::vector<TraceRow>& rows, const PacingOptions
     yyjson_mut_obj_add_uint(d, root, "stacked", stacked);
     yyjson_mut_obj_add_uint(d, root, "revisited", revisited);
     yyjson_mut_obj_add_uint(d, root, "reverse_visits", reverse);
+    yyjson_mut_obj_add_uint(d, root, "max_column_layers", max_column_layers);
+    yyjson_mut_obj_add_uint(d, root, "triple_visit_columns", triple_visit_columns);
     return json.dump();
 }
 } // namespace btk::verify

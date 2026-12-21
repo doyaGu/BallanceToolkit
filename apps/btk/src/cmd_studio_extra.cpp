@@ -1,5 +1,6 @@
 #include "btk/runtime/harness.hpp"
 #include "btk/verify/specialized.hpp"
+#include "btk/verify/topology.hpp"
 #include <sstream>
 #include <iomanip>
 #include "cli_common.hpp"
@@ -1259,6 +1260,95 @@ int cmd_verify_tolerance(const std::vector<std::string>& raw) {
     if (args.has_flag("--json")) std::cout << read_text_file(out / "tolerance.json");
     else std::cout << "report: " << (out / "tolerance.json").string() << "\n";
     return passed ? 0 : 1;
+}
+
+int cmd_topology(const std::vector<std::string>& raw) {
+    auto args = parse_args(raw, {"--strict", "--json"});
+    const auto src = std::filesystem::absolute(args.require_positional(0, "source"));
+    auto nmo = resolve_nmo(args);
+    const auto scene = btk::extract::load_scene(src, nmo, std::filesystem::is_directory(src));
+
+    btk::verify::TopologyOptions opts;
+    opts.cell_size = args.get_double("--cell-size", 10.0);
+    opts.start_ball = args.get("--start-ball").value_or("Wood");
+    if (auto bpath = args.get("--branches")) {
+        auto bdoc = btk::core::JsonDoc::parse_file(*bpath);
+        if (!yyjson_is_arr(bdoc.root())) throw std::invalid_argument("--branches must be a JSON array");
+        std::size_t i = 0, n = 0;
+        yyjson_val* item = nullptr;
+        yyjson_arr_foreach(bdoc.root(), i, n, item) {
+            auto id = btk::core::json_str(item, "id");
+            auto* wps = yyjson_obj_get(item, "waypoints");
+            if (!id || !wps || !yyjson_is_arr(wps))
+                throw std::invalid_argument("each branch requires id and waypoints array");
+            btk::verify::TopologyBranchSpec br;
+            br.id = std::string(*id);
+            if (auto b = btk::core::json_str(item, "ball")) br.required_ball = std::string(*b);
+            std::size_t wi = 0, wn = 0;
+            yyjson_val* wp = nullptr;
+            yyjson_arr_foreach(wps, wi, wn, wp) {
+                if (!yyjson_is_arr(wp) || yyjson_arr_size(wp) != 3)
+                    throw std::invalid_argument("branch waypoint must be [x, y, z]");
+                br.waypoints.push_back({yyjson_get_num(yyjson_arr_get(wp, 0)),
+                                        yyjson_get_num(yyjson_arr_get(wp, 1)),
+                                        yyjson_get_num(yyjson_arr_get(wp, 2))});
+            }
+            opts.branches.push_back(std::move(br));
+        }
+    }
+
+    const auto topo = btk::verify::analyze_topology(scene, opts);
+    bool ok = (topo.status == "passed");
+    std::optional<std::string> space_json;
+    std::optional<btk::verify::RevisitOcclusionReport> revisit_occ;
+
+    if (auto tpath = args.get("--trace")) {
+        const auto rows = btk::verify::read_trace_csv(*tpath);
+        btk::verify::PacingOptions pace;
+        pace.cell_size = opts.cell_size;
+        if (auto apath = args.get("--areas")) {
+            pace.areas = btk::verify::read_trace_areas(*apath);
+            btk::verify::CameraOcclusion4WayOptions copts;
+            copts.strict = args.has_flag("--strict");
+            revisit_occ = btk::verify::analyze_revisit_occlusion(scene, rows, pace.areas, copts);
+            if (revisit_occ->status == "failed" || (args.has_flag("--strict") && revisit_occ->status == "review")) {
+                ok = false;
+            }
+        }
+        space_json = btk::verify::analyze_space(rows, pace);
+    }
+
+    if (args.has_flag("--json")) {
+        btk::core::JsonMutDoc doc;
+        auto* d = doc.get();
+        auto* root = yyjson_mut_obj(d);
+        yyjson_mut_doc_set_root(d, root);
+        auto tdoc = btk::core::JsonDoc::parse(topo.to_json(false));
+        yyjson_mut_obj_add_val(d, root, "topology", yyjson_val_mut_copy(d, tdoc.root()));
+        if (space_json) {
+            auto sdoc = btk::core::JsonDoc::parse(*space_json);
+            yyjson_mut_obj_add_val(d, root, "space", yyjson_val_mut_copy(d, sdoc.root()));
+        }
+        if (revisit_occ) {
+            auto rdoc = btk::core::JsonDoc::parse(revisit_occ->to_json(false));
+            yyjson_mut_obj_add_val(d, root, "revisit_occlusion", yyjson_val_mut_copy(d, rdoc.root()));
+        }
+        std::cout << doc.dump(true) << "\n";
+    } else {
+        std::cout << "topology: " << topo.status
+                  << " (nodes=" << topo.nodes
+                  << ", finish_reachable=" << (topo.finish_reachable ? "true" : "false")
+                  << ", max_layers=" << topo.max_layers
+                  << ", traps=" << topo.traps.size()
+                  << ", drop_shortcuts=" << topo.drop_shortcuts.size() << ")\n";
+        for (const auto& f : topo.findings) std::cout << "  finding: " << f << "\n";
+        if (revisit_occ) {
+            std::cout << "revisit_occlusion: " << revisit_occ->status
+                      << " (visits=" << revisit_occ->visits_checked
+                      << ", occluded=" << revisit_occ->occluded_visits << ")\n";
+        }
+    }
+    return ok ? 0 : 1;
 }
 
 } // namespace btk::cli

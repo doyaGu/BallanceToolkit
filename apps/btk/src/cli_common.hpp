@@ -162,6 +162,7 @@ int cmd_verify_pool_search(const std::vector<std::string>& raw);
 int cmd_new(const std::vector<std::string>& raw);
 int cmd_unpack(const std::vector<std::string>& raw);
 int cmd_audit(const std::vector<std::string>& raw);
+int cmd_topology(const std::vector<std::string>& raw);
 int cmd_trace(const std::vector<std::string>& raw);
 int cmd_connect(const std::vector<std::string>& raw);
 int cmd_pieces(const std::vector<std::string>& raw);

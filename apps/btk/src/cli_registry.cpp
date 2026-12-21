@@ -534,6 +534,22 @@ std::vector<CommandSpec> build_command_tree() {
                 {"btk check evidence build/project"},
                 {}, cmd_check_evidence,
             },
+            CommandSpec{
+                "topology", CommandGroup::CheckVerify,
+                "Analyze 3D reachability, geometric softlocks, multi-visit layers, branches, and per-visit occlusion",
+                "btk check topology <level|project> [options]",
+                {
+                    val("--branches", "FILE", "JSON list of {id, waypoints, ball?} branch specs"),
+                    val("--trace", "CSV", "Player trace CSV for multi-visit layer and occlusion analysis"),
+                    val("--areas", "FILE", "Named 3D area boxes JSON for per-visit occlusion checks"),
+                    val("--cell-size", "U", "Spatial column grid size", "", "10"),
+                    val("--start-ball", "BALL", "Starting ball material", "", "Wood"),
+                    flag("--strict", "Treat review-level occlusion findings as failures"),
+                    opt_nmo(), opt_json(),
+                },
+                {"btk check topology build/project --json"},
+                {}, cmd_topology,
+            },
         },
         cmd_check,
     });
