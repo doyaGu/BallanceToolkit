@@ -33,6 +33,7 @@ add_executable(btk_tests
     test_physics.cpp
     test_topology.cpp
     test_specialized.cpp
+    test_acceptance.cpp
 )
 
 add_dependencies(btk_tests btk)

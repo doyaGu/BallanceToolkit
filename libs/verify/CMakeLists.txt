@@ -14,6 +14,7 @@ add_library(btk_verify ${BTK_LIB_TYPE}
     src/penetration.cpp
     src/physics.cpp
     src/playback.cpp
+    src/playtest.cpp
     src/report.cpp
     src/readability.cpp
     src/room_trials.cpp
