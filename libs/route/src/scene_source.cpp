@@ -16,10 +16,16 @@
 #include "btk/core/obj.hpp"
 #include "btk/core/project.hpp"
 #include "btk/game/catalog.hpp"
+#include "btk/route/analysis.hpp"
+#include "btk/route/falls.hpp"
 
 #include <chrono>
+#include <cmath>
+#include <cstdio>
 #include <filesystem>
+#include <numbers>
 #include <set>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 
@@ -183,6 +189,268 @@ void fill_track_materials(yyjson_mut_doc* doc, yyjson_mut_val* manifest, std::se
             yyjson_mut_arr_append(materials, yyjson_val_mut_copy(doc, item));
     }
     if (!needed.empty()) throw std::invalid_argument("unknown scene material: " + *needed.begin());
+}
+
+core::Mat4d read_mut_transform(yyjson_mut_val* obj) {
+    core::Mat4d mat = core::kIdentityMat4d;
+    auto* tr = yyjson_mut_obj_get(obj, "transform");
+    if (!tr || !yyjson_mut_is_obj(tr)) return mat;
+    if (auto* mv = yyjson_mut_obj_get(tr, "matrix"); mv && yyjson_mut_is_arr(mv) && yyjson_mut_arr_size(mv) == 16) {
+        for (std::size_t k = 0; k < 16; ++k) mat[k] = yyjson_mut_get_num(yyjson_mut_arr_get(mv, k));
+        return mat;
+    }
+    core::Vec3d pos{0, 0, 0}, rot{0, 0, 0}, scale{1, 1, 1};
+    auto read3 = [](yyjson_mut_val* v, core::Vec3d& dst) {
+        if (v && yyjson_mut_is_arr(v) && yyjson_mut_arr_size(v) >= 3) {
+            dst = {yyjson_mut_get_num(yyjson_mut_arr_get(v, 0)),
+                   yyjson_mut_get_num(yyjson_mut_arr_get(v, 1)),
+                   yyjson_mut_get_num(yyjson_mut_arr_get(v, 2))};
+        }
+    };
+    read3(yyjson_mut_obj_get(tr, "position"), pos);
+    read3(yyjson_mut_obj_get(tr, "rotation_euler_deg"), rot);
+    read3(yyjson_mut_obj_get(tr, "scale"), scale);
+    const double d2r = std::numbers::pi / 180.0;
+    const double cx = std::cos(rot.x * d2r), sx = std::sin(rot.x * d2r);
+    const double cy = std::cos(rot.y * d2r), sy = std::sin(rot.y * d2r);
+    const double cz = std::cos(rot.z * d2r), sz = std::sin(rot.z * d2r);
+    auto rot_vec = [&](core::Vec3d v) -> core::Vec3d {
+        const double y1 = v.y * cx - v.z * sx;
+        const double z1 = v.y * sx + v.z * cx;
+        const double x2 = v.x * cy + z1 * sy;
+        const double z2 = -v.x * sy + z1 * cy;
+        return {x2 * cz - y1 * sz, x2 * sz + y1 * cz, z2};
+    };
+    const auto ax = rot_vec({scale.x, 0, 0});
+    const auto ay = rot_vec({0, scale.y, 0});
+    const auto az = rot_vec({0, 0, scale.z});
+    mat[0] = ax.x; mat[1] = ax.y; mat[2] = ax.z;
+    mat[4] = ay.x; mat[5] = ay.y; mat[6] = ay.z;
+    mat[8] = az.x; mat[9] = az.y; mat[10] = az.z;
+    mat[12] = pos.x; mat[13] = pos.y; mat[14] = pos.z;
+    return mat;
+}
+
+void apply_scene_death_zones(
+    yyjson_val* source,
+    yyjson_mut_doc* doc,
+    yyjson_mut_val* manifest,
+    const fs::path& stage,
+    const std::set<std::string>& user_meshes,
+    SceneEvidence& evidence,
+    SceneTransaction& transaction,
+    BuildRouteResult& result) {
+    auto* dz = yyjson_obj_get(source, "death_zones");
+    if (!dz) return;
+    if (!yyjson_is_obj(dz)) throw std::invalid_argument("death_zones must be a JSON object");
+    const bool replace = core::json_bool(dz, "replace").value_or(true);
+
+    std::vector<Box6> corridors;
+    if (auto* corr = yyjson_obj_get(dz, "corridors")) {
+        if (!yyjson_is_arr(corr)) throw std::invalid_argument("death_zones.corridors must be an array");
+        std::size_t ci = 0, cn = 0;
+        yyjson_val* cv = nullptr;
+        yyjson_arr_foreach(corr, ci, cn, cv) {
+            yyjson_val* bv = yyjson_is_obj(cv) ? yyjson_obj_get(cv, "box") : cv;
+            if (!bv || !yyjson_is_arr(bv) || yyjson_arr_size(bv) != 6)
+                throw std::invalid_argument("death_zones.corridors[" + std::to_string(ci) + "] requires a 6-number box");
+            Box6 box{};
+            for (std::size_t k = 0; k < 6; ++k) {
+                auto* num = yyjson_arr_get(bv, k);
+                if (!yyjson_is_num(num) || !std::isfinite(yyjson_get_num(num)))
+                    throw std::invalid_argument("death_zones.corridors[" + std::to_string(ci) + "] must be finite");
+                box[k] = yyjson_get_num(num);
+            }
+            if (box[1] <= box[0] || box[3] <= box[2] || box[5] <= box[4])
+                throw std::invalid_argument("death_zones.corridors[" + std::to_string(ci) + "] has inverted bounds");
+            corridors.push_back(box);
+        }
+    }
+
+    auto* scenes = yyjson_mut_obj_get(manifest, "scenes");
+    auto* scene0 = scenes ? yyjson_mut_arr_get_first(scenes) : nullptr;
+    auto* objects = scene0 ? yyjson_mut_obj_get(scene0, "objects") : nullptr;
+    if (!objects || !yyjson_mut_is_arr(objects)) throw std::invalid_argument("death_zones requires scene objects");
+
+    auto obj_has_group = [](yyjson_mut_val* obj, std::string_view gname) {
+        auto* gs = yyjson_mut_obj_get(obj, "groups");
+        if (!gs || !yyjson_mut_is_arr(gs)) return false;
+        std::size_t i = 0, n = 0;
+        yyjson_mut_val* v = nullptr;
+        yyjson_mut_arr_foreach(gs, i, n, v) {
+            if (yyjson_mut_is_str(v) && std::string_view(yyjson_mut_get_str(v), yyjson_mut_get_len(v)) == gname)
+                return true;
+        }
+        return false;
+    };
+
+    std::map<std::string, std::string> mesh_by_obj;
+    std::size_t i = 0, n = 0;
+    yyjson_mut_val* obj = nullptr;
+    yyjson_mut_arr_foreach(objects, i, n, obj) {
+        auto* name_v = yyjson_mut_obj_get(obj, "name");
+        auto* mesh_v = yyjson_mut_obj_get(obj, "mesh");
+        auto* file_v = mesh_v ? yyjson_mut_obj_get(mesh_v, "obj") : nullptr;
+        if (yyjson_mut_is_str(name_v) && yyjson_mut_is_str(file_v)) {
+            mesh_by_obj.emplace(yyjson_mut_get_str(name_v), yyjson_mut_get_str(file_v));
+        }
+    }
+
+    std::map<std::string, std::vector<core::Triangle>> obj_cache;
+    std::vector<SupportLayerInput> support_layers;
+    std::optional<MarkerPlacement> balloon;
+    yyjson_mut_arr_foreach(objects, i, n, obj) {
+        auto* name_v = yyjson_mut_obj_get(obj, "name");
+        const std::string name = yyjson_mut_is_str(name_v) ? std::string(yyjson_mut_get_str(name_v)) : "";
+        const core::Mat4d mat = read_mut_transform(obj);
+        if (name == "PE_Balloon" || name.starts_with("PE_Balloon")) {
+            const double hx = mat[0], hz = mat[2];
+            const double hlen = std::hypot(hx, hz);
+            core::Heading2 heading = hlen > 1e-6 ? core::Heading2{hx / hlen, hz / hlen} : core::Heading2{1.0, 0.0};
+            balloon = MarkerPlacement{{mat[12], mat[13], mat[14]}, heading};
+        }
+        if (obj_has_group(obj, "DepthTestCubes")) continue;
+        const bool is_floor = obj_has_group(obj, "Phys_Floors");
+        const bool is_rail = obj_has_group(obj, "Phys_FloorRails");
+        const bool is_stopper = obj_has_group(obj, "Phys_FloorStopper");
+        if (!is_floor && !is_rail && !is_stopper) continue;
+
+        auto* mesh_v = yyjson_mut_obj_get(obj, "mesh");
+        if (!mesh_v || !yyjson_mut_is_obj(mesh_v)) continue;
+        std::string file;
+        if (auto* f = yyjson_mut_obj_get(mesh_v, "obj"); yyjson_mut_is_str(f)) {
+            file = yyjson_mut_get_str(f);
+        } else if (auto* ref = yyjson_mut_obj_get(mesh_v, "of"); yyjson_mut_is_str(ref)) {
+            if (auto it = mesh_by_obj.find(yyjson_mut_get_str(ref)); it != mesh_by_obj.end()) file = it->second;
+        }
+        if (file.empty() || !fs::is_regular_file(stage / file)) continue;
+        auto it = obj_cache.find(file);
+        if (it == obj_cache.end()) it = obj_cache.emplace(file, core::read_obj(stage / file)).first;
+        if (it->second.empty()) continue;
+
+        std::vector<core::Triangle> wtris;
+        wtris.reserve(it->second.size());
+        for (const auto& t : it->second) {
+            core::Triangle wt = t;
+            for (auto& pt : wt.points) {
+                pt = {
+                    pt.x * mat[0] + pt.y * mat[4] + pt.z * mat[8] + mat[12],
+                    pt.x * mat[1] + pt.y * mat[5] + pt.z * mat[9] + mat[13],
+                    pt.x * mat[2] + pt.y * mat[6] + pt.z * mat[10] + mat[14],
+                };
+            }
+            wtris.push_back(std::move(wt));
+        }
+        support_layers.push_back({name, 1, is_rail && !is_floor, std::move(wtris)});
+    }
+    if (support_layers.empty())
+        throw std::invalid_argument("death_zones: no physical floor or rail surfaces found");
+
+    const auto policy = parse_fall_policy(source, false, balloon);
+    const auto fall_res = compute_layered_fall_boxes(support_layers, corridors, policy);
+
+    std::set<std::string> used_names;
+    std::set<std::string> removed_meshes;
+    if (replace) {
+        auto* kept = yyjson_mut_arr(doc);
+        yyjson_mut_arr_foreach(objects, i, n, obj) {
+            if (obj_has_group(obj, "DepthTestCubes")) {
+                if (auto* mv = yyjson_mut_obj_get(obj, "mesh")) {
+                    if (auto* fv = yyjson_mut_obj_get(mv, "obj"); yyjson_mut_is_str(fv))
+                        removed_meshes.emplace(yyjson_mut_get_str(fv));
+                }
+                if (result.object_count > 0) --result.object_count;
+                continue;
+            }
+            if (auto* nv = yyjson_mut_obj_get(obj, "name"); yyjson_mut_is_str(nv))
+                used_names.emplace(yyjson_mut_get_str(nv));
+            yyjson_mut_arr_append(kept, yyjson_mut_val_mut_copy(doc, obj));
+        }
+        yyjson_mut_obj_replace(scene0, yyjson_mut_str(doc, "objects"), kept);
+        objects = yyjson_mut_obj_get(scene0, "objects");
+        // Remove orphaned .obj files in stage no longer referenced by any remaining object.
+        if (!removed_meshes.empty()) {
+            std::set<std::string> still_used;
+            std::size_t si = 0, sn = 0;
+            yyjson_mut_val* sc = nullptr;
+            yyjson_mut_arr_foreach(scenes, si, sn, sc) {
+                std::size_t oi = 0, on = 0;
+                yyjson_mut_val* item = nullptr;
+                yyjson_mut_arr_foreach(yyjson_mut_obj_get(sc, "objects"), oi, on, item) {
+                    if (auto* mv = yyjson_mut_obj_get(item, "mesh")) {
+                        if (auto* fv = yyjson_mut_obj_get(mv, "obj"); yyjson_mut_is_str(fv))
+                            still_used.emplace(yyjson_mut_get_str(fv));
+                    }
+                }
+            }
+            for (const auto& orphan : removed_meshes) {
+                if (!still_used.contains(orphan)) {
+                    std::error_code ec;
+                    fs::remove(stage / orphan, ec);
+                }
+            }
+        }
+    } else {
+        yyjson_mut_arr_foreach(objects, i, n, obj) {
+            if (auto* nv = yyjson_mut_obj_get(obj, "name"); yyjson_mut_is_str(nv))
+                used_names.emplace(yyjson_mut_get_str(nv));
+        }
+    }
+
+    auto* groups = yyjson_mut_obj_get(manifest, "groups");
+    if (!groups) groups = yyjson_mut_obj_add_arr(doc, manifest, "groups");
+    bool has_dtc_group = false;
+    yyjson_mut_val* g = nullptr;
+    yyjson_mut_arr_foreach(groups, i, n, g) {
+        auto* gn = yyjson_mut_is_str(g) ? g : yyjson_mut_obj_get(g, "name");
+        if (yyjson_mut_is_str(gn) && std::string_view(yyjson_mut_get_str(gn)) == "DepthTestCubes") {
+            has_dtc_group = true;
+            break;
+        }
+    }
+    if (!has_dtc_group) {
+        auto* entry = yyjson_mut_arr_add_obj(doc, groups);
+        yyjson_mut_obj_add_str(doc, entry, "name", "DepthTestCubes");
+    }
+
+    std::size_t qnum = 1;
+    std::size_t fnum = 1;
+    for (const auto& box : fall_res.boxes) {
+        std::string fname;
+        do {
+            char buf[64];
+            std::snprintf(buf, sizeof(buf), "fall_%02zu.obj", fnum++);
+            fname = buf;
+        } while (user_meshes.contains(fname));
+
+        std::string qname;
+        do {
+            char buf[64];
+            std::snprintf(buf, sizeof(buf), "Quader%02zu", qnum++);
+            qname = buf;
+        } while (!used_names.insert(qname).second);
+
+        std::ostringstream ks;
+        ks.precision(10);
+        ks << "fall-box-v1:" << box[0] << ',' << box[1] << ',' << box[2] << ',' << box[3] << ',' << box[4] << ',' << box[5];
+        const auto key = core::sha256_text(ks.str());
+        evidence.mesh_key(fname, key);
+        if (!transaction.reuse(fname, key)) write_box_obj(stage / fname, box);
+
+        auto* item = yyjson_mut_arr_add_obj(doc, objects);
+        yyjson_mut_obj_add_strcpy(doc, item, "name", qname.c_str());
+        yyjson_mut_obj_add_bool(doc, item, "visible", false);
+        auto* g_arr = yyjson_mut_obj_add_arr(doc, item, "groups");
+        yyjson_mut_arr_add_str(doc, g_arr, "DepthTestCubes");
+        auto* m_obj = yyjson_mut_obj_add_obj(doc, item, "mesh");
+        yyjson_mut_obj_add_strcpy(doc, m_obj, "obj", fname.c_str());
+        auto* t_obj = yyjson_mut_obj_add_obj(doc, item, "transform");
+        auto* p_arr = yyjson_mut_obj_add_arr(doc, t_obj, "position");
+        yyjson_mut_arr_add_real(doc, p_arr, 0.0);
+        yyjson_mut_arr_add_real(doc, p_arr, 0.0);
+        yyjson_mut_arr_add_real(doc, p_arr, 0.0);
+        ++result.object_count;
+    }
 }
 
 } // namespace
@@ -429,6 +697,7 @@ BuildRouteResult build_scene(yyjson_val* source, const fs::path& file_path, std:
     fill_track_groups(doc.get(), compiled, tracks);
     tracks.materials.merge(rooms.materials);
     fill_track_materials(doc.get(), compiled, std::move(tracks.materials));
+    apply_scene_death_zones(source, doc.get(), compiled, stage, needed, evidence, transaction, result);
     btk::core::write_text_atomic(stage / "manifest.json", doc.dump(true));
     for (const auto& name : btk::core::project_inputs(stage)) (void)input_path(stage, name);
     transaction.publish(evidence);

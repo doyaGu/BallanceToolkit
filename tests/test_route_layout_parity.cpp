@@ -1299,3 +1299,89 @@ TEST_CASE("Variable-height rollable platforms seal concave bowls, holes, and mul
         }
     }
 }
+
+TEST_CASE("Freeform scenes generate adaptive and layered fall boxes below low finishes and stacked decks",
+          "[p8][scene][falls]") {
+    TempDirGuard tmp("p8_falls");
+
+    auto build_scene = [&](const std::string& body) {
+        btk::core::write_text_atomic(tmp.path / "scene.json", R"({"format":"btk.scene.v1",)" + body + "}");
+        btk::route::BuildRouteOptions opts;
+        opts.incremental = true;
+        return btk::route::build_route_file(tmp.path / "scene.json", tmp.path / "out", opts);
+    };
+
+    SECTION("descending floor to y=-61 replaces stale y=-60 DepthTestCubes with safe lower fall boxes") {
+        const std::string scene_json = R"(
+            "manifest":{
+                "groups":[{"name":"DepthTestCubes"}],
+                "scenes":[{"objects":[
+                    {"name":"LowDeck","mesh":{"obj":"low.obj"}},
+                    {"name":"OldFall","visible":false,"groups":["DepthTestCubes"],"mesh":{"obj":"old_fall.obj"}}
+                ]}]
+            },
+            "meshes":{
+                "low.obj":{"platform":{"outline":[[-10,-10],[10,-10],[10,10],[-10,10]],"height":-61.0,"depth":4.0}},
+                "old_fall.obj":{"sculpt":[{"box":{"material":"Floor_Side","center":[0,-65,0],"half":[20,5,20]}}]}
+            },
+            "death_zones":{"mode":"under","clearance":12.0}
+        )";
+        auto res = build_scene(scene_json);
+        REQUIRE(res.object_count >= 2);
+        auto world = btk::extract::load_scene(tmp.path / "out", btk::core::Nmo("unused", false), true);
+        int fall_count = 0;
+        for (const auto& obj : world) {
+            CHECK(obj.name != "OldFall");
+            if (!obj.has_group("DepthTestCubes")) continue;
+            ++fall_count;
+            CHECK_FALSE(obj.visible);
+            // Every fall box top must lie safely below the y=-61 deck (top <= -61 - 4 - 12 = -77 quantized)
+            CHECK(obj.packed.bbox_max.y <= -73.0);
+        }
+        CHECK(fall_count >= 2);
+
+        // Incremental rebuild reuses generated fall box meshes cleanly
+        auto res2 = build_scene(scene_json);
+        CHECK(res2.reused_meshes >= static_cast<std::size_t>(fall_count) + 1);
+    }
+
+    SECTION("layered mode adds inter-layer catch slabs and carves explicit drop corridors") {
+        auto make_stacked = [](const std::string& extra_dz) {
+            return R"(
+                "manifest":{"scenes":[{"objects":[
+                    {"name":"Upper","mesh":{"obj":"upper.obj"}},
+                    {"name":"Lower","mesh":{"obj":"lower.obj"}}
+                ]}]},
+                "meshes":{
+                    "upper.obj":{"platform":{"outline":[[-12,-12],[12,-12],[12,12],[-12,12]],"height":0.0,"depth":3.0}},
+                    "lower.obj":{"platform":{"outline":[[-12,-12],[12,-12],[12,12],[-12,12]],"height":-28.0,"depth":3.0}}
+                },
+                "death_zones":{"mode":"layered")" + extra_dz + "}";
+        };
+        build_scene(make_stacked(""));
+        auto world_slab = btk::extract::load_scene(tmp.path / "out", btk::core::Nmo("unused", false), true);
+        int inter_slabs = 0;
+        int under_boxes = 0;
+        for (const auto& obj : world_slab) {
+            if (!obj.has_group("DepthTestCubes")) continue;
+            if (obj.packed.bbox_min.y > -28.0 && obj.packed.bbox_max.y < 0.0) ++inter_slabs;
+            if (obj.packed.bbox_max.y < -30.0) ++under_boxes;
+        }
+        CHECK(inter_slabs >= 1);
+        CHECK(under_boxes >= 1);
+
+        // Carve a central legal drop corridor through the inter-layer slab
+        build_scene(make_stacked(R"(,"corridors":[[-4,4,-28,0,-4,4]])"));
+        auto world_corr = btk::extract::load_scene(tmp.path / "out", btk::core::Nmo("unused", false), true);
+        for (const auto& obj : world_corr) {
+            if (!obj.has_group("DepthTestCubes")) continue;
+            if (obj.packed.bbox_min.y > -28.0 && obj.packed.bbox_max.y < 0.0) {
+                // Center point (0, -14, 0) must not lie inside any inter-layer death slab
+                const bool covers_center =
+                    obj.packed.bbox_min.x < 0.0 && obj.packed.bbox_max.x > 0.0 &&
+                    obj.packed.bbox_min.z < 0.0 && obj.packed.bbox_max.z > 0.0;
+                CHECK_FALSE(covers_center);
+            }
+        }
+    }
+}
