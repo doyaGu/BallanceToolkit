@@ -1147,7 +1147,7 @@ TEST_CASE("Sweeps can refine disconnected obstacle bounds without missing a wall
 }
 
 TEST_CASE("Coverage distinguishes intentional gaps, manual splices, missing faces, and not-applicable checks",
-          "[p8][extract][surfaces]") {
+          "[extract][surfaces]") {
     auto box = [](std::string name, double x0, double x1, bool drop_top_tri = false) {
         btk::extract::SceneObject o;
         o.name = std::move(name);

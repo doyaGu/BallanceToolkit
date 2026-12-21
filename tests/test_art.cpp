@@ -321,7 +321,7 @@ TEST_CASE("A trace must cross real empty space and return to a floor without ski
     CHECK_THROWS(run());
 }
 
-TEST_CASE("Declared floor gaps require every gap ID to be crossed even when total count matches", "[p8]") {
+TEST_CASE("Declared floor gaps require every gap ID to be crossed even when total count matches", "[gaps][scene]") {
     auto deck = [](double a, double b) {
         extract::SceneObject o;
         o.groups = {"Phys_Floors"};

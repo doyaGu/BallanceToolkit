@@ -1115,8 +1115,9 @@ TEST_CASE("Auto paving fits whole repeats across a graded or tapered chain", "[p
         "section":"v","segments":[{"line":[10,0,0]}]}})"}}));
 }
 
-TEST_CASE("Variable-height rollable platforms seal concave bowls, holes, and multi-height road ports", "[p8][scene]") {
-    TempDirGuard tmp("p8_platform");
+TEST_CASE("Variable-height rollable platforms seal concave bowls, holes, and multi-height road ports",
+          "[scene][platform]") {
+    TempDirGuard tmp("rollable_platform");
 
     SECTION("standalone concave sloped bowl with eccentric hole is watertight and open through the shaft") {
         build_tracks(tmp, {
@@ -1301,8 +1302,8 @@ TEST_CASE("Variable-height rollable platforms seal concave bowls, holes, and mul
 }
 
 TEST_CASE("Freeform scenes generate adaptive and layered fall boxes below low finishes and stacked decks",
-          "[p8][scene][falls]") {
-    TempDirGuard tmp("p8_falls");
+          "[scene][falls]") {
+    TempDirGuard tmp("scene_falls");
 
     auto build_scene = [&](const std::string& body) {
         btk::core::write_text_atomic(tmp.path / "scene.json", R"({"format":"btk.scene.v1",)" + body + "}");
