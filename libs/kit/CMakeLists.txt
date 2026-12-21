@@ -8,6 +8,7 @@ add_library(btk_kit ${BTK_LIB_TYPE}
     src/railings.cpp
     src/rails.cpp
     src/sculpt.cpp
+    src/profiles.cpp
     src/shapes.cpp
 )
 add_library(btk::kit ALIAS btk_kit)

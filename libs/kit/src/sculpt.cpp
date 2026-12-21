@@ -136,7 +136,8 @@ void SculptMesh::add_triangle(
     btk::core::Vec3d b,
     btk::core::Vec3d c,
     btk::core::Vec3d facing,
-    const std::optional<std::array<btk::core::Vec2d, 3>>& uvs) {
+    const std::optional<std::array<btk::core::Vec2d, 3>>& uvs,
+    const std::optional<std::array<btk::core::Vec3d, 3>>& normals) {
     const auto raw = btk::core::v_cross(btk::core::v_sub(b, a), btk::core::v_sub(c, a));
     if (btk::core::v_len(raw) <= 1e-10) return;
     const auto oriented = norm_vec(
@@ -148,9 +149,9 @@ void SculptMesh::add_triangle(
     mesh_.add_triangle(
         material,
         facing,
-        {a, uva, oriented},
-        {b, uvb, oriented},
-        {c, uvc, oriented});
+        {a, uva, normals ? (*normals)[0] : oriented},
+        {b, uvb, normals ? (*normals)[1] : oriented},
+        {c, uvc, normals ? (*normals)[2] : oriented});
     materials_.emplace(material);
     boxes_.push_back({
         std::min({a.x, b.x, c.x}),
@@ -568,7 +569,26 @@ SculptMesh build_sculpt_from_spec(yyjson_val* parts_arr, double uv_scale) {
         }
         const std::string_view mat = *mat_opt;
 
-        if (kind == "box") {
+        if (kind == "lathe") {
+            SculptProfile profile;
+            std::vector<std::string> bands;
+            size_t i, n;
+            yyjson_val* item;
+            yyjson_arr_foreach(yyjson_obj_get(cfg,"profile"),i,n,item)
+                profile.push_back(json_pair2(item,"lathe.profile"));
+            if (auto list = yyjson_obj_get(cfg,"bands")) {
+                if (!yyjson_arr_size(list)) throw std::invalid_argument("expected lathe bands");
+                yyjson_arr_foreach(list,i,n,item) {
+                    if (!yyjson_get_len(item) || !yyjson_is_str(item))
+                        throw std::invalid_argument("expected lathe band material");
+                    bands.emplace_back(yyjson_get_str(item),yyjson_get_len(item));
+                }
+            }
+            mesh.add_lathe(mat, json_vec3(cfg,"center","lathe.center"),
+                           yyjson_obj_get(cfg,"axis") ? json_vec3(cfg,"axis","lathe.axis") : core::Vec3d{0,1,0},
+                           profile,opt_int(cfg,"sides",24,"lathe.sides"),
+                           opt_int(cfg,"repeats",1,"lathe.repeats"),opt_num(cfg,"crease",35,"lathe.crease"),bands);
+        } else if (kind == "box") {
             mesh.add_box(
                 mat,
                 json_vec3(cfg, "center", "box.center"),

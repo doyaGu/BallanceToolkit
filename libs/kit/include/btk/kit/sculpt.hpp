@@ -40,7 +40,13 @@ public:
         btk::core::Vec3d b,
         btk::core::Vec3d c,
         btk::core::Vec3d facing,
-        const std::optional<std::array<btk::core::Vec2d, 3>>& uvs = std::nullopt);
+        const std::optional<std::array<btk::core::Vec2d, 3>>& uvs = std::nullopt,
+        const std::optional<std::array<btk::core::Vec3d, 3>>& normals = std::nullopt);
+
+    // Profile pairs run from bottom to top as (height, radius).
+    void add_lathe(std::string_view material, core::Vec3d center, core::Vec3d axis,
+                   const SculptProfile& profile, int sides, int repeats, double crease,
+                   const std::vector<std::string>& bands = {});
 
     void add_quad(
         std::string_view material,
