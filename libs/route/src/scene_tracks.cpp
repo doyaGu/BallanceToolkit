@@ -17,6 +17,7 @@
 #include <set>
 #include <stdexcept>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace btk::route::detail {
@@ -618,6 +619,138 @@ void loft(core::MeshBuilder& mesh, const Track& track) {
     }
 }
 
+// Computes arc-length-windowed parametric top normals along a smooth floor sweep
+// so uneven station spacing (e.g. merged arc + elevation cuts) never produces normal
+// oscillations across sliver quads, while preserving sharp side walls and section creases.
+core::MeshBuilder apply_smooth_floor_normals(const core::MeshBuilder& src, const Track& track) {
+    constexpr double kCreaseCos = 0.75;
+    std::unordered_map<std::string, Vec3d> top_normals;
+
+    auto format_v = [](const Vec3d& p) {
+        return "v " + core::obj_decimal(p.x) + " " + core::obj_decimal(p.y) + " " + core::obj_decimal(p.z);
+    };
+    auto round6 = [](double v) noexcept { return std::round(v * 1e6) / 1e6; };
+
+    const bool closed_loop = !track.cap_start && !track.cap_end && track.cuts.size() >= 3 &&
+                             v_dist(centre(track.cuts.front().ring), centre(track.cuts.back().ring)) < 1e-6;
+
+    std::size_t span_begin = 0;
+    while (span_begin < track.cuts.size()) {
+        std::size_t span_end = span_begin + 1;
+        while (span_end < track.cuts.size() && !track.cuts[span_end].gap_before) {
+            ++span_end;
+        }
+        const std::size_t count = span_end - span_begin;
+        if (count >= 2) {
+            std::vector<std::vector<Vec3d>> rows;
+            std::vector<double> arc_s;
+            rows.reserve(count);
+            arc_s.reserve(count);
+            std::size_t common_m = 0;
+            bool uniform_m = true;
+            for (std::size_t i = span_begin; i < span_end; ++i) {
+                const auto& cut = track.cuts[i];
+                const auto& sec = cut.section.empty() ? track.section : cut.section;
+                auto pts = kit::section_points(cut.ring, cut.width, sec);
+                if (rows.empty()) common_m = pts.size();
+                else if (pts.size() != common_m) uniform_m = false;
+                rows.push_back(std::move(pts));
+                arc_s.push_back(cut.length);
+            }
+            const double span_len = arc_s.back() - arc_s.front();
+            const bool is_loop_span = closed_loop && span_begin == 0 && span_end == track.cuts.size();
+            if (uniform_m && common_m >= 2 && span_len > 1e-6) {
+                auto sample_rail = [&](std::size_t rail, double target_s) -> Vec3d {
+                    if (is_loop_span) {
+                        while (target_s < arc_s.front()) target_s += span_len;
+                        while (target_s > arc_s.back()) target_s -= span_len;
+                    }
+                    if (target_s <= arc_s.front()) return rows.front()[rail];
+                    if (target_s >= arc_s.back()) return rows.back()[rail];
+                    auto it = std::lower_bound(arc_s.begin(), arc_s.end(), target_s);
+                    if (it == arc_s.begin()) return rows.front()[rail];
+                    const std::size_t hi = static_cast<std::size_t>(it - arc_s.begin());
+                    const std::size_t lo = hi - 1;
+                    const double ds = arc_s[hi] - arc_s[lo];
+                    const double t = (ds > 1e-12) ? (target_s - arc_s[lo]) / ds : 0.0;
+                    return v_lerp(rows[lo][rail], rows[hi][rail], t);
+                };
+
+                const double win = std::min(0.75, 0.25 * span_len);
+                for (std::size_t k = 0; k < count; ++k) {
+                    const auto& cut = track.cuts[span_begin + k];
+                    const Vec3d up = cut.ring.axes().second;
+                    const double sk = arc_s[k];
+                    double s_lo = sk - win;
+                    double s_hi = sk + win;
+                    if (!is_loop_span) {
+                        const double avail_lo = sk - arc_s.front();
+                        const double avail_hi = arc_s.back() - sk;
+                        if (avail_lo > 1e-6 && avail_hi > 1e-6) {
+                            const double sym = std::min({win, avail_lo, avail_hi});
+                            const double h = std::max(sym, std::min(0.25, std::max(avail_lo, avail_hi)));
+                            s_lo = std::max(arc_s.front(), sk - h);
+                            s_hi = std::min(arc_s.back(), sk + h);
+                        } else {
+                            s_lo = std::max(arc_s.front(), sk - win);
+                            s_hi = std::min(arc_s.back(), sk + win);
+                        }
+                    }
+                    for (std::size_t j = 0; j < common_m; ++j) {
+                        const Vec3d t_long = v_sub(sample_rail(j, s_hi), sample_rail(j, s_lo));
+                        if (v_len(t_long) <= 1e-9) continue;
+                        Vec3d t_lat{};
+                        if (j == 0) {
+                            t_lat = v_sub(rows[k][1], rows[k][0]);
+                        } else if (j + 1 == common_m) {
+                            t_lat = v_sub(rows[k][j], rows[k][j - 1]);
+                        } else {
+                            const Vec3d lat_l = v_sub(rows[k][j], rows[k][j - 1]);
+                            const Vec3d lat_r = v_sub(rows[k][j + 1], rows[k][j]);
+                            Vec3d nl = core::obj_unit(v_cross(lat_l, t_long), up);
+                            Vec3d nr = core::obj_unit(v_cross(lat_r, t_long), up);
+                            if (v_dot(nl, up) < 0.0) nl = v_scale(nl, -1.0);
+                            if (v_dot(nr, up) < 0.0) nr = v_scale(nr, -1.0);
+                            if (v_dot(nl, nr) < kCreaseCos) continue;
+                            t_lat = v_add(core::obj_unit(lat_l, {1.0, 0.0, 0.0}),
+                                          core::obj_unit(lat_r, {1.0, 0.0, 0.0}));
+                        }
+                        if (v_len(t_lat) <= 1e-9) continue;
+                        Vec3d n = core::obj_unit(v_cross(t_lat, t_long), up);
+                        if (v_dot(n, up) < 0.0) n = v_scale(n, -1.0);
+                        top_normals[format_v(rows[k][j])] = n;
+                    }
+                }
+            }
+        }
+        span_begin = span_end;
+    }
+
+    if (top_normals.empty()) return src;
+
+    auto faces = core::extract_faces(src);
+    for (auto& face : faces) {
+        if (face.points.size() < 3) continue;
+        const Vec3d area_n = v_cross(v_sub(face.points[1], face.points[0]),
+                                     v_sub(face.points[2], face.points[0]));
+        const double len = v_len(area_n);
+        if (len <= 1e-12) continue;
+        const Vec3d fn = v_scale(area_n, 1.0 / len);
+        for (auto& key : face.keys) {
+            auto it = top_normals.find(key.v_line);
+            if (it == top_normals.end()) continue;
+            if (v_dot(fn, it->second) >= kCreaseCos) {
+                const Vec3d rn{round6(it->second.x), round6(it->second.y), round6(it->second.z)};
+                key.vn_line = "vn " + core::obj_decimal(rn.x) + " " +
+                              core::obj_decimal(rn.y) + " " + core::obj_decimal(rn.z);
+            }
+        }
+    }
+    core::MeshBuilder out;
+    core::append_faces(out, faces);
+    return out;
+}
+
 core::MeshBuilder render(const Track& track) {
     core::MeshBuilder mesh;
     if (track.kind == "loft") {
@@ -670,6 +803,9 @@ core::MeshBuilder render(const Track& track) {
     }
     if (track.smooth) {
         mesh = mesh.smooth_normals();
+        if (track.kind == "floor") {
+            mesh = apply_smooth_floor_normals(mesh, track);
+        }
     }
     if (!mesh.face_count() || mesh.vertex_count() > core::kMaxMeshVertices)
         throw std::invalid_argument("empty or oversized sweep; split the path into pieces");

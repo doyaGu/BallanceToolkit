@@ -207,6 +207,57 @@ TEST_CASE("Floor sweep smooth option eliminates sloped U-turn diagonal normal ju
   }
   CHECK(checked_side);
 
+  // Also test merged line + 180-deg arc + line with global elevation (where elevation cuts create sliver quads)
+  auto build_uturn = [&](std::string_view tag) {
+    const fs::path dir = root / std::string(tag);
+    fs::create_directories(dir);
+    std::string scene = R"({
+      "format":"btk.scene.v1",
+      "meshes":{"uturn.obj":{"sweep":{
+        "kind":"floor","paving":"stone","width":4.8,"depth":1.5,"step":0.8,"smooth":true,
+        "segments":[
+          {"line":[26,0,0]},
+          {"arc":{"radius":5.5,"angle":-180}},
+          {"line":[24,-11,0]}
+        ],
+        "elevation":[[0,0,0],[1,-9,0]]}}},
+      "manifest":{"scenes":[{"name":"Level","objects":[
+        {"name":"UTurn","mesh":{"obj":"uturn.obj"}}
+      ]}]}
+    })";
+    btk::core::write_text_atomic(dir / "scene.json", scene);
+    btk::route::BuildRouteOptions opts;
+    opts.incremental = false;
+    btk::route::build_route_file(dir / "scene.json", dir / "out", opts);
+    return btk::core::read_obj(dir / "out" / "uturn.obj");
+  };
+  const auto uturn_tris = build_uturn("uturn_smooth");
+  CHECK(max_top_normal_spread(uturn_tris) < 1e-5);
+  // Inner arc edge normals must vary monotonically (no sawtooth reversals across sliver quads)
+  std::map<double, btk::core::Vec3d> inner_normals;
+  for (const auto& tri : uturn_tris) {
+    if (tri.material != "Floor_Top_Flat" || !tri.normals) continue;
+    for (int c = 0; c < 3; ++c) {
+      const auto& p = tri.points[static_cast<std::size_t>(c)];
+      if (p.x <= 26.05) continue;
+      const double r = std::hypot(p.x - 26.0, p.z - 5.5);
+      if (r < 4.0) {
+        const double ang = std::atan2(p.z - 5.5, p.x - 26.0);
+        inner_normals[ang] = tri.normals->at(static_cast<std::size_t>(c));
+      }
+    }
+  }
+  REQUIRE(inner_normals.size() >= 20);
+  int ny_reversals = 0;
+  std::vector<btk::core::Vec3d> ordered_ns;
+  for (const auto& [_, n] : inner_normals) ordered_ns.push_back(n);
+  for (std::size_t i = 2; i < ordered_ns.size(); ++i) {
+    const double d0 = ordered_ns[i - 1].y - ordered_ns[i - 2].y;
+    const double d1 = ordered_ns[i].y - ordered_ns[i - 1].y;
+    if (d0 * d1 < -1e-6) ++ny_reversals;
+  }
+  CHECK(ny_reversals == 0);
+
   // Non-boolean smooth must be rejected
   CHECK_THROWS(build_arc(R"("smooth":1)", "bad"));
 }

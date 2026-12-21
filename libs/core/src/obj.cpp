@@ -334,13 +334,18 @@ MeshBuilder MeshBuilder::smooth_normals(double min_cos_angle) const {
     }
 
     struct FaceGeom {
-        Vec3d area_normal{};
         Vec3d unit_normal{};
+        std::array<double, 3> corner_angles{};
         bool valid = false;
     };
 
+    struct Incident {
+        std::size_t face_idx = 0;
+        std::size_t corner_idx = 0;
+    };
+
     std::vector<FaceGeom> geom(faces.size());
-    std::unordered_map<std::string, std::vector<std::size_t>> by_vertex;
+    std::unordered_map<std::string, std::vector<Incident>> by_vertex;
     by_vertex.reserve(corners_.size());
 
     for (std::size_t fi = 0; fi < faces.size(); ++fi) {
@@ -349,9 +354,17 @@ MeshBuilder MeshBuilder::smooth_normals(double min_cos_angle) const {
         const Vec3d area_n = v_cross(v_sub(pts[1], pts[0]), v_sub(pts[2], pts[0]));
         const double len = v_len(area_n);
         if (len <= 1e-12) continue;
-        geom[fi] = FaceGeom{area_n, v_scale(area_n, 1.0 / len), true};
-        for (const auto& key : faces[fi].keys) {
-            by_vertex[key.v_line].push_back(fi);
+        FaceGeom fg;
+        fg.unit_normal = v_scale(area_n, 1.0 / len);
+        fg.valid = true;
+        for (std::size_t ci = 0; ci < 3; ++ci) {
+            const Vec3d e1 = obj_unit(v_sub(pts[(ci + 1) % 3], pts[ci]), {1.0, 0.0, 0.0});
+            const Vec3d e2 = obj_unit(v_sub(pts[(ci + 2) % 3], pts[ci]), {0.0, 1.0, 0.0});
+            fg.corner_angles[ci] = std::acos(std::clamp(v_dot(e1, e2), -1.0, 1.0));
+        }
+        geom[fi] = fg;
+        for (std::size_t ci = 0; ci < faces[fi].keys.size(); ++ci) {
+            by_vertex[faces[fi].keys[ci].v_line].push_back(Incident{fi, std::min<std::size_t>(ci, 2)});
         }
     }
 
@@ -362,9 +375,11 @@ MeshBuilder MeshBuilder::smooth_normals(double min_cos_angle) const {
             auto it = by_vertex.find(key.v_line);
             if (it == by_vertex.end()) continue;
             Vec3d acc{0.0, 0.0, 0.0};
-            for (const std::size_t other : it->second) {
-                if (v_dot(geom[other].unit_normal, fn) >= min_cos_angle) {
-                    acc = v_add(acc, geom[other].area_normal);
+            for (const auto& inc : it->second) {
+                const auto& og = geom[inc.face_idx];
+                if (v_dot(og.unit_normal, fn) >= min_cos_angle) {
+                    const double w = std::max(og.corner_angles[inc.corner_idx], 1e-6);
+                    acc = v_add(acc, v_scale(og.unit_normal, w));
                 }
             }
             const Vec3d un = obj_unit(acc, fn);
