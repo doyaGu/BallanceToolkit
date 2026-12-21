@@ -1019,18 +1019,22 @@ void attach_scripts_file(
             for (const auto& body : machine.bodies) {
                 const auto& name = body.name;
                 if (!meshes_by_obj.contains(name)) throw std::invalid_argument("missing rigid mesh " + name);
-                int node = add_node(graph, g_physicalize, "Bind " + name,
-                                    {{"Fixed ?", body.fixed ? "TRUE" : "FALSE"},
-                                     {"Friction", format_num_clean(body.friction)},
-                                     {"Elasticity", format_num_clean(body.elasticity)},
-                                     {"Mass", format_num_clean(body.mass)},
-                                     {"Start Frozen", "FALSE"},
-                                     {"Enable Collision", "TRUE"},
-                                     {"Automatic Calculate Mass Center", "TRUE"},
-                                     {"Linear Speed Dampening", format_num_clean(body.linear_damping)},
-                                     {"Rot Speed Dampening", format_num_clean(body.angular_damping)},
-                                     {"Collision Surface", name + "_Surf"},
-                                     {"Convex", "object:" + std::to_string(meshes_by_obj.at(name))}});
+                std::vector<std::pair<std::string, std::string>> phys_params{
+                    {"Fixed ?", body.fixed ? "TRUE" : "FALSE"},
+                    {"Friction", format_num_clean(body.friction)},
+                    {"Elasticity", format_num_clean(body.elasticity)},
+                    {"Mass", format_num_clean(body.mass)},
+                    {"Start Frozen", "FALSE"},
+                    {"Enable Collision", body.collide ? "TRUE" : "FALSE"},
+                    {"Automatic Calculate Mass Center", "TRUE"},
+                    {"Linear Speed Dampening", format_num_clean(body.linear_damping)},
+                    {"Rot Speed Dampening", format_num_clean(body.angular_damping)},
+                    {"Collision Surface", name + "_Surf"},
+                    {"Convex", "object:" + std::to_string(meshes_by_obj.at(name))}};
+                if (!body.collision_group.empty()) {
+                    phys_params.emplace_back("Collision Group", body.collision_group);
+                }
+                int node = add_node(graph, g_physicalize, "Bind " + name, phys_params);
                 bind(node, name);
                 bindings.push_back(node);
                 link(graph, cursor, {node, "input:Physicalize", 0});
@@ -1105,7 +1109,8 @@ void attach_scripts_file(
             };
             // Arm independently of the binding chain, which is reused on reset.
             auto armed = start;
-            if ((machine.trigger && machine.trigger->player()) || (machine.reset && machine.reset->player())) {
+            if ((machine.trigger && machine.trigger->player()) || (machine.reset && machine.reset->player()) ||
+                machine.reset_on_death) {
                 int ready = add_node(graph, g_wait_msg, "Wait for active player");
                 set_val({ready, "input_param:Message", 0}, "Counter active", true);
                 wire(by_name_op(graph, "All_Gameplay", t_beobj), {ready, "target", 0});
@@ -1141,30 +1146,52 @@ void attach_scripts_file(
                 link(graph, {wake, "output:Out", 0}, {node, force ? "input:Create" : "input:In", 0});
                 cursor = {node, force ? "output:Out1" : "output:Out", 0};
             }
-            if (machine.reset) {
-                cursor = sensor(*machine.reset, machine.trigger ? cursor : armed, machine.id + "_Reset");
+            if (machine.reset || machine.reset_on_death) {
+                int reset_entry = add_node(graph, g_identity, "Reset Entry " + machine.id);
+                HandleRef reset_cursor{reset_entry, "output:Out", 0};
+
+                if (machine.reset) {
+                    auto pad_out = sensor(*machine.reset, machine.trigger ? cursor : armed, machine.id + "_Reset");
+                    link(graph, pad_out, {reset_entry, "input:In", 0});
+                }
+                if (machine.reset_on_death) {
+                    int wait_death = add_node(graph, g_wait_msg, "Wait Ball Off " + machine.id);
+                    set_val({wait_death, "input_param:Message", 0}, "Ball Off", true);
+                    wire(by_name_op(graph, "All_Gameplay", t_beobj), {wait_death, "target", 0});
+                    link(graph, armed, {wait_death, "input:In", 0});
+                    int death_evt = notify(graph, machine.id + "_DeathReset");
+                    link(graph, {wait_death, "output:Out", 0}, {death_evt, "input:In", 0});
+                    link(graph, {death_evt, "output:Out", 0}, {reset_entry, "input:In", 0});
+                    // Re-arm Ball Off listener on next frame after reset finishes.
+                    link(graph, {death_evt, "output:Out", 0}, {wait_death, "input:In", 0}, 2);
+                }
+
                 // Stop controllers on the very nodes that created them. Drop
                 // the old IVP bodies before writing either part of the pose.
                 for (auto it = constraints.rbegin(); it != constraints.rend(); ++it) {
-                    link(graph, cursor, {*it, "input:Shutdown", 0});
-                    cursor = {*it, "output:Out2", 0};
+                    link(graph, reset_cursor, {*it, "input:Shutdown", 0});
+                    reset_cursor = {*it, "output:Out2", 0};
                 }
                 for (int node : bindings) {
-                    link(graph, cursor, {node, "input:Unphysicalize", 0});
-                    cursor = {node, "output:Out2", 0};
+                    link(graph, reset_cursor, {node, "input:Unphysicalize", 0});
+                    reset_cursor = {node, "output:Out2", 0};
                 }
                 for (const auto& part : machine.bodies) {
-                    int pos=add_node(graph,g_set_pos,"Restore "+part.name,{{"Position",format_vec3(part.center)}});
-                    int ori=add_node(graph,g_set_ori,"Upright "+part.name,{{"Dir","0,0,1"},{"Up","0,1,0"}});
-                    bind(pos,part.name);
-                    bind(ori,part.name);
-                    link(graph,cursor,{pos,"input:In",0});
-                    link(graph,{pos,"output:Out",0},{ori,"input:In",0});
-                    cursor={ori,"output:Out",0};
+                    int pos = add_node(graph, g_set_pos, "Restore " + part.name, {{"Position", format_vec3(part.center)}});
+                    int ori = add_node(graph, g_set_ori, "Upright " + part.name, {{"Dir", "0,0,1"}, {"Up", "0,1,0"}});
+                    bind(pos, part.name);
+                    bind(ori, part.name);
+                    link(graph, reset_cursor, {pos, "input:In", 0});
+                    link(graph, {pos, "output:Out", 0}, {ori, "input:In", 0});
+                    reset_cursor = {ori, "output:Out", 0};
                 }
-                link(graph,cursor,{bindings.front(),"input:Physicalize",0});
-                auto cleared=sensor(*machine.reset,cursor,machine.id+"_Rearmed",true);
-                link(graph,cleared,arm,1);
+                link(graph, reset_cursor, {bindings.front(), "input:Physicalize", 0});
+                if (machine.reset) {
+                    auto cleared = sensor(*machine.reset, reset_cursor, machine.id + "_Rearmed", true);
+                    if (arm.op_idx >= 0) link(graph, cleared, arm, 1);
+                } else if (machine.trigger && arm.op_idx >= 0) {
+                    link(graph, reset_cursor, arm, 1);
+                }
             }
             continue;
         }

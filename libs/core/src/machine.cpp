@@ -3,6 +3,8 @@
 
 #include <algorithm>
 #include <cmath>
+#include <map>
+#include <queue>
 #include <set>
 #include <stdexcept>
 
@@ -36,9 +38,10 @@ double number(V obj, const char* key, double fallback, double lo, double hi) {
     check(yyjson_is_num(v) && value >= lo && value <= hi, std::string("invalid ") + key);
     return value;
 }
-bool flag(V obj, const char* key) {
+bool flag(V obj, const char* key, bool fallback = false) {
     auto v = yyjson_obj_get(obj, key);
-    check(!v || yyjson_is_bool(v), std::string("invalid ") + key);
+    if (!v) return fallback;
+    check(yyjson_is_bool(v), std::string("invalid ") + key);
     return yyjson_get_bool(v);
 }
 Vec3d vector(V obj, const char* key, bool optional = false) {
@@ -63,33 +66,55 @@ const RigidPart& Machine::part(const std::string& name) const {
 }
 
 Machine Machine::parse(V spec) {
-    fields(spec, {"kind", "id", "at", "yaw", "bodies", "joints", "springs", "drives", "trigger", "reset", "unlock"});
+    fields(spec, {"kind", "id", "at", "yaw", "bodies", "joints", "springs", "drives",
+                  "trigger", "reset", "reset_on_death", "unlock"});
     check(word(spec, "kind", "machine") == "machine", "invalid kind");
     Machine m;
     m.id = word(spec, "id");
     m.origin = vector(spec, "at", true);
     m.yaw = number(spec, "yaw", 0, -36000, 36000);
+    m.reset_on_death = flag(spec, "reset_on_death", false);
     auto parts = yyjson_obj_get(spec, "bodies");
     check(yyjson_arr_size(parts) > 0 && yyjson_arr_size(parts) <= 64, "expected 1 to 64 bodies");
     std::set<std::string> ids;
     size_t i, n;
     V v;
     yyjson_arr_foreach(parts, i, n, v) {
-        fields(v, {"id", "at", "size", "shape", "material", "fixed", "deck", "mass", "friction", "elasticity",
+        fields(v, {"id", "at", "size", "from", "to", "radius", "shape", "material", "fixed", "deck",
+                   "collide", "collision_group", "mass", "friction", "elasticity",
                    "linear_damping", "angular_damping"});
         RigidPart part;
         auto id = word(v, "id");
         check(ids.insert(id).second, "duplicate body " + id);
         part.name = m.id + "_" + id;
         part.shape = word(v, "shape", "box");
-        part.center = m.point(vector(v, "at"));
-        part.size = vector(v, "size");
-        const auto [x, y, z] = part.size;
-        check(std::min({x, y, z}) >= .02 && std::max({x, y, z}) <= 500, "invalid body size");
-        check(part.shape == "box" || (part.shape == "cylinder" && x == z),
-              "expected box or Y cylinder with equal diameters");
-        part.fixed = flag(v, "fixed");
-        part.deck = flag(v, "deck");
+        if (part.shape == "rod") {
+            check(!yyjson_obj_get(v, "at") && !yyjson_obj_get(v, "size"),
+                  "rod body uses from, to and radius instead of at/size");
+            const Vec3d a = m.point(vector(v, "from"));
+            const Vec3d b = m.point(vector(v, "to"));
+            const double len = v_dist(a, b);
+            const double rad = number(v, "radius", 0.25, 0.02, 50.0);
+            check(len >= 0.05 && len <= 500.0, "rod length must be in [0.05, 500]");
+            part.center = v_scale(v_add(a, b), 0.5);
+            part.size = {2.0 * rad, len, 2.0 * rad};
+            part.span = std::pair<Vec3d, Vec3d>{a, b};
+        } else {
+            check(!yyjson_obj_get(v, "from") && !yyjson_obj_get(v, "to") && !yyjson_obj_get(v, "radius"),
+                  "from, to and radius require shape=rod");
+            part.center = m.point(vector(v, "at"));
+            part.size = vector(v, "size");
+            const auto [x, y, z] = part.size;
+            check(std::min({x, y, z}) >= .02 && std::max({x, y, z}) <= 500, "invalid body size");
+            check(part.shape == "box" || (part.shape == "cylinder" && x == z),
+                  "expected box, rod or Y cylinder with equal diameters");
+        }
+        part.fixed = flag(v, "fixed", false);
+        part.deck = flag(v, "deck", false);
+        part.collide = flag(v, "collide", true);
+        if (yyjson_obj_get(v, "collision_group")) {
+            part.collision_group = word(v, "collision_group");
+        }
         part.material = word(v, "material", part.deck ? "Floor_Wood" : "Floor_Stopper_Wood");
         part.mass = number(v, "mass", 1, .001, 100000);
         part.friction = number(v, "friction", .7, 0, 10);
@@ -215,5 +240,141 @@ Machine Machine::parse(V spec) {
         check(!m.drives.empty() && !m.trigger && !m.reset, "puzzle drive requires exclusive control");
     }
     return m;
+}
+
+MachineAnalysis analyze_machine(const Machine& m) {
+    MachineAnalysis out;
+    out.id = m.id;
+    out.reset_on_death = m.reset_on_death;
+    out.has_reset = m.reset.has_value() || m.reset_on_death;
+    out.joints = static_cast<int>(m.joints.size());
+    out.springs = static_cast<int>(m.springs.size());
+    out.drives = static_cast<int>(m.drives.size());
+
+    std::map<std::string, const RigidPart*> by_name;
+    std::map<std::string, std::vector<std::string>> adj;
+    std::queue<std::string> q;
+    std::set<std::string> anchored;
+
+    for (const auto& b : m.bodies) {
+        by_name[b.name] = &b;
+        if (b.fixed) {
+            ++out.fixed_bodies;
+            if (anchored.insert(b.name).second) q.push(b.name);
+        } else {
+            ++out.mobile_bodies;
+        }
+        if (b.deck && !b.collide) {
+            out.vanilla_compatible = false;
+            out.findings.push_back(b.name + ": deck body must have collide=true");
+        }
+    }
+
+    std::set<std::tuple<std::string, std::string, std::string>> seen_pairs;
+    for (const auto& j : m.joints) {
+        adj[j.body].push_back(j.other);
+        adj[j.other].push_back(j.body);
+        const auto a = std::min(j.body, j.other);
+        const auto b = std::max(j.body, j.other);
+        if (!seen_pairs.emplace(j.kind, a, b).second) {
+            out.findings.push_back(j.name + ": duplicate " + j.kind + " constraint between " + a + " and " + b);
+        }
+    }
+    for (const auto& s : m.springs) {
+        adj[s.body].push_back(s.other);
+        adj[s.other].push_back(s.body);
+    }
+
+    while (!q.empty()) {
+        const auto cur = q.front();
+        q.pop();
+        if (auto it = adj.find(cur); it != adj.end()) {
+            for (const auto& nxt : it->second) {
+                if (anchored.insert(nxt).second) q.push(nxt);
+            }
+        }
+    }
+
+    for (const auto& b : m.bodies) {
+        if (!b.fixed && !anchored.contains(b.name)) {
+            out.disconnected_bodies.push_back(b.name);
+            out.findings.push_back(b.name + ": mobile body not connected to any fixed anchor");
+        }
+    }
+
+    // Static gravity torque analysis around each hinge anchored to a fixed body.
+    // Retail Ballance ball masses (Physicalize_GameBall): Wood=1.0, Stone=5.0, Paper=0.25 (normalized to Wood=1).
+    constexpr double kWoodMass = 1.0;
+    constexpr double kStoneMass = 5.0;
+    constexpr double kPaperMass = 0.25;
+    const Vec3d gravity_dir{0.0, -1.0, 0.0};
+
+    for (const auto& j : m.joints) {
+        if (j.kind != "hinge") continue;
+        const auto* b1 = by_name.at(j.body);
+        const auto* b2 = by_name.at(j.other);
+        if (b1->fixed == b2->fixed) continue; // analyze ground-anchored hinges
+        const std::string mobile_root = b1->fixed ? b2->name : b1->name;
+
+        // Collect mobile bodies connected to mobile_root without passing through fixed anchors.
+        std::set<std::string> sub;
+        std::queue<std::string> sq;
+        sub.insert(mobile_root);
+        sq.push(mobile_root);
+        while (!sq.empty()) {
+            const auto cur = sq.front();
+            sq.pop();
+            if (auto it = adj.find(cur); it != adj.end()) {
+                for (const auto& nxt : it->second) {
+                    if (by_name.at(nxt)->fixed) continue;
+                    if (sub.insert(nxt).second) sq.push(nxt);
+                }
+            }
+        }
+
+        double tau_rest = 0.0;
+        for (const auto& name : sub) {
+            const auto* bp = by_name.at(name);
+            const Vec3d r = v_sub(bp->center, j.pivot);
+            tau_rest += bp->mass * v_dot(v_cross(r, gravity_dir), j.axis);
+        }
+
+        double best_deck_arm = 0.0;
+        for (const auto& name : sub) {
+            const auto* bp = by_name.at(name);
+            if (!bp->deck) continue;
+            // Evaluate farthest horizontal end of deck along X/Z in world coordinates.
+            const double hx = 0.5 * bp->size.x;
+            const double hz = 0.5 * bp->size.z;
+            for (double sx : {-hx, hx}) {
+                for (double sz : {-hz, hz}) {
+                    const Vec3d corner = v_add(bp->center, m.direction({sx, 0.0, sz}));
+                    const double arm_tau = v_dot(v_cross(v_sub(corner, j.pivot), gravity_dir), j.axis);
+                    if (std::abs(arm_tau) > std::abs(best_deck_arm)) {
+                        // Prefer the end that opposes rest_torque if rest_torque is non-zero.
+                        if (std::abs(tau_rest) < 1e-6 || arm_tau * tau_rest < 0.0) {
+                            best_deck_arm = arm_tau;
+                        }
+                    }
+                }
+            }
+        }
+
+        HingeBalance hb;
+        hb.joint = j.name;
+        hb.body = mobile_root;
+        hb.rest_torque = tau_rest;
+        hb.deck_arm = std::abs(best_deck_arm);
+        hb.wood_torque = tau_rest + kWoodMass * best_deck_arm;
+        hb.stone_torque = tau_rest + kStoneMass * best_deck_arm;
+        hb.paper_torque = tau_rest + kPaperMass * best_deck_arm;
+        if (std::abs(tau_rest) > 1e-6 && std::abs(best_deck_arm) > 1e-6) {
+            hb.reverses_with_wood = (hb.wood_torque * tau_rest < 0.0);
+            hb.reverses_with_stone = (hb.stone_torque * tau_rest < 0.0);
+        }
+        out.hinges.push_back(std::move(hb));
+    }
+
+    return out;
 }
 } // namespace btk::core

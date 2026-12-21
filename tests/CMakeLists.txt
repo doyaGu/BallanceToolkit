@@ -6,6 +6,7 @@ add_executable(btk_tests
     test_route_layout_parity.cpp
     test_scene_rooms.cpp
     test_machines.cpp
+    test_mechanisms.cpp
     test_puzzles.cpp
     test_art.cpp
     test_ballistics.cpp

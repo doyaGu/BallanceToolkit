@@ -577,10 +577,14 @@ struct Builder : Writer {
         for (const auto& body : m.bodies) {
             kit::SculptMesh mesh;
             auto half = v_scale(body.size, .5);
-            if (body.shape == "box")
+            if (body.shape == "box") {
                 mesh.add_box(body.material, {}, half, m.yaw);
-            else
+            } else if (body.shape == "rod" && body.span) {
+                mesh.add_cylinder(body.material, v_sub(body.span->first, body.center),
+                                  v_sub(body.span->second, body.center), half.x, {}, 12, true);
+            } else {
                 mesh.add_cylinder(body.material, {0, -half.y, 0}, {0, half.y, 0}, half.x, {}, 20);
+            }
             shape(body.name, body.center, std::move(mesh.mesh()), body.deck ? "moving_deck" : "dynamic",
                   body.material == "Floor_Wood" ? "wood_floor" : "stone_floor");
         }

@@ -9,10 +9,11 @@
 
 namespace btk::core {
 struct RigidPart {
-    std::string name, shape, material;
+    std::string name, shape, material, collision_group;
     Vec3d center, size;
-    bool fixed, deck;
-    double mass, friction, elasticity, linear_damping, angular_damping;
+    std::optional<std::pair<Vec3d, Vec3d>> span;
+    bool fixed = false, deck = false, collide = true;
+    double mass = 1.0, friction = 0.7, elasticity = 0.05, linear_damping = 0.1, angular_damping = 0.1;
 };
 
 struct MachineJoint {
@@ -39,10 +40,38 @@ struct MachineSensor {
     std::vector<std::string> balls;
     bool player() const { return body.empty(); }
 };
+
+struct HingeBalance {
+    std::string joint, body;
+    double rest_torque = 0.0;
+    double deck_arm = 0.0;
+    double wood_torque = 0.0;
+    double stone_torque = 0.0;
+    double paper_torque = 0.0;
+    bool reverses_with_wood = false;
+    bool reverses_with_stone = false;
+};
+
+struct MachineAnalysis {
+    std::string id;
+    bool vanilla_compatible = true;
+    bool has_reset = false;
+    bool reset_on_death = false;
+    int fixed_bodies = 0;
+    int mobile_bodies = 0;
+    int joints = 0;
+    int springs = 0;
+    int drives = 0;
+    std::vector<std::string> disconnected_bodies;
+    std::vector<std::string> findings;
+    std::vector<HingeBalance> hinges;
+};
+
 struct Machine {
     std::string id, unlock;
     Vec3d origin;
     double yaw;
+    bool reset_on_death = false;
     std::vector<RigidPart> bodies;
     std::vector<MachineJoint> joints;
     std::vector<MachineSpring> springs;
@@ -54,4 +83,8 @@ struct Machine {
     Vec3d direction(Vec3d local) const;
     static Machine parse(yyjson_val* spec);
 };
+
+/// Inspects a parsed Machine for kinematic connectivity, static lever/counterweight
+/// balance, reset wiring, and vanilla Virtools physics compatibility.
+MachineAnalysis analyze_machine(const Machine& machine);
 } // namespace btk::core

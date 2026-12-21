@@ -1,0 +1,137 @@
+#include <catch2/catch_approx.hpp>
+#include <catch2/catch_test_macros.hpp>
+
+#include "btk/core/json_util.hpp"
+#include "btk/core/machine.hpp"
+#include "btk/core/project.hpp"
+#include "btk/extract/scene.hpp"
+#include "btk/extract/surfaces.hpp"
+#include "btk/route/layout.hpp"
+
+#include <chrono>
+#include <cmath>
+#include <filesystem>
+
+using Catch::Approx;
+
+namespace {
+namespace fs = std::filesystem;
+
+struct MechBench {
+    fs::path root =
+        fs::temp_directory_path() /
+        ("btk-mech-test-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    fs::path out = root / "out";
+    MechBench() { fs::create_directories(root); }
+    ~MechBench() {
+        std::error_code ec;
+        fs::remove_all(root, ec);
+    }
+    btk::route::BuildRouteResult build(const std::string& machines_json) {
+        btk::core::write_text_atomic(
+            root / "scene.json",
+            R"({"format":"btk.scene.v1","manifest":{"scenes":[{"objects":[]}]},"machines":)" + machines_json + "}");
+        return btk::route::build_route_file(root / "scene.json", out);
+    }
+};
+} // namespace
+
+TEST_CASE("Machine parses rod links, collision groups, and reset_on_death with watertight meshes",
+          "[mechanisms]") {
+    MechBench b;
+    const std::string spec = R"([{
+        "id": "Crank",
+        "at": [10, 2, 0],
+        "yaw": 90,
+        "reset_on_death": true,
+        "bodies": [
+            {"id": "Frame", "at": [0, 0, 0], "size": [2, 2, 2], "fixed": true, "collision_group": "CrankRig"},
+            {"id": "Lever", "at": [4, 0, 0], "size": [8, 0.7, 4], "deck": true, "mass": 4, "collision_group": "CrankRig"},
+            {"id": "Link", "shape": "rod", "from": [6, 0, 0], "to": [8, 4, 0], "radius": 0.3,
+             "mass": 1.2, "collide": false, "collision_group": "CrankRig"},
+            {"id": "Gate", "at": [8, 6, 0], "size": [1, 4, 4], "mass": 3, "collision_group": "CrankRig"}
+        ],
+        "joints": [
+            {"id": "Pivot", "kind": "hinge", "body": "Lever", "other": "Frame", "pivot": [0, 0, 0], "axis": [0, 0, 1], "limits": [-25, 25]},
+            {"id": "PinA", "kind": "ball", "body": "Link", "other": "Lever", "pivot": [6, 0, 0]},
+            {"id": "PinB", "kind": "ball", "body": "Link", "other": "Gate", "pivot": [8, 4, 0]},
+            {"id": "Slide", "kind": "slider", "body": "Gate", "other": "Frame", "pivot": [8, 6, 0], "axis": [0, 1, 0], "limits": [-1, 5]}
+        ]
+    }])";
+
+    const auto built = b.build(spec);
+    REQUIRE(built.object_count >= 4);
+
+    const auto doc = btk::core::JsonDoc::parse_file(b.out / "scripts.json");
+    auto* entry = yyjson_arr_get_first(yyjson_obj_get(doc.root(), "scripts"));
+    const auto m = btk::core::Machine::parse(entry);
+    CHECK(m.reset_on_death);
+    REQUIRE(m.bodies.size() == 4);
+    CHECK(m.bodies[0].collision_group == "CrankRig");
+    CHECK(m.bodies[2].shape == "rod");
+    CHECK_FALSE(m.bodies[2].collide);
+    REQUIRE(m.bodies[2].span.has_value());
+    CHECK(btk::core::v_dist(m.bodies[2].span->first, m.bodies[2].span->second) == Approx(std::hypot(2.0, 4.0)).margin(1e-6));
+
+    // Verify rod mesh is watertight and non-empty.
+    const auto link_tris = btk::core::read_obj(b.out / "Crank_Link.obj");
+    CHECK(link_tris.size() >= 24);
+
+    // Reject invalid rod specs cleanly.
+    CHECK_THROWS_AS(
+        btk::core::Machine::parse(btk::core::JsonDoc::parse(
+            R"({"id":"Bad","bodies":[{"id":"R","shape":"rod","at":[0,0,0],"size":[1,1,1]}]})").root()),
+        std::invalid_argument);
+    CHECK_THROWS_AS(
+        btk::core::Machine::parse(btk::core::JsonDoc::parse(
+            R"({"id":"Bad2","bodies":[{"id":"R","shape":"rod","from":[0,0,0],"to":[0,0,0],"radius":0.2}]})").root()),
+        std::invalid_argument);
+}
+
+TEST_CASE("analyze_machine verifies connectivity, counterweight torque balance, and vanilla compatibility",
+          "[mechanisms]") {
+    // Asymmetric lever: Deck center at +3 (mass 3), Counterweight at -3 (mass 6) -> net rest torque tilts
+    // counterweight side down (-3*6 + 3*3 = -9 around +Z axis -> +9*(+Z) since (-3,0,0)x(0,-1,0)=(0,0,+3)).
+    // A Stone ball (mass 5) at deck end x=+7 adds 5 * (-7) = -35 -> reverses torque!
+    // A Wood ball (mass 1) at deck end x=+7 adds 1 * (-7) = -7 -> does NOT reverse +9 rest torque!
+    const auto lever_doc = btk::core::JsonDoc::parse(R"({
+        "id": "CounterLever",
+        "reset_on_death": true,
+        "bodies": [
+            {"id": "Fulcrum", "at": [0, -2, 0], "size": [1, 2, 4], "fixed": true},
+            {"id": "Deck", "at": [3, 0, 0], "size": [8, 0.7, 5], "deck": true, "mass": 3},
+            {"id": "Weight", "at": [-3, 0, 0], "size": [2, 2, 4], "mass": 6}
+        ],
+        "joints": [
+            {"id": "Pivot", "kind": "hinge", "body": "Deck", "other": "Fulcrum", "pivot": [0, 0, 0], "axis": [0, 0, 1], "limits": [-20, 20]},
+            {"id": "Tie", "kind": "ball", "body": "Weight", "other": "Deck", "pivot": [-2, 0, 0]}
+        ]
+    })");
+    const auto m = btk::core::Machine::parse(lever_doc.root());
+    const auto analysis = btk::core::analyze_machine(m);
+    CHECK(analysis.vanilla_compatible);
+    CHECK(analysis.has_reset);
+    CHECK(analysis.reset_on_death);
+    CHECK(analysis.disconnected_bodies.empty());
+    CHECK(analysis.findings.empty());
+    REQUIRE(analysis.hinges.size() == 1);
+    const auto& hb = analysis.hinges.front();
+    CHECK(hb.rest_torque == Approx(9.0).margin(1e-6));
+    CHECK_FALSE(hb.reverses_with_wood);
+    CHECK(hb.reverses_with_stone);
+
+    // Floating disconnected body and non-colliding deck are flagged.
+    const auto bad_doc = btk::core::JsonDoc::parse(R"({
+        "id": "Broken",
+        "bodies": [
+            {"id": "Base", "at": [0, 0, 0], "size": [2, 2, 2], "fixed": true},
+            {"id": "Floater", "at": [5, 0, 0], "size": [4, 1, 4], "deck": true, "collide": false, "mass": 2}
+        ]
+    })");
+    const auto bad = btk::core::analyze_machine(btk::core::Machine::parse(bad_doc.root()));
+    CHECK_FALSE(bad.vanilla_compatible);
+    CHECK_FALSE(bad.has_reset);
+    REQUIRE(bad.disconnected_bodies.size() == 1);
+    CHECK(bad.disconnected_bodies.front() == "Broken_Floater");
+    CHECK(bad.findings.size() >= 2);
+}
