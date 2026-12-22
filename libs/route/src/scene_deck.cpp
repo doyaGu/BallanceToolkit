@@ -738,9 +738,9 @@ Boundary plate(core::MeshBuilder& mesh, const Deck& deck, kit::Polygon2D outline
                     if (!on_open_port(u2, v2)) {
                         const double w_uv = distance / kit::kFloorRepeat;
                         const auto d = v_sub(q, p);
-                        mesh.add_quad("Floor_Side", {d.z, 0, -d.x}, {p, {u_uv, 0}, {}}, {q, {w_uv, 0}, {}},
-                                      {below(q, dq), {w_uv, dq / kit::kFloorRepeat}, {}},
-                                      {below(p, dp), {u_uv, dp / kit::kFloorRepeat}, {}});
+                        mesh.add_quad("Floor_Side", {d.z, 0, -d.x}, {p, {0, u_uv}, {}}, {q, {0, w_uv}, {}},
+                                      {below(q, dq), {dq / kit::kFloorRepeat, w_uv}, {}},
+                                      {below(p, dp), {dp / kit::kFloorRepeat, u_uv}, {}});
                     }
                     auto it = outgoing.find(qpt(v2));
                     if (it == outgoing.end()) break;
@@ -952,9 +952,9 @@ Boundary plate(core::MeshBuilder& mesh, const Deck& deck, kit::Polygon2D outline
                     const Vec3d q3{p_poly[k].x, hq, p_poly[k].y};
                     const auto d3 = v_sub(q3, p3);
                     mesh.add_quad("Floor_Side", {st.wall_sign * d3.z, 0, -st.wall_sign * d3.x},
-                                  {p3, {vs[k - 1], 0}, {}}, {q3, {vs[k], 0}, {}},
-                                  {below(q3, dq), {vs[k], dq / kit::kFloorRepeat}, {}},
-                                  {below(p3, dp), {vs[k - 1], dp / kit::kFloorRepeat}, {}});
+                                  {p3, {0, vs[k - 1]}, {}}, {q3, {0, vs[k]}, {}},
+                                  {below(q3, dq), {dq / kit::kFloorRepeat, vs[k]}, {}},
+                                  {below(p3, dp), {dp / kit::kFloorRepeat, vs[k - 1]}, {}});
                 }
             };
 
@@ -997,9 +997,9 @@ Boundary plate(core::MeshBuilder& mesh, const Deck& deck, kit::Polygon2D outline
                     if (open) continue;
                     const double w = distance / kit::kFloorRepeat;
                     const auto d = v_sub(q, p);
-                    mesh.add_quad("Floor_Side", {sign * d.z, 0, -sign * d.x}, {p, {u, 0}, {}}, {q, {w, 0}, {}},
-                                  {below(q, dq), {w, dq / kit::kFloorRepeat}, {}},
-                                  {below(p, dp), {u, dp / kit::kFloorRepeat}, {}});
+                    mesh.add_quad("Floor_Side", {sign * d.z, 0, -sign * d.x}, {p, {0, u}, {}}, {q, {0, w}, {}},
+                                  {below(q, dq), {dq / kit::kFloorRepeat, w}, {}},
+                                  {below(p, dp), {dp / kit::kFloorRepeat, u}, {}});
                 }
             }
         };
@@ -1045,8 +1045,8 @@ Boundary plate(core::MeshBuilder& mesh, const Deck& deck, kit::Polygon2D outline
                 const auto u = distance / kit::kFloorRepeat, v = deck.depth / kit::kFloorRepeat;
                 distance += v_dist(p, q);
                 const auto w = distance / kit::kFloorRepeat;
-                mesh.add_quad("Floor_Side", {sign * d.z, 0, -sign * d.x}, {p, {u, 0}, {}}, {q, {w, 0}, {}},
-                              {below(q, deck.depth), {w, v}, {}}, {below(p, deck.depth), {u, v}, {}});
+                mesh.add_quad("Floor_Side", {sign * d.z, 0, -sign * d.x}, {p, {0, u}, {}}, {q, {0, w}, {}},
+                              {below(q, deck.depth), {v, w}, {}}, {below(p, deck.depth), {v, u}, {}});
             }
         }
         return edges;
@@ -1148,9 +1148,9 @@ core::MeshBuilder build_deck(const Deck& deck) {
                 const auto delta = v_sub(c.point, d.point);
                 const auto u = std::hypot(delta.x, delta.z) / kit::kFloorRepeat;
                 mesh.add_quad("Floor_Side", {delta.z, 0, -delta.x}, {d.point, {0, 0}, {}},
-                              {c.point, {u, 0}, {}},
-                              {below(c.point, c.depth), {u, c.depth / kit::kFloorRepeat}, {}},
-                              {below(d.point, d.depth), {0, d.depth / kit::kFloorRepeat}, {}});
+                              {c.point, {0, u}, {}},
+                              {below(c.point, c.depth), {c.depth / kit::kFloorRepeat, u}, {}},
+                              {below(d.point, d.depth), {d.depth / kit::kFloorRepeat, 0}, {}});
             }
         }
         prev = std::move(next);

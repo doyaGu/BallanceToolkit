@@ -454,14 +454,18 @@ void add_sweep(
     auto emit_cap = [&](const Ring& ring, const std::vector<btk::core::Vec3d>& high,
                         const std::vector<btk::core::Vec3d>& low, const SectionProfile& prof,
                         double sign, double thickness) {
+        double dist = 0.0;
         for (std::size_t i = 0; i + 1 < prof.size(); ++i) {
+            const double v0 = dist / 5.0;
+            dist += btk::core::v_dist(high[i], high[i + 1]);
+            const double v1 = dist / 5.0;
             mesh.add_quad(
                 "Floor_Side",
                 {sign * ring.dx, 0.0, sign * ring.dz},
-                {high[i], {0.0, 0.0}, std::nullopt},
-                {high[i + 1], {1.0, 0.0}, std::nullopt},
-                {low[i + 1], {1.0, thickness / 5.0}, std::nullopt},
-                {low[i], {0.0, thickness / 5.0}, std::nullopt});
+                {high[i], {0.0, v0}, std::nullopt},
+                {high[i + 1], {0.0, v1}, std::nullopt},
+                {low[i + 1], {thickness / 5.0, v1}, std::nullopt},
+                {low[i], {thickness / 5.0, v0}, std::nullopt});
         }
     };
     if (cap_start) emit_cap(a, aa, low_a, pa_eff, -1.0, depth);

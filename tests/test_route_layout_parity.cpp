@@ -1549,7 +1549,7 @@ TEST_CASE("Variable-height rollable platforms seal concave bowls, holes, and mul
         }
         CHECK(matched >= 3);
 
-        // Sliced platform chains wall UVs smoothly (max wall U > single edge length / 5)
+        // Sliced platform chains horizontal wall V smoothly (u = vertical depth [0..depth/5], v = perimeter arc / 5)
         build_tracks(tmp, {
             {"slab", R"({"platform":{
                 "outline":[[-10,-10],[10,-10],[10,10],[-10,10]],
@@ -1557,15 +1557,19 @@ TEST_CASE("Variable-height rollable platforms seal concave bowls, holes, and mul
                 "surface":{"step":2.0,"features":[{"bowl":{"center":[0,0],"radius":10,"depth":1.0}}]},
                 "cuts":[{"from":[0,-10],"to":[0,10],"width":3.0}]
             }})"}});
-        double max_wall_u = 0.0;
+        double max_wall_u = 0.0, max_wall_v = 0.0;
         for (const auto& t : btk::core::read_obj(out / "slab.obj")) {
             if (t.material != "Floor_Side" || !t.uvs) continue;
             const auto n = v_cross(v_sub(t.points[1], t.points[0]), v_sub(t.points[2], t.points[0]));
             if (std::abs(n.y) < 1e-5) {
-                for (const auto& uv : *t.uvs) max_wall_u = std::max(max_wall_u, uv.x);
+                for (const auto& uv : *t.uvs) {
+                    max_wall_u = std::max(max_wall_u, uv.x);
+                    max_wall_v = std::max(max_wall_v, uv.y);
+                }
             }
         }
-        CHECK(max_wall_u > 4.0);
+        CHECK(std::abs(max_wall_u - 0.8) < 1e-4);
+        CHECK(max_wall_v > 4.0);
 
         // Invalid uv options fail cleanly
         CHECK_THROWS(build_tracks(tmp, {{"bad_uv", R"({"platform":{
@@ -1784,7 +1788,18 @@ TEST_CASE("Bordered platforms emit watertight Floor_Top_Border rims around outli
             for (int i = 0; i < 3; ++i) ++directed[{q(p[i]), q(p[(i + 1) % 3])}];
             if (t.material == "Floor_Top_Boderless") { ++plain_faces; CHECK(n.y > 0.0); }
             else if (t.material == "Floor_Top_Border") { ++border_faces; CHECK(n.y > 0.0); }
-            else if (t.material == "Floor_Side") { ++side_faces; }
+            else if (t.material == "Floor_Side") {
+                ++side_faces;
+                // Vertical side walls must map Floor_Side.bmp with u=vertical depth [0..depth/5], v=horizontal arc.
+                if (std::abs(n.y) < 1e-6 && t.uvs.has_value()) {
+                    const double y_hi = std::max({p[0].y, p[1].y, p[2].y});
+                    const double y_lo = std::min({p[0].y, p[1].y, p[2].y});
+                    for (int i = 0; i < 3; ++i) {
+                        if (std::abs(p[i].y - y_hi) < 1e-4) CHECK(std::abs((*t.uvs)[i].x) < 1e-4);
+                        if (std::abs(p[i].y - y_lo) < 1e-4) CHECK(std::abs((*t.uvs)[i].x - 1.0) < 1e-4);
+                    }
+                }
+            }
         }
         CHECK(plain_faces > 50);
         CHECK(border_faces > 40);
