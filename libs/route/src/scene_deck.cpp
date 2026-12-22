@@ -117,10 +117,22 @@ struct PortRim {
     double blend = 6.0;
 };
 
+struct EdgeAttachment {
+    double lo = 0.0;
+    double hi = 0.0;
+    core::Vec2d p_lo{};
+    core::Vec2d p_mid{};
+    core::Vec2d p_hi{};
+    int port_idx = -1;
+};
+
 struct SplitOutline {
     kit::Polygon2D outline;
     std::vector<int> edge_port; // -1 for closed wall, >= 0 for open port index
     std::vector<PortRim> rims;
+    kit::Polygon2D corners;
+    std::vector<std::vector<EdgeAttachment>> by_edge;
+    double area_sign = 1.0;
 };
 
 SplitOutline attach_ports_to_outline(kit::Polygon2D outline, const std::vector<DeckPort>& ports, double port_blend) {
@@ -128,25 +140,20 @@ SplitOutline attach_ports_to_outline(kit::Polygon2D outline, const std::vector<D
     for (auto& p : outline) p.x = snap10(p.x);
     outline = kit::validate_polygon(outline);
 
-    if (ports.empty()) {
-        out.edge_port.assign(outline.size(), -1);
-        out.outline = std::move(outline);
-        return out;
-    }
-
     double area = 0.0;
     for (std::size_t i = 0; i < outline.size(); ++i)
         area += kit::cross2d({0, 0}, outline[i], outline[(i + 1) % outline.size()]);
     const double sign = area > 0.0 ? 1.0 : -1.0;
+    out.area_sign = sign;
 
-    struct EdgeAttachment {
-        double lo = 0.0;
-        double hi = 0.0;
-        core::Vec2d p_lo{};
-        core::Vec2d p_mid{};
-        core::Vec2d p_hi{};
-        int port_idx = -1;
-    };
+    if (ports.empty()) {
+        out.edge_port.assign(outline.size(), -1);
+        out.corners = outline;
+        out.by_edge.resize(outline.size());
+        out.outline = std::move(outline);
+        return out;
+    }
+
     std::vector<std::vector<EdgeAttachment>> by_edge(outline.size());
 
     out.rims.reserve(ports.size());
@@ -262,6 +269,8 @@ SplitOutline attach_ports_to_outline(kit::Polygon2D outline, const std::vector<D
         }
     }
 
+    out.corners = std::move(corners);
+    out.by_edge = std::move(by_edge);
     out.outline = kit::validate_polygon(out.outline);
     return out;
 }
@@ -621,9 +630,12 @@ Boundary plate(core::MeshBuilder& mesh, const Deck& deck, kit::Polygon2D outline
     for (auto& hole : holes) snap(hole);
 
     const auto uv_proj = UvProjector::from_deck(deck);
-    const bool use_refined = standalone && (deck.surface.enabled || !deck.ports.empty() || !deck.cuts.empty());
+    const bool use_refined = standalone && (deck.surface.enabled || !deck.ports.empty() || !deck.cuts.empty() || deck.border > 0.0);
     if (use_refined) {
         auto split = attach_ports_to_outline(std::move(outline), deck.ports, deck.port_blend);
+        if (deck.border > 0.0 && !deck.cuts.empty()) {
+            throw std::invalid_argument("platform border cannot combine with cuts");
+        }
         double step = deck.surface.step;
         if (step <= 0.0) {
             bool needs_subdivision = deck.surface.enabled;
@@ -740,6 +752,214 @@ Boundary plate(core::MeshBuilder& mesh, const Deck& deck, kit::Polygon2D outline
                     cur = next_ei;
                 }
             }
+            return {};
+        }
+
+        if (deck.border > 0.0) {
+            const double bw = deck.border;
+            const double u_in = bw / kit::kFloorRepeat;
+            const auto inset = kit::inset_outline(split.corners, bw);
+            std::vector<kit::Polygon2D> exp_holes;
+            exp_holes.reserve(holes.size());
+            for (const auto& h : holes) exp_holes.push_back(kit::inset_outline(h, -bw));
+
+            struct BorderStrip {
+                core::Vec2d out_a{}, out_b{}, in_a{}, in_b{};
+                double v0 = 0.0, v1 = 0.0;
+                int inner_edge = -1;     // index in domain.outline_edges (or hole_edges[hole_idx])
+                int start_cap_edge = -1; // index in domain.outline_edges from out_a -> in_a
+                int end_cap_edge = -1;   // index in domain.outline_edges from in_b -> out_b
+                int hole_idx = -1;       // -1 for outer outline, >= 0 for hole
+                double wall_sign = 1.0;
+            };
+
+            kit::Polygon2D inner_outline;
+            std::vector<BorderStrip> outer_strips;
+            const std::size_t n = split.corners.size();
+            double outer_v = 0.0;
+            for (std::size_t e = 0; e < n; ++e) {
+                const auto v0 = split.corners[e];
+                const auto v1 = split.corners[(e + 1) % n];
+                const auto iv0 = inset[e];
+                const auto iv1 = inset[(e + 1) % n];
+                const double ex = v1.x - v0.x, ey = v1.y - v0.y;
+                const double elen = std::hypot(ex, ey);
+                const core::Vec2d dir{ex / elen, ey / elen};
+                const core::Vec2d nv{-split.area_sign * dir.y, split.area_sign * dir.x};
+                const auto& list = split.by_edge[e];
+                if (list.empty()) {
+                    const int ie = static_cast<int>(inner_outline.size());
+                    inner_outline.push_back(iv0);
+                    const double v_next = outer_v + elen / kit::kFloorRepeat;
+                    outer_strips.push_back({v0, v1, iv0, iv1, outer_v, v_next, ie, -1, -1, -1, split.area_sign});
+                    outer_v = v_next;
+                    continue;
+                }
+                core::Vec2d cur_out = v0;
+                core::Vec2d cur_in = iv0;
+                double cur_s = 0.0;
+                int cur_start_cap = -1;
+                for (const auto& att : list) {
+                    const core::Vec2d il{att.p_lo.x + nv.x * bw, att.p_lo.y + nv.y * bw};
+                    const core::Vec2d ir{att.p_hi.x + nv.x * bw, att.p_hi.y + nv.y * bw};
+                    if ((il.x - cur_in.x) * dir.x + (il.y - cur_in.y) * dir.y <= 1e-4 ||
+                        (iv1.x - ir.x) * dir.x + (iv1.y - ir.y) * dir.y <= 1e-4) {
+                        throw std::invalid_argument(
+                            "platform port is too close to an outline corner or adjacent port for border width");
+                    }
+                    const double lo_s = att.lo * elen;
+                    const double hi_s = att.hi * elen;
+                    const int ie = static_cast<int>(inner_outline.size());
+                    inner_outline.push_back(cur_in);
+                    const int end_cap = static_cast<int>(inner_outline.size());
+                    inner_outline.push_back(il);
+                    outer_strips.push_back({
+                        cur_out, att.p_lo, cur_in, il,
+                        outer_v + cur_s / kit::kFloorRepeat, outer_v + lo_s / kit::kFloorRepeat,
+                        ie, cur_start_cap, end_cap, -1, split.area_sign,
+                    });
+                    inner_outline.push_back(att.p_lo);
+                    inner_outline.push_back(att.p_mid);
+                    cur_start_cap = static_cast<int>(inner_outline.size());
+                    inner_outline.push_back(att.p_hi);
+                    cur_out = att.p_hi;
+                    cur_in = ir;
+                    cur_s = hi_s;
+                }
+                const int ie = static_cast<int>(inner_outline.size());
+                inner_outline.push_back(cur_in);
+                outer_strips.push_back({
+                    cur_out, v1, cur_in, iv1,
+                    outer_v + cur_s / kit::kFloorRepeat, outer_v + elen / kit::kFloorRepeat,
+                    ie, cur_start_cap, -1, -1, split.area_sign,
+                });
+                outer_v += elen / kit::kFloorRepeat;
+            }
+            for (auto& p : inner_outline) p.x = snap10(p.x);
+            for (auto& eh : exp_holes) {
+                for (auto& p : eh) p.x = snap10(p.x);
+            }
+            // Validate inner domain (ensures hole collars do not overlap outer border or each other).
+            (void)kit::validate_domain_holes(inner_outline, exp_holes);
+
+            const auto domain = kit::tessellate_domain_mesh(inner_outline, exp_holes, step, 16000);
+            auto eval = [&](core::Vec2d p) { return sample_platform_surface(p, deck, split.rims, spline); };
+
+            for (const auto& tri : domain.triangles) {
+                const auto [ha, da] = eval(tri[0]);
+                const auto [hb, db] = eval(tri[1]);
+                const auto [hc, dc] = eval(tri[2]);
+                const Vec3d a{tri[0].x, ha, tri[0].y};
+                const Vec3d b{tri[1].x, hb, tri[1].y};
+                const Vec3d c{tri[2].x, hc, tri[2].y};
+                panel(mesh, a, b, c, true, deck.max_grade, deck.material, uv_proj);
+                panel(mesh, below(a, da), below(b, db), below(c, dc), false, deck.max_grade, deck.material, uv_proj);
+            }
+
+            std::vector<BorderStrip> hole_strips;
+            for (std::size_t h = 0; h < holes.size(); ++h) {
+                double h_area = 0.0;
+                for (std::size_t i = 0; i < holes[h].size(); ++i)
+                    h_area += kit::cross2d({0, 0}, holes[h][i], holes[h][(i + 1) % holes[h].size()]);
+                const double h_sign = (h_area > 0.0) ? -1.0 : 1.0;
+                double hv = 0.0;
+                const std::size_t hn = holes[h].size();
+                for (std::size_t i = 0; i < hn; ++i) {
+                    const auto a = holes[h][i];
+                    const auto b = holes[h][(i + 1) % hn];
+                    const double v_next = hv + std::hypot(b.x - a.x, b.y - a.y) / kit::kFloorRepeat;
+                    hole_strips.push_back({
+                        a, b, exp_holes[h][i], exp_holes[h][(i + 1) % hn],
+                        hv, v_next, static_cast<int>(i), -1, -1, static_cast<int>(h), h_sign,
+                    });
+                    hv = v_next;
+                }
+            }
+
+            auto emit_border_tri = [&](core::Vec2d a2, core::Vec2d b2, core::Vec2d c2,
+                                       core::Vec2d uva, core::Vec2d uvb, core::Vec2d uvc) {
+                const auto [ha, da] = eval(a2);
+                const auto [hb, db] = eval(b2);
+                const auto [hc, dc] = eval(c2);
+                const Vec3d a{a2.x, ha, a2.y}, b{b2.x, hb, b2.y}, c{c2.x, hc, c2.y};
+                const auto n3 = v_cross(v_sub(b, a), v_sub(c, a));
+                if (std::abs(n3.y) < 1e-9) return;
+                if (std::hypot(n3.x, n3.z) > deck.max_grade * std::abs(n3.y) + 1e-8) {
+                    throw std::invalid_argument("degenerate or steep border panel; reduce height differences");
+                }
+                mesh.add_triangle("Floor_Top_Border", {0, 1., 0}, {a, uva, {}}, {b, uvb, {}}, {c, uvc, {}});
+                mesh.add_triangle("Floor_Side", {0, -1., 0},
+                                  {below(a, da), uv_proj.eval(a), {}},
+                                  {below(b, db), uv_proj.eval(b), {}},
+                                  {below(c, dc), uv_proj.eval(c), {}});
+            };
+
+            auto emit_strip = [&](const BorderStrip& st) {
+                const auto& q_poly = (st.hole_idx < 0)
+                    ? domain.outline_edges[static_cast<std::size_t>(st.inner_edge)]
+                    : domain.hole_edges[static_cast<std::size_t>(st.hole_idx)][static_cast<std::size_t>(st.inner_edge)];
+                const std::size_t m = q_poly.size() - 1;
+                const core::Vec2d in_vec{q_poly.back().x - q_poly.front().x, q_poly.back().y - q_poly.front().y};
+                const double in_len2 = in_vec.x * in_vec.x + in_vec.y * in_vec.y;
+                std::vector<core::Vec2d> p_poly(q_poly.size());
+                std::vector<double> vs(q_poly.size());
+                for (std::size_t k = 0; k <= m; ++k) {
+                    double t = 0.0;
+                    if (k == m) t = 1.0;
+                    else if (k > 0 && in_len2 > 1e-18) {
+                        t = std::clamp(((q_poly[k].x - q_poly.front().x) * in_vec.x +
+                                        (q_poly[k].y - q_poly.front().y) * in_vec.y) / in_len2,
+                                       0.0, 1.0);
+                    }
+                    p_poly[k] = {std::lerp(st.out_a.x, st.out_b.x, t), std::lerp(st.out_a.y, st.out_b.y, t)};
+                    vs[k] = std::lerp(st.v0, st.v1, t);
+                }
+
+                for (std::size_t k = 1; k <= m; ++k) {
+                    // Half 1: (p_{k-1}, p_k, q_{k-1}), optionally fanned along a subdivided start cap (out_a -> in_a).
+                    if (k == 1 && st.start_cap_edge >= 0) {
+                        const auto& cap = domain.outline_edges[static_cast<std::size_t>(st.start_cap_edge)];
+                        const double clen = std::hypot(q_poly[0].x - p_poly[0].x, q_poly[0].y - p_poly[0].y);
+                        for (std::size_t c = 1; c < cap.size(); ++c) {
+                            const double a0 = (clen > 1e-12) ? std::hypot(cap[c - 1].x - p_poly[0].x, cap[c - 1].y - p_poly[0].y) / clen : 0.0;
+                            const double a1 = (clen > 1e-12) ? std::hypot(cap[c].x - p_poly[0].x, cap[c].y - p_poly[0].y) / clen : 1.0;
+                            emit_border_tri(cap[c - 1], p_poly[1], cap[c],
+                                            {a0 * u_in, vs[0]}, {0.0, vs[1]}, {a1 * u_in, vs[0]});
+                        }
+                    } else {
+                        emit_border_tri(p_poly[k - 1], p_poly[k], q_poly[k - 1],
+                                        {0.0, vs[k - 1]}, {0.0, vs[k]}, {u_in, vs[k - 1]});
+                    }
+                    // Half 2: (q_{k-1}, q_k, p_k), optionally fanned along a subdivided end cap (in_b -> out_b).
+                    if (k == m && st.end_cap_edge >= 0) {
+                        const auto& cap = domain.outline_edges[static_cast<std::size_t>(st.end_cap_edge)];
+                        const double clen = std::hypot(p_poly[m].x - q_poly[m].x, p_poly[m].y - q_poly[m].y);
+                        for (std::size_t c = 1; c < cap.size(); ++c) {
+                            const double a0 = (clen > 1e-12) ? 1.0 - std::hypot(cap[c - 1].x - q_poly[m].x, cap[c - 1].y - q_poly[m].y) / clen : 1.0;
+                            const double a1 = (clen > 1e-12) ? 1.0 - std::hypot(cap[c].x - q_poly[m].x, cap[c].y - q_poly[m].y) / clen : 0.0;
+                            emit_border_tri(q_poly[m - 1], cap[c - 1], cap[c],
+                                            {u_in, vs[m - 1]}, {a0 * u_in, vs[m]}, {a1 * u_in, vs[m]});
+                        }
+                    } else {
+                        emit_border_tri(q_poly[k - 1], q_poly[k], p_poly[k],
+                                        {u_in, vs[k - 1]}, {u_in, vs[k]}, {0.0, vs[k]});
+                    }
+
+                    // Outer / hole side wall along p_{k-1} -> p_k.
+                    const auto [hp, dp] = eval(p_poly[k - 1]);
+                    const auto [hq, dq] = eval(p_poly[k]);
+                    const Vec3d p3{p_poly[k - 1].x, hp, p_poly[k - 1].y};
+                    const Vec3d q3{p_poly[k].x, hq, p_poly[k].y};
+                    const auto d3 = v_sub(q3, p3);
+                    mesh.add_quad("Floor_Side", {st.wall_sign * d3.z, 0, -st.wall_sign * d3.x},
+                                  {p3, {vs[k - 1], 0}, {}}, {q3, {vs[k], 0}, {}},
+                                  {below(q3, dq), {vs[k], dq / kit::kFloorRepeat}, {}},
+                                  {below(p3, dp), {vs[k - 1], dp / kit::kFloorRepeat}, {}});
+                }
+            };
+
+            for (const auto& st : outer_strips) emit_strip(st);
+            for (const auto& st : hole_strips) emit_strip(st);
             return {};
         }
 

@@ -1748,3 +1748,84 @@ TEST_CASE("Freeform scene shadow_split partitions a 450-degree helix into non-ov
     auto res2 = btk::route::build_route_file(tmp.path / "scene.json", tmp.path / "out", opts);
     CHECK(res2.reused_meshes == static_cast<std::size_t>(view_count) + 1);
 }
+
+TEST_CASE("Bordered platforms emit watertight Floor_Top_Border rims around outlines, holes, and multi-port edges",
+          "[scene][platform]") {
+    TempDirGuard tmp("bordered_platform");
+
+    // 1. Sculpted concave bowl with eccentric hole, smooth normals, and Floor_Top_Border rim + hole collar
+    {
+        build_tracks(tmp, {
+            {"bowl", R"({"platform":{
+                "outline":[[-12,-20],[12,-20],[20,-12],[20,12],[12,20],[-12,20],[-20,12],[-20,-12]],
+                "height":0.0,
+                "depth":5.0,
+                "paving":"plain",
+                "border":true,
+                "smooth":true,
+                "openings":[{"ellipse":[-2,1,4.5,4.5]}],
+                "surface":{"step":2.0,"features":[{"bowl":{"center":[0,0],"radius":18,"depth":1.8}}]}
+            }})"}});
+
+        const auto tris = btk::core::read_obj(tmp.path / "out" / "bowl.obj");
+        REQUIRE(tris.size() > 200);
+        using Pt = std::array<int64_t, 3>;
+        auto q = [](btk::core::Vec3d v) -> Pt {
+            return {static_cast<int64_t>(std::llround(v.x * 1e4)),
+                    static_cast<int64_t>(std::llround(v.y * 1e4)),
+                    static_cast<int64_t>(std::llround(v.z * 1e4))};
+        };
+        std::map<std::pair<Pt, Pt>, int> directed;
+        int plain_faces = 0, border_faces = 0, side_faces = 0;
+        for (const auto& t : tris) {
+            const auto& p = t.points;
+            const auto n = v_cross(v_sub(p[1], p[0]), v_sub(p[2], p[0]));
+            REQUIRE(v_len(n) > 1e-8);
+            for (int i = 0; i < 3; ++i) ++directed[{q(p[i]), q(p[(i + 1) % 3])}];
+            if (t.material == "Floor_Top_Boderless") { ++plain_faces; CHECK(n.y > 0.0); }
+            else if (t.material == "Floor_Top_Border") { ++border_faces; CHECK(n.y > 0.0); }
+            else if (t.material == "Floor_Side") { ++side_faces; }
+        }
+        CHECK(plain_faces > 50);
+        CHECK(border_faces > 40);
+        CHECK(side_faces > 50);
+        for (const auto& [edge, cnt] : directed) {
+            REQUIRE(cnt == 1);
+            REQUIRE(directed.contains({edge.second, edge.first}));
+        }
+    }
+
+    // 2. Multi-port bordered platform with TWO ports on the same edge + one opposing port + inner hole
+    {
+        build_tracks(tmp, {
+            {"in_road", R"({"sweep":{"kind":"floor","paving":"stone","width":5,"depth":5,"origin":[-22,0,0],"segments":[{"line":[10,0,0]}]}})"},
+            {"out_a", R"({"sweep":{"kind":"floor","paving":"stone","width":5,"depth":5,"origin":[12,0,-6],"segments":[{"line":[10,0,0]}]}})"},
+            {"out_b", R"({"sweep":{"kind":"floor","paving":"wood","width":5,"depth":5,"origin":[12,1,6],"segments":[{"line":[10,0,0]}]}})"},
+            {"plaza", R"({"platform":{
+                "outline":[[-12,-14],[12,-14],[12,14],[-12,14]],
+                "height":0.0,
+                "depth":5.0,
+                "paving":"plain",
+                "border":0.75,
+                "openings":[{"ellipse":[0,0,2.5,2.5]}],
+                "ports":[{"end":"in_road.obj"},{"start":"out_a.obj"},{"start":"out_b.obj"}],
+                "surface":{"step":2.0}
+            }})"}});
+        const auto out = tmp.path / "out";
+        auto doc = btk::core::JsonDoc::parse_file(out / "scene_checks.json");
+        auto world = btk::extract::load_scene(out, btk::core::Nmo("unused", false), true);
+        auto audit = btk::extract::inspect_surfaces(world, yyjson_obj_get(doc.root(), "surface_checks"));
+        INFO(audit.to_json());
+        REQUIRE(audit.status == "passed");
+        CHECK(audit.open_shells.empty());
+        CHECK(audit.joints >= 3);
+    }
+
+    // 3. Invalid border specs fail cleanly
+    CHECK_THROWS_AS(build_tracks(tmp, {
+        {"bad", R"({"platform":{"outline":[[-10,-10],[10,-10],[10,10],[-10,10]],"border":-0.5}})"}}),
+        std::invalid_argument);
+    CHECK_THROWS_AS(build_tracks(tmp, {
+        {"bad2", R"({"platform":{"outline":[[-10,-10],[10,-10],[10,10],[-10,10]],"border":"yes"}})"}}),
+        std::invalid_argument);
+}

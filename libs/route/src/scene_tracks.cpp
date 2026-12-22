@@ -1436,7 +1436,7 @@ SceneTracks build_scene_tracks(yyjson_val* meshes, yyjson_val* scenes, const std
             const bool platform = yyjson_obj_get(yyjson_obj_get(meshes, name.c_str()), "platform");
             std::set<std::string_view> fields{"depth", "tolerance", "openings", "max_grade"};
             if (platform)
-                fields.insert({"outline", "height", "surface", "ports", "port_blend", "paving", "flare", "cuts", "uv", "smooth"});
+                fields.insert({"outline", "height", "surface", "ports", "port_blend", "paving", "flare", "cuts", "uv", "smooth", "border"});
             else
                 fields.insert({"center", "ports", "core_ratio", "smooth"});
             std::size_t index, count;
@@ -1466,6 +1466,19 @@ SceneTracks build_scene_tracks(yyjson_val* meshes, yyjson_val* scenes, const std
             if (auto* sm = yyjson_obj_get(spec, "smooth")) {
                 if (!yyjson_is_bool(sm)) throw std::invalid_argument("smooth must be a boolean");
                 deck.smooth = yyjson_get_bool(sm);
+            }
+            if (platform && yyjson_obj_get(spec, "border")) {
+                auto* bv = yyjson_obj_get(spec, "border");
+                if (yyjson_is_bool(bv)) {
+                    deck.border = yyjson_get_bool(bv) ? 0.75 : 0.0;
+                } else if (yyjson_is_num(bv)) {
+                    const double bw = yyjson_get_num(bv);
+                    if (!std::isfinite(bw) || bw < 0.0 || bw > 5.0)
+                        throw std::invalid_argument("platform border width must be in [0, 5]");
+                    deck.border = bw;
+                } else {
+                    throw std::invalid_argument("platform border must be a boolean or width number");
+                }
             }
             if (platform && yyjson_obj_get(spec, "paving")) {
                 const auto style = core::json_str(spec, "paving");
